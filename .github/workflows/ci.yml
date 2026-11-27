@@ -53,6 +53,10 @@ jobs:
       # Fails when the [patch] block in Cargo.toml or rust-toolchain.toml drifts from the
       # Codex revision in deps/codex.toml.
       - run: python3 scripts/check-authoring-assets.py
+      # Fails when a console source, its npm lockfile included, changed
+      # without a rebuild of the assets embedded in the binary, or when those
+      # assets were changed by hand.
+      - run: python3 scripts/check-console-assets.py
       - run: scripts/codex-pin.sh check
       # Fails when a fork in deps/forks.toml resolves from another revision.
       - run: scripts/forks-check.sh
@@ -110,6 +114,30 @@ jobs:
         run: |
           git diff --exit-code -- crates/atomic-core/assets
           python3 scripts/check-authoring-assets.py
+
+  # The console's own tests, and a rebuild of its pages from their sources
+  # in the same pinned Node: the pages embedded in the binary must be exactly
+  # what the sources build, with no file added, changed or left over.
+  console:
+    name: Console
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test and rebuild in the pinned Node
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "${GITHUB_WORKSPACE}:/work" -w /work/console \
+            node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
+            sh -c 'npm ci --ignore-scripts --no-audit --no-fund && npm test && npm run build'
+      - name: The committed assets match the rebuild
+        run: |
+          git diff --exit-code -- crates/atomic/assets
+          test -z "$(git status --porcelain --untracked-files=all -- crates/atomic/assets)" || {
+            git status --porcelain --untracked-files=all -- crates/atomic/assets
+            echo "the console rebuild wrote files that are not committed" >&2
+            exit 1
+          }
+          python3 scripts/check-console-assets.py
 
   # The example catalog against the proposed authoring contract, offline,
   # until atomic's own loader checks the same files. Its Astro checks run on

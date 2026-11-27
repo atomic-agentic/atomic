@@ -124,3 +124,27 @@ The native TSX converter comes from [withastro/compiler-rs](https://github.com/w
 at `c9bf179f77439e427a98751569d2af42ff85d78c` (MIT). Its HTML and JavaScript
 parsers come from [Biome](https://github.com/biomejs/biome) at
 `4eadd575d6890a785998279193ceeff9d3098850` (MIT or Apache-2.0).
+
+## Local console
+
+The binary embeds the local console's pages, built from `console/` with
+Astro. The built files hold code from these npm packages, and these fonts:
+
+| Package | Version | License | Upstream |
+| --- | --- | --- | --- |
+| astro (island runtime) | 7.4.13 | MIT | https://github.com/withastro/astro |
+| @astrojs/react | 7.1.9 | MIT | https://github.com/withastro/astro |
+| @astrojs/react-renderer | 0.1.3 | MIT | https://github.com/withastro/astro |
+| react | 19.3.1 | MIT | https://github.com/facebook/react |
+| react-dom | 19.3.1 | MIT | https://github.com/facebook/react |
+| scheduler | 0.28.0 | MIT | https://github.com/facebook/react |
+| rolldown (module helper) | 1.3.4 | MIT | https://github.com/rolldown/rolldown |
+| Funnel Display (@fontsource-variable/funnel-display) | 5.3.0 | OFL-1.1 | https://github.com/Dicotype/Funnel |
+| Funnel Sans (@fontsource-variable/funnel-sans) | 5.3.0 | OFL-1.1 | https://github.com/Dicotype/Funnel |
+| JetBrains Mono (@fontsource-variable/jetbrains-mono) | 5.3.0 | OFL-1.1 | https://github.com/JetBrains/JetBrainsMono |
+
+Their licence files are kept under `crates/atomic/assets/console-licenses` and
+included in release archives under `licenses/console/`; the SBOM lists each
+package at the version the build recorded. The build's other npm dependencies
+are contributor tooling, pinned in `console/package-lock.json`, and nothing of
+them is in the binary.

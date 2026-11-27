@@ -3,7 +3,7 @@
 #
 # Write the CycloneDX SBOM for the atomic binary and check that it lists every
 # fork in deps/forks.toml at its pinned revision. It also lists the bundled
-# Astro compiler payloads.
+# Astro compiler payloads, and the embedded console's npm packages and files.
 #
 #   scripts/sbom.sh                       # writes target/sbom/atomic-agentic.cdx.json
 #   scripts/sbom.sh --target <triple> --binary <path>
@@ -68,6 +68,34 @@ dependency.setdefault("dependsOn", []).extend(refs)
 pathlib.Path(file).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 print("SBOM includes pinned Astro/TypeScript libraries and bundled payload hashes")
 PY_ASTRO
+
+# The npm packages the embedded console ships, at the versions its build
+# recorded, and the hash of each built file.
+python3 -I - "${SBOM}" "${ROOT}" <<'PY_CONSOLE'
+import json, pathlib, sys
+file, root = sys.argv[1:]
+manifest = json.loads((pathlib.Path(root) / "crates/atomic/assets/console-manifest.json").read_text())
+doc = json.loads(pathlib.Path(file).read_text(encoding="utf-8"))
+refs = []
+if not manifest.get("shipped"):
+    sys.exit("scripts/sbom.sh: the console manifest lists no shipped npm packages")
+for name, entry in sorted(manifest["shipped"].items()):
+    purl = f"pkg:npm/{name.replace('@', '%40')}@{entry['version']}"
+    doc.setdefault("components", []).append({"type": "library", "name": name, "version": entry["version"], "bom-ref": purl, "purl": purl, "licenses": [{"license": {"id": entry["license"]}}]})
+    refs.append(purl)
+for name, digest in sorted(manifest["assets"].items()):
+    ref = "atomic:console:" + name
+    doc["components"].append({"type": "file", "name": "console/" + name, "bom-ref": ref, "hashes": [{"alg": "SHA-256", "content": digest}]})
+    refs.append(ref)
+owner = doc["metadata"]["component"]["bom-ref"]
+dependency = next((item for item in doc.setdefault("dependencies", []) if item["ref"] == owner), None)
+if dependency is None:
+    dependency = {"ref": owner, "dependsOn": []}
+    doc["dependencies"].append(dependency)
+dependency.setdefault("dependsOn", []).extend(refs)
+pathlib.Path(file).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+print(f"SBOM includes the console's {len(manifest['shipped'])} shipped npm packages and its built files' hashes")
+PY_CONSOLE
 
 
 if [ -n "${BINARY}" ]; then

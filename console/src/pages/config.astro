@@ -1,0 +1,64 @@
+---
+import Console from '../layouts/Console.astro';
+import PageHeader from '../components/PageHeader.astro';
+import ProfileSelect from '../components/react/ProfileSelect';
+import Disclosure from '../components/Disclosure.astro';
+import { layers, conditions, profiles, profileFile, settingsFor } from '../data/config';
+---
+<Console active="config" title="Configuration · Atomic">
+  <PageHeader title="Configuration"><ProfileSelect client:load /></PageHeader>
+  <section class="console-panel" aria-labelledby="settings-title">
+    <div class="panel-bar settings-tools">
+      <h2 id="settings-title">Resolved settings</h2>
+      <label class="setting-search" hidden><span class="visually-hidden">Search settings</span><input type="search" class="console-input" placeholder="Search settings" data-setting-search /></label>
+    </div>
+    <div class="setting-main list-labels" aria-hidden="true"><span>Setting</span><span>Value</span><span>Source</span><span></span></div>
+    {profiles.map((profile) => <div data-profile={profile} hidden={profile !== 'dev'}>
+      {settingsFor(profile).map((setting) => <details class="setting-disclosure" data-setting>
+        <summary class="setting-main">
+          <span class="setting-key">{setting.key}</span>
+          <span class="setting-value" data-secret={setting.secret || undefined}>{setting.value}</span>
+          <span class="setting-source"><span class="source-dot" data-source={setting.kind} aria-hidden="true"></span>{setting.source}</span>
+          <span class="setting-chevron" aria-hidden="true">›</span>
+        </summary>
+        <div class="setting-explanation"><strong>Why</strong><span>{setting.why}</span></div>
+      </details>)}
+      <p class="empty-state" data-settings-empty role="status" hidden>No matching settings.</p>
+    </div>)}
+  </section>
+  <Disclosure title="Diagnostics">
+    <div class="diagnostic-grid">
+      <div class="stack-12">
+        <h2 class="inspect-subheading">Precedence</h2>
+        <ol class="diagnostic-list" aria-label="Configuration layers, lowest to highest">
+          {layers.map((layer) => <li><strong>{layer.name}</strong><span>
+            {layer.name === 'profile' ? profiles.map((profile) => <span data-profile={profile} hidden={profile !== 'dev'}>{profileFile(profile)}</span>) : layer.where}
+          </span></li>)}
+        </ol>
+      </div>
+      <div class="stack-12">
+        <h2 class="inspect-subheading">Detected conditions</h2>
+        {conditions.map((condition) => <div class="record-stack"><strong>{condition.title}</strong><small>{condition.note}</small></div>)}
+      </div>
+      <div class="stack-12">
+        <h2 class="inspect-subheading">Runtime</h2>
+        <dl class="compact-facts"><div><dt>Binary</dt><dd>atomic 0.1.0</dd></div><div><dt>Project</dt><dd>~/work/change-review</dd></div><div><dt>Pipeline layout</dt><dd>atomic.pipeline.10</dd></div></dl>
+      </div>
+    </div>
+  </Disclosure>
+</Console>
+<script>
+  const search = document.querySelector<HTMLInputElement>('[data-setting-search]');
+  if (search) {
+    const groups = [...document.querySelectorAll<HTMLElement>('[data-profile]:has([data-setting])')];
+    search.closest('label')!.hidden = false;
+    search.addEventListener('input', () => {
+      const query = search.value.trim().toLowerCase();
+      for (const group of groups) {
+        const rows = [...group.querySelectorAll<HTMLElement>('[data-setting]')];
+        for (const row of rows) row.hidden = !row.textContent?.toLowerCase().includes(query);
+        group.querySelector<HTMLElement>('[data-settings-empty]')!.hidden = rows.some((row) => !row.hidden);
+      }
+    });
+  }
+</script>

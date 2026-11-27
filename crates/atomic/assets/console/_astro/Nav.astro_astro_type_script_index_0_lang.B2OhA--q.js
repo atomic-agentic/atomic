@@ -1,0 +1,1 @@
+var e=document.querySelector(`[data-console-nav]`),t=e?.querySelector(`.nav-toggle`);if(e&&t){let n=n=>{e.toggleAttribute(`data-collapsed`,n),t.setAttribute(`aria-expanded`,String(!n))};t.addEventListener(`click`,()=>n(!e.hasAttribute(`data-collapsed`))),n(!0),t.hidden=!1}

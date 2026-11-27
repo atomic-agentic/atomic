@@ -933,3 +933,39 @@ second Cargo workspace; the combined
 Atomic/Codex/Deno native dependency and release-packaging decision is still open.
 Workflow-level durable execution context integration remains separate from the
 direct-invocation file checkpoint; do not substitute it for a durable transaction.
+
+## Local console
+
+The pages `atomic serve` serves on loopback are an Astro site with React
+islands in `console/`. They are built ahead of time and committed under
+`crates/atomic/assets/console`, which the binary embeds; running atomic needs
+no Node, npm or Deno. npm is a build-time supply chain only: nothing it
+installs runs in the binary but the built files the console ships.
+
+Build them where Node is installed, not through `scripts/dev.sh` (the
+development image has no Node), with the Node version in `console/package.json`'s
+`engines`. CI's Console job runs the same commands in its pinned
+`node:24.21.0` container, then fails if the committed assets differ from the
+rebuild, file for file, and the Pins job runs `scripts/check-console-assets.py`,
+which needs no Node and fails when a console source, its lockfile included,
+changed without a rebuild:
+
+```sh
+cd console
+npm ci --ignore-scripts
+npm test
+npm run build
+python3 ../scripts/check-console-assets.py
+```
+
+`npm run build` (`console/tools/build.mjs`) runs Astro's static build, moves
+the inline scripts and styles Astro writes into files of their own, and
+refuses an output that still holds an inline script or style, a style or
+event-handler attribute, or a URL naming another host: the console is served
+under a Content-Security-Policy without `'unsafe-inline'`, and contacts no
+outside host. It writes `crates/atomic/assets/console-manifest.json`, the
+hashes of every source and built file and the versions and licences of the
+npm packages the pages ship, which the SBOM lists, and copies those packages'
+licence files to `crates/atomic/assets/console-licenses`, which release
+archives carry under `licenses/console/`. Dependencies are pinned to exact
+versions in `console/package.json` and locked in `console/package-lock.json`.
