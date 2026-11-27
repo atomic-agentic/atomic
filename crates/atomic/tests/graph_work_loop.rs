@@ -154,7 +154,7 @@ async fn cli_serve_with_limit(root: &Path, project: &Path, url: &str) -> Output 
     let (root, project, url) = (root.to_owned(), project.to_owned(), url.to_owned());
     tokio::task::spawn_blocking(move || {
         let mut child = Command::new(env!("CARGO_BIN_EXE_atomic"))
-            .args(["--json", "serve"])
+            .args(["--json", "serve", "--no-console"])
             .current_dir(project)
             .env("HOME", root.join("home"))
             .env("ATOMIC_HOME", root.join("state-home"))
