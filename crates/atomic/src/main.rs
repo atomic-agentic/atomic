@@ -10,9 +10,10 @@ use anyhow::Context;
 use atomic_core::codex::{self, CodexPaths, ModelEndpoint};
 use atomic_core::project;
 use atomic_core::state::ProjectState;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
+mod console;
 mod delivery;
 mod delivery_remote;
 mod engine;
@@ -294,6 +295,7 @@ fn real_main() -> anyhow::Result<()> {
         Ok(cli) => cli,
         Err(e) => e.exit(),
     };
+    let cli = bare_serves(cli);
     // `atomic model` keeps nothing in a project's state and starts no Codex
     // thread, so it creates no state and has no Codex home.
     if let Some(Command::Model(_)) = &cli.command {
@@ -369,6 +371,16 @@ fn real_main() -> anyhow::Result<()> {
         }
         Ok(())
     })
+}
+
+/// Bare `atomic` in a project is `atomic serve` with the console, and says
+/// so if another process is executing the project's runs. Outside a project,
+/// or where finding one fails, it stays bare, to print help or that failure.
+fn bare_serves(mut cli: Cli) -> Cli {
+    if cli.command.is_none() && matches!(found_project(&cli), Ok(Some(_))) {
+        cli.command = Some(Command::Serve(runs::ServeArgs::bare()));
+    }
+    cli
 }
 
 /// The project a command names or is run in, if there is one: `None` outside
@@ -497,8 +509,9 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
             None => tokio::task::spawn_blocking(move || schemas(path)).await?,
         },
         Some(Command::Setup(args)) => setup::run(args),
+        // Bare `atomic` outside a project (in one it serves it).
         None => {
-            println!("atomic {}", env!("CARGO_PKG_VERSION"));
+            Cli::command().print_help()?;
             Ok(())
         }
         Some(Command::Debug(Debug::Panic { message })) => panic!("{message}"),

@@ -195,6 +195,10 @@ the operator starts a new run; completed review turns remain checkpointed.
 
 `atomic init`, `atomic run`, `atomic runs resume`, `atomic runs show`,
 `atomic config --explain` and a local foreground `atomic serve` are built.
+For v0.3, `atomic serve`, and bare `atomic` in a project, serve the local web
+console from the binary on loopback, its pages on sample records for now
+([CLI reference](cli.md#the-local-console)); its read API, its decisions in the
+browser and its screens on the project's own records are not built yet.
 `--profile` on `config`, `check`, `run`, `eval`, `serve` and `runs resume`
 selects a project or workspace member's `atomic.<profile>.yaml`, with
 `ATOMIC_PROFILE` as the fallback; invalid names and missing selected files

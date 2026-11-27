@@ -8,7 +8,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 
 | Command | Purpose | Planned stage |
 | --- | --- | --- |
-| `atomic` | Open the interactive coding client; attach to an existing runtime or start locally | v0.5 interactive CLI |
+| `atomic` | In a project, `atomic serve` with the local console; elsewhere, print help. Later, open the interactive coding client with the console beside it | v0.3 console, built; v0.5 interactive CLI |
 | `atomic init` | Create a manifest and starter definitions | v0.1, built |
 | `atomic run <name-or-file> --input <file.json>` | Run an atom or workflow with typed input, by its name or by the path to its file | v0.1 |
 | `atomic curl <name> -d '<json>'` | Send JSON to an atom or workflow on a running runtime and print the typed result | v0.5 |
@@ -17,7 +17,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 | `atomic config --explain` | Inspect resolved values, sources and detected defaults | v0.1, built |
 | `atomic runs show <run-id>` | Inspect saved results, metadata and run state | v0.1 |
 | `atomic runs resume <run-id>` | Continue the same unfinished local run in the foreground | v0.1 |
-| `atomic serve` | Run the local headless runtime and recover eligible unfinished runs | v0.1 local; team service v0.5 |
+| `atomic serve` | Run the local runtime, recover eligible unfinished runs and serve the local console on loopback (`--no-console`, `--console-addr`) | v0.1 local; console v0.3, built; team service v0.5 |
 
 The CLI discovers a project from `atomic.yaml` or `.atomic/atomic.yaml`. For
 interactive coding, the target entry experience also works in an ordinary
@@ -299,6 +299,38 @@ atomic --remote <url>
 it running under a supervisor for progress after your terminal exits. It recovers
 eligible unfinished runs in the selected project store; approve or reject gates
 from a second terminal. It is not a detach command.
+
+### The local console
+
+`atomic serve` also serves the local web console, embedded in the binary, at
+`http://127.0.0.1:7357/`, and names that URL once it has started. In **v0.3** its
+pages still show sample records, marked "Sample data", while the read API and
+the decisions in the browser are built.
+
+| Flag | Effect |
+| --- | --- |
+| `--console-addr <127.0.0.1:port>` | Listen there instead; port `0` picks a free one. An address that is not loopback is refused (`console.addr_not_loopback`) |
+| `--no-console` | Serve runs only; no console address is taken. It cannot be combined with `--console-addr` |
+
+The console's address is taken before the execution lock: when another program
+holds it, `atomic serve` stops at once (`console.addr_in_use`), naming the
+address, and you can pick another port or start without the console.
+
+The console answers only `GET` and `HEAD` requests addressed to its own
+address (`127.0.0.1:<port>` or `localhost:<port>` in the `Host` header), so a
+page on another site, even under a name that resolves to this machine, reads
+nothing; other requests get 403 or 405. Every response carries a
+Content-Security-Policy that allows the console's own files only (no inline
+script or style, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`
+and `Referrer-Policy: no-referrer`. A path names one embedded file or gives
+404: no directory is listed and nothing outside the embedded pages is read.
+`/api/v0/` is reserved for the read API and answers 404 until it is built.
+
+Bare `atomic`, with no command, in a project is `atomic serve` with the console
+at its default address. When another process holds the project's execution
+lock, bare `atomic` serves the console alone, executing no runs, and says so,
+naming that process; `atomic serve` itself is refused then, as above. Outside a
+project, bare `atomic` prints help.
 
 `atomic run`, `atomic runs resume` and `atomic serve` each hold the project's
 execution lock while they run. A second one is refused with the process id and

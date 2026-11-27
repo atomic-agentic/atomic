@@ -13,6 +13,7 @@
 //! process may recover and keeps running, so gates decided from another
 //! terminal let their runs go on, until it is stopped.
 
+use crate::console;
 use crate::delivery;
 use crate::engine::{self, EngineArgs};
 use crate::failure::{Failure, Said};
@@ -331,6 +332,35 @@ pub struct ResumeArgs {
 pub struct ServeArgs {
     #[command(flatten)]
     pub engine: EngineArgs,
+    /// Run the project's runs without serving the local web console.
+    #[arg(long)]
+    pub no_console: bool,
+    /// Where the console listens: a loopback address and a port (0 picks a
+    /// free one).
+    #[arg(
+        long,
+        value_name = "127.0.0.1:PORT",
+        default_value_t = console::DEFAULT_ADDR,
+        conflicts_with = "no_console"
+    )]
+    pub console_addr: std::net::SocketAddr,
+    /// Started as bare `atomic`: when another process holds the execution
+    /// lock, serve the console alone instead of refusing.
+    #[arg(skip)]
+    pub bare: bool,
+}
+
+impl ServeArgs {
+    /// What bare `atomic` in a project serves with: the console at its
+    /// default address, and the settings' defaults.
+    pub fn bare() -> Self {
+        Self {
+            engine: EngineArgs::default(),
+            no_console: false,
+            console_addr: console::DEFAULT_ADDR,
+            bare: true,
+        }
+    }
 }
 
 /// The most characters a run id given with `--run-id` may have.
@@ -1138,7 +1168,14 @@ pub async fn serve(
     // trying, rather than stopping serve or waiting for a restart.
     atomic_core::runtime::keep_trying_past_the_limit();
     let state = state(project)?;
-    let engine = engine::open(
+    // The console's address is taken first, so a busy port is said before
+    // the execution lock is taken or any run recovered.
+    let console = if args.no_console {
+        None
+    } else {
+        Some(console::Console::bind(args.console_addr)?)
+    };
+    let engine = match engine::open(
         &state,
         paths,
         &args.engine,
@@ -1146,7 +1183,21 @@ pub async fn serve(
         true,
         engine::Takes::Waiting,
     )
-    .await?;
+    .await
+    {
+        Ok(engine) => engine,
+        Err(e) if args.bare && lock_is_held(&e) => {
+            if let Some(console) = console {
+                return console_only(console, &e, &mut signals).await;
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    let console = console.map(|console| {
+        atomic_core::log_line!("atomic serve: console at {}", console.url());
+        console.spawn()
+    });
     // Recovery queues unfinished runs before the engine dispatches them. A
     // recorded parallel run from an earlier binary must not bypass the new
     // CLI admission guard through this batch recovery path.
@@ -1260,8 +1311,40 @@ pub async fn serve(
         queue_poller.abort();
         let _ = queue_poller.await;
     }
+    if let Some(console) = console {
+        console.abort();
+    }
     atomic_core::log_line!("atomic serve: {signal}");
     stop(&mut signals, "atomic serve", Exit::Served).await
+}
+
+/// Whether `e` is the refusal of a project's execution lock that another
+/// process holds; any other failure to take it is not.
+fn lock_is_held(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<atomic_core::state::LockError>(),
+        Some(atomic_core::state::LockError::Held { .. })
+    )
+}
+
+/// Bare `atomic` where another process holds the execution lock: serve the
+/// console, and execute nothing, until a signal stops it.
+async fn console_only(
+    console: console::Console,
+    held: &anyhow::Error,
+    signals: &mut Signals,
+) -> anyhow::Result<()> {
+    atomic_core::redact::Line::new()
+        .plain("atomic: ")
+        .shown(&held.to_string())
+        .plain("; serving the console only, without executing runs, at ")
+        .shown(&console.url())
+        .log();
+    let task = console.spawn();
+    let signal = signals.next().await;
+    task.abort();
+    atomic_core::log_line!("atomic: {signal}");
+    stop(signals, "atomic", Exit::Served).await
 }
 
 #[cfg(test)]
