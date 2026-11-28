@@ -805,6 +805,17 @@ fn a_bare_atomic_that_fails_otherwise_fails_as_before() {
     let ended = Running::start(bare).ends_without("serving the console only");
     assert_eq!(ended.code, Some(1), "{}", ended.said.join("\n"));
     assert_eq!(ended.error()["kind"], "config.invalid");
+
+    // A failure once the lock is taken, as opening a shared store with no
+    // executor identity is, is no reason to serve the console alone either.
+    let mut bare = command(&dir, &project, &["--json"]);
+    bare.env(
+        "ATOMIC_DATABASE_URL",
+        "postgres://atomic@127.0.0.1:9/atomic",
+    );
+    let ended = Running::start(bare).ends_without("serving the console only");
+    assert_eq!(ended.code, Some(1), "{}", ended.said.join("\n"));
+    assert_eq!(ended.error()["kind"], "config.executor_id");
 }
 
 /// A lock that cannot be taken for any reason but another process holding

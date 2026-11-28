@@ -1,1 +1,1 @@
-console-holder-named|crates/atomic/src/runs.rs|        Some(pid) => console::served_by(state, pid),|        Some(_) => None, // CONTROL_OFF|-p atomic-agentic --test console_cli -- bare_atomic_names_the_console_a_running_serve_already_serves
+console-holder-named|crates/atomic/src/runs.rs|        Some(pid) => console::served_by(state, pid),|        Some(_) => None::<String>, // CONTROL_OFF|-p atomic-agentic --test console_cli -- bare_atomic_names_the_console_a_running_serve_already_serves
