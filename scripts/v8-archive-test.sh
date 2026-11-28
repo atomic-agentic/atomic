@@ -12,6 +12,11 @@ SOURCE="${1:-${ROOT}/target/v8-mirror}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 failures=0
+# In CI, v8-archive.sh appends the build environment to $GITHUB_ENV. These
+# cases run it against throwaway mirrors, which must never become the job's
+# mirror for later steps; the one case that checks those lines points
+# GITHUB_ENV at a file of its own.
+unset GITHUB_ENV
 
 check() {
     local want="$1" name="$2" script="$3" mirror="$4"
@@ -54,6 +59,20 @@ target="${target%.lib.gz}"
 
 copy
 check pass "the pinned archive and bindings verify offline" "${ROOT}/scripts/v8-archive.sh" "${WORK}/mirror" "${target}"
+
+copy
+: >"${WORK}/github-env"
+GITHUB_ENV="${WORK}/github-env" "${ROOT}/scripts/v8-archive.sh" --mirror "${WORK}/mirror" "${target}" >/dev/null 2>&1 || true
+sha="$(GITHUB_ENV= "${ROOT}/scripts/v8-archive.sh" --mirror "${WORK}/mirror" --sha256 "${target}" 2>/dev/null || true)"
+printf 'RUSTY_V8_MIRROR=%s\nRUSTY_V8_ARCHIVE_SHA256=%s\nRUSTY_V8_SRC_BINDING_PATH=%s\n' \
+    "${WORK}/mirror" "${sha}" "${WORK}/mirror/${version}/${binding}" >"${WORK}/github-env.want"
+if [ -n "${sha}" ] && cmp -s "${WORK}/github-env" "${WORK}/github-env.want"; then
+    echo "ok   in CI the job's environment names the verified mirror, pin and bindings"
+else
+    echo "FAIL in CI the job's environment names the verified mirror, pin and bindings"
+    diff "${WORK}/github-env.want" "${WORK}/github-env" | sed 's/^/    /' || true
+    failures=$((failures + 1))
+fi
 
 copy
 printf 'tampered' >>"${WORK}/mirror/${version}/${archive}"
