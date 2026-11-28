@@ -8,7 +8,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 
 | Command | Purpose | Planned stage |
 | --- | --- | --- |
-| `atomic` | Open the interactive coding client; attach to an existing runtime or start locally | v0.5 interactive CLI |
+| `atomic` | In a project, `atomic serve` with the local console; elsewhere, print help. Later, open the interactive coding client with the console beside it | v0.3 console, built; v0.5 interactive CLI |
 | `atomic init` | Create a manifest and starter definitions | v0.1, built |
 | `atomic run <name-or-file> --input <file.json>` | Run an atom or workflow with typed input, by its name or by the path to its file | v0.1 |
 | `atomic curl <name> -d '<json>'` | Send JSON to an atom or workflow on a running runtime and print the typed result | v0.5 |
@@ -17,7 +17,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 | `atomic config --explain` | Inspect resolved values, sources and detected defaults | v0.1, built |
 | `atomic runs show <run-id>` | Inspect saved results, metadata and run state | v0.1 |
 | `atomic runs resume <run-id>` | Continue the same unfinished local run in the foreground | v0.1 |
-| `atomic serve` | Run the local headless runtime and recover eligible unfinished runs | v0.1 local; team service v0.5 |
+| `atomic serve` | Run the local runtime, recover eligible unfinished runs and serve the local console on loopback (`--no-console`, `--console-addr`) | v0.1 local; console v0.3, built; team service v0.5 |
 
 The CLI discovers a project from `atomic.yaml` or `.atomic/atomic.yaml`. For
 interactive coding, the target entry experience also works in an ordinary
@@ -295,10 +295,69 @@ atomic serve
 atomic --remote <url>
 ```
 
-`atomic serve` runs a local headless runtime in the foreground in **v0.1**. Keep
-it running under a supervisor for progress after your terminal exits. It recovers
+`atomic serve` runs the local runtime in the foreground in **v0.1**. Keep it
+running under a supervisor for progress after your terminal exits. It recovers
 eligible unfinished runs in the selected project store; approve or reject gates
-from a second terminal. It is not a detach command.
+from a second terminal. It is not a detach command. From **v0.3** it also serves
+the local web console, described next.
+
+### The local console
+
+`atomic serve` serves the local web console, embedded in the binary, at
+`http://127.0.0.1:7357/`, and names that URL once it has started. In **v0.3** its
+pages still show sample records, marked "Sample data", while the read API and
+the decisions in the browser are built.
+
+| Flag | Effect |
+| --- | --- |
+| `--console-addr <127.0.0.1:port>` | Listen there instead; port `0` picks a free one. An address that is not loopback is refused (`console.addr_not_loopback`), and one another program holds stops `atomic serve` at once (`console.addr_in_use`), before it takes the execution lock |
+| `--no-console` | Serve runs only; no console address is taken. It cannot be combined with `--console-addr` |
+
+Without `--console-addr`:
+
+- when another program holds `127.0.0.1:7357`, `atomic serve` says so on
+  stderr once it has the execution lock, and runs without the console (refused
+  the lock, it says only that);
+- on a shared PostgreSQL store (`ATOMIC_DATABASE_URL`, or the setting that
+  names it), `atomic serve` serves no console, and says so: give
+  `--console-addr` for one.
+
+The console answers only `GET` and `HEAD` requests addressed to its own
+address (`127.0.0.1:<port>` or `localhost:<port>` in the `Host` header), so a
+page on another site, even under a name that resolves to this machine, reads
+nothing; other requests get 403 or 405. That check is not authentication: any
+program on this machine can still read the pages. Every response carries a
+Content-Security-Policy that allows the console's own files only (no inline
+script or style, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, same-origin
+`Cross-Origin-Resource-Policy` and `Cross-Origin-Opener-Policy`, and
+`Cache-Control: no-cache`. A path names one embedded file, by plain segments
+only; a page's directory named without its trailing slash (`/runs`) is
+redirected to it (`/runs/`), and anything else gives 404: no directory is listed
+and nothing outside the embedded pages is read. `/api/v0/` is reserved for the
+read API and answers 404 until it is built.
+
+Bare `atomic`, with no command, in a project is `atomic serve` with the console,
+on a shared store too, since it is the operator's own command on this machine
+(it says so there). It takes the execution lock before the console's address.
+Holding the lock, it first says how many unfinished runs the project has and
+that it resumes them, as `atomic serve` does, until Ctrl-C stops it; when
+another program holds `127.0.0.1:7357`, it serves the console at a free
+loopback port and prints that URL. When another process holds the project's
+execution lock, bare `atomic` executes no runs: if that process serves the
+project's console, bare `atomic` names it and its URL and exits; otherwise it
+serves the console alone, at the default address or a free port, saying so and
+naming the process. `atomic serve` itself is refused then, as below. Outside a
+project, bare `atomic` prints help.
+
+Whoever holds the execution lock writes beside it, in the project's private
+state, its process and a token new each time the lock is taken; the lock's
+holder, when it serves the console, records its URL with that token (a bare
+`atomic` serving the console alone records nothing). Bare `atomic` names a
+console only from a record whose token is the current holder's and whose URL
+is a loopback address, and taking the lock, for any command, removes any
+record a previous holder left. Neither file can stop a command: one that
+cannot be removed or written is a warning, and then no console is named.
 
 `atomic run`, `atomic runs resume` and `atomic serve` each hold the project's
 execution lock while they run. A second one is refused with the process id and
