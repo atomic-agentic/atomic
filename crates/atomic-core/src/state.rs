@@ -647,6 +647,40 @@ impl ProjectState {
         self.private_dir().join("runtime.lock")
     }
 
+    /// The file beside the lock in which its holder says who it is: its
+    /// process and command, and a token of this one taking of the lock.
+    /// Anyone may read it, unlike the lock file itself, which Windows locks
+    /// against reading while it is held.
+    pub fn lock_owner_file(&self) -> PathBuf {
+        self.private_dir().join("runtime.lock.owner")
+    }
+
+    /// The file in which the lock's holder says where it serves the local
+    /// console. It is the holder's only while it holds the lock: whoever
+    /// takes the lock next, for any command, removes it first.
+    pub fn console_record_file(&self) -> PathBuf {
+        self.private_dir().join("console.json")
+    }
+
+    /// Who holds the execution lock, as its holder wrote beside it once it
+    /// took it: `None` when nothing readable of that shape is there. It says
+    /// who took the lock last, which a caller that does not hold the lock
+    /// itself checks against the holder it was refused by.
+    pub fn lock_holder(&self) -> Option<LockHolder> {
+        let text = std::fs::read_to_string(self.lock_owner_file()).ok()?;
+        let mut lines = text.lines();
+        let owner = lines.next()?.to_owned();
+        let token = lines.next()?.strip_prefix("token ")?.to_owned();
+        let pid = owner
+            .strip_prefix("pid ")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()?;
+        let hex = |t: &str| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit());
+        hex(&token).then_some(LockHolder { pid, owner, token })
+    }
+
     /// Take the project's execution lock for `command`, or say who holds it.
     /// The state directory must exist.
     pub fn lock_execution(&self, command: &str) -> Result<ExecutionLock, LockError> {
@@ -672,21 +706,61 @@ impl ProjectState {
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
-        // The holder writes who it is, for anyone refused the lock.
+        // A console record is its writer's only while it holds the lock.
+        let record = self.console_record_file();
+        match std::fs::remove_file(&record) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(LockError::Io {
+                    path: record,
+                    source: e,
+                });
+            }
+            _ => {}
+        }
+        // The holder writes who it is, for anyone refused the lock: in the
+        // lock file, and beside it with a token of this taking of the lock.
         let owner = format!("pid {} ({command})", std::process::id());
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes)
+            .map_err(|e| io(std::io::Error::other(format!("no random token: {e}"))))?;
+        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         file.set_len(0).map_err(io)?;
         std::io::Write::write_all(&mut file, owner.as_bytes()).map_err(io)?;
-        Ok(ExecutionLock { _file: file, owner })
+        let said = self.lock_owner_file();
+        let partial = said.with_extension("owner.partial");
+        let written = std::fs::write(&partial, format!("{owner}\ntoken {token}\n"))
+            .and_then(|()| std::fs::rename(&partial, &said));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&partial);
+            return Err(LockError::Io {
+                path: said,
+                source: e,
+            });
+        }
+        Ok(ExecutionLock {
+            _file: file,
+            owner,
+            token,
+        })
     }
 }
 
-/// Who holds the lock at `path`, as it wrote: `pid <n> (<command>)`. A
-/// holder writes only after it has the lock, so the file can be empty, or
-/// still say who held it last; words whose process is gone are not
-/// reported as the holder's.
+/// Who holds the lock at `path`, as it wrote: `pid <n> (<command>)`, read
+/// from the first line of the file beside it (see
+/// [`ProjectState::lock_owner_file`]), or, without one, from the lock file
+/// itself. A holder writes only after it has the lock, so either can be
+/// empty, or still say who held it last; words whose process is gone are
+/// not reported as the holder's. Elsewhere than Unix whether a process is
+/// gone is not checked, so a holder that has not yet written may be reported
+/// as the one before it.
 fn holder(path: &Path) -> String {
+    let beside = path.with_file_name("runtime.lock.owner");
     for _ in 0..10 {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let text = std::fs::read_to_string(&beside)
+            .ok()
+            .and_then(|t| t.lines().next().map(str::to_owned))
+            .or_else(|| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
         let text = text.trim();
         let pid = text
             .strip_prefix("pid ")
@@ -728,12 +802,29 @@ fn running(pid: &str) -> bool {
 pub struct ExecutionLock {
     _file: std::fs::File,
     owner: String,
+    token: String,
+}
+
+/// Who took the execution lock, as it wrote beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockHolder {
+    /// Its process id.
+    pub pid: u32,
+    /// `pid <n> (<command>)`, as others are told.
+    pub owner: String,
+    /// 32 hexadecimal digits, new each time the lock is taken.
+    pub token: String,
 }
 
 impl ExecutionLock {
     /// Who holds it, as others are told: this process and its command.
     pub fn owner(&self) -> &str {
         &self.owner
+    }
+
+    /// The token of this taking of the lock, written beside it.
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     /// Hold it until this process exits, however it exits: never released
@@ -2799,6 +2890,102 @@ mod tests {
             .lock_execution("atomic runs resume")
             .expect("released");
         assert!(again.owner().contains("resume"));
+    }
+
+    fn lock_scratch(tag: &str) -> (PathBuf, ProjectState) {
+        let dir = std::env::temp_dir().join(format!("atomic-lock-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let state = ProjectState {
+            root: dir.clone(),
+            dir: dir.join("state"),
+            private: dir.join("private/p"),
+            scratch: dir.join("scratch/p"),
+        };
+        state.create().expect("state");
+        (dir, state)
+    }
+
+    /// Each taking of the lock writes beside it who took it and a token of
+    /// its own, which a reader can tell from the one before.
+    #[test]
+    fn the_holder_says_beside_the_lock_who_it_is_with_a_token_of_each_taking() {
+        let (dir, state) = lock_scratch("token");
+        let held = state.lock_execution("atomic serve").expect("free");
+        let said = state.lock_holder().expect("the holder said who it is");
+        assert_eq!(said.pid, std::process::id());
+        assert_eq!(said.owner, held.owner());
+        assert_eq!(said.token, held.token());
+        assert_eq!(said.token.len(), 32);
+        let first = said.token;
+        drop(held);
+        let again = state.lock_execution("atomic run").expect("released");
+        let said = state.lock_holder().expect("said again");
+        assert_eq!(said.token, again.token());
+        assert_ne!(said.token, first);
+        assert!(said.owner.ends_with("(atomic run)"), "{}", said.owner);
+        drop(again);
+        // A file of any other shape names no holder.
+        for text in [
+            "",
+            "pid 1 (atomic serve)\n",
+            "pid x (a)\ntoken 00\n",
+            "pid 1 (a)\ntoken zz\n",
+        ] {
+            std::fs::write(state.lock_owner_file(), text).expect("write");
+            assert_eq!(state.lock_holder(), None, "{text:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whoever takes the lock, for any command, starts with no console
+    /// record: one a previous holder left is gone.
+    #[test]
+    fn taking_the_lock_removes_a_previous_holders_console_record() {
+        let (dir, state) = lock_scratch("record");
+        std::fs::write(
+            state.console_record_file(),
+            r#"{"pid": 1, "token": "00", "url": "http://127.0.0.1:7357/"}"#,
+        )
+        .expect("a left record");
+        let held = state.lock_execution("atomic runs resume").expect("free");
+        assert!(
+            !state.console_record_file().exists(),
+            "the previous holder's console record survived the lock"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The holder's words beside the lock are read first, as they must be
+    /// where the lock file itself cannot be read while it is held.
+    #[test]
+    fn the_holder_is_read_from_beside_the_lock() {
+        let (dir, state) = lock_scratch("beside");
+        std::fs::write(state.lock_file(), "pid 2147483000 (atomic run)").expect("stale");
+        std::fs::write(
+            state.lock_owner_file(),
+            format!(
+                "pid {} (atomic serve)\ntoken {}\n",
+                std::process::id(),
+                "ab".repeat(16)
+            ),
+        )
+        .expect("beside");
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(state.lock_file())
+            .expect("open");
+        holder.try_lock().expect("hold");
+        match state.lock_execution("atomic runs resume") {
+            Err(LockError::Held { owner, .. }) => {
+                assert_eq!(owner, format!("pid {} (atomic serve)", std::process::id()));
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
