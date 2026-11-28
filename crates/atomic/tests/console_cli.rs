@@ -204,6 +204,28 @@ impl Running {
         }
     }
 
+    /// The first line holding any of `needles`, within a minute.
+    fn wait_for_any(&mut self, needles: &[&str]) -> String {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(line) = self
+                .seen
+                .iter()
+                .find(|l| needles.iter().any(|n| l.contains(n)))
+            {
+                return line.clone();
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => self.seen.push(line),
+                Err(_) => panic!(
+                    "atomic never said any of {needles:?}; it said:\n{}",
+                    self.seen.join("\n")
+                ),
+            }
+        }
+    }
+
     /// The console's address, from the line naming it.
     fn console(&mut self, needle: &str) -> SocketAddr {
         let line = self.wait_for(needle);
@@ -282,6 +304,41 @@ fn url_in(line: &str) -> SocketAddr {
     url.trim_end_matches('/')
         .parse()
         .unwrap_or_else(|e| panic!("{url:?} is no address: {e}"))
+}
+
+/// `make()`'s command started with a free port as the console's default,
+/// until it takes that port: another test may take a port between this
+/// one's release of it and atomic's bind, and then atomic says it is in use.
+fn start_on_default(make: impl Fn() -> Command) -> (Running, SocketAddr) {
+    for _ in 0..5 {
+        let default = free_addr();
+        let mut running = Running::start(with_default(make(), default));
+        let line = running.wait_for_any(&["console at http://", "in use by another program"]);
+        if line.contains("console at http://") && url_in(&line) == default {
+            return (running, default);
+        }
+    }
+    panic!("atomic never took a free default address in five tries");
+}
+
+/// The pid and token the holder of the project's execution lock wrote
+/// beside it.
+fn lock_holder(dir: &Path, project: &Path) -> (u32, String) {
+    let text = std::fs::read_to_string(private_dir(dir, project).join("runtime.lock.owner"))
+        .expect("the holder's words beside the lock");
+    let mut lines = text.lines();
+    let pid = lines
+        .next()
+        .and_then(|l| l.strip_prefix("pid "))
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no pid in {text:?}"));
+    let token = lines
+        .next()
+        .and_then(|l| l.strip_prefix("token "))
+        .unwrap_or_else(|| panic!("no token in {text:?}"))
+        .to_owned();
+    (pid, token)
 }
 
 /// The private state directory of the project at `project`.
@@ -643,11 +700,7 @@ fn bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere() {
     );
     assert!(stdout.contains("serve"), "{stdout}");
 
-    let default = free_addr();
-    let bare = with_default(command(&dir, &dir.join("project"), &[]), default);
-    let mut bare = Running::start(bare);
-    let addr = bare.console("atomic serve: console at http://");
-    assert_eq!(addr, default);
+    let (mut bare, addr) = start_on_default(|| command(&dir, &dir.join("project"), &[]));
     bare.wait_for("serving until stopped");
     // Said before it recovered anything.
     let resuming = "atomic: this project has 0 unfinished run(s); atomic resumes those it can \
@@ -710,18 +763,20 @@ fn with_the_execution_lock_held_bare_atomic_serves_the_console_alone() {
     assert_eq!(ended.code, Some(1), "{}", ended.said.join("\n"));
     assert_eq!(ended.error()["kind"], "runtime.busy");
 
-    let default = free_addr();
-    let mut bare = Running::start(with_default(command(&dir, &project, &[]), default));
+    let mut bare = Running::start(command(&dir, &project, &[]));
     let line = bare.wait_for("serving the console only");
+    let (start, url) = line.split_at(line.find("http://").expect("a URL"));
     assert_eq!(
-        line,
+        start,
         format!(
             "atomic: another atomic process is executing this project's runs: pid {} (atomic \
-             serve); serving the console only, without executing runs, at http://{default}/",
+             serve); serving the console only, without executing runs, at ",
             holder.child.id()
         )
     );
-    let page = get(default, "/");
+    let addr = url_in(url);
+    assert!(addr.ip().is_loopback(), "{addr}");
+    let page = get(addr, "/");
     assert_eq!(page.status, 200);
     assert_secure(&page, "/");
     let said = bare.stop();
@@ -738,9 +793,7 @@ fn bare_atomic_names_the_console_a_running_serve_already_serves() {
     let dir = scratch("held-console");
     let project = dir.join("project");
     // The holder is a plain `atomic serve`, on the default address.
-    let default = free_addr();
-    let mut holder = Running::start(with_default(command(&dir, &project, &["serve"]), default));
-    assert_eq!(holder.console("atomic serve: console at http://"), default);
+    let (mut holder, default) = start_on_default(|| command(&dir, &project, &["serve"]));
     holder.wait_for("serving until stopped");
 
     let ended = Running::start(with_default(command(&dir, &project, &[]), default))
@@ -762,33 +815,182 @@ fn bare_atomic_names_the_console_a_running_serve_already_serves() {
     holder.stop();
 }
 
+/// Write the console record `record` for the project at `project`, as a
+/// holder would.
+fn write_record(dir: &Path, project: &Path, record: &serde_json::Value) {
+    std::fs::write(
+        private_dir(dir, project).join("console.json"),
+        record.to_string(),
+    )
+    .expect("a console record");
+}
+
 #[test]
-fn a_console_record_of_another_process_is_not_believed() {
+fn a_console_record_of_a_previous_holder_is_not_believed() {
     let dir = scratch("stale-record");
     let project = dir.join("project");
     let mut holder = Running::start(command(&dir, &project, &["serve", "--no-console"]));
     holder.wait_for("serving until stopped");
-    // A record the holder did not write: another process's, at an address
+    // A record of another taking of the lock: this holder's pid, as a later
+    // holder reusing a pid would have, and another token, at an address
     // nothing serves.
+    let (pid, token) = lock_holder(&dir, &project);
+    assert_eq!(pid, holder.child.id());
     let stale = free_addr();
-    let record = private_dir(&dir, &project).join("console.json");
-    std::fs::write(
-        &record,
-        format!(r#"{{"pid": 1, "url": "http://{stale}/"}}"#),
-    )
-    .expect("a stale record");
+    let other = "0".repeat(32);
+    assert_ne!(token, other);
+    write_record(
+        &dir,
+        &project,
+        &serde_json::json!({"pid": pid, "token": other, "url": format!("http://{stale}/")}),
+    );
 
-    let default = free_addr();
-    let mut bare = Running::start(with_default(command(&dir, &project, &[]), default));
+    let mut bare = Running::start(command(&dir, &project, &[]));
     let line = bare.wait_for("another atomic process");
     assert!(
-        line.ends_with(&format!(
-            "; serving the console only, without executing runs, at http://{default}/"
-        )),
+        line.contains("; serving the console only, without executing runs, at http://")
+            && !line.contains(&stale.to_string()),
         "{line}"
     );
     bare.stop();
     holder.stop();
+}
+
+#[test]
+fn a_record_naming_an_outside_or_malformed_url_is_not_believed() {
+    let dir = scratch("outside-record");
+    let project = dir.join("project");
+    let mut holder = Running::start(command(&dir, &project, &["serve", "--no-console"]));
+    holder.wait_for("serving until stopped");
+    let (pid, token) = lock_holder(&dir, &project);
+    for url in ["http://192.0.2.1:80/", "javascript:alert(1)"] {
+        // The holder's own pid and token, and a URL that is not a loopback
+        // console URL.
+        write_record(
+            &dir,
+            &project,
+            &serde_json::json!({"pid": pid, "token": token, "url": url}),
+        );
+        let mut bare = Running::start(command(&dir, &project, &[]));
+        let line = bare.wait_for("another atomic process");
+        assert!(
+            line.contains("; serving the console only, without executing runs, at http://127."),
+            "{url}: {line}"
+        );
+        let said = bare.stop();
+        assert!(
+            !said.iter().any(|l| l.contains(url)),
+            "{url} was named: {}",
+            said.join("\n")
+        );
+    }
+    holder.stop();
+}
+
+#[test]
+fn with_the_holder_and_the_default_address_busy_bare_atomic_serves_alone_at_a_free_port() {
+    let dir = scratch("held-busy");
+    let project = dir.join("project");
+    let mut holder = Running::start(command(&dir, &project, &["serve", "--no-console"]));
+    holder.wait_for("serving until stopped");
+    // The default address, held: by a program that is not this project's
+    // atomic, so there is no record of it to believe.
+    let held = TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let default = held.local_addr().expect("its address");
+    let mut bare = Running::start(with_default(command(&dir, &project, &[]), default));
+    assert_eq!(
+        bare.wait_for("in use"),
+        format!(
+            "atomic: the console's default address {default} is in use by another program, so \
+             the console takes a free port"
+        )
+    );
+    let line = bare.wait_for("serving the console only");
+    let addr = url_in(&line);
+    assert_ne!(addr, default);
+    assert!(addr.ip().is_loopback(), "{addr}");
+    assert_eq!(get(addr, "/").status, 200);
+    bare.stop();
+    holder.stop();
+    drop(held);
+}
+
+#[test]
+fn a_holder_of_any_command_starts_with_no_console_record() {
+    let dir = scratch("record-cleared");
+    let project = dir.join("project");
+    // A record an earlier holder left, as one killed outright does.
+    let private = private_dir(&dir, &project);
+    std::fs::create_dir_all(&private).expect("private");
+    write_record(
+        &dir,
+        &project,
+        &serde_json::json!({"pid": 1, "token": "0".repeat(32), "url": "http://127.0.0.1:7357/"}),
+    );
+    let out = finished(command(
+        &dir,
+        &project,
+        &["--json", "runs", "resume", "no-such-run"],
+    ));
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        !private.join("console.json").exists(),
+        "`atomic runs resume` took the lock and left the record: {}",
+        text(&out)
+    );
+}
+
+#[test]
+fn bare_atomic_on_a_shared_store_serves_its_console_and_says_so() {
+    let dir = scratch("bare-shared");
+    let project = dir.join("project");
+    let mut bare = command(&dir, &project, &["--json"]);
+    // With no executor identity it stops once it has taken the lock.
+    bare.env(
+        "ATOMIC_DATABASE_URL",
+        "postgres://atomic@127.0.0.1:9/atomic",
+    );
+    let ended = Running::start(bare).ends_without("serving until stopped");
+    assert_eq!(ended.code, Some(1), "{}", ended.said.join("\n"));
+    assert_eq!(ended.error()["kind"], "config.executor_id");
+    assert!(
+        ended.said.iter().any(|l| l
+            == "atomic: the store is shared (PostgreSQL); bare atomic serves its console on this \
+                machine's loopback address only, as on a local store"),
+        "{}",
+        ended.said.join("\n")
+    );
+    assert!(
+        !ended.said.iter().any(|l| l.contains("--console-addr")),
+        "{}",
+        ended.said.join("\n")
+    );
+}
+
+/// A plain `atomic serve` refused the execution lock says nothing of the
+/// console's address: the refusal is all it says.
+#[test]
+fn a_refused_serve_says_nothing_of_a_busy_default_address() {
+    let dir = scratch("refused-busy");
+    let project = dir.join("project");
+    let mut holder = Running::start(command(&dir, &project, &["serve", "--no-console"]));
+    holder.wait_for("serving until stopped");
+    let held = TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let default = held.local_addr().expect("its address");
+    let ended = Running::start(with_default(
+        command(&dir, &project, &["--json", "serve"]),
+        default,
+    ))
+    .ends_without("serving until stopped");
+    assert_eq!(ended.code, Some(1), "{}", ended.said.join("\n"));
+    assert_eq!(ended.error()["kind"], "runtime.busy");
+    assert!(
+        !ended.said.iter().any(|l| l.contains("in use")),
+        "{}",
+        ended.said.join("\n")
+    );
+    holder.stop();
+    drop(held);
 }
 
 #[test]

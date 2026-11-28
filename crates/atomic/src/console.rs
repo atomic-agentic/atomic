@@ -17,7 +17,7 @@
 //! it answers 404.
 
 use crate::failure::Failure;
-use atomic_core::state::ProjectState;
+use atomic_core::state::{LockHolder, ProjectState};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -26,7 +26,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use include_dir::{Dir, include_dir};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 
 /// The pages, built by `console/tools/build.mjs` and committed.
 static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/assets/console");
@@ -138,56 +137,69 @@ impl Console {
         format!("http://{}/", self.addr)
     }
 
-    /// Serve it on the current runtime until the task is aborted.
-    pub fn spawn(self) -> tokio::task::JoinHandle<()> {
+    /// Serve it on the current runtime until the task is aborted. If it
+    /// stops serving first, `recorded`, the record that names it, is removed.
+    pub fn spawn(self, recorded: Option<ProjectState>) -> tokio::task::JoinHandle<()> {
         let app = router(Bound(self.addr));
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(self.listener, app).await {
-                atomic_core::log_line!("atomic: the console stopped: {e}");
+            let ended = axum::serve(self.listener, app).await;
+            if let Some(state) = &recorded {
+                unrecord(state);
+            }
+            match ended {
+                Ok(()) => atomic_core::log_line!("atomic: the console stopped"),
+                Err(e) => atomic_core::log_line!("atomic: the console stopped: {e}"),
             }
         })
     }
 }
 
-/// The file in which the process executing a project's runs says where it
-/// serves the console, for a bare `atomic` that finds the execution lock
-/// held: `{"pid": <its pid>, "url": "http://127.0.0.1:<port>/"}`.
-fn record_file(state: &ProjectState) -> PathBuf {
-    state.private_dir().join("console.json")
-}
-
-/// Record, as the holder of the project's execution lock, where this process
-/// serves the console (`Some`), or that it serves none (`None`).
-pub fn record(state: &ProjectState, served: Option<&Console>) -> std::io::Result<()> {
-    let file = record_file(state);
-    let Some(console) = served else {
-        return match std::fs::remove_file(&file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-    };
-    let text = serde_json::json!({"pid": std::process::id(), "url": console.url()}).to_string();
+/// Record, as the holder of the project's execution lock (`holder`, as it
+/// wrote beside the lock), where this process serves the console, for a
+/// bare `atomic` that finds the lock held:
+/// `{"pid": <pid>, "token": <the lock's token>, "url": "http://127.0.0.1:<port>/"}`
+/// in [`ProjectState::console_record_file`]. Taking the lock removed any
+/// record before it, so this process serving no console leaves none.
+pub fn record(state: &ProjectState, holder: &LockHolder, console: &Console) -> std::io::Result<()> {
+    let file = state.console_record_file();
+    let text = serde_json::json!({"pid": holder.pid, "token": holder.token, "url": console.url()})
+        .to_string();
     let partial = file.with_extension("json.partial");
-    std::fs::write(&partial, text)?;
-    std::fs::rename(&partial, &file)
+    let written = std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, &file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
 }
 
-/// The console URL process `pid` recorded, if it is the process that wrote
-/// the record and the URL is a loopback console URL. A record that is
-/// missing, unreadable, of another process or of any other shape gives none.
-pub fn served_by(state: &ProjectState, pid: u32) -> Option<String> {
-    let text = std::fs::read_to_string(record_file(state)).ok()?;
+/// Remove this process's console record, as its console stops serving.
+/// Best effort: a record left behind names a token no later holder has.
+pub fn unrecord(state: &ProjectState) {
+    let _ = std::fs::remove_file(state.console_record_file());
+}
+
+/// The console URL the holder of the lock recorded: only a record of that
+/// taking of the lock, its token the holder's, whose URL is a loopback
+/// console URL. A record that is missing, unreadable, of another
+/// holder or of any other shape gives none.
+pub fn served_by(state: &ProjectState, holder: &LockHolder) -> Option<String> {
+    let text = std::fs::read_to_string(state.console_record_file()).ok()?;
     let record: serde_json::Value = serde_json::from_str(&text).ok()?;
-    if record.get("pid")?.as_u64()? != u64::from(pid) {
+    // The token is new each time the lock is taken, so a record a previous
+    // holder left, even one whose pid this holder reuses, is not this one's.
+    if record.get("token")?.as_str()? != holder.token {
         return None;
     }
     let url = record.get("url")?.as_str()?;
-    let addr: SocketAddr = url
+    let at: SocketAddr = url
         .strip_prefix("http://")?
         .strip_suffix('/')?
         .parse()
         .ok()?;
-    addr.ip().is_loopback().then(|| url.to_owned())
+    if !at.ip().is_loopback() {
+        return None;
+    }
+    Some(url.to_owned())
 }
 
 /// The console's routes: the API under `/api/v0`, the pages elsewhere, every
@@ -426,7 +438,17 @@ mod tests {
     /// loopback endpoint the configuration page shows as text.
     #[test]
     fn the_embedded_pages_hold_nothing_the_policy_blocks() {
-        let client = |path: &str| path.starts_with("_astro/client.") && path.ends_with(".js");
+        // `^_astro/client\.[A-Za-z0-9_-]+\.js$`, as strict.mjs has it.
+        let client = |path: &str| {
+            path.strip_prefix("_astro/client.")
+                .and_then(|rest| rest.strip_suffix(".js"))
+                .is_some_and(|hash| {
+                    !hash.is_empty()
+                        && hash
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                })
+        };
         let allowed = |path: &str, url: &str| match url {
             "http://www.w3.org/2000/svg" => client(path) || path == "favicon.svg",
             "http://www.w3.org/1998/Math/MathML"
@@ -452,10 +474,19 @@ mod tests {
                 let url = &text[start..end];
                 assert!(allowed(&path, url), "{path} names another host: {url}");
             }
+            let lower = text.to_ascii_lowercase();
+            if path.ends_with(".css") {
+                for (at, _) in lower.match_indices("url(") {
+                    let target = lower[at + 4..].trim_start_matches([' ', '\t', '\n', '"', '\'']);
+                    assert!(
+                        !target.starts_with("data:"),
+                        "{path} loads a data: URL, which the policy blocks"
+                    );
+                }
+            }
             if !path.ends_with(".html") {
                 continue;
             }
-            let lower = text.to_ascii_lowercase();
             for (at, _) in lower.match_indices("<script") {
                 let tag = &lower[at..at + lower[at..].find('>').expect("a closed tag")];
                 assert!(tag.contains(" src="), "{path} has an inline script: {tag}");

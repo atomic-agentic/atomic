@@ -90,8 +90,10 @@ not approve or reject the gate.
 
 Alternatively, run `atomic serve` in v0.1 to keep a local runtime recovering
 eligible unfinished runs; from v0.3 it also serves the local console on
-loopback. Keep it running under a supervisor for unattended progress, and use
-gate commands from another terminal.
+loopback, except where [the CLI reference](../reference/cli.md#the-local-console)
+says it does not (the default address taken, or a shared store). Keep it running
+under a supervisor for unattended progress, and use gate commands from another
+terminal.
 
 Resume cannot bypass a rejected or expired gate, revive a terminal failure or
 cancellation, reset a budget, or resolve `outcome_unknown`. Those require their

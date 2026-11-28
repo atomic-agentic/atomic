@@ -316,7 +316,8 @@ the decisions in the browser are built.
 Without `--console-addr`:
 
 - when another program holds `127.0.0.1:7357`, `atomic serve` says so on
-  stderr and runs without the console;
+  stderr once it has the execution lock, and runs without the console (refused
+  the lock, it says only that);
 - on a shared PostgreSQL store (`ATOMIC_DATABASE_URL`, or the setting that
   names it), `atomic serve` serves no console, and says so: give
   `--console-addr` for one.
@@ -336,17 +337,25 @@ redirected to it (`/runs/`), and anything else gives 404: no directory is listed
 and nothing outside the embedded pages is read. `/api/v0/` is reserved for the
 read API and answers 404 until it is built.
 
-Bare `atomic`, with no command, in a project is `atomic serve` with the console.
-It takes the execution lock before the console's address. Holding the lock,
-it first says how many unfinished runs the project has and that it resumes
-them, as `atomic serve` does, until Ctrl-C stops it; when another program holds
-`127.0.0.1:7357`, it serves the console at a free loopback port and prints
-that URL. When another
-process holds the project's execution lock, bare `atomic` executes no runs:
-if that process serves the project's console, bare `atomic` names it and its
-URL and exits; otherwise it serves the console alone, saying so and naming the
-process. `atomic serve` itself is refused then, as below. Outside a project,
-bare `atomic` prints help.
+Bare `atomic`, with no command, in a project is `atomic serve` with the console,
+on a shared store too, since it is the operator's own command on this machine
+(it says so there). It takes the execution lock before the console's address.
+Holding the lock, it first says how many unfinished runs the project has and
+that it resumes them, as `atomic serve` does, until Ctrl-C stops it; when
+another program holds `127.0.0.1:7357`, it serves the console at a free
+loopback port and prints that URL. When another process holds the project's
+execution lock, bare `atomic` executes no runs: if that process serves the
+project's console, bare `atomic` names it and its URL and exits; otherwise it
+serves the console alone, at the default address or a free port, saying so and
+naming the process. `atomic serve` itself is refused then, as below. Outside a
+project, bare `atomic` prints help.
+
+Whoever holds the execution lock writes beside it, in the project's private
+state, its process and a token new each time the lock is taken; a process
+serving the console records its URL with that token. Bare `atomic` names a
+console only from a record whose token is the current holder's and whose URL
+is a loopback address, and taking the lock, for any command, removes any
+record a previous holder left.
 
 `atomic run`, `atomic runs resume` and `atomic serve` each hold the project's
 execution lock while they run. A second one is refused with the process id and

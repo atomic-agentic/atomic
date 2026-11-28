@@ -166,7 +166,9 @@ you: run `atomic gates enroll` once for the project before deciding. The
 credential is kept.
 
 For a local runtime, run `atomic serve` and keep that process running under a
-supervisor; it also serves the local console at `http://127.0.0.1:7357/` (see
+supervisor. It also serves the local console at `http://127.0.0.1:7357/`, unless
+another program holds that address or the store is a shared PostgreSQL one, when
+it says so and runs without it (see
 [the local console](../reference/cli.md#the-local-console)). In a second
 terminal, inspect and decide the waiting gate:
 
