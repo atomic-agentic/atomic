@@ -88,9 +88,10 @@ stays saved, but its wall-clock timeout continues. On recovery, an expired gate
 applies its timeout policy before downstream work can run. Terminal closure does
 not approve or reject the gate.
 
-Alternatively, run `atomic serve` in v0.1 to keep a local headless runtime
-recovering eligible unfinished runs. Keep it running under a supervisor for
-unattended progress, and use gate commands from another terminal.
+Alternatively, run `atomic serve` in v0.1 to keep a local runtime recovering
+eligible unfinished runs; from v0.3 it also serves the local console on
+loopback. Keep it running under a supervisor for unattended progress, and use
+gate commands from another terminal.
 
 Resume cannot bypass a rejected or expired gate, revive a terminal failure or
 cancellation, reset a budget, or resolve `outcome_unknown`. Those require their

@@ -3475,6 +3475,82 @@ fn a_broken_manifest_refuses_the_gate_and_run_commands_and_strands_nothing() {
     });
 }
 
+/// Bare `atomic`, asked for nothing but the console, says before it
+/// resumes anything that it is the project's runtime too, and how many
+/// unfinished runs it finds.
+// needs_sandbox
+#[cfg(any(not(target_os = "linux"), feature = "sandbox-tests"))]
+#[test]
+fn bare_atomic_says_it_resumes_unfinished_runs_before_it_does() {
+    #[cfg(target_os = "linux")]
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let model = FakeModel::start(vec![Reply::Text(RANK.into()), Reply::Text(SUMMARY.into())])
+            .await
+            .expect("fake model");
+        let dir = scratch("bare-resume");
+        let project = project(&dir);
+        let state = state_dir(&dir, &project);
+        let env = model_env(&model.base_url());
+        let (d, p, e) = (dir.clone(), project.clone(), env.clone());
+        let out = tokio::task::spawn_blocking(move || {
+            atomic(
+                &d,
+                &p,
+                &["run", "triage", "--run-id", "bare-1", "--data", NOTE],
+                &with(&e, &[("ATOMIC_FAILPOINT", "pipeline:after:rank")]),
+                "",
+            )
+        })
+        .await
+        .expect("child");
+        assert!(
+            !out.status.success(),
+            "killed at the failpoint: {}",
+            text(&out)
+        );
+
+        // The console on a free port of its own, never the default one.
+        let log = dir.join("bare.log");
+        let mut bare = Reaped(spawn(
+            &dir,
+            &project,
+            &[],
+            &with(&env, &[("ATOMIC_TEST_CONSOLE_DEFAULT_ADDR", "127.0.0.1:0")]),
+            &log,
+        ));
+        let rt = project_store(&state).await;
+        let started = Instant::now();
+        while rt.status("bare-1").await.expect("status") != Some(RunStatus::Succeeded) {
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "bare atomic never finished the run: {}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let said = std::fs::read_to_string(&log).expect("log");
+        let resuming = "atomic: this project has 1 unfinished run(s); atomic resumes those it can \
+                        now, as `atomic serve` does, and keeps executing the project's runs until \
+                        stopped (Ctrl-C stops it)";
+        let (Some(told), Some(recovered)) = (
+            said.find(resuming),
+            said.find("recovered 1 unfinished run(s)"),
+        ) else {
+            panic!("bare atomic did not say both lines: {said}");
+        };
+        assert!(told < recovered, "{said}");
+        terminate(&bare);
+        let status = tokio::task::spawn_blocking(move || wait_child(&mut bare, "bare atomic"))
+            .await
+            .expect("child");
+        assert!(
+            status.success(),
+            "bare atomic stops cleanly on SIGTERM: {status}"
+        );
+    });
+}
+
 // needs_sandbox
 #[cfg(any(not(target_os = "linux"), feature = "sandbox-tests"))]
 #[test]

@@ -8,12 +8,16 @@
 //! style, no frame ancestor and no referrer. A request whose `Host` is not
 //! the address the console is bound to (or `localhost` at its port) is
 //! refused, so a page on another site whose name an attacker points at this
-//! machine (DNS rebinding) reads nothing. Only `GET` and `HEAD` are served;
-//! a path names one embedded file or nothing: no directory is listed and
-//! nothing outside the embedded set is read. `/api/v0` is where the read API
-//! will be; until then it answers 404.
+//! machine (DNS rebinding) reads nothing. That check is not authentication:
+//! any program on this machine can still ask. Only `GET` and `HEAD` are
+//! served. A path names one embedded file, by plain segments only; a page's
+//! directory asked for without its trailing slash is redirected to it, and
+//! anything else is 404: no directory is listed and nothing outside the
+//! embedded set is read. `/api/v0` is where the read API will be; until then
+//! it answers 404.
 
 use crate::failure::Failure;
+use atomic_core::state::ProjectState;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -22,12 +26,33 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use include_dir::{Dir, include_dir};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 
 /// The pages, built by `console/tools/build.mjs` and committed.
 static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/assets/console");
 
 /// Where the console listens unless `--console-addr` says otherwise.
 pub const DEFAULT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7357);
+
+/// The variable a test build reads in place of [`DEFAULT_ADDR`], so tests
+/// never take the address a person's own atomic listens on. Only a build
+/// with crash-test failpoints compiled in, which a release never has (see
+/// `scripts/release-package.sh`), reads it.
+const TEST_DEFAULT_ADDR: &str = "ATOMIC_TEST_CONSOLE_DEFAULT_ADDR";
+
+/// The address the console takes when none is given: [`DEFAULT_ADDR`], or
+/// in a test build the one [`TEST_DEFAULT_ADDR`] names.
+pub fn default_addr() -> anyhow::Result<SocketAddr> {
+    if !atomic_core::failpoint::armed() {
+        return Ok(DEFAULT_ADDR);
+    }
+    match std::env::var(TEST_DEFAULT_ADDR) {
+        Ok(addr) => addr
+            .parse()
+            .map_err(|e| anyhow::anyhow!("{TEST_DEFAULT_ADDR} is no address: {e}")),
+        Err(_) => Ok(DEFAULT_ADDR),
+    }
+}
 
 /// What every response says the page may load and do: its own files only,
 /// never an inline script or style, never inside another page's frame.
@@ -40,49 +65,72 @@ pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'
 struct Bound(SocketAddr);
 
 /// A console listening on a loopback address, not yet serving.
+#[derive(Debug)]
 pub struct Console {
     listener: tokio::net::TcpListener,
     addr: SocketAddr,
 }
 
-impl Console {
-    /// Bind the console to `addr`, which must be a loopback address.
-    pub fn bind(addr: SocketAddr) -> anyhow::Result<Self> {
-        if !addr.ip().is_loopback() {
-            return Err(Failure::new(
+/// Why the console could not listen where it was asked to.
+#[derive(Debug)]
+pub enum BindError {
+    /// The address is not a loopback address.
+    NotLoopback(SocketAddr),
+    /// Another program listens there.
+    InUse(SocketAddr),
+    /// Anything else.
+    Other(SocketAddr, std::io::Error),
+}
+
+impl BindError {
+    /// The failure `atomic serve` reports, naming the flags that change it.
+    pub fn failure(&self) -> Failure {
+        match self {
+            Self::NotLoopback(addr) => Failure::new(
                 "console.addr_not_loopback",
                 format!(
                     "the console address {addr} is not a loopback address: the console is \
                      served to this machine only"
                 ),
                 "give --console-addr a loopback address, such as 127.0.0.1:7357",
-            )
-            .into());
+            ),
+            Self::InUse(addr) => Failure::new(
+                "console.addr_in_use",
+                format!("the console address {addr} is in use by another program"),
+                "pick another port with --console-addr 127.0.0.1:<port>, or start without the \
+                 console with --no-console",
+            ),
+            Self::Other(addr, e) => Failure::new(
+                "console.bind",
+                format!("the console cannot listen on {addr}: {e}"),
+                "pick another address with --console-addr 127.0.0.1:<port>, or start without \
+                 the console with --no-console",
+            ),
+        }
+    }
+}
+
+impl Console {
+    /// Bind the console to `addr`, which must be a loopback address.
+    pub fn bind(addr: SocketAddr) -> Result<Self, BindError> {
+        if !addr.ip().is_loopback() {
+            return Err(BindError::NotLoopback(addr));
         }
         let listener = std::net::TcpListener::bind(addr).map_err(|e| {
-            let anyhow_error: anyhow::Error = if e.kind() == std::io::ErrorKind::AddrInUse {
-                Failure::new(
-                    "console.addr_in_use",
-                    format!("the console address {addr} is in use by another program"),
-                    "pick another port with --console-addr 127.0.0.1:<port>, or start without \
-                     the console with --no-console",
-                )
-                .into()
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                BindError::InUse(addr)
             } else {
-                Failure::new(
-                    "console.bind",
-                    format!("the console cannot listen on {addr}: {e}"),
-                    "pick another address with --console-addr 127.0.0.1:<port>, or start \
-                     without the console with --no-console",
-                )
-                .into()
-            };
-            anyhow_error
+                BindError::Other(addr, e)
+            }
         })?;
-        listener.set_nonblocking(true)?;
-        let addr = listener.local_addr()?;
-        let listener = tokio::net::TcpListener::from_std(listener)?;
-        Ok(Self { listener, addr })
+        let other = |e| BindError::Other(addr, e);
+        listener.set_nonblocking(true).map_err(other)?;
+        let bound = listener.local_addr().map_err(other)?;
+        let listener = tokio::net::TcpListener::from_std(listener).map_err(other)?;
+        Ok(Self {
+            listener,
+            addr: bound,
+        })
     }
 
     /// The URL a browser opens it at.
@@ -99,6 +147,47 @@ impl Console {
             }
         })
     }
+}
+
+/// The file in which the process executing a project's runs says where it
+/// serves the console, for a bare `atomic` that finds the execution lock
+/// held: `{"pid": <its pid>, "url": "http://127.0.0.1:<port>/"}`.
+fn record_file(state: &ProjectState) -> PathBuf {
+    state.private_dir().join("console.json")
+}
+
+/// Record, as the holder of the project's execution lock, where this process
+/// serves the console (`Some`), or that it serves none (`None`).
+pub fn record(state: &ProjectState, served: Option<&Console>) -> std::io::Result<()> {
+    let file = record_file(state);
+    let Some(console) = served else {
+        return match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    let text = serde_json::json!({"pid": std::process::id(), "url": console.url()}).to_string();
+    let partial = file.with_extension("json.partial");
+    std::fs::write(&partial, text)?;
+    std::fs::rename(&partial, &file)
+}
+
+/// The console URL process `pid` recorded, if it is the process that wrote
+/// the record and the URL is a loopback console URL. A record that is
+/// missing, unreadable, of another process or of any other shape gives none.
+pub fn served_by(state: &ProjectState, pid: u32) -> Option<String> {
+    let text = std::fs::read_to_string(record_file(state)).ok()?;
+    let record: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if record.get("pid")?.as_u64()? != u64::from(pid) {
+        return None;
+    }
+    let url = record.get("url")?.as_str()?;
+    let addr: SocketAddr = url
+        .strip_prefix("http://")?
+        .strip_suffix('/')?
+        .parse()
+        .ok()?;
+    addr.ip().is_loopback().then(|| url.to_owned())
 }
 
 /// The console's routes: the API under `/api/v0`, the pages elsewhere, every
@@ -166,18 +255,18 @@ async fn secure(request: Request, next: Next) -> Response {
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_FRAME_OPTIONS, "DENY"),
-        (header::CACHE_CONTROL, "no-cache"),
     ] {
         headers.insert(name, HeaderValue::from_static(value));
     }
-    headers.insert(
-        "cross-origin-resource-policy",
-        HeaderValue::from_static("same-origin"),
-    );
-    headers.insert(
-        "cross-origin-opener-policy",
-        HeaderValue::from_static("same-origin"),
-    );
+    // Another site's page may neither load the console's files nor share a
+    // browsing context with it, and nothing is served from a stale cache.
+    for (isolation, value) in [
+        ("cross-origin-resource-policy", "same-origin"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cache-control", "no-cache"),
+    ] {
+        headers.insert(isolation, HeaderValue::from_static(value));
+    }
     response
 }
 
@@ -215,9 +304,10 @@ enum Found {
 
 /// The embedded file `path` names. A path is made only of plain segments of
 /// the characters the built file names use: an empty, `.` or `..` segment,
-/// percent-encoding, a backslash or any other character names nothing, so
-/// one file has one path. A path ending in `/` names that directory's
-/// `index.html`.
+/// percent-encoding, a backslash or any other character names nothing, so no
+/// spelling of a path aliases another. A path ending in `/` names that
+/// directory's `index.html`, which is also served at its own name; a page's
+/// directory named without the slash is [`Found::Directory`].
 fn lookup(path: &str) -> Found {
     let Some(rest) = path.strip_prefix('/') else {
         return Found::Nothing;
@@ -330,17 +420,22 @@ mod tests {
 
     /// The pages hold nothing the Content-Security-Policy would block: no
     /// inline script or style, no style or event-handler attribute, and no
-    /// URL to another host but the namespace names and React's error link,
-    /// which nothing fetches.
+    /// absolute URL but those `console/tools/strict.mjs` allows, each
+    /// exactly and in its own file: the namespace names and React's error
+    /// link in the React DOM chunk, the icon's SVG namespace, and the sample
+    /// loopback endpoint the configuration page shows as text.
     #[test]
     fn the_embedded_pages_hold_nothing_the_policy_blocks() {
-        let not_fetched = [
-            "http://www.w3.org/2000/svg",
-            "http://www.w3.org/1998/Math/MathML",
-            "http://www.w3.org/1999/xlink",
-            "http://www.w3.org/XML/1998/namespace",
-            "https://react.dev/errors/",
-        ];
+        let client = |path: &str| path.starts_with("_astro/client.") && path.ends_with(".js");
+        let allowed = |path: &str, url: &str| match url {
+            "http://www.w3.org/2000/svg" => client(path) || path == "favicon.svg",
+            "http://www.w3.org/1998/Math/MathML"
+            | "http://www.w3.org/1999/xlink"
+            | "http://www.w3.org/XML/1998/namespace"
+            | "https://react.dev/errors/" => client(path),
+            "http://127.0.0.1:11434/v1" => path == "config/index.html",
+            _ => false,
+        };
         for file in embedded() {
             let path = file.path().display().to_string();
             let Some(text) = file.contents_utf8() else {
@@ -355,10 +450,7 @@ mod tests {
                     .find(|c: char| c.is_whitespace() || "\"'`<>)\\".contains(c))
                     .map_or(text.len(), |i| at + 3 + i);
                 let url = &text[start..end];
-                assert!(
-                    not_fetched.contains(&url) || url.starts_with("http://127.0.0.1:"),
-                    "{path} names another host: {url}"
-                );
+                assert!(allowed(&path, url), "{path} names another host: {url}");
             }
             if !path.ends_with(".html") {
                 continue;
