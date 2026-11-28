@@ -68,6 +68,8 @@ mkdir -p "${repo}/crates/atomic/assets"
 cp "${ROOT}/crates/atomic/assets/console-manifest.json" "${repo}/crates/atomic/assets/"
 cp -R "${ROOT}/crates/atomic/assets/console-licenses" "${repo}/crates/atomic/assets/"
 touch "${repo}/deps/forks.toml"
+# A lockfile with no V8, so the SBOM lists no V8 archive.
+touch "${repo}/Cargo.lock"
 for program in atomic codex-command-runner codex-windows-sandbox-setup codex-windows-sandbox-service; do
     echo "fixture: ${program}" >"${release}/${program}.exe"
     chmod +x "${release}/${program}.exe"
