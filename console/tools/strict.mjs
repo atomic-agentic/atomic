@@ -6,26 +6,26 @@
 // no URL that names another host. `externalize` moves the inline scripts and
 // styles Astro writes into files of their own; `problems` lists what an
 // output file still holds that the policy, or the rule against outside
-// hosts, would refuse.
+// hosts, would refuse: an absolute URL is allowed only as one of
+// ALLOWED_URLS, in its file.
 
 import { createHash } from 'node:crypto';
 
 /**
- * Absolute URLs that may appear in the output because nothing fetches them:
- * the XML namespace names React's DOM code compares element namespaces with,
- * and the start of the link React's production build puts in its error
- * messages. Each is matched exactly.
+ * The absolute URLs the built output may hold, each exactly, in the one file
+ * it appears in (the React DOM chunk by its name before Rollup's hash), and
+ * why nothing fetches it. Any other absolute URL, or one of these in any
+ * other file, is refused.
  */
-export const NOT_FETCHED = new Set([
-  'http://www.w3.org/2000/svg',
-  'http://www.w3.org/1998/Math/MathML',
-  'http://www.w3.org/1999/xlink',
-  'http://www.w3.org/XML/1998/namespace',
-  'https://react.dev/errors/',
-]);
-
-/** Hosts an absolute URL in the output may name: this machine's loopback. */
-const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
+export const ALLOWED_URLS = [
+  { file: /^_astro\/client\.[A-Za-z0-9_-]+\.js$/, url: 'http://www.w3.org/2000/svg', reason: 'the SVG namespace name React DOM compares elements with' },
+  { file: /^_astro\/client\.[A-Za-z0-9_-]+\.js$/, url: 'http://www.w3.org/1998/Math/MathML', reason: 'the MathML namespace name React DOM compares elements with' },
+  { file: /^_astro\/client\.[A-Za-z0-9_-]+\.js$/, url: 'http://www.w3.org/1999/xlink', reason: 'the XLink namespace name React DOM sets xlink: attributes in' },
+  { file: /^_astro\/client\.[A-Za-z0-9_-]+\.js$/, url: 'http://www.w3.org/XML/1998/namespace', reason: 'the XML namespace name React DOM sets xml: attributes in' },
+  { file: /^_astro\/client\.[A-Za-z0-9_-]+\.js$/, url: 'https://react.dev/errors/', reason: 'the start of the link React prints in a production error message' },
+  { file: /^favicon\.svg$/, url: 'http://www.w3.org/2000/svg', reason: 'the icon\'s xmlns, the SVG namespace name' },
+  { file: /^config\/index\.html$/, url: 'http://127.0.0.1:11434/v1', reason: 'sample configuration text, a loopback model endpoint shown as text' },
+];
 
 /** Attributes whose value the browser loads or navigates to. */
 const URL_ATTRIBUTES = new Set(['href', 'src', 'srcset', 'action', 'formaction', 'poster', 'data', 'xlink:href', 'ping', 'background', 'manifest', 'icon']);
@@ -84,14 +84,13 @@ function sameOrigin(value) {
 export function problems(file, text) {
   const found = [];
   for (const url of text.match(ABSOLUTE) ?? []) {
-    if (NOT_FETCHED.has(url)) continue;
-    const host = url.replace(/^[^:]+:\/\//, '').split(/[/?#]/)[0].replace(/:\d+$/, '');
-    if (/^https?:\/\//i.test(url) && LOOPBACK.has(host.toLowerCase())) continue;
+    if (ALLOWED_URLS.some((allowed) => allowed.url === url && allowed.file.test(file))) continue;
     found.push(`${file}: names another host: ${url}`);
   }
   if (file.endsWith('.css')) {
     for (const [, , target] of text.matchAll(/url\(\s*(["']?)([^"')]*)\1\s*\)/g)) {
-      if (!target.startsWith('data:') && !sameOrigin(target)) found.push(`${file}: a stylesheet loads ${target}`);
+      if (/^\s*data:/i.test(target)) found.push(`${file}: a stylesheet loads a data: URL, which the policy blocks`);
+      else if (!sameOrigin(target)) found.push(`${file}: a stylesheet loads ${target}`);
     }
     if (/@import\b/.test(text)) found.push(`${file}: a stylesheet imports another`);
   }

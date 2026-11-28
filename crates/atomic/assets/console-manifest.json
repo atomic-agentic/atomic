@@ -44,7 +44,7 @@
   "sources": {
     "console/.gitignore": "aa468dd6e946817fd077cfbb0744b0df7c1652789bfe92cc6f8c6813ea2e3f83",
     "console/README.md": "5815a73efaf2b59e7a62d61010468fbb3fc63f87eeda7e089808edaa60d053f0",
-    "console/astro.config.mjs": "3538e9455e26f8611bf0450e331db3ac7552dab83e88f7e0cfe7ad04563726a8",
+    "console/astro.config.mjs": "34dd6b43193b8c639266731aeeb0f8f2bb6a407df1a09c746951e959e87e5234",
     "console/later/fleet/FleetTable.tsx": "4d521c97124ad5229ff5da56d39f11516413555bbc1d6c273ac4c835e6e1db01",
     "console/later/fleet/fleet.astro": "c8f8705d5e6da332f41db3b46e10301a9a946159f437227353dd83897e15ae1f",
     "console/later/fleet/fleet.ts": "b5f99e077ffbf73b137572d64e815ae95af440e1887ce25acd4aa69fd9a8eb6c",
@@ -110,9 +110,9 @@
     "console/src/styles/global.css": "510a0b6ca0ba0800a7fd3b3f28bb6b5394bb84b7d404e7338423e4189ec65323",
     "console/tests/geometry.test.ts": "cd7eec51e3ee8b959caec8568b43f6ba58e7f06e80f551a577ef57d9bdd150b9",
     "console/tests/run-view.test.ts": "d4eec00e3c7e2132b5bdaecd4006c3c61c527c6b32981dede8dae768a5a1b6c1",
-    "console/tests/strict.test.mjs": "21cc7bf4ae2c2ffd526ede2114d92722a34e377b683dac83514e6d0f3e3961ed",
-    "console/tools/build.mjs": "0e8bb1fcf6ee94cea8619d1c57165b4e20207f6a6e029755fb5f99bd9b3db54d",
-    "console/tools/strict.mjs": "5b771fbe5462921727c5662e0ba809aa254738b51c78f33bf71082e6db58066e",
+    "console/tests/strict.test.mjs": "d489f0e55d589d1be9f29806078328681d5c4c8db8f4ab97201d3cf005b8f39d",
+    "console/tools/build.mjs": "8b484ad0cfc2105cdcfe434ed19d5f97557c92bc0248c9706170ac19a89b4bdb",
+    "console/tools/strict.mjs": "e4281aff1c34fbe408a8188a986890321b875323c948084b6067217281ce54f4",
     "console/tsconfig.json": "084fa004ed35f8f881e50370da60ee902d25d2f3cab2c11f8b1b1e3cc74e2089"
   },
   "assets": {

@@ -961,9 +961,15 @@ python3 ../scripts/check-console-assets.py
 `npm run build` (`console/tools/build.mjs`) runs Astro's static build, moves
 the inline scripts and styles Astro writes into files of their own, and
 refuses an output that still holds an inline script or style, a style or
-event-handler attribute, or a URL naming another host: the console is served
-under a Content-Security-Policy without `'unsafe-inline'`, and contacts no
-outside host. It writes `crates/atomic/assets/console-manifest.json`, the
+event-handler attribute, a stylesheet `data:` URL, or any absolute URL but the
+few `console/tools/strict.mjs` lists exactly, each in its own file and with
+why nothing fetches it (XML namespace names and React's error link in the React
+DOM chunk, the icon's namespace, and a sample loopback endpoint shown as text):
+the console is served under a Content-Security-Policy without
+`'unsafe-inline'`, and contacts no outside host. CI's Console job mounts only
+`console/` and `crates/atomic/assets` into the Node container, with no
+credential left in the checkout, and compares the result with git's diff
+drivers, text conversion and hooks off. It writes `crates/atomic/assets/console-manifest.json`, the
 hashes of every source and built file and the versions and licences of the
 npm packages the pages ship, which the SBOM lists, and copies those packages'
 licence files to `crates/atomic/assets/console-licenses`, which release

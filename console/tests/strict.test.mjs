@@ -45,7 +45,20 @@ test('a URL to another host is listed wherever it is, loopback and namespaces ar
     'a.css: names another host: https://fonts.example/f.woff2',
     'a.css: a stylesheet loads https://fonts.example/f.woff2',
   ]);
-  assert.deepEqual(problems('a.js', 'e.namespaceURI===`http://www.w3.org/2000/svg`'), []);
-  assert.deepEqual(problems('a.js', 'x=`http://www.w3.org/2000/svgs`'), ['a.js: names another host: http://www.w3.org/2000/svgs']);
-  assert.deepEqual(problems('a.html', '<code>http://127.0.0.1:11434/v1</code>'), []);
+});
+
+test('an allowed URL passes only exactly, and only in its own file', () => {
+  const client = '_astro/client.Dnm24enK.js';
+  assert.deepEqual(problems(client, 'e.namespaceURI===`http://www.w3.org/2000/svg`'), []);
+  assert.deepEqual(problems(client, 'x=`http://www.w3.org/2000/svgs`'), [`${client}: names another host: http://www.w3.org/2000/svgs`]);
+  assert.deepEqual(problems('_astro/other.Dnm24enK.js', 'x=`http://www.w3.org/2000/svg`'), ['_astro/other.Dnm24enK.js: names another host: http://www.w3.org/2000/svg']);
+  assert.deepEqual(problems('config/index.html', '<code>http://127.0.0.1:11434/v1</code>'), []);
+  assert.deepEqual(problems('index.html', '<code>http://127.0.0.1:11434/v1</code>'), ['index.html: names another host: http://127.0.0.1:11434/v1']);
+  assert.deepEqual(problems('config/index.html', '<code>http://127.0.0.1:8080/</code>'), ['config/index.html: names another host: http://127.0.0.1:8080/']);
+});
+
+test('a stylesheet may not load a data: URL, which the policy blocks', () => {
+  assert.deepEqual(problems('a.css', '@font-face{src:url(data:font/woff2;base64,AAAA)}'), ['a.css: a stylesheet loads a data: URL, which the policy blocks']);
+  assert.deepEqual(problems('a.css', ".x{background:url( 'data:image/png;base64,AAAA' )}"), ['a.css: a stylesheet loads a data: URL, which the policy blocks']);
+  assert.deepEqual(problems('a.css', '.x{background:url(/_astro/x.png)}'), []);
 });

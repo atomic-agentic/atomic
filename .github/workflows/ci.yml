@@ -98,45 +98,60 @@ jobs:
 
   # The Astro interpreter's own tests, and a rebuild of the bundled compiler
   # from its sources: the committed assets must be exactly what the sources
-  # build, not only what the manifest says they are.
+  # build, not only what the manifest says they are. npm's packages run in
+  # the container with only authoring/ and the assets they build mounted,
+  # and no credential left in the checkout; the comparison after runs no
+  # diff driver, text conversion or hook they could have planted.
   authoring:
     name: Astro compiler
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Test and rebuild in the pinned Node
         run: |
           docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "${GITHUB_WORKSPACE}:/work" -w /work/authoring \
+            -v "${GITHUB_WORKSPACE}/authoring:/work/authoring" \
+            -v "${GITHUB_WORKSPACE}/crates/atomic-core/assets:/work/crates/atomic-core/assets" \
+            -w /work/authoring \
             node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
             sh -c 'npm ci --ignore-scripts --no-audit --no-fund && node src/generate.mjs >/dev/null && node --test test/*.test.mjs && node src/build-worker.mjs'
       - name: The committed assets match the rebuild
         run: |
-          git diff --exit-code -- crates/atomic-core/assets
+          git -c core.hooksPath=/dev/null diff --exit-code --no-ext-diff --no-textconv -- crates/atomic-core/assets
           python3 scripts/check-authoring-assets.py
 
   # The console's own tests, and a rebuild of its pages from their sources
   # in the same pinned Node: the pages embedded in the binary must be exactly
-  # what the sources build, with no file added, changed or left over.
+  # what the sources build, with no file added, changed or left over, and
+  # the sources must still be the committed ones. As for the Astro compiler,
+  # npm's packages see only console/ and the assets it builds, and no
+  # credential, and the comparison runs nothing they could have planted.
   console:
     name: Console
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Test and rebuild in the pinned Node
         run: |
           docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "${GITHUB_WORKSPACE}:/work" -w /work/console \
+            -v "${GITHUB_WORKSPACE}/console:/work/console" \
+            -v "${GITHUB_WORKSPACE}/crates/atomic/assets:/work/crates/atomic/assets" \
+            -w /work/console \
             node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
             sh -c 'npm ci --ignore-scripts --no-audit --no-fund && npm test && npm run build'
-      - name: The committed assets match the rebuild
+      - name: The committed sources and assets match the rebuild
         run: |
-          git diff --exit-code -- crates/atomic/assets
-          test -z "$(git status --porcelain --untracked-files=all -- crates/atomic/assets)" || {
-            git status --porcelain --untracked-files=all -- crates/atomic/assets
+          git -c core.hooksPath=/dev/null diff --exit-code --no-ext-diff --no-textconv -- crates/atomic/assets console
+          changed="$(git -c core.hooksPath=/dev/null status --porcelain --untracked-files=all -- crates/atomic/assets console)"
+          if [ -n "${changed}" ]; then
+            echo "${changed}"
             echo "the console rebuild wrote files that are not committed" >&2
             exit 1
-          }
+          fi
           python3 scripts/check-console-assets.py
 
   # The example catalog against the proposed authoring contract, offline,

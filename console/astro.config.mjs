@@ -10,7 +10,9 @@ import react from '@astrojs/react';
 export default defineConfig({
   integrations: [react()],
   output: 'static',
-  outDir: '../crates/atomic/assets/console',
+  // tools/build.mjs copies dist/ into the binary's assets, which CI mounts
+  // apart from console/, where a rename across the two would fail.
+  outDir: './dist',
   build: { format: 'directory', inlineStylesheets: 'never', assets: '_astro' },
   vite: { build: { assetsInlineLimit: 0 } },
   devToolbar: { enabled: false },

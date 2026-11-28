@@ -8,7 +8,7 @@
 // differ (scripts/check-console-assets.py checks the manifest without Node).
 
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { externalize, problems } from './strict.mjs';
@@ -64,9 +64,12 @@ function relative(from, file) {
   return path.relative(from, file).split(path.sep).join('/');
 }
 
-await rm(out, { recursive: true, force: true });
+const dist = path.join(root, 'dist');
+await rm(dist, { recursive: true, force: true });
 const { build } = await import('astro');
 await build({ root, logLevel: 'warn' });
+await rm(out, { recursive: true, force: true });
+await cp(dist, out, { recursive: true });
 
 const moved = new Map();
 for (const file of await files(out)) {
