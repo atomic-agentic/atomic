@@ -1,0 +1,1 @@
+console-holder-prefers-lock-file|crates/atomic-core/src/state.rs|            None => said(std::fs::read_to_string(path).ok()),|            None => None, // CONTROL_OFF|-p atomic-agentic-core --lib -- state::tests::a_dead_holders_words_beside_the_lock_are_passed_over
