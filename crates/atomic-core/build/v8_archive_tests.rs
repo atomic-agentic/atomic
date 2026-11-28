@@ -79,6 +79,17 @@ fn the_pinned_mirror_passes() {
     let read = fixture.check().expect("the pinned mirror passes");
     assert!(read.contains(&fixture.mirror.join("v152.2.0/lib.a.gz")));
     assert!(read.contains(&fixture.mirror.join("v152.2.0/binding.rs")));
+    // Cargo takes a missing rerun-if-changed path as changed, which would
+    // rebuild atomic-core on every invocation; the mirror directory stands
+    // in for the top-level copies the check refuses.
+    assert!(read.contains(&fixture.mirror));
+    for path in &read {
+        assert!(
+            path.exists(),
+            "the build reruns on a missing {}",
+            path.display()
+        );
+    }
 }
 
 /// Each rusty_v8 setting that would read or link something other than the

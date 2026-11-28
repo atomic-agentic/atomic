@@ -120,8 +120,11 @@ fn present(path: &Path) -> Result<bool, String> {
 
 /// Checks the environment `env` gives rusty_v8 and the mirror it names,
 /// against deps/v8.toml (`pins`), Cargo.lock (`lock`) and the target triple.
-/// Returns the files the check read, for the build to rerun when they
-/// change.
+/// Returns what the build reruns on: the files the check read and the
+/// mirror directory, whose contents Cargo scans, so a copy appearing at its
+/// top level reruns it. Every path exists: Cargo takes a missing one as
+/// changed, and would rerun the check and rebuild atomic-core, and all that
+/// depends on it, on every invocation.
 pub(crate) fn check(
     env: &dyn Fn(&str) -> Option<String>,
     pins_text: &str,
@@ -198,8 +201,8 @@ pub(crate) fn check(
                 flat.display()
             ));
         }
-        read.push(flat);
     }
+    read.push(mirror.to_path_buf());
     if let Some(given) = env("RUSTY_V8_SRC_BINDING_PATH") {
         let pinned = mirror.join(format!("v{version}")).join(&pin.binding);
         let same = std::fs::canonicalize(&given).ok() == Some(canonical(&pinned)?);
