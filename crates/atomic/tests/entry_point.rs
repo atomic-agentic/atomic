@@ -11,6 +11,10 @@ use std::process::{Command, Output};
 
 const ATOMIC: &str = env!("CARGO_BIN_EXE_atomic");
 
+/// What atomic's own entry point prints, run bare outside a project: its
+/// help, whose usage line no helper prints.
+const BARE: &str = "Usage: atomic [OPTIONS] [COMMAND]";
+
 fn scratch(tag: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -58,7 +62,9 @@ fn the_binary_starts_and_leaves_the_users_codex_home_alone() {
     let home = scratch("plain");
     let out = run(Path::new(ATOMIC), &[], &home);
     assert!(out.status.success(), "atomic failed: {}", text(&out));
-    assert!(text(&out).contains("atomic "), "{}", text(&out));
+    // The needle the helper tests below look for, so their absence of it
+    // is not vacuous.
+    assert!(text(&out).contains(BARE), "{}", text(&out));
 
     assert!(
         !home.join(".codex").exists(),
@@ -95,10 +101,7 @@ fn under_apply_patch_it_takes_the_apply_patch_path() {
     let out = run(&alias("apply_patch", &home), &[], &home);
     let t = text(&out);
     assert!(!out.status.success());
-    assert!(
-        !t.contains(concat!("atomic ", env!("CARGO_PKG_VERSION"))),
-        "ran atomic's own entry point: {t}"
-    );
+    assert!(!t.contains(BARE), "ran atomic's own entry point: {t}");
     assert!(
         t.to_lowercase().contains("patch"),
         "not the apply_patch helper: {t}"
@@ -113,10 +116,7 @@ fn under_the_sandbox_helpers_name_it_takes_the_helper_path() {
     let out = run(&alias("codex-linux-sandbox", &home), &[], &home);
     let t = text(&out);
     assert!(!out.status.success());
-    assert!(
-        !t.contains(concat!("atomic ", env!("CARGO_PKG_VERSION"))),
-        "ran atomic's own entry point: {t}"
-    );
+    assert!(!t.contains(BARE), "ran atomic's own entry point: {t}");
     assert!(
         !t.contains("Small, typed, durable agents"),
         "ran atomic's CLI: {t}"
