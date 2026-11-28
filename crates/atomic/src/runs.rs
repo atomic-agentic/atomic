@@ -1249,6 +1249,10 @@ pub async fn serve(
         },
         _ => false,
     };
+    // However serve ends from here, by an error returned included, the
+    // record goes with it; `stop` exits the process, so it is removed
+    // before that by hand.
+    let mut record_guard = Recorded(recorded.then_some(&state));
     let console = console.map(|console| {
         atomic_core::log_line!("atomic serve: console at {}", console.url());
         console.spawn(recorded.then(|| state.clone()))
@@ -1381,9 +1385,7 @@ pub async fn serve(
     if let Some(console) = console {
         console.abort();
     }
-    if recorded {
-        console::unrecord(&state);
-    }
+    record_guard.remove();
     atomic_core::log_line!("atomic serve: {signal}");
     stop(&mut signals, "atomic serve", Exit::Served).await
 }
@@ -1395,6 +1397,25 @@ fn lock_is_held(e: &anyhow::Error) -> bool {
         e.downcast_ref::<atomic_core::state::LockError>(),
         Some(atomic_core::state::LockError::Held { .. })
     )
+}
+
+/// A console record this process wrote, removed when it is dropped or
+/// [`Recorded::remove`]d.
+struct Recorded<'a>(Option<&'a ProjectState>);
+
+impl Recorded<'_> {
+    /// Remove the record now.
+    fn remove(&mut self) {
+        if let Some(state) = self.0.take() {
+            console::unrecord(state);
+        }
+    }
+}
+
+impl Drop for Recorded<'_> {
+    fn drop(&mut self) {
+        self.remove();
+    }
 }
 
 /// How `atomic serve` takes the console's address.
@@ -1458,15 +1479,20 @@ async fn console_only(
     held: &anyhow::Error,
     signals: &mut Signals,
 ) -> anyhow::Result<()> {
-    // The holder as it wrote beside the lock, if it is the process the lock
-    // was refused by.
-    let holder = state
-        .lock_holder()
-        .filter(|holder| holder_pid(held).is_none_or(|pid| pid == holder.pid));
+    // The holder as it wrote beside the lock, only if it is the process the
+    // lock was refused by: a refusal that names no holder may be a dead
+    // holder's words, the new one not yet having written.
+    let named = holder_pid(held);
+    let holder = match (named, state.lock_holder()) {
+        (Some(pid), Some(holder)) if holder.pid == pid => Some(holder),
+        _ => None,
+    };
     let served = match &holder {
         Some(holder) => console::served_by(state, holder),
         None => None,
     };
+    // And only if the lock was not taken again while the record was read.
+    let served = served.filter(|_| state.lock_holder() == holder);
     if let Some(url) = served {
         atomic_core::redact::Line::new()
             .plain("atomic: ")

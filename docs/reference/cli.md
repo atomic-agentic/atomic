@@ -351,11 +351,13 @@ naming the process. `atomic serve` itself is refused then, as below. Outside a
 project, bare `atomic` prints help.
 
 Whoever holds the execution lock writes beside it, in the project's private
-state, its process and a token new each time the lock is taken; a process
-serving the console records its URL with that token. Bare `atomic` names a
+state, its process and a token new each time the lock is taken; the lock's
+holder, when it serves the console, records its URL with that token (a bare
+`atomic` serving the console alone records nothing). Bare `atomic` names a
 console only from a record whose token is the current holder's and whose URL
 is a loopback address, and taking the lock, for any command, removes any
-record a previous holder left.
+record a previous holder left. Neither file can stop a command: one that
+cannot be removed or written is a warning, and then no console is named.
 
 `atomic run`, `atomic runs resume` and `atomic serve` each hold the project's
 execution lock while they run. A second one is refused with the process id and

@@ -1041,3 +1041,137 @@ fn a_lock_that_cannot_be_opened_is_refused_not_served_around() {
     assert_eq!(ended.code, Some(1), "{}", ended.said.join("\n"));
     assert_eq!(ended.error()["kind"], "runtime.lock");
 }
+
+#[test]
+fn serve_removes_its_console_record_when_it_stops() {
+    let dir = scratch("unrecord");
+    let project = dir.join("project");
+    let mut serve = Running::start(command(
+        &dir,
+        &project,
+        &["serve", "--console-addr", "127.0.0.1:0"],
+    ));
+    let addr = serve.console("atomic serve: console at http://");
+    serve.wait_for("serving until stopped");
+    let record = private_dir(&dir, &project).join("console.json");
+    let text = std::fs::read_to_string(&record).expect("serve recorded its console");
+    let recorded: serde_json::Value = serde_json::from_str(&text).expect("a JSON record");
+    assert_eq!(recorded["url"], format!("http://{addr}/"));
+    assert_eq!(recorded["token"], lock_holder(&dir, &project).1);
+    serve.stop();
+    assert!(
+        !record.exists(),
+        "the record outlived the serve that wrote it"
+    );
+}
+
+#[test]
+fn a_console_record_that_cannot_be_removed_refuses_no_command() {
+    let dir = scratch("record-dir");
+    let project = dir.join("project");
+    // A console record that is a directory: it cannot be removed as a file,
+    // and no record can be renamed over it.
+    let record = private_dir(&dir, &project).join("console.json");
+    std::fs::create_dir_all(record.join("inside")).expect("a directory");
+    let out = finished(command(
+        &dir,
+        &project,
+        &["--json", "runs", "resume", "no-such-run"],
+    ));
+    assert!(
+        text(&out).contains("warning: cannot remove the console record"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        !text(&out).contains("cannot take the execution lock"),
+        "{}",
+        text(&out)
+    );
+
+    let mut serve = Running::start(command(
+        &dir,
+        &project,
+        &["serve", "--console-addr", "127.0.0.1:0"],
+    ));
+    serve.wait_for("warning: cannot remove the console record");
+    serve.wait_for("warning: cannot record where the console is");
+    serve.wait_for("serving until stopped");
+    assert!(
+        !record.with_extension("json.partial").exists(),
+        "a partial record was left"
+    );
+    let mut bare = Running::start(command(&dir, &project, &[]));
+    let line = bare.wait_for("another atomic process");
+    assert!(
+        line.contains("; serving the console only, without executing runs, at http://"),
+        "{line}"
+    );
+    bare.stop();
+    serve.stop();
+}
+
+#[test]
+fn words_beside_the_lock_that_cannot_be_written_refuse_no_command() {
+    let dir = scratch("owner-dir");
+    let project = dir.join("project");
+    // Where the holder writes who it is: a directory, which a rename cannot
+    // replace nor a removal remove.
+    let beside = private_dir(&dir, &project).join("runtime.lock.owner");
+    std::fs::create_dir_all(beside.join("inside")).expect("a directory");
+    let mut serve = Running::start(command(
+        &dir,
+        &project,
+        &["serve", "--console-addr", "127.0.0.1:0"],
+    ));
+    serve.wait_for("warning: cannot write who holds the execution lock");
+    serve.console("atomic serve: console at http://");
+    serve.wait_for("serving until stopped");
+    // With no token it records no console, and bare atomic names none.
+    let private = private_dir(&dir, &project);
+    assert!(!private.join("console.json").exists());
+    let mut bare = Running::start(command(&dir, &project, &[]));
+    let line = bare.wait_for("another atomic process");
+    assert!(
+        line.contains("; serving the console only, without executing runs, at http://"),
+        "{line}"
+    );
+    bare.stop();
+    serve.stop();
+}
+
+#[test]
+fn a_dead_holders_words_and_record_are_not_believed() {
+    let dir = scratch("dead-pair");
+    let project = dir.join("project");
+    let mut holder = Running::start(command(&dir, &project, &["serve", "--no-console"]));
+    holder.wait_for("serving until stopped");
+    // What a holder that died left, as if the new holder had not yet written:
+    // its words beside the lock, of a process that is gone, and its record
+    // with the same token, at an address nothing serves.
+    let private = private_dir(&dir, &project);
+    let token = "ab".repeat(16);
+    std::fs::write(
+        private.join("runtime.lock.owner"),
+        format!("pid 2147483000 (atomic serve)\ntoken {token}\n"),
+    )
+    .expect("a dead holder's words");
+    let stale = free_addr();
+    write_record(
+        &dir,
+        &project,
+        &serde_json::json!({"pid": 2147483000u32, "token": token, "url": format!("http://{stale}/")}),
+    );
+    let mut bare = Running::start(command(&dir, &project, &[]));
+    let line = bare.wait_for("another atomic process");
+    assert!(
+        line.starts_with(&format!(
+            "atomic: another atomic process is executing this project's runs: pid {} (atomic serve)",
+            holder.child.id()
+        )) && line.contains("; serving the console only, without executing runs, at http://")
+            && !line.contains(&stale.to_string()),
+        "{line}"
+    );
+    bare.stop();
+    holder.stop();
+}
