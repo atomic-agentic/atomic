@@ -79,8 +79,99 @@ struct State {
 /// A running fake model. It stops when dropped.
 pub struct FakeModel {
     port: u16,
+    tls: bool,
     state: Arc<Mutex<State>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// The certificate authority that issued the certificate
+/// [`FakeModel::start_tls`] serves, for `127.0.0.1` and `localhost`. It is
+/// for tests on loopback only: the key of the certificate it issued is in
+/// this file. A Codex client trusts it when `CODEX_CA_CERTIFICATE` names a
+/// file holding it (see [`test_ca_file`]).
+pub const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBmTCCAT+gAwIBAgIUPbtbd6jqS1N+j+A0TlgtWUUryscwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOYXRvbWljIHRlc3QgQ0EwIBcNMjYxMTI5MDYxMTI3WhgPMjEy
+NjExMDUwNjExMjdaMBkxFzAVBgNVBAMMDmF0b21pYyB0ZXN0IENBMFkwEwYHKoZI
+zj0CAQYIKoZIzj0DAQcDQgAEfdoKixY5aOzlXBF2ZZ2xDrlEXKqcL5BkWH8b0BXo
+KIFq6FbdebsL4bVxRvwlFnP0LbaCqwGMi8tBPi+iLOJA56NjMGEwHQYDVR0OBBYE
+FB8G6Tabp9/7jGaMDeH+rXfALofBMB8GA1UdIwQYMBaAFB8G6Tabp9/7jGaMDeH+
+rXfALofBMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49
+BAMCA0gAMEUCIQCvME/Zxs7uR3QT2xerG5d9hewug/7W0EjPvYJTlDITMAIgTbMs
+W/FxAqXd5eeqa4jWwdT7LUqzg5UEpfbh4kv2O8U=
+-----END CERTIFICATE-----
+";
+
+/// The loopback certificate [`FakeModel::start_tls`] serves, issued by
+/// [`TEST_CA_PEM`].
+const TEST_SERVER_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBxDCCAWqgAwIBAgIUWaIONU+BwCLe7k3O06IcmC+NRIEwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOYXRvbWljIHRlc3QgQ0EwIBcNMjYxMTI5MDYxMTI3WhgPMjEy
+NjExMDUwNjExMjdaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEG
+CCqGSM49AwEHA0IABMX9VMAvM+ZUyWfnXPwKhQfX4MusvjK6Gy4E9DcNQMbC+qDP
+O/HBDBWnH44lj6kxu0hb0p4429sHOXg1T+OimdqjgZIwgY8wDAYDVR0TAQH/BAIw
+ADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMw
+EYcEfwAAAYIJbG9jYWxob3N0MB0GA1UdDgQWBBTU7JCg4DPOUqBCPCIatXIiTSt5
+mTAfBgNVHSMEGDAWgBQfBuk2m6ff+4xmjA3h/q13wC6HwTAKBggqhkjOPQQDAgNI
+ADBFAiEAqk0XOQGcB+eYXWEx8oPHDwpzgnLzHZkv43+e+FjzjNwCICjIn0hCFv3e
+Kx2WfEjvC10X+wpf3hvzFH2/fEHt7qQZ
+-----END CERTIFICATE-----
+";
+
+/// That certificate's key, which is in this file and so protects nothing.
+const TEST_SERVER_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgY3LC8wW7oB8FGRT7
+GX0hEzYUosTFn+gcmLmmjwQvzy+hRANCAATF/VTALzPmVMln51z8CoUH1+DLrL4y
+uhsuBPQ3DUDGwvqgzzvxwQwVpx+OJY+pMbtIW9KeONvbBzl4NU/jopna
+-----END PRIVATE KEY-----
+";
+
+/// Run the ignored test `test` (its full path) of this test binary in a
+/// process of its own, with `CODEX_CA_CERTIFICATE` naming [`test_ca_file`]
+/// and `env` besides, and panic unless that one test passes. Every Codex
+/// client of a process reads the variable as it is built, so it is set only
+/// where one test runs alone, never changed under another's feet.
+pub fn run_trusting_test_ca(test: &str, env: &[(&str, &str)]) {
+    let ca = test_ca_file().expect("the test CA's file");
+    let ca = ca.to_str().expect("the test CA's path").to_owned();
+    let mut all = vec![("CODEX_CA_CERTIFICATE", ca.as_str())];
+    all.extend_from_slice(env);
+    run_test_in_own_process(test, &all);
+}
+
+/// Run the ignored test `test` (its full path) of this test binary in a
+/// process of its own, with `env`, and panic unless that one test passes.
+pub fn run_test_in_own_process(test: &str, env: &[(&str, &str)]) {
+    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            "--ignored",
+            "--exact",
+            test,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .envs(env.iter().copied())
+        .output()
+        .expect("run the test in a process of its own");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{test} in its own process: {}\nstdout: {stdout}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A file holding [`TEST_CA_PEM`], written once for the process in its
+/// temporary directory.
+pub fn test_ca_file() -> std::io::Result<std::path::PathBuf> {
+    static WRITTEN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    if let Some(path) = WRITTEN.get() {
+        return Ok(path.clone());
+    }
+    let path = std::env::temp_dir().join(format!("atomic-test-ca-{}.pem", std::process::id()));
+    std::fs::write(&path, TEST_CA_PEM)?;
+    Ok(WRITTEN.get_or_init(|| path).clone())
 }
 
 impl FakeModel {
@@ -106,25 +197,78 @@ impl FakeModel {
         .await
     }
 
+    /// [`FakeModel::start`], over HTTPS with a certificate from
+    /// [`TEST_CA_PEM`]: for a client that will only reach its backend over
+    /// HTTPS, as Codex's app-server reaches the backend of a ChatGPT sign-in.
+    pub async fn start_tls(script: Vec<Reply>) -> std::io::Result<Self> {
+        use tokio_rustls::rustls;
+        use tokio_rustls::rustls::pki_types::pem::PemObject;
+        let invalid = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
+        let certs =
+            rustls::pki_types::CertificateDer::pem_slice_iter(TEST_SERVER_CERT_PEM.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| invalid(&e))?;
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY_PEM.as_bytes())
+            .map_err(|e| invalid(&e))?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| invalid(&e))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| invalid(&e))?;
+        Self::listen_with(
+            State {
+                script,
+                ..State::default()
+            },
+            Some(tokio_rustls::TlsAcceptor::from(Arc::new(config))),
+        )
+        .await
+    }
+
     async fn listen(state: State) -> std::io::Result<Self> {
+        Self::listen_with(state, None).await
+    }
+
+    async fn listen_with(
+        state: State,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let state = Arc::new(Mutex::new(state));
         let shared = state.clone();
+        let secure = tls.is_some();
         let task = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let state = shared.clone();
+                let tls = tls.clone();
                 tokio::spawn(async move {
-                    let _ = serve(&mut socket, &state).await;
+                    let _ = match tls {
+                        Some(tls) => match tls.accept(socket).await {
+                            Ok(mut socket) => serve(&mut socket, &state).await,
+                            Err(e) => Err(e),
+                        },
+                        None => serve(&mut socket, &state).await,
+                    };
                 });
             }
         });
-        Ok(Self { port, state, task })
+        Ok(Self {
+            port,
+            tls: secure,
+            state,
+            task,
+        })
     }
 
-    /// The base URL to give a client: `http://127.0.0.1:<port>/v1`.
+    /// The base URL to give a client: `http://127.0.0.1:<port>/v1`, or
+    /// `https://…` for [`FakeModel::start_tls`].
     pub fn base_url(&self) -> String {
-        format!("http://127.0.0.1:{}/v1", self.port)
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://127.0.0.1:{}/v1", self.port)
     }
 
     /// How many model calls (`POST …/responses` or `…/chat/completions`)
@@ -174,7 +318,10 @@ impl Drop for FakeModel {
 }
 
 /// Read one HTTP/1.1 request and answer it.
-async fn serve(socket: &mut tokio::net::TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
+async fn serve<S>(socket: &mut S, state: &Mutex<State>) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     loop {
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
@@ -217,6 +364,29 @@ async fn serve(socket: &mut tokio::net::TcpStream, state: &Mutex<State>) -> std:
                 "200 OK".to_owned(),
                 "application/json",
                 json!({"models": [{"name": "synthetic", "model": "synthetic"}]}).to_string(),
+            )
+        } else if method == "GET" && path.ends_with("/accounts/check") {
+            // What ChatGPT's backend answers when Codex's app-server looks up
+            // the workspace a sign-in routes to: the account the request is
+            // for, with no routing of its own.
+            let account = headers
+                .iter()
+                .find(|(k, _)| k == "chatgpt-account-id")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            (
+                "200 OK".to_owned(),
+                "application/json",
+                json!({
+                    "accounts": [{
+                        "id": account,
+                        "workspace_backend_origin": "NO_CONSTRAINT",
+                        "account_routing_override": "NO_CONSTRAINT",
+                    }],
+                    "account_ordering": [account],
+                    "default_account_id": account,
+                })
+                .to_string(),
             )
         } else if method == "POST" && (chat || path.ends_with("/responses")) {
             let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);

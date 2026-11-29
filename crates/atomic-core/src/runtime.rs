@@ -920,6 +920,8 @@ async fn run_contract(
         model: request.model,
         sandbox: request.sandbox,
         native_tools: request.native_tools,
+        // Listed by its step and run, as `implement · item-42` would be.
+        thread_name: Some(format!("{} · {}", request.place.step, request.place.run)),
         ..TurnSpec::default()
     };
     let model = spec
