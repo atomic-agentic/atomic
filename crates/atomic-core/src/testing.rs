@@ -128,11 +128,20 @@ uhsuBPQ3DUDGwvqgzzvxwQwVpx+OJY+pMbtIW9KeONvbBzl4NU/jopna
 
 /// Run the ignored test `test` (its full path) of this test binary in a
 /// process of its own, with `CODEX_CA_CERTIFICATE` naming [`test_ca_file`]
-/// and `env` besides, and panic unless that one test passes. Every Codex client of a process
-/// reads the variable as it is built, so it is set only where one test runs
-/// alone, never changed under another's feet.
+/// and `env` besides, and panic unless that one test passes. Every Codex
+/// client of a process reads the variable as it is built, so it is set only
+/// where one test runs alone, never changed under another's feet.
 pub fn run_trusting_test_ca(test: &str, env: &[(&str, &str)]) {
     let ca = test_ca_file().expect("the test CA's file");
+    let ca = ca.to_str().expect("the test CA's path").to_owned();
+    let mut all = vec![("CODEX_CA_CERTIFICATE", ca.as_str())];
+    all.extend_from_slice(env);
+    run_test_in_own_process(test, &all);
+}
+
+/// Run the ignored test `test` (its full path) of this test binary in a
+/// process of its own, with `env`, and panic unless that one test passes.
+pub fn run_test_in_own_process(test: &str, env: &[(&str, &str)]) {
     let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
         .args([
             "--ignored",
@@ -141,7 +150,6 @@ pub fn run_trusting_test_ca(test: &str, env: &[(&str, &str)]) {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env("CODEX_CA_CERTIFICATE", ca)
         .envs(env.iter().copied())
         .output()
         .expect("run the test in a process of its own");

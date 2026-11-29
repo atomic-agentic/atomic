@@ -1486,6 +1486,40 @@ mod tests {
         });
     }
 
+    /// The hosted server installs no logging of its own: no process-wide
+    /// subscriber with its standard-error printer, log database and
+    /// feedback buffer. Run in a process of its own, which has none to begin
+    /// with.
+    #[test]
+    fn the_hosted_server_installs_no_logging_of_its_own() {
+        crate::testing::run_test_in_own_process(
+            "codex::app_server::tests::the_hosted_server_installs_no_logging_of_its_own_alone",
+            &[],
+        );
+    }
+
+    #[test]
+    #[ignore = "run by the_hosted_server_installs_no_logging_of_its_own"]
+    fn the_hosted_server_installs_no_logging_of_its_own_alone() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("no-logging");
+            let model = FakeModel::start(vec![Reply::Text("pong".into())])
+                .await
+                .expect("fake model");
+            let (answer, _) = one_hosted_turn(&home, &model, &Metering::none(), "ping", None)
+                .await
+                .expect("one turn");
+            assert_eq!(answer, "pong");
+        });
+        // Only the first global subscriber is installed: if the server took
+        // that place, this one is refused.
+        assert!(
+            tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default())
+                .is_ok(),
+            "the hosted server installed a subscriber of its own"
+        );
+    }
+
     /// Codex's memories, which read and write across a person's sessions,
     /// are off in every thread's configuration.
     #[test]
