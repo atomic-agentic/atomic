@@ -1303,15 +1303,7 @@ mod tests {
             });
             // Once the turn waits on the model, the server goes.
             let until = std::time::Instant::now() + Duration::from_secs(30);
-            while !hosted
-                .host
-                .threads
-                .lock()
-                .expect("threads")
-                .values()
-                .next()
-                .is_some()
-            {
+            while hosted.host.threads.lock().expect("threads").is_empty() {
                 assert!(std::time::Instant::now() < until, "the turn never started");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
