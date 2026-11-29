@@ -33,9 +33,9 @@ pub fn for_project(state: &ProjectState, model: Option<&str>) -> anyhow::Result<
     let link = link
         .to_str()
         .with_context(|| format!("{} is not valid Unicode", link.display()))?;
-    // The session's directory, given: an app-server reached by its address
-    // puts a session with none in the server's own home, which is the
-    // project's private state.
+    // The session's directory, given: the client otherwise opens its
+    // session in this process's working directory, which `--project` lets
+    // be outside the project.
     // `scripts/controls/bare-client-session-directory.row` switches this off.
     let mut args = vec!["--cd".into(), session_dir(state).into_os_string()];
     // The project's model, given: the client otherwise asks for Codex's own

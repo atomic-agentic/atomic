@@ -759,7 +759,8 @@ fn standard_error_while_the_client_is_open_is_set_aside_redacted() {
     let s = Scratch::new("aside");
     let log = s.dir.join("private/terminal-client.log");
     // One an earlier client left, open to others, is emptied and made private.
-    std::fs::write(&log, "an earlier line\n").unwrap();
+    // Longer than what this client writes, so that none of it is left.
+    std::fs::write(&log, "an earlier line\n".repeat(2000)).unwrap();
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
     let child = poking(&s, &model, Poke::Write, Some(log.clone()));
     let mut session = Session::start(s.command(&child));
@@ -1011,7 +1012,8 @@ fn asked(model: &FakeModel, prompt: &str) -> Option<String> {
 /// Bare `atomic` on a terminal, in a project nothing else runs, is the
 /// all-in-one mode: it takes the execution lock, serves the console, starts
 /// the project's app-server and opens Codex's terminal client on it, at the
-/// project's link, on a new session in the directory it was started in.
+/// project's link, on a new session in the directory it was started in, here
+/// a directory below the project's root.
 /// The prompt typed there reaches the model through that server, and the
 /// answer is drawn. Closing the client stops the runtime: the process
 /// exits 0, the lock is released and the console's record removed.
@@ -1025,7 +1027,11 @@ fn bare_atomic_on_a_terminal_opens_codexs_client_on_its_own_app_server() {
     let private = p.private(&model);
     let link = p.state(&model).join("app-server.sock");
 
-    let mut session = Session::start(p.atomic(&model, &[]));
+    let below = p.root().join("src");
+    std::fs::create_dir(&below).unwrap();
+    let mut command = p.atomic(&model, &[]);
+    command.current_dir(&below);
+    let mut session = Session::start(command);
     let opening = "atomic: opening Codex's terminal client on this project's app-server; closing \
                    it stops this project's runtime";
     let prompted = session.prompt(opening, "Say hello from bare atomic.");
@@ -1064,10 +1070,10 @@ fn bare_atomic_on_a_terminal_opens_codexs_client_on_its_own_app_server() {
         request_model["model"], "synthetic",
         "the session uses the project's model"
     );
-    // The session works in the project, not in the server's own home.
+    // The session works where atomic was started.
     assert!(
-        request.contains(&format!("<cwd>{}</cwd>", p.root().display())),
-        "the session's directory is the project: {request}"
+        request.contains(&format!("<cwd>{}</cwd>", below.display())),
+        "the session's directory is the one atomic was started in: {request}"
     );
     assert!(
         status.is_some_and(|s| s.success()),
@@ -1281,4 +1287,38 @@ fn a_second_bare_atomic_opens_no_client_where_nothing_answers() {
         "a client opened on a link nothing answers at: {text}"
     );
     assert_eq!(status.and_then(|s| s.code()), Some(0), "{text}");
+}
+
+/// Bare `atomic` started outside the project it names (`--project`) opens
+/// the client's session in the project's root, not in the directory it was
+/// started in.
+#[test]
+fn bare_atomic_started_outside_its_project_opens_the_session_in_the_project() {
+    let rt = runtime();
+    let model = rt
+        .block_on(FakeModel::respond(|_| Reply::Text(ANSWER.into())))
+        .unwrap();
+    let p = Project::new("bare-outside");
+    let root = p.root();
+    let mut command = p.atomic(&model, &["--project", root.to_str().unwrap()]);
+    command.current_dir(p.dir.join("home"));
+    let mut session = Session::start(command);
+    let opening = "atomic: opening Codex's terminal client on this project's app-server";
+    let prompted = session.prompt(opening, "Say hello from outside.");
+    let answered =
+        prompted && session.wait_until(Duration::from_secs(60), |text| text.contains(ANSWER));
+    let status = if answered {
+        session.quit(Duration::from_secs(60))
+    } else {
+        None
+    };
+    session.keep(&p.dir.join("screen.txt"));
+    let text = session.text();
+    assert!(answered, "the fake model's answer was drawn: {text}");
+    let request = asked(&model, "Say hello from outside.").expect("the prompt reached the model");
+    assert!(
+        request.contains(&format!("<cwd>{}</cwd>", root.display())),
+        "the session's directory is the project's root: {request}"
+    );
+    assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
 }
