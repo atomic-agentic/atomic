@@ -13,6 +13,8 @@ use atomic_core::state::ProjectState;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+mod admin;
 mod console;
 mod delivery;
 mod delivery_remote;

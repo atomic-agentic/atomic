@@ -222,15 +222,22 @@ async fn list(rt: &Durare, all: bool, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The local operator's credential for this project, from the configured
-/// store.
-pub(crate) fn operator_credential(state: &ProjectState) -> anyhow::Result<HumanCredential> {
+/// The local operator's account, principal and secret for this project,
+/// from the configured store.
+fn operator_secret(state: &ProjectState) -> anyhow::Result<(String, Principal, String)> {
     let (user, principal) = operator();
     let store = credential::configured_store(state.root())?;
     let account = credential::operator_account(state, &user);
     let secret = credential::operator_secret(store.as_ref(), &account)?.with_context(|| {
         format!("{principal} has no operator credential here; run atomic gates enroll")
     })?;
+    Ok((user, principal, secret))
+}
+
+/// The local operator's credential for this project, from the configured
+/// store.
+pub(crate) fn operator_credential(state: &ProjectState) -> anyhow::Result<HumanCredential> {
+    let (_, principal, secret) = operator_secret(state)?;
     Ok(HumanCredential::new(principal, secret))
 }
 
@@ -248,24 +255,41 @@ pub(crate) async fn decide_as_operator(
     command_id: Option<String>,
 ) -> anyhow::Result<gate::Decision> {
     let credential = operator_credential(state)?;
-    let command_id = match command_id {
-        Some(id) => id,
-        None => format!(
-            "cli-{}",
-            credential::fresh_secret()?.get(..32).unwrap_or_default()
-        ),
-    };
-    let store =
-        atomic_core::artifact::LocalStore::for_project(state).context("the artifact store")?;
     let command = DecisionCommand {
-        command_id,
+        command_id: command_id_or_new(command_id)?,
         gate: found.id.clone(),
         verdict,
         comment,
         proposal: proposal.unwrap_or_else(|| found.proposal.clone()),
         answer,
     };
-    let decision = decide_keeping_what_it_names(rt, &store, &credential, command).await?;
+    decide_with(rt, state, &credential, found, command).await
+}
+
+/// `command_id`, or a new one.
+fn command_id_or_new(command_id: Option<String>) -> anyhow::Result<String> {
+    Ok(match command_id {
+        Some(id) => id,
+        None => format!(
+            "cli-{}",
+            credential::fresh_secret()?.get(..32).unwrap_or_default()
+        ),
+    })
+}
+
+/// Record `command`, on `found`, as the person `credential` proves, and
+/// wake its run: the one decision path of every person's command, the
+/// terminal's prompt, `atomic gates` and `atomic-admin` alike.
+pub(crate) async fn decide_with(
+    rt: &Durare,
+    state: &ProjectState,
+    credential: &HumanCredential,
+    found: &gate::Gate,
+    command: DecisionCommand,
+) -> anyhow::Result<gate::Decision> {
+    let store =
+        atomic_core::artifact::LocalStore::for_project(state).context("the artifact store")?;
+    let decision = decide_keeping_what_it_names(rt, &store, credential, command).await?;
     // The decision is recorded; waking the run is not part of it. Say so if
     // it fails, rather than leave the run to its deadline unannounced.
     if let Err(e) = gate::redeliver(rt).await {
@@ -326,17 +350,32 @@ async fn decide(
         Some(q) => shown::answer(q, &text),
         None => serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
     });
-    let decision = decide_as_operator(
-        rt,
+    let decision = match through_admin(
         state,
         &found,
         verdict,
-        args.comment,
-        answer,
-        args.proposal,
-        args.command_id,
+        &args.comment,
+        &answer,
+        &args.proposal,
+        &args.command_id,
     )
-    .await?;
+    .await?
+    {
+        Some(decision) => decision,
+        None => {
+            decide_as_operator(
+                rt,
+                state,
+                &found,
+                verdict,
+                args.comment,
+                answer,
+                args.proposal,
+                args.command_id,
+            )
+            .await?
+        }
+    };
     let what = match &decision.answer {
         Some(a) => format!("answered {}", shown::value(a)),
         None => format!("{:?}", decision.verdict).to_lowercase(),
@@ -348,6 +387,75 @@ async fn decide(
         shown::line(&decision.command)
     );
     Ok(())
+}
+
+/// Send the decision to `atomic-admin`, when the process running the
+/// project serves it, with the operator's credential: the run's own process
+/// records it and wakes the run. `None` when nothing serves it here, so
+/// the decision is made in this process, on the same path.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)] // each is one part of the decision
+async fn through_admin(
+    state: &ProjectState,
+    found: &gate::Gate,
+    verdict: Verdict,
+    comment: &Option<String>,
+    answer: &Option<serde_json::Value>,
+    proposal: &Option<String>,
+    command_id: &Option<String>,
+) -> anyhow::Result<Option<gate::Decision>> {
+    use atomic_core::admin::{AdminClient, Presented, Reply};
+    let Some(mut client) = AdminClient::connect(&state.private_dir()).await? else {
+        return Ok(None);
+    };
+    let (user, _, secret) = operator_secret(state)?;
+    let mut arguments = serde_json::json!({
+        "gate": found.id,
+        "command_id": command_id_or_new(command_id.clone())?,
+        "proposal": proposal.clone().unwrap_or_else(|| found.proposal.clone()),
+    });
+    if let Some(comment) = comment {
+        arguments["comment"] = comment.clone().into();
+    }
+    if let Some(answer) = answer {
+        arguments["answer"] = answer.clone();
+    }
+    let tool = match verdict {
+        Verdict::Approve => "gate_approve",
+        Verdict::Reject => "gate_reject",
+    };
+    let sent = client
+        .call(tool, arguments.clone(), Some(&Presented::new(user, secret)))
+        .await
+        .with_context(|| {
+            format!(
+                "send the decision to atomic-admin (command {}; if it was sent, sending it \
+                 again with --command-id acts once)",
+                arguments["command_id"].as_str().unwrap_or_default()
+            )
+        })?;
+    match sent {
+        Reply::Done(done) => Ok(Some(
+            serde_json::from_value(done["decided"].clone())
+                .context("atomic-admin's answer names no decision")?,
+        )),
+        Reply::Refused { message, .. } => Err(anyhow::anyhow!(message)),
+    }
+}
+
+/// No `atomic-admin` is served off Linux.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+async fn through_admin(
+    _state: &ProjectState,
+    _found: &gate::Gate,
+    _verdict: Verdict,
+    _comment: &Option<String>,
+    _answer: &Option<serde_json::Value>,
+    _proposal: &Option<String>,
+    _command_id: &Option<String>,
+) -> anyhow::Result<Option<gate::Decision>> {
+    Ok(None)
 }
 
 #[cfg(test)]

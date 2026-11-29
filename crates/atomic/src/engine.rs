@@ -463,6 +463,10 @@ pub struct Engine {
     pub lane_policy: Option<LanePolicySource>,
     /// The project's artifact store, which its runs read and write.
     pub artifacts: LocalStore,
+    /// `atomic-admin`, served while this process runs the project's work,
+    /// if it could start: held, never read, so it stops with the engine.
+    #[cfg(target_os = "linux")]
+    _admin: Option<atomic_core::admin::AdminServer>,
 }
 
 impl Engine {
@@ -681,6 +685,10 @@ pub async fn open(
             .await
             .context("take resumed runs on the durable runtime")?;
     }
+    // The process that holds the execution lock serves the human-only
+    // actions, for a person's own client.
+    #[cfg(target_os = "linux")]
+    let admin = crate::admin::start(state, &database, &store_project(state)?).await;
     Ok(Engine {
         rt,
         store_description: describe(&database),
@@ -689,6 +697,8 @@ pub async fn open(
         model_endpoint_configured,
         lane_policy,
         artifacts: store,
+        #[cfg(target_os = "linux")]
+        _admin: admin,
     })
 }
 

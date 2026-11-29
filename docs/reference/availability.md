@@ -259,8 +259,8 @@ tool's full JSON Schema before the tool runs. The model sees the tools in the
 `mcp__atomic` namespace, and a client of the socket can call them on an atom's
 thread, as that atom, with `mcpServer/tool/call`; a thread another client
 starts has no `atomic` server. Message tools, workflow status and
-`workflow_start` are not on it yet, and `atomic-admin`, the server for gate
-decisions and the other human-only actions, is not built.
+`workflow_start` are not on it yet. `atomic-admin`, the server for the
+human-only actions, is built for gates on Linux; see below.
 On a ChatGPT sign-in the server also looks up, at the ChatGPT backend and only
 over HTTPS, the workspace the sign-in routes to, as Codex's own clients do.
 Attaching another
@@ -287,6 +287,27 @@ decision counts only with the credential its person enrolled. `atomic run` and
 `atomic runs resume` prompt at the terminal for each gate their run reaches, and
 question gates (`ask` with a typed `answer`, `remember`, and a default when time
 runs out) are built; `atomic gates answer` answers one from another terminal.
+
+On Linux, the process that runs a project's work (`atomic run`, `atomic runs
+resume`, `atomic serve` and bare `atomic`) also serves `atomic-admin`, MCP on
+a Unix stream socket, `admin.sock` in the project's private state directory
+(`$ATOMIC_HOME/private/<project>/`), which every atom's sandbox denies. Its
+tools are `gates_list`, `gate_approve` (with a question gate's `answer`) and
+`gate_reject`; a decision names a `command_id`, so a call sent again returns
+the first result and acts once, and another decision on a decided gate gets
+the decision that won. Every `tools/call` carries the operator's credential in
+its `_meta`, under `atomic/credential` (`{"user", "secret"}`), and is refused
+unless it is the one the operator enrolled, before anything is read. No atom
+thread is offered its tools, and Codex's app-server does not reach it. While
+it answers, `atomic gates approve`, `reject` and `answer` send their decision
+there, with the credential from the configured store; otherwise they decide
+in their own process, as before. So in Codex's terminal client, a person
+decides with `!atomic gates approve <gate-id>`, which runs as the person,
+outside every sandbox. Run control (cancel, retry, fork, pause), taking an
+atom over and settling an unknown outcome are not on it yet, nor is a durable
+journal of its commands beyond the gate store's own. A server that cannot
+start is reported and the process goes on without it. It is not served on
+macOS or Windows, where no credential is kept.
 
 Codex atoms can run on a ChatGPT sign-in (`atomic model login`, `model status`,
 `model logout`), kept in the OS keyring or the opt-in credential file store, on Linux

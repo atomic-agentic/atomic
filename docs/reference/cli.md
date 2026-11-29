@@ -219,6 +219,17 @@ directory readable by you only (`$ATOMIC_HOME/credentials`, or
 Credentialed decisions are available on Linux only for now (see
 [availability](availability.md)).
 
+While a process runs the project's work, `atomic gates approve`, `reject` and
+`answer` send the decision, with your credential, to the `atomic-admin`
+server that process serves on `admin.sock` in the project's private state,
+and that process records it and wakes the run; with no such process they
+decide in their own. Either way it is the same decision, under the same
+`--command-id`. From Codex's terminal client, type `!atomic gates approve
+<gate-id>`: a `!` command runs as you, outside the sandbox. Any MCP client of
+yours can call `atomic-admin`'s `gates_list`, `gate_approve` and
+`gate_reject` over that socket, with your credential in each call's `_meta`
+under `atomic/credential`.
+
 Live-thread cancel, pause and take-over command spellings and keyboard shortcuts
 remain unspecified. Run recovery uses the v0.1 command above. The
 [control guide](../guides/controlling-agents.md) describes live controls without inventing flags.

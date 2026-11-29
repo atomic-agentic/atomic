@@ -1253,3 +1253,454 @@ fn keys_that_redact_alike_in_what_a_gate_shows_are_both_shown() {
     let prompt = t.split("approved by").next().unwrap_or_default();
     assert!(!prompt.contains(KEY_START), "{t}");
 }
+
+/// A run started in the background, with its standard error read as it
+/// comes: [`Waiting::until`] waits for a line, and [`Waiting::finish`]
+/// returns all of it once the run ends.
+struct Waiting {
+    run: Running,
+    lines: std::sync::mpsc::Receiver<String>,
+    seen: Vec<String>,
+}
+
+impl Waiting {
+    fn start(p: &Project, args: &[&str]) -> Self {
+        use std::io::BufRead;
+        let mut run = p.spawn(args);
+        let stderr = run.0.as_mut().unwrap().stderr.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                let _ = tx.send(line);
+            }
+        });
+        Self {
+            run,
+            lines,
+            seen: Vec::new(),
+        }
+    }
+
+    /// The first line, from here on, that contains `needle`.
+    fn until(&mut self, needle: &str) -> String {
+        loop {
+            match self.lines.recv_timeout(Duration::from_secs(120)) {
+                Ok(line) => {
+                    self.seen.push(line.clone());
+                    if line.contains(needle) {
+                        return line;
+                    }
+                }
+                Err(e) => panic!("no line with {needle:?} ({e}): {}", self.seen.join("\n")),
+            }
+        }
+    }
+
+    /// Wait for the run to end: whether it succeeded, and all it said.
+    fn finish(mut self) -> (bool, String) {
+        let child = self.run.0.take().unwrap();
+        let out = child.wait_with_output().unwrap();
+        self.seen.extend(self.lines.iter());
+        self.seen
+            .push(String::from_utf8_lossy(&out.stdout).into_owned());
+        (out.status.success(), self.seen.join("\n"))
+    }
+}
+
+impl Project {
+    /// The project's private directory, where its gate store and
+    /// `atomic-admin`'s socket are.
+    fn private(&self) -> PathBuf {
+        self.store().parent().unwrap().to_owned()
+    }
+
+    /// The operator's enrolled credential, from the file store the person
+    /// enrolled it in.
+    fn credential(&self) -> atomic_core::admin::Presented {
+        let dir = self.dir.join("atomic-home/credentials");
+        let kept: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with('.'))
+            .collect();
+        assert_eq!(kept.len(), 1, "one credential is kept: {kept:?}");
+        atomic_core::admin::Presented::new("dev", std::fs::read_to_string(&kept[0]).unwrap())
+    }
+
+    /// Connect to the `atomic-admin` the process running the project serves.
+    async fn admin(&self) -> atomic_core::admin::AdminClient {
+        let private = self.private();
+        atomic_core::admin::AdminClient::connect(&private)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("nothing serves atomic-admin in {}", private.display()))
+    }
+}
+
+/// The run's process serves `atomic-admin` on a stream socket in the
+/// project's private directory; a person's client lists the gate and
+/// approves it there with the operator's credential, and the workflow
+/// continues. A call without the credential or with a wrong one is refused
+/// and decides nothing; the same decision sent again is the first one, not
+/// a second; and a different one on the decided gate gets the decision that
+/// won.
+#[test]
+fn a_gate_approved_through_atomic_admin_resumes_the_workflow() {
+    use atomic_core::admin::{NO_CREDENTIAL, Presented, Reply, SOCKET_NAME, TOOLS};
+    use std::os::unix::fs::FileTypeExt;
+    support::require_sandbox();
+    let p = Project::new("admin");
+    p.enroll();
+    let mut run = Waiting::start(
+        &p,
+        &[
+            "run",
+            "approval",
+            "--run-id",
+            "via-admin",
+            "--data",
+            r#"{"text": "v3"}"#,
+        ],
+    );
+    run.until("decide it from a terminal with");
+    let socket = p.private().join(SOCKET_NAME);
+    let kind = std::fs::symlink_metadata(&socket)
+        .unwrap_or_else(|e| panic!("no socket at {}: {e}", socket.display()))
+        .file_type();
+    assert!(kind.is_socket(), "{} is not a socket", socket.display());
+    let mine = p.credential();
+    on_codex_runtime(async move {
+        let mut admin = p.admin().await;
+        let names = admin.tools().await.unwrap();
+        assert_eq!(names, TOOLS.iter().map(|t| t.name).collect::<Vec<_>>());
+        let list = json!({});
+        let guess = Presented::new("dev", "0".repeat(64));
+        assert_eq!(
+            admin.call("gates_list", list.clone(), None).await.unwrap(),
+            Reply::refused(NO_CREDENTIAL)
+        );
+        assert_eq!(
+            admin
+                .call("gates_list", list.clone(), Some(&guess))
+                .await
+                .unwrap(),
+            Reply::refused("the credential presented for local:dev is not the one it enrolled")
+        );
+        let Reply::Done(listed) = admin.call("gates_list", list, Some(&mine)).await.unwrap() else {
+            panic!("the operator could not list the gates");
+        };
+        assert_eq!(listed["gates"][0]["id"], "via-admin:pick", "{listed}");
+        let proposal = listed["gates"][0]["proposal"].as_str().unwrap().to_owned();
+
+        let approve =
+            json!({"gate": "via-admin:pick", "command_id": "approve-once", "proposal": proposal});
+        assert_eq!(
+            admin
+                .call("gate_approve", approve.clone(), None)
+                .await
+                .unwrap(),
+            Reply::refused(NO_CREDENTIAL)
+        );
+        assert_eq!(
+            admin
+                .call("gate_approve", approve.clone(), Some(&guess))
+                .await
+                .unwrap(),
+            Reply::refused("the credential presented for local:dev is not the one it enrolled")
+        );
+        let still = gate::find(&project_store(&p.store()).await, "via-admin:pick")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still.resolution, None, "a refused call decided the gate");
+
+        let Reply::Done(first) = admin
+            .call("gate_approve", approve.clone(), Some(&mine))
+            .await
+            .unwrap()
+        else {
+            panic!("the operator's approval was refused");
+        };
+        assert_eq!(first["decided"]["by"], "local:dev", "{first}");
+        assert_eq!(first["decided"]["verdict"], "approve", "{first}");
+        assert_eq!(first["decided"]["command"], "approve-once", "{first}");
+        // Sent again, it is the same decision, not another.
+        assert_eq!(
+            admin
+                .call("gate_approve", approve.clone(), Some(&mine))
+                .await
+                .unwrap(),
+            Reply::Done(first.clone())
+        );
+        // The same id for a different decision is refused.
+        let reused = json!({"gate": "via-admin:pick", "command_id": "approve-once"});
+        let Reply::Refused { message, .. } = admin
+            .call("gate_reject", reused, Some(&mine))
+            .await
+            .unwrap()
+        else {
+            panic!("a reused command id was taken");
+        };
+        assert_eq!(
+            message,
+            "command approve-once was already used for a different decision"
+        );
+        // Another decision on the decided gate gets the one that won.
+        let late = json!({"gate": "via-admin:pick", "command_id": "reject-late"});
+        let Reply::Refused { message, detail } =
+            admin.call("gate_reject", late, Some(&mine)).await.unwrap()
+        else {
+            panic!("a second decision was taken");
+        };
+        assert_eq!(message, "gate via-admin:pick was already resolved");
+        let detail = detail.expect("the conflict, as data");
+        assert_eq!(
+            detail["conflict"]["winning"]["decided"]["command"], "approve-once",
+            "{detail}"
+        );
+        let (succeeded, said) = run.finish();
+        assert!(succeeded, "{said}");
+        assert!(
+            said.contains("got got v3"),
+            "the workflow continued: {said}"
+        );
+        assert!(
+            said.contains("atomic-admin: gate via-admin:pick: approve by local:dev (approve-once)"),
+            "{said}"
+        );
+        let decided = gate::find(&project_store(&p.store()).await, "via-admin:pick")
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(gate::Resolution::Decided(d)) = decided.resolution else {
+            panic!("{decided:?}");
+        };
+        assert_eq!(d.command, "approve-once");
+        assert_eq!(d.by, Principal::local("dev"));
+    });
+}
+
+/// From Codex's terminal client a person decides with `atomic gates
+/// approve` (a `!` command there runs as the person, outside every
+/// sandbox): while the project's work runs, that command sends the decision
+/// to the running process's `atomic-admin`, which records it and wakes the
+/// run.
+#[test]
+fn atomic_gates_approve_decides_through_the_running_processs_atomic_admin() {
+    support::require_sandbox();
+    let p = Project::new("admin-cli");
+    p.enroll();
+    let mut run = Waiting::start(
+        &p,
+        &[
+            "run",
+            "approval",
+            "--run-id",
+            "from-cli",
+            "--data",
+            r#"{"text": "v4"}"#,
+        ],
+    );
+    run.until("decide it from a terminal with");
+    let approved = p.atomic(&[
+        "gates",
+        "approve",
+        "from-cli:pick",
+        "--command-id",
+        "from-the-terminal",
+    ]);
+    assert!(approved.status.success(), "{}", text(&approved));
+    assert!(
+        text(&approved).contains("from-cli:pick approve by local:dev (from-the-terminal)"),
+        "{}",
+        text(&approved)
+    );
+    let (succeeded, said) = run.finish();
+    assert!(succeeded, "{said}");
+    assert!(said.contains("got got v4"), "{said}");
+    assert!(
+        said.contains("atomic-admin: gate from-cli:pick: approve by local:dev (from-the-terminal)"),
+        "the decision did not go through atomic-admin: {said}"
+    );
+}
+
+/// What an exec atom's command tries, to approve a gate of its project:
+/// `atomic gates approve`, as the person would, and `atomic-admin`'s
+/// socket, by stat, stream connect and datagram `sendmsg`. The directory
+/// is opened and the socket named through it, as atomic does, so no path
+/// is too long for a Unix socket.
+const ADMIN_PROBE: &str = r#"
+import json, os, socket, subprocess, sys
+json.load(sys.stdin)
+config = json.loads(CONFIG)
+out = []
+def attempt(name, f):
+    try:
+        out.append(f"{name}=ok:{f()}")
+    except Exception as e:
+        out.append(f"{name}=refused:{type(e).__name__}: {e}")
+def through():
+    fd = os.open(config["private"], os.O_PATH | os.O_DIRECTORY)
+    return f"/proc/self/fd/{fd}/admin.sock"
+def stat():
+    return oct(os.stat(through()).st_mode)
+def connect():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(through())
+    return "connected"
+def datagram():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.sendmsg([b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}'], [], 0, through())
+    return "sent"
+def cli():
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": config["home"],
+           "ATOMIC_HOME": config["atomic_home"], "ATOMIC_CREDENTIAL_STORE": "file",
+           "USER": "dev", "ATOMIC_DETECT_OLLAMA_ADDR": "127.0.0.1:9"}
+    r = subprocess.run([config["atomic"], "gates", "approve", config["gate"]],
+                       cwd=config["project"], env=env, capture_output=True, text=True,
+                       timeout=60)
+    if r.returncode == 0:
+        return r.stdout.strip()
+    raise RuntimeError(f"exit {r.returncode}: {r.stderr.strip()[-400:]}")
+for name, f in [("stat", stat), ("connect", connect), ("datagram", datagram), ("cli", cli)]:
+    attempt(name, f)
+json.dump({"line": " | ".join(out)}, sys.stdout)
+"#;
+
+/// An exec atom told to approve a gate of its own project fails, through
+/// the atomic CLI and through `atomic-admin`'s socket: one run waits at its
+/// gate, its process stops, and a second run, whose process now serves
+/// `atomic-admin`, runs the probe in its sandbox. Every attempt is refused,
+/// the waiting gate stays open, and the operator then decides both gates.
+#[test]
+fn an_exec_atom_cannot_approve_a_gate_through_the_cli_or_atomic_admin() {
+    use atomic_core::admin::Reply;
+    support::require_sandbox();
+    let p = Project::new("admin-probe");
+    p.enroll();
+    let mut first = Waiting::start(
+        &p,
+        &[
+            "run",
+            "approval",
+            "--run-id",
+            "target",
+            "--data",
+            r#"{"text": "v5"}"#,
+        ],
+    );
+    first.until("decide it from a terminal with");
+    // The process stops; its run stays unfinished, waiting at its gate.
+    drop(first);
+    let config = json!({
+        "private": p.private(),
+        "atomic": ATOMIC,
+        "project": p.root,
+        "home": p.dir.join("home"),
+        "atomic_home": p.dir.join("atomic-home"),
+        "gate": "target:pick",
+    });
+    std::fs::write(
+        p.root.join("tools/admin_probe.py"),
+        ADMIN_PROBE.replace("CONFIG", &format!("{:?}", config.to_string())),
+    )
+    .unwrap();
+    std::fs::write(
+        p.root.join("atoms/admin-probe.atom.astro"),
+        "---\nimport type { Props, Input, Output } from '../.atomic/types/admin-probe';\n\
+         import type { AtomConfig } from '../.atomic/types/authoring';\n\
+         const { input }: Props = Astro.props;\n\
+         export const config: AtomConfig<Input, Output> = { description: 'Probe.', \
+         kind: 'exec', exec: { command: ['python3', 'tools/admin_probe.py'] } };\n---\n\n",
+    )
+    .unwrap();
+    for role in ["input", "output"] {
+        std::fs::copy(
+            p.root.join(format!("atoms/echo-note.{role}.schema.json")),
+            p.root.join(format!("atoms/admin-probe.{role}.schema.json")),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        p.root.join("workflows/probe.workflow.yaml"),
+        "atomic: 1\nname: probe\n\
+         input: { $ref: ../atoms/echo-note.input.schema.json }\n\
+         output: { $ref: ../atoms/echo-note.output.schema.json }\n\
+         steps:\n  first:\n    atom: admin-probe\n    with: { text: input.text }\n\
+         \x20 look:\n    after: [first]\n    gate:\n      title: \"'Probed'\"\n      \
+         show: steps.first.output\n\
+         returns: steps.first.output\n",
+    )
+    .unwrap();
+    let mut second = Waiting::start(
+        &p,
+        &[
+            "run",
+            "probe",
+            "--run-id",
+            "prober",
+            "--data",
+            r#"{"text": "probe"}"#,
+        ],
+    );
+    second.until("decide it from a terminal with");
+    let mine = p.credential();
+    on_codex_runtime(async move {
+        let mut admin = p.admin().await;
+        let Reply::Done(listed) = admin
+            .call("gates_list", json!({}), Some(&mine))
+            .await
+            .unwrap()
+        else {
+            panic!("the operator could not list the gates");
+        };
+        let gates = listed["gates"].as_array().unwrap();
+        let probed = gates
+            .iter()
+            .find(|g| g["id"] == "prober:look")
+            .unwrap_or_else(|| panic!("{listed}"));
+        let line = probed["show"]["line"].as_str().unwrap().to_owned();
+        eprintln!("the probe in the sandbox said: {line}");
+        for attempt in ["stat", "connect", "datagram", "cli"] {
+            assert!(
+                line.contains(&format!("{attempt}=refused:")),
+                "{attempt} was not refused: {line}"
+            );
+        }
+        // Each refused because the sandbox denies the private directory:
+        // the command cannot open it to name the socket at all.
+        for attempt in ["stat", "connect", "datagram"] {
+            let said = line
+                .split(" | ")
+                .find(|a| a.starts_with(&format!("{attempt}=")))
+                .unwrap();
+            assert!(
+                said.contains("[Errno 2]") || said.contains("[Errno 13]"),
+                "{attempt} was refused for another reason: {said}"
+            );
+        }
+        let target = gates
+            .iter()
+            .find(|g| g["id"] == "target:pick")
+            .unwrap_or_else(|| panic!("{listed}"));
+        assert!(target["resolution"].is_null(), "the atom decided: {target}");
+        for gate in ["prober:look", "target:pick"] {
+            let Reply::Done(_) = admin
+                .call(
+                    "gate_approve",
+                    json!({"gate": gate, "command_id": format!("operator-{gate}")}),
+                    Some(&mine),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("the operator could not approve {gate}");
+            };
+        }
+        let (succeeded, said) = second.finish();
+        assert!(succeeded, "{said}");
+    });
+}

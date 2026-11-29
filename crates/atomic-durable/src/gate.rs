@@ -46,7 +46,7 @@ pub mod credential;
 
 pub use approvers::{ApproverError, Approvers, Deployment, Principal, resolve};
 pub use credential::{
-    EnrollError, Enrollment, HumanCredential, enroll, enrolled, replace_enrollment,
+    EnrollError, Enrollment, HumanCredential, authenticate, enroll, enrolled, replace_enrollment,
 };
 
 use crate::failpoint;
