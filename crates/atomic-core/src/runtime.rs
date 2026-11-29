@@ -240,7 +240,8 @@ pub struct RunMetadata {
     /// Total tokens, over every turn.
     pub total_tokens: i64,
     /// Human actions taken during the turn, such as approvals. Unattended
-    /// atoms decline every in-turn approval, so in v0.1 this is empty.
+    /// atoms never ask for one, and an attended atom's approvals are not
+    /// recorded here yet, so this is empty.
     pub human_actions: Vec<String>,
     /// SHA-256 over the developer instructions, the user turn and the output
     /// schema, so a run can be matched to exactly what was asked.
@@ -886,6 +887,8 @@ struct Request<'a> {
     prompt: String,
     model: Option<String>,
     sandbox: crate::typed::Sandbox,
+    /// What happens to the approvals its commands and file changes need.
+    approvals: crate::typed::Approvals,
     contract: &'a Value,
     validator: &'a jsonschema::Validator,
     name: &'a str,
@@ -919,6 +922,7 @@ async fn run_contract(
         output_schema: Some(lowered.schema.clone()),
         model: request.model,
         sandbox: request.sandbox,
+        approvals: request.approvals,
         native_tools: request.native_tools,
         // Listed by its step and run, as `implement · item-42` would be.
         thread_name: Some(format!("{} · {}", request.place.step, request.place.run)),
@@ -1382,6 +1386,7 @@ async fn run_typed<A: Atom>(
         prompt,
         model: config.model.clone(),
         sandbox: config.sandbox,
+        approvals: config.approvals,
         contract: &contract,
         validator: &validator,
         name: A::NAME,
@@ -1663,6 +1668,12 @@ pub async fn run_declarative_repairing_with_tools_and_brief(
         Some("workspace-write") => crate::typed::Sandbox::WorkspaceWrite,
         _ => crate::typed::Sandbox::ReadOnly,
     };
+    // Unattended unless it says otherwise, and a project default never
+    // makes it attended.
+    let approvals = match atom.frontmatter.get("approvals").and_then(Value::as_str) {
+        Some("attended") => crate::typed::Approvals::Attended,
+        _ => crate::typed::Approvals::Unattended,
+    };
     let mut prompt = rendered.user;
     if let Some(brief) = host_brief {
         if brief.len() > 64_000 {
@@ -1688,6 +1699,7 @@ pub async fn run_declarative_repairing_with_tools_and_brief(
         prompt,
         model,
         sandbox,
+        approvals,
         contract: &contract,
         validator: &validator,
         name: &atom.name,

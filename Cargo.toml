@@ -115,6 +115,9 @@ codex-utils-cli = { git = "https://github.com/atomic-agentic/codex", rev = "3ea8
 codex-app-server-protocol = { git = "https://github.com/atomic-agentic/codex", rev = "3ea8941ea85317e46c55db5330c0cb3c905b39dd" }
 codex-uds = { git = "https://github.com/atomic-agentic/codex", rev = "3ea8941ea85317e46c55db5330c0cb3c905b39dd" }
 codex-websocket-auth = { git = "https://github.com/atomic-agentic/codex", rev = "3ea8941ea85317e46c55db5330c0cb3c905b39dd" }
+# Codex's own client of a remote app-server, which tests attach to atomic's
+# hosted server as a stock `codex --remote` does.
+codex-app-server-client = { git = "https://github.com/atomic-agentic/codex", rev = "3ea8941ea85317e46c55db5330c0cb3c905b39dd" }
 
 # Codex is a large dependency; full debug info for every crate makes a debug
 # build tens of gigabytes. Keep line tables for atomic's own crates (enough for

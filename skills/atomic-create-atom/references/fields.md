@@ -51,7 +51,7 @@ Every field is optional.
 - **`network`** (`false | {allow: string[]}`): Omit it or write `false`: this version runs atoms with no network, and refuses an allow list.
 - **`tools`** (`unknown`): Omit it: this version refuses atoms that declare tools.
 - **`trust`** (`'external' | 'team' | 'agent'`): Who the input comes from: `team`, `agent` or `external`. Omit it for team-curated input.
-- **`approvals`** (`unknown`): In-turn approval policy for `codex` atoms. Omit it; atoms never ask.
+- **`approvals`** (`unknown`): In-turn approvals for `codex` atoms: omit it (or write `unattended`) and the turn never asks; `attended` makes every command and file change wait for a person to approve it from a Codex client attached to the project's app-server.
 - **`budget`** (`unknown`): Spending limits for one run. Omit it to inherit the finite project defaults.
 - **`retry`** (`unknown`): Repair and retry policy. Omit it to use the defaults.
 - **`validate`** (`((context: Context<I, O, C, R>) => boolean)[]`): A list of expression-bodied arrow functions over `{input, output}` that return a boolean, for rules a schema cannot state. A `false` result rejects the answer and the rule's source goes back to the model for repair. Never quoted CEL strings.

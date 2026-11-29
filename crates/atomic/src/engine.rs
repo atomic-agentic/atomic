@@ -500,6 +500,9 @@ pub async fn open(
     // Held until the process exits: dropping the engine while a command it
     // started still runs must not let another process recover that run.
     state.lock_execution(command)?.hold_until_exit();
+    // As the lock's holder, this process names the app-server its atoms'
+    // threads run on where other clients look for it.
+    atomic_core::codex::advertise_app_server(state.dir());
     let resolved = settings(state, args, needs_model)?;
     let lane_policy = resolved
         .settings

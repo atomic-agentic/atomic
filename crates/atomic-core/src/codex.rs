@@ -79,6 +79,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod app_server;
+pub use app_server::{APP_SERVER_LINK, advertise_app_server, app_server_answers};
 
 /// The provider id atomic registers for its model endpoint.
 const ENDPOINT_PROVIDER_ID: &str = "atomic-endpoint";
@@ -132,6 +133,13 @@ pub struct TurnSpec {
     /// The name the thread is listed under, such as `implement · item-42`
     /// for a step and its run. Only a first turn's is used.
     pub thread_name: Option<String>,
+    /// What happens to an approval a command or a file change of the
+    /// thread's turns needs: `Unattended`, the default, never asks (Codex's
+    /// `never`); `Attended` asks for each command and file change that
+    /// Codex's own rules do not allow (Codex's `untrusted`) and leaves the
+    /// request to a person on a client of the app-server. Only a first
+    /// turn's is used.
+    pub approvals: crate::typed::Approvals,
 }
 
 /// Model-visible definition of one host-owned tool.
@@ -4987,6 +4995,22 @@ impl SkillInvocationContributor for NoSkillCatalog {
     }
 }
 
+/// Why an attended turn is refused when its sandbox denies nothing.
+const ATTENDED_UNCONFINED: &str = "an attended atom's turn needs a sandbox that denies atomic's \
+     state: with nothing denied, Codex would offer to run a command its sandbox refused \
+     again without the sandbox, on a person's approval";
+
+/// The approval policy of a thread with `approvals`: an unattended thread
+/// never asks; an attended one asks for every command and file change that
+/// no rule allows, and an approved one still runs in its sandbox.
+fn approval_policy(approvals: crate::typed::Approvals) -> AskForApproval {
+    match approvals {
+        crate::typed::Approvals::Unattended => AskForApproval::Never,
+        // `scripts/controls/attended-policy.row` switches this off.
+        crate::typed::Approvals::Attended => AskForApproval::UnlessTrusted,
+    }
+}
+
 /// Conversation with asynchronous checks between turns. Each turn is
 /// admitted by `meter` before it is submitted and settled once after it.
 #[allow(clippy::too_many_arguments)] // each is one thing every thread needs
@@ -5038,8 +5062,9 @@ where
         config.log_dir = records.join("log");
     }
     config.developer_instructions = spec.developer_instructions.clone();
+    let attended = spec.approvals == crate::typed::Approvals::Attended;
     config.permissions = Permissions::from_approval_and_profile(
-        Constrained::allow_any(AskForApproval::Never),
+        Constrained::allow_any(approval_policy(spec.approvals)),
         Constrained::allow_any(deny_also(
             permission_profile_with(
                 spec.sandbox,
@@ -5114,6 +5139,19 @@ where
         .features
         .set_enabled(Feature::ShellSnapshot, false)
         .context("turn shell snapshots off")?;
+    // An approval never takes a command out of its sandbox: Codex offers to
+    // run a command or patch the sandbox refused once more, unconfined, only
+    // when the thread's sandbox denies nothing, since a denial is enforced
+    // by the sandbox alone. An attended thread with no denial is refused.
+    // `scripts/controls/attended-needs-denials.row` switches this off.
+    if attended
+        && !config
+            .permissions
+            .file_system_sandbox_policy()
+            .has_denied_read_restrictions()
+    {
+        bail!(ATTENDED_UNCONFINED);
+    }
     if let Some(sign_in) = &endpoint.sign_in {
         crate::signin::protected()?;
         // Codex's login restrictions hold for the sign-in as for its own.
@@ -5151,7 +5189,7 @@ where
     config.ephemeral = false;
     config.thread_unload_delay = std::time::Duration::ZERO;
     let mut thread = hosted
-        .start_thread(config, tools, spec.thread_name.as_deref())
+        .start_thread(config, tools, spec.thread_name.as_deref(), attended)
         .await?;
     let thread_id = thread.id.clone();
 
@@ -6151,8 +6189,16 @@ async fn turn(
             // A provider's error can echo what it was sent.
             EventMsg::Error(event) => bail!("{}", crate::redact::excerpt(&event.message, 4096)),
             EventMsg::TurnAborted(_) => bail!("turn aborted"),
-            EventMsg::ExecApprovalRequest(_) => bail!("turn requested exec approval"),
-            EventMsg::ApplyPatchApprovalRequest(_) => bail!("turn requested patch approval"),
+            // An attended thread's approvals wait for a person on a client
+            // of the app-server; atomic's own client leaves them be.
+            // `scripts/controls/attended-command-waits.row` switches this off.
+            EventMsg::ExecApprovalRequest(_) if !thread.attended() => {
+                bail!("turn requested exec approval")
+            }
+            // `scripts/controls/attended-change-waits.row` switches this off.
+            EventMsg::ApplyPatchApprovalRequest(_) if !thread.attended() => {
+                bail!("turn requested patch approval")
+            }
             EventMsg::RequestPermissions(_) => bail!("turn requested permissions"),
             EventMsg::RequestUserInput(_) => bail!("turn requested user input"),
             EventMsg::DynamicToolCallRequest(_) => bail!("turn requested a dynamic tool call"),

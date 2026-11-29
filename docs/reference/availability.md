@@ -231,9 +231,18 @@ which run under the same sandbox helper; on macOS an exec atom's commands run
 unconfined and can.
 On a ChatGPT sign-in the server also looks up, at the ChatGPT backend and only
 over HTTPS, the workspace the sign-in routes to, as Codex's own clients do.
-Attaching another
-client to the socket is not supported yet: its name changes with each process,
-and the server stops when the process does.
+The process that holds the project's execution lock also names its server
+`app-server.sock` in the state directory, on Linux and macOS, so a stock
+`codex --remote unix://<state>/app-server.sock` attaches to whichever process
+that is, lists and follows the atoms' threads and answers their approvals
+(see [attach a Codex client](cli.md#attach-a-codex-client)); whoever takes the
+lock removes the link the last holder left. The server stops when its process
+does. An atom that declares `approvals: attended` asks before each command and
+file change its turn runs that Codex's own rules do not allow, and waits for a
+client to answer; atomic's own connection answers none, and an approved
+command still runs in the atom's sandbox. Approvals are not recorded in the
+step's human actions yet. Windows has no such link: a client there needs the
+server's own socket.
 `--profile` on `config`, `check`, `run`, `eval`, `serve` and `runs resume`
 selects a project or workspace member's `atomic.<profile>.yaml`, with
 `ATOMIC_PROFILE` as the fallback; invalid names and missing selected files

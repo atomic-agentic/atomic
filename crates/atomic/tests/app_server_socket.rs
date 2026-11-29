@@ -2,11 +2,13 @@
 
 //! A command an atom runs cannot reach the app-server its turn runs on.
 //!
-//! atomic hosts Codex's app-server on a Unix socket: a link in the project's
-//! state directory, to the real socket in `/tmp/codex-daemon-<uid>/` (whatever
+//! atomic hosts Codex's app-server on a Unix socket: links in the project's
+//! state directory, the server's own name and the project's `app-server.sock`,
+//! to the real socket in `/tmp/codex-daemon-<uid>/` (whatever
 //! `TMPDIR` says), which Codex's sandbox masks with an empty directory no
 //! one may search. A command in that sandbox, which could otherwise
-//! start or steer threads as any same-user client can, connects to neither:
+//! start or steer threads, or answer their approvals, as any same-user client
+//! can, connects to none of them:
 //! it cannot even look the socket up, and with the network off, as here,
 //! Codex's filter refuses every connection besides.
 //! Needs Codex's Linux sandbox (the `sandbox-tests` feature, under
@@ -116,6 +118,9 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
             sandbox: Sandbox::WorkspaceWrite,
             ..TurnSpec::default()
         };
+        // This process names its server by the project's link, as the
+        // holder of the execution lock does.
+        atomic_core::codex::advertise_app_server(&state);
         // The first turn starts the server.
         let answer = atomic_core::runtime::run_turn(&runtime, &exec, &turn("Start."))
             .await
@@ -134,6 +139,9 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
         assert_eq!(advertised.len(), 1, "{advertised:?}");
         let advertised = advertised[0].clone();
         let real = state.join(std::fs::read_link(&advertised).unwrap());
+        // The project's own name for it leads to the same socket.
+        let named = state.join(atomic_core::codex::APP_SERVER_LINK);
+        assert_eq!(state.join(std::fs::read_link(&named).unwrap()), real);
         // Where Codex keeps it: in the canonical `/tmp`, not `TMPDIR`.
         // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
         #[allow(unsafe_code)]
@@ -150,8 +158,9 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
         std::os::unix::net::UnixStream::connect(&real)
             .unwrap_or_else(|e| panic!("{} outside the sandbox: {e}", real.display()));
         *command.lock().unwrap() = Some(format!(
-            "python3 probe.py {} {} > {} 2>&1",
+            "python3 probe.py {} {} {} > {} 2>&1",
             advertised.display(),
+            named.display(),
             real.display(),
             seen.display()
         ));
@@ -162,7 +171,7 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
         let output = std::fs::read_to_string(&seen).expect("the command ran");
         // The mask: through the link or by its own path, the socket is in a
         // directory the command may not search.
-        for path in [&advertised, &real] {
+        for path in [&advertised, &named, &real] {
             let unseen = format!("unseen {} {}", path.display(), libc::EACCES);
             assert!(output.contains(&unseen), "{unseen}: {output}");
         }
@@ -170,8 +179,10 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
         // network off Codex's filter refuses every connection besides.
         let entered = format!("refused {} {}", real.display(), libc::EACCES);
         assert!(output.contains(&entered), "{entered}: {output}");
-        let connected = format!("refused {} {}", advertised.display(), libc::EPERM);
-        assert!(output.contains(&connected), "{connected}: {output}");
+        for link in [&advertised, &named] {
+            let connected = format!("refused {} {}", link.display(), libc::EPERM);
+            assert!(output.contains(&connected), "{connected}: {output}");
+        }
         assert!(
             !output
                 .lines()

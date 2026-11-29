@@ -299,7 +299,40 @@ atomic --remote <url>
 running under a supervisor for progress after your terminal exits. It recovers
 eligible unfinished runs in the selected project store; approve or reject gates
 from a second terminal. It is not a detach command. From **v0.3** it also serves
-the local web console, described next.
+the local web console, described below.
+
+### Attach a Codex client
+
+In **v0.3** each Codex atom runs as a thread on Codex's app-server, hosted in
+the process that runs it. The process that holds the project's execution lock
+(`atomic serve`, bare `atomic`, `atomic run` or `atomic runs resume`) names its
+server by a link of the same name whichever process it is, in the project's
+state directory (`atomic debug state-dir` prints it), on Linux and macOS:
+
+```sh
+codex --remote "unix://$(atomic debug state-dir)/app-server.sock"
+```
+
+A stock Codex terminal client, or `codex exec --remote`, attached there lists
+the atoms' threads under `<step> · <run id>`, reads and follows their
+transcripts, and answers their approvals. Whoever takes the execution lock
+removes the link the previous holder left, and the link names that holder's
+server only while it runs. Another process that runs atoms without the lock,
+such as `atomic eval`, keeps its server under its own name,
+`app-server-<pid>-<n>.sock`, beside it.
+
+A Codex atom's turn asks for approvals only when the atom declares
+`approvals: attended` (see [atom files](atom-files.md#configuration)). Its
+thread then asks before each command and file change that Codex's own rules
+do not allow, and the turn waits, within its time limit, until a client
+following the thread answers: atomic's own connection leaves those approvals
+alone. An approved command still runs in the atom's sandbox: Codex refuses the
+model's requests to run a command outside it, and offers no unconfined second
+run of a command the sandbox refused, since the sandbox of every atom's turn
+denies atomic's private state, and an attended turn without such a denial is
+refused. An unattended atom, the default, never asks. Any client of the same
+user that reaches the socket can answer an approval; gate decisions are not
+made there, and need atomic-admin's human credential.
 
 ### The local console
 

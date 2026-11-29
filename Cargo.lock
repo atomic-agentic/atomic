@@ -671,6 +671,7 @@ dependencies = [
  "atomic-agentic-schema",
  "clap",
  "codex-app-server",
+ "codex-app-server-client",
  "codex-app-server-protocol",
  "codex-config",
  "codex-core",

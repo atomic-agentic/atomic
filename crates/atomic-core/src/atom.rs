@@ -515,6 +515,33 @@ pub fn load(file: &Path, registry: &mut Registry) -> Result<Atom, AtomError> {
             ));
         }
     }
+    // Who answers the approvals a turn's commands and file changes need:
+    // nobody (`unattended`, the default) or a person on a client of the
+    // app-server (`attended`), which only a Codex atom's turn ever asks.
+    // `scripts/controls/atom-approvals-values.row` switches this off.
+    match fm.get("approvals") {
+        None => {}
+        Some(Value::String(s)) if s == "unattended" => {}
+        // `scripts/controls/atom-approvals-codex-only.row` switches this off.
+        Some(Value::String(s)) if s == "attended" && kind == "codex" => {}
+        Some(Value::String(s)) if s == "attended" => {
+            return Err(fail(
+                line_of("/approvals"),
+                "/approvals",
+                format!(
+                    "`approvals: attended` is for codex atoms, whose turns run commands; a {kind} \
+                     atom's never ask for an approval"
+                ),
+            ));
+        }
+        Some(other) => {
+            return Err(fail(
+                line_of("/approvals"),
+                "/approvals",
+                format!("`approvals` is attended or unattended, not {other}"),
+            ));
+        }
+    }
     // No network unless declared. An exec atom may name the hosts its
     // command reaches, within atomic's policy; other atoms run with none.
     // Every atom's `network` is held to the same shape.

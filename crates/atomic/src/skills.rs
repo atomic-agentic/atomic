@@ -219,7 +219,9 @@ const FIELD_NOTES: &[(&str, &str)] = &[
     ),
     (
         "approvals",
-        "In-turn approval policy for `codex` atoms. Omit it; atoms never ask.",
+        "In-turn approvals for `codex` atoms: omit it (or write `unattended`) and the turn never \
+         asks; `attended` makes every command and file change wait for a person to approve it \
+         from a Codex client attached to the project's app-server.",
     ),
     (
         "budget",
