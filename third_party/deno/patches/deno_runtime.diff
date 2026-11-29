@@ -1,8 +1,20 @@
 diff --git a/deno_runtime/Cargo.toml b/deno_runtime/Cargo.toml
-index e8a3565..10d63c6 100644
+index e8a3565..8790012 100644
 --- a/deno_runtime/Cargo.toml
 +++ b/deno_runtime/Cargo.toml
-@@ -43,8 +43,6 @@ path = "lib.rs"
+@@ -33,7 +33,10 @@ features = ["docsrs"]
+ docsrs = []
+ exclude_runtime_main_js = []
+ hmr = ["transpile"]
+-snapshot = ["transpile"]
++snapshot = [
++    "transpile",
++    "deno_core/snapshot_sources",
++]
+ transpile = ["deno_ast"]
+ 
+ [lib]
+@@ -43,8 +46,6 @@ path = "lib.rs"
  [dependencies.async-trait]
  version = "0.1.73"
  
@@ -11,7 +23,7 @@ index e8a3565..10d63c6 100644
  
  [dependencies.boxed_error]
  version = "0.2.3"
-@@ -57,14 +55,8 @@ version = "=0.53.3"
+@@ -57,14 +58,8 @@ version = "=0.53.3"
  features = ["transpiling"]
  optional = true
  
@@ -26,7 +38,7 @@ index e8a3565..10d63c6 100644
  
  [dependencies.deno_core]
  version = "0.413.0"
-@@ -74,8 +66,6 @@ features = [
+@@ -74,8 +69,6 @@ features = [
  ]
  default-features = false
  
@@ -35,7 +47,7 @@ index e8a3565..10d63c6 100644
  
  [dependencies.deno_crypto]
  version = "0.274.0"
-@@ -89,18 +79,12 @@ version = "0.57.0"
+@@ -89,18 +82,12 @@ version = "0.57.0"
  [dependencies.deno_fetch]
  version = "0.284.0"
  
@@ -54,7 +66,7 @@ index e8a3565..10d63c6 100644
  
  [dependencies.deno_inspector_server]
  version = "0.34.0"
-@@ -108,11 +92,7 @@ version = "0.34.0"
+@@ -108,11 +95,7 @@ version = "0.34.0"
  [dependencies.deno_io]
  version = "0.170.0"
  
@@ -66,7 +78,7 @@ index e8a3565..10d63c6 100644
  
  [dependencies.deno_net]
  version = "0.252.0"
-@@ -145,8 +125,6 @@ features = ["sync"]
+@@ -145,8 +128,6 @@ features = ["sync"]
  [dependencies.deno_signals]
  version = "0.51.0"
  
@@ -75,7 +87,7 @@ index e8a3565..10d63c6 100644
  
  [dependencies.deno_terminal]
  version = "=0.2.3"
-@@ -157,8 +135,6 @@ version = "0.247.0"
+@@ -157,8 +138,6 @@ version = "0.247.0"
  [dependencies.deno_web]
  version = "0.291.0"
  
@@ -84,7 +96,7 @@ index e8a3565..10d63c6 100644
  
  [dependencies.deno_webidl]
  version = "0.260.0"
-@@ -166,24 +142,12 @@ version = "0.260.0"
+@@ -166,24 +145,12 @@ version = "0.260.0"
  [dependencies.deno_websocket]
  version = "0.265.0"
  
@@ -109,7 +121,7 @@ index e8a3565..10d63c6 100644
  
  [dependencies.http]
  version = "1.0"
-@@ -212,21 +176,8 @@ version = "8.2.0"
+@@ -212,21 +179,8 @@ version = "8.2.0"
  [dependencies.once_cell]
  version = "1.17.1"
  
@@ -131,7 +143,7 @@ index e8a3565..10d63c6 100644
  
  [dependencies.same-file]
  version = "1.0.6"
-@@ -235,12 +186,6 @@ version = "1.0.6"
+@@ -235,12 +189,6 @@ version = "1.0.6"
  version = "1.0.149"
  features = ["derive"]
  
@@ -144,7 +156,7 @@ index e8a3565..10d63c6 100644
  
  [dependencies.sys_traits]
  version = "0.1.28"
-@@ -275,6 +220,8 @@ version = "0.1"
+@@ -275,6 +223,8 @@ version = "0.1"
  
  [target."cfg(unix)".dependencies.nix]
  version = "=0.30.1"
@@ -154,7 +166,7 @@ index e8a3565..10d63c6 100644
  [target."cfg(windows)".dependencies.windows-sys]
  version = "0.59.0"
 diff --git a/deno_runtime/js/90_deno_ns.js b/deno_runtime/js/90_deno_ns.js
-index 69e9704..f83e8e8 100644
+index 69e9704..a3037da 100644
 --- a/deno_runtime/js/90_deno_ns.js
 +++ b/deno_runtime/js/90_deno_ns.js
 @@ -11,29 +11,8 @@ import {
@@ -187,7 +199,7 @@ index 69e9704..f83e8e8 100644
  const errors = core.loadExtScript("ext:runtime/01_errors.js");
  const version = core.loadExtScript("ext:runtime/01_version.ts");
  const permissions = core.loadExtScript("ext:runtime/10_permissions.js");
-@@ -50,30 +29,15 @@ function lazyProcess() {
+@@ -50,37 +29,19 @@ function lazyProcess() {
  }
  const signals = core.loadExtScript("ext:deno_os/40_signals.js");
  const tty = core.loadExtScript("ext:runtime/40_tty.js");
@@ -222,7 +234,15 @@ index 69e9704..f83e8e8 100644
  
  const { ObjectDefineProperty, Float64Array } = primordials;
  
-@@ -116,22 +80,6 @@ function defineLazyInternal(name, specifier) {
+-const loadQuic = core.createLazyLoader("ext:deno_net/03_quic.js");
+-const loadWebTransport = core.createLazyLoader(
+-  "ext:deno_web/webtransport.js",
+-);
++// atomic: QUIC and WebTransport are left out (no ext:deno_net/03_quic.js).
+ 
+ // Each entry here is a property on `internals` (i.e. `Deno[Deno.internal]`)
+ // that's defined at module body time by a `lazy_loaded_js` polyfill (e.g.
+@@ -116,22 +77,6 @@ function defineLazyInternal(name, specifier) {
    });
  }
  
@@ -245,7 +265,7 @@ index 69e9704..f83e8e8 100644
  // `ext:deno_fetch/23_request.js`.
  defineLazyInternal("getCachedAbortSignal", "ext:deno_fetch/23_request.js");
  // `ext:deno_process/40_process.js` (registers process internals at module body).
-@@ -237,10 +185,7 @@ const denoNs = {
+@@ -237,10 +182,7 @@ const denoNs = {
    permissions: permissions.permissions,
    Permissions: permissions.Permissions,
    PermissionStatus: permissions.PermissionStatus,
@@ -256,7 +276,7 @@ index 69e9704..f83e8e8 100644
    utime: fs.utime,
    utimeSync: fs.utimeSync,
    kill: undefined,
-@@ -261,11 +206,6 @@ const denoNs = {
+@@ -261,11 +203,6 @@ const denoNs = {
    spawn: undefined,
    spawnAndWait: undefined,
    spawnAndWaitSync: undefined,
@@ -268,7 +288,7 @@ index 69e9704..f83e8e8 100644
    umask: fs.umask,
    HttpClient: httpClient.HttpClient,
    createHttpClient: httpClient.createHttpClient,
-@@ -280,12 +220,6 @@ core.defineGlobalProperties(denoNs, {
+@@ -280,12 +217,6 @@ core.defineGlobalProperties(denoNs, {
      lazyProcess,
    ),
    run: core.propWritableLazyLoaded((process) => process.run, lazyProcess),
@@ -281,7 +301,7 @@ index 69e9704..f83e8e8 100644
    kill: core.propWritableLazyLoaded((process) => process.kill, lazyProcess),
    Command: core.propWritableLazyLoaded(
      (process) => process.Command,
-@@ -308,36 +242,6 @@ core.defineGlobalProperties(denoNs, {
+@@ -308,36 +239,6 @@ core.defineGlobalProperties(denoNs, {
  
  const denoNsUnstableById = { __proto__: null };
  
@@ -318,8 +338,34 @@ index 69e9704..f83e8e8 100644
  denoNsUnstableById[unstableIds.net] = {
    listenDatagram: net.createListenDatagram(
      op_net_listen_udp,
-@@ -371,18 +275,6 @@ core.defineGlobalProperties(denoNsUnstableById[unstableIds.net], {
+@@ -345,44 +246,8 @@ denoNsUnstableById[unstableIds.net] = {
+   ),
+ };
  
+-core.defineGlobalProperties(denoNsUnstableById[unstableIds.net], {
+-  connectQuic: core.propWritableLazyLoaded((q) => q.connectQuic, loadQuic),
+-  QuicEndpoint: core.propWritableLazyLoaded((q) => q.QuicEndpoint, loadQuic),
+-  QuicBidirectionalStream: core.propWritableLazyLoaded(
+-    (q) => q.QuicBidirectionalStream,
+-    loadQuic,
+-  ),
+-  QuicConn: core.propWritableLazyLoaded((q) => q.QuicConn, loadQuic),
+-  QuicListener: core.propWritableLazyLoaded((q) => q.QuicListener, loadQuic),
+-  QuicReceiveStream: core.propWritableLazyLoaded(
+-    (q) => q.QuicReceiveStream,
+-    loadQuic,
+-  ),
+-  QuicSendStream: core.propWritableLazyLoaded(
+-    (q) => q.QuicSendStream,
+-    loadQuic,
+-  ),
+-  QuicIncoming: core.propWritableLazyLoaded((q) => q.QuicIncoming, loadQuic),
+-  upgradeWebTransport: core.propWritableLazyLoaded(
+-    (wt) => wt.upgradeWebTransport,
+-    loadWebTransport,
+-  ),
+-});
+-
  // denoNsUnstableById[unstableIds.unsafeProto] = { __proto__: null }
  
 -denoNsUnstableById[unstableIds.webgpu] = {
@@ -338,7 +384,7 @@ index 69e9704..f83e8e8 100644
  
  export { denoNs, denoNsUnstableById, unstableIds };
 diff --git a/deno_runtime/js/98_global_scope_shared.js b/deno_runtime/js/98_global_scope_shared.js
-index 53ed525..cc75f87 100644
+index 53ed525..75fe10a 100644
 --- a/deno_runtime/js/98_global_scope_shared.js
 +++ b/deno_runtime/js/98_global_scope_shared.js
 @@ -42,11 +42,6 @@ let _streamsMod;
@@ -365,7 +411,17 @@ index 53ed525..cc75f87 100644
  let _imageDataMod;
  const loadImageData = () =>
    _imageDataMod ??
-@@ -188,10 +180,6 @@ const windowOrWorkerGlobalScope = {
+@@ -112,9 +104,6 @@ const loadWebSocket = core.createLazyLoader(
+ const loadWebSocketStream = core.createLazyLoader(
+   "ext:deno_websocket/02_websocketstream.js",
+ );
+-const loadWebTransport = core.createLazyLoader(
+-  "ext:deno_web/webtransport.js",
+-);
+ 
+ // https://developer.mozilla.org/en-US/docs/Web/API/WindowOrWorkerGlobalScope
+ const windowOrWorkerGlobalScope = {
+@@ -188,10 +177,6 @@ const windowOrWorkerGlobalScope = {
      (m) => m.ImageData,
      loadImageData,
    ),
@@ -376,7 +432,7 @@ index 53ed525..cc75f87 100644
    MessageEvent: core.propNonEnumerable(event.MessageEvent),
    Performance: core.propNonEnumerable(performance.Performance),
    PerformanceEntry: core.propNonEnumerable(performance.PerformanceEntry),
-@@ -286,10 +274,6 @@ const windowOrWorkerGlobalScope = {
+@@ -286,10 +271,6 @@ const windowOrWorkerGlobalScope = {
    ),
    atob: core.propWritableLazyLoaded((m) => m.atob, loadBase64),
    btoa: core.propWritableLazyLoaded((m) => m.btoa, loadBase64),
@@ -387,7 +443,7 @@ index 53ed525..cc75f87 100644
    clearInterval: core.propWritableLazyLoaded(
      (m) => m.clearInterval,
      lazyTimersMod,
-@@ -298,21 +282,6 @@ const windowOrWorkerGlobalScope = {
+@@ -298,21 +279,6 @@ const windowOrWorkerGlobalScope = {
      (m) => m.clearTimeout,
      lazyTimersMod,
    ),
@@ -409,7 +465,7 @@ index 53ed525..cc75f87 100644
    console: core.propNonEnumerable(
      new console.Console((msg, level) => core.print(msg, level > 1)),
    ),
-@@ -350,167 +319,6 @@ const windowOrWorkerGlobalScope = {
+@@ -350,167 +316,6 @@ const windowOrWorkerGlobalScope = {
    // Branding as a WebIDL object
    [webidl.brand]: core.propNonEnumerable(webidl.brand),
  
@@ -577,6 +633,42 @@ index 53ed525..cc75f87 100644
    Lock: core.propNonEnumerableLazyLoaded(
      (locks) => locks.Lock,
      loadLocks,
+@@ -531,34 +336,7 @@ unstableForWindowOrWorkerGlobalScope[unstableIds.net] = {
+     (wss) => wss.WebSocketError,
+     loadWebSocketStream,
+   ),
+-  WebTransport: core.propNonEnumerableLazyLoaded(
+-    (wt) => wt.WebTransport,
+-    loadWebTransport,
+-  ),
+-  WebTransportBidirectionalStream: core.propNonEnumerableLazyLoaded(
+-    (wt) => wt.WebTransportBidirectionalStream,
+-    loadWebTransport,
+-  ),
+-  WebTransportDatagramDuplexStream: core.propNonEnumerableLazyLoaded(
+-    (wt) => wt.WebTransportDatagramDuplexStream,
+-    loadWebTransport,
+-  ),
+-  WebTransportReceiveStream: core.propNonEnumerableLazyLoaded(
+-    (wt) => wt.WebTransportReceiveStream,
+-    loadWebTransport,
+-  ),
+-  WebTransportSendGroup: core.propNonEnumerableLazyLoaded(
+-    (wt) => wt.WebTransportSendGroup,
+-    loadWebTransport,
+-  ),
+-  WebTransportSendStream: core.propNonEnumerableLazyLoaded(
+-    (wt) => wt.WebTransportSendStream,
+-    loadWebTransport,
+-  ),
+-  WebTransportError: core.propNonEnumerableLazyLoaded(
+-    (wt) => wt.WebTransportError,
+-    loadWebTransport,
+-  ),
++  // atomic: WebTransport is left out with QUIC.
+ };
+ 
+ unstableForWindowOrWorkerGlobalScope[unstableIds.webgpu] = {};
 diff --git a/deno_runtime/js/98_global_scope_window.js b/deno_runtime/js/98_global_scope_window.js
 index 1992893..92e3f83 100644
 --- a/deno_runtime/js/98_global_scope_window.js
@@ -926,6 +1018,21 @@ index 0000000..f520f4c
 +  updateSpanFromError,
 +};
 +})();
+diff --git a/deno_runtime/js.rs b/deno_runtime/js.rs
+index 6a92d48..1c46b13 100644
+--- a/deno_runtime/js.rs
++++ b/deno_runtime/js.rs
+@@ -1,4 +1,10 @@
+ // Copyright 2018-2026 the Deno authors. MIT license.
+ 
++// atomic: only a snapshot build reads 99_main.js from disk, so only it
++// records where the file is; any other build holds no build-machine path
++// (deno_core's `snapshot_sources`).
++#[cfg(feature = "snapshot")]
+ pub static PATH_FOR_99_MAIN_JS: &str =
+   concat!(env!("CARGO_MANIFEST_DIR"), "/js/99_main.js");
++#[cfg(not(feature = "snapshot"))]
++pub static PATH_FOR_99_MAIN_JS: &str = "\0atomic: not on disk/js/99_main.js";
 diff --git a/deno_runtime/lib.rs b/deno_runtime/lib.rs
 index 6ef6d99..259e20d 100644
 --- a/deno_runtime/lib.rs
@@ -4380,7 +4487,7 @@ index 1e50ff1..7a135aa 100644
 +  ))
  }
 diff --git a/deno_runtime/shared.rs b/deno_runtime/shared.rs
-index 8390bed..2493950 100644
+index 8390bed..56e2ce3 100644
 --- a/deno_runtime/shared.rs
 +++ b/deno_runtime/shared.rs
 @@ -10,18 +10,12 @@ extension!(runtime,
@@ -4403,6 +4510,15 @@ index 8390bed..2493950 100644
    ],
    esm_entry_point = "ext:runtime/90_deno_ns.js",
    esm = [
+@@ -59,7 +53,7 @@ extension!(runtime,
+       // the final binary's `.rodata`.
+       ext.esm_files.to_mut().push(ExtensionFileSource::loaded_during_snapshot(
+         "ext:runtime_main/js/99_main.js",
+-        concat!(env!("CARGO_MANIFEST_DIR"), "/js/99_main.js"),
++        crate::js::PATH_FOR_99_MAIN_JS,
+       ));
+       ext.esm_entry_point = Some("ext:runtime_main/js/99_main.js");
+     }
 diff --git a/deno_runtime/snapshot.rs b/deno_runtime/snapshot.rs
 index c4da57c..4f9e315 100644
 --- a/deno_runtime/snapshot.rs

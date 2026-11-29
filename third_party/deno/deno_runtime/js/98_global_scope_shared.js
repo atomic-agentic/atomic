@@ -104,9 +104,6 @@ const loadWebSocket = core.createLazyLoader(
 const loadWebSocketStream = core.createLazyLoader(
   "ext:deno_websocket/02_websocketstream.js",
 );
-const loadWebTransport = core.createLazyLoader(
-  "ext:deno_web/webtransport.js",
-);
 
 // https://developer.mozilla.org/en-US/docs/Web/API/WindowOrWorkerGlobalScope
 const windowOrWorkerGlobalScope = {
@@ -339,34 +336,7 @@ unstableForWindowOrWorkerGlobalScope[unstableIds.net] = {
     (wss) => wss.WebSocketError,
     loadWebSocketStream,
   ),
-  WebTransport: core.propNonEnumerableLazyLoaded(
-    (wt) => wt.WebTransport,
-    loadWebTransport,
-  ),
-  WebTransportBidirectionalStream: core.propNonEnumerableLazyLoaded(
-    (wt) => wt.WebTransportBidirectionalStream,
-    loadWebTransport,
-  ),
-  WebTransportDatagramDuplexStream: core.propNonEnumerableLazyLoaded(
-    (wt) => wt.WebTransportDatagramDuplexStream,
-    loadWebTransport,
-  ),
-  WebTransportReceiveStream: core.propNonEnumerableLazyLoaded(
-    (wt) => wt.WebTransportReceiveStream,
-    loadWebTransport,
-  ),
-  WebTransportSendGroup: core.propNonEnumerableLazyLoaded(
-    (wt) => wt.WebTransportSendGroup,
-    loadWebTransport,
-  ),
-  WebTransportSendStream: core.propNonEnumerableLazyLoaded(
-    (wt) => wt.WebTransportSendStream,
-    loadWebTransport,
-  ),
-  WebTransportError: core.propNonEnumerableLazyLoaded(
-    (wt) => wt.WebTransportError,
-    loadWebTransport,
-  ),
+  // atomic: WebTransport is left out with QUIC.
 };
 
 unstableForWindowOrWorkerGlobalScope[unstableIds.webgpu] = {};

@@ -53,8 +53,8 @@ version = "0.51.0"
 [dependencies.deno_tls]
 version = "0.247.0"
 
-[dependencies.deno_tunnel]
-version = "0.8.1"
+# atomic: deno_tunnel and quinn are left out with QUIC, WebTransport and
+# the Deno Deploy tunnel (third_party/deno/README.md).
 
 [dependencies.hickory-proto]
 version = "0.25.2"
@@ -75,14 +75,6 @@ features = ["kv"]
 
 [dependencies.pin-project]
 version = "1.0.11"
-
-[dependencies.quinn]
-version = "0.11.8"
-features = [
-    "runtime-tokio",
-    "rustls-aws-lc-rs",
-]
-default-features = false
 
 [dependencies.rustls-tokio-stream]
 version = "=0.8.0"

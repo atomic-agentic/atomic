@@ -57,6 +57,13 @@ patch file shows how it moved:
   `--no-validate-asm` V8 flag; two of its tests get a 20 MiB heap instead of
   5 MiB. One hand-port: the pull request edits 13 sites in `modules/map.rs`
   that the 0.413.0 release had already moved to `modules/map/dynamic.rs`.
+- [`patches/deno_core.diff`](patches/deno_core.diff), applied after
+  `pr-36665.diff`: extension sources record where they are on disk only
+  with the new `snapshot_sources` feature, which `deno_runtime`'s `snapshot`
+  feature turns on and so only atomic-core's build script, which makes the
+  startup snapshot, builds with. Every other build records a path starting
+  with a NUL, which names no file, so the atomic binary holds no
+  build-machine path and reads no extension source from disk.
 - [`patches/deno_node.diff`](patches/deno_node.diff): the same pull
   request's `ext/node` hunk (`handle_wrap.rs`, `vm.rs`), and `rand` and
   `zstd` taken by caret rather than exact pins.
@@ -71,7 +78,13 @@ patch file shows how it moved:
   AWS-LC is built; `deno_crypto` builds WebCrypto's Argon2 on `argon2` 0.5
   (`blake2` 0.10, Codex's); `deno_node_crypto` takes `x509-parser` 0.18 and
   `yoke` 0.8; `rand` and `aes` by caret.
-- `deno_net`: `x509-parser` 0.18. `deno_native_certs`:
+- `deno_net`: `x509-parser` 0.18; QUIC (`Deno.connectQuic`, `Deno.QuicEndpoint`
+  and the rest of `03_quic.js`, WebTransport) and the Deno Deploy tunnel
+  (`Deno.listen({ transport: "tunnel" })`) are left out with their ops, so
+  `quinn` and `deno_tunnel` are not built (`deps/kept-out.toml`); an
+  unknown transport now names itself in its error instead of throwing a
+  `ReferenceError`.
+  `deno_native_certs`:
   `rustls-native-certs` 0.8; any error loading the system's certificates
   still fails the load, as 0.7 did.
 - `deno_fetch`, `deno_websocket`, `deno_inspector_server`: `hyper-util`
@@ -93,7 +106,8 @@ patch file shows how it moved:
 
 Left out, with their ops, bootstrap imports and globals: webgpu, canvas,
 image, ffi, napi, kv, cron, cache, webstorage, http (`Deno.serve`,
-`Deno.serveHttp`, `Deno.upgradeWebSocket`), bundle and the desktop ops.
+`Deno.serveHttp`, `Deno.upgradeWebSocket`), bundle and the desktop ops, and
+QUIC and WebTransport from the kept `deno_net`.
 Kept: webidl, web, fetch, websocket, crypto, net, tls, io, fs, os, process,
 node, node_crypto, node_sqlite and the runtime's own ops (permissions,
 fs_events, tty, worker_host, bootstrap, web_worker).
@@ -103,8 +117,10 @@ left-out extensions from their extension lists, keeping the order of the
 rest; `shared.rs` drops them from the runtime extension's dependencies;
 `BootstrapOptions` loses its OpenTelemetry configuration. `90_deno_ns.js`,
 `98_global_scope_*.js` and `99_main.js` lose the imports, `Deno.*` members
-and globals of the left-out extensions; `Deno.serve` throws "atomic:
-Deno.serve is not available in this runtime".
+and globals of the left-out extensions, and the QUIC and WebTransport
+members `deno_net` no longer has; `Deno.serve` throws "atomic: Deno.serve is
+not available in this runtime". `99_main.js`'s path is recorded only in a
+snapshot build, as `deno_core.diff` does for the extension sources.
 
 Kept code still names pieces of the dropped extensions, so `ops/trimmed.rs`
 stands in for them:
@@ -123,7 +139,7 @@ stands in for them:
 `scripts/deno-vendor-check.sh` rebuilds this directory from the `.crate`
 files (their SHA-256 is above): it adds `LICENSE.md` to each Deno crate,
 keeps only the paths `libnghttp2.keep` lists, applies `pr-36665.diff` and
-every patch in `patches/`, and fails unless the result is byte for byte
+then every patch in `patches/` in name order, and fails unless the result is byte for byte
 these directories. A directory or patch the table does not pin fails it too.
 CI runs it through `scripts/deno-vendor-check-test.sh`. atomic-core's build
 script hashes every file of `deno_core` and `deno_v8` into the compiler and

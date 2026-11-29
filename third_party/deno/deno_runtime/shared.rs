@@ -53,7 +53,7 @@ extension!(runtime,
       // the final binary's `.rodata`.
       ext.esm_files.to_mut().push(ExtensionFileSource::loaded_during_snapshot(
         "ext:runtime_main/js/99_main.js",
-        concat!(env!("CARGO_MANIFEST_DIR"), "/js/99_main.js"),
+        crate::js::PATH_FOR_99_MAIN_JS,
       ));
       ext.esm_entry_point = Some("ext:runtime_main/js/99_main.js");
     }

@@ -41,10 +41,7 @@ import { unstableIds } from "ext:deno_features/flags.js";
 
 const { ObjectDefineProperty, Float64Array } = primordials;
 
-const loadQuic = core.createLazyLoader("ext:deno_net/03_quic.js");
-const loadWebTransport = core.createLazyLoader(
-  "ext:deno_web/webtransport.js",
-);
+// atomic: QUIC and WebTransport are left out (no ext:deno_net/03_quic.js).
 
 // Each entry here is a property on `internals` (i.e. `Deno[Deno.internal]`)
 // that's defined at module body time by a `lazy_loaded_js` polyfill (e.g.
@@ -248,30 +245,6 @@ denoNsUnstableById[unstableIds.net] = {
     op_net_listen_unixpacket,
   ),
 };
-
-core.defineGlobalProperties(denoNsUnstableById[unstableIds.net], {
-  connectQuic: core.propWritableLazyLoaded((q) => q.connectQuic, loadQuic),
-  QuicEndpoint: core.propWritableLazyLoaded((q) => q.QuicEndpoint, loadQuic),
-  QuicBidirectionalStream: core.propWritableLazyLoaded(
-    (q) => q.QuicBidirectionalStream,
-    loadQuic,
-  ),
-  QuicConn: core.propWritableLazyLoaded((q) => q.QuicConn, loadQuic),
-  QuicListener: core.propWritableLazyLoaded((q) => q.QuicListener, loadQuic),
-  QuicReceiveStream: core.propWritableLazyLoaded(
-    (q) => q.QuicReceiveStream,
-    loadQuic,
-  ),
-  QuicSendStream: core.propWritableLazyLoaded(
-    (q) => q.QuicSendStream,
-    loadQuic,
-  ),
-  QuicIncoming: core.propWritableLazyLoaded((q) => q.QuicIncoming, loadQuic),
-  upgradeWebTransport: core.propWritableLazyLoaded(
-    (wt) => wt.upgradeWebTransport,
-    loadWebTransport,
-  ),
-});
 
 // denoNsUnstableById[unstableIds.unsafeProto] = { __proto__: null }
 

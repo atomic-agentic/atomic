@@ -758,3 +758,28 @@ console.log(JSON.stringify({{
         "{answer}"
     );
 }
+
+// QUIC, WebTransport and the Deno Deploy tunnel are left out of the
+// vendored deno_net, so scripts have no QUIC client or server.
+#[test]
+fn quic_webtransport_and_the_tunnel_are_absent() {
+    let fixture = Fixture::new("quic");
+    fixture.script(&format!(
+        r#"{TRY}
+console.log(JSON.stringify({{
+  connectQuic: typeof (Deno as any).connectQuic,
+  endpoint: typeof (Deno as any).QuicEndpoint,
+  webTransport: typeof (globalThis as any).WebTransport,
+  tunnel: await attempt(() => Deno.listen({{ transport: "tunnel" }} as any)),
+}}));
+"#
+    ));
+    let answer = fixture.answer(&fixture.declaration);
+    assert_eq!(answer["connectQuic"], "undefined", "{answer}");
+    assert_eq!(answer["endpoint"], "undefined", "{answer}");
+    assert_eq!(answer["webTransport"], "undefined", "{answer}");
+    assert_eq!(
+        answer["tunnel"], "TypeError: Unsupported transport: 'tunnel'",
+        "{answer}"
+    );
+}

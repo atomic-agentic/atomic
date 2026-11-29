@@ -509,6 +509,11 @@ jobs:
       - name: Unbuilt V8 versions stay unbuilt
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: scripts/lock-check.sh v8-built
+      # No crate deps/kept-out.toml keeps out of the build (QUIC's) is in
+      # the build graph.
+      - name: Kept-out crates stay unbuilt
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/lock-check.sh kept-out
       # The release SBOM must list every fork at its pinned revision.
       - name: SBOM
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}

@@ -33,7 +33,10 @@ features = ["docsrs"]
 docsrs = []
 exclude_runtime_main_js = []
 hmr = ["transpile"]
-snapshot = ["transpile"]
+snapshot = [
+    "transpile",
+    "deno_core/snapshot_sources",
+]
 transpile = ["deno_ast"]
 
 [lib]

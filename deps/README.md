@@ -9,6 +9,7 @@ against it.
 | [`codex.toml`](codex.toml) | [openai/codex](https://github.com/openai/codex), the `codex-rs` workspace, built from atomic's fork [atomic-agentic/codex](https://github.com/atomic-agentic/codex) |
 | [`lock-exceptions.toml`](lock-exceptions.toml) | Where `Cargo.lock` differs from Codex's lockfile at the pinned revision, each with its reason. `Cargo.lock` starts from Codex's, and `scripts/lock-check.sh` fails on any unlisted difference |
 | [`v8.toml`](v8.toml) | The prebuilt V8 archives atomic links, pinned by SHA-256 per target (`scripts/v8-archive.sh` verifies them), and V8 versions `Cargo.lock` holds but never builds, each with its reason. `scripts/lock-check.sh` fails when more than one other V8 version is locked; see [one V8](#one-v8) |
+| [`kept-out.toml`](kept-out.toml) | Crates `Cargo.lock` holds (Codex's lockfile has them) that no atomic build may compile, each with its reason; `scripts/dev.sh scripts/lock-check.sh kept-out` proves with `cargo tree` that none is in the build graph |
 | [`forks.toml`](forks.toml) | Every fork the build uses, with its pinned revision: atomic's Codex and durare forks, and the forks Codex uses (sqlx, rusty_v8, crossterm) or Astro's compiler uses (Oxc). `scripts/forks-check.sh` checks it against `Cargo.lock`, and `scripts/lock-check.sh` checks that every crate Codex's lockfile takes from git resolves to Codex's version and source |
 
 ## Codex

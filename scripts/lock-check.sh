@@ -17,6 +17,9 @@
 #   scripts/lock-check.sh v8-built        # each V8 version deps/v8.toml lists
 #                                         # as unbuilt stays out of the build
 #                                         # graph (needs cargo: scripts/dev.sh)
+#   scripts/lock-check.sh kept-out        # no crate deps/kept-out.toml lists is
+#                                         # in the build graph (needs cargo:
+#                                         # scripts/dev.sh)
 #
 # Codex's lockfile is read from CODEX_SRC (a clone of the Codex repository deps/codex.toml names) when set,
 # otherwise downloaded at the pinned revision.
@@ -110,6 +113,38 @@ git_check() {
     return "${status}"
 }
 
+# The crates deps/kept-out.toml lists. The tests point this at their own list.
+KEPT_OUT_TOML="${LOCK_CHECK_KEPT_OUT_TOML:-${ROOT}/deps/kept-out.toml}"
+
+# Proves no crate deps/kept-out.toml lists is in the graph cargo builds, for
+# every workspace feature and target. A crate the lockfile does not hold at
+# all is out of the graph too.
+kept_out() {
+    local status=0 output count=0
+    while read -r name; do
+        [ -n "${name}" ] || continue
+        count=$((count + 1))
+        if output="$(cargo tree --manifest-path "${ROOT}/Cargo.toml" --locked --workspace --all-features --target all \
+            -e normal,build,dev -i "${name}" 2>&1)"; then
+            if ! grep -q "nothing to print" <<<"${output}"; then
+                echo "scripts/lock-check.sh: deps/kept-out.toml keeps ${name} out of the build, but the build graph includes it:" >&2
+                grep -v '^warning: patch\|^help:' <<<"${output}" | head -n 20 | sed 's/^/    /' >&2
+                status=1
+            fi
+        elif ! grep -q "did not match any packages" <<<"${output}"; then
+            echo "scripts/lock-check.sh: cargo tree failed for ${name}:" >&2
+            printf '%s\n' "${output}" | sed 's/^/    /' >&2
+            status=1
+        fi
+    done < <(sed -n 's/^crate = "\(.*\)"$/\1/p' "${KEPT_OUT_TOML}")
+    if [ "${count}" -eq 0 ]; then
+        echo "scripts/lock-check.sh: ${KEPT_OUT_TOML} lists no crate" >&2
+        status=1
+    fi
+    [ "${status}" -eq 0 ] && echo "kept out: none of the ${count} crate(s) deps/kept-out.toml lists is in the build graph"
+    return "${status}"
+}
+
 # Proves each version deps/v8.toml lists as unbuilt is outside the graph cargo
 # builds, for every workspace feature and target.
 v8_built() {
@@ -139,8 +174,9 @@ case "${1:-}" in
     v8) v8_check "${2:-${ROOT}/Cargo.lock}"; exit ;;
     git) git_check "${2:?usage: scripts/lock-check.sh git CODEX_LOCK LOCKFILE}" "${3:?usage: scripts/lock-check.sh git CODEX_LOCK LOCKFILE}"; exit ;;
     v8-built) v8_built; exit ;;
+    kept-out) kept_out; exit ;;
     '') ;;
-    *) echo "usage: scripts/lock-check.sh [git CODEX_LOCK LOCKFILE | v8 [LOCKFILE] | v8-built]" >&2; exit 2 ;;
+    *) echo "usage: scripts/lock-check.sh [git CODEX_LOCK LOCKFILE | v8 [LOCKFILE] | v8-built | kept-out]" >&2; exit 2 ;;
 esac
 REV="$(sed -n 's/^rev = "\(.*\)"$/\1/p' "${ROOT}/deps/codex.toml" | head -n1)"
 REPOSITORY="$(sed -n 's/^repository = "\(.*\)"$/\1/p' "${ROOT}/deps/codex.toml" | head -n1)"

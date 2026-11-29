@@ -681,7 +681,7 @@ in turn:
 | Test (1/3), Test (2/3), Test (3/3) | The workspace's tests, with Postgres and the sandbox, one shard each |
 | Crash suite | `crates/atomic/tests/crash.rs`, the shard `crash` |
 | Acceptance and backends | Builds every test, checks that the shards run each test exactly once, runs the M42a, M12, M35a, M39a and M45 acceptance checks, and runs the Postgres and sandbox suites without their backends |
-| Build, lockfile and SBOM | `cargo build`; the doctests without the test features, which must include the compile-fail doctest showing that `ExecSandbox`'s loopback method is absent without its feature; `scripts/v8-archive-test.sh`, `scripts/lock-resolves.sh`, `scripts/lock-check.sh v8-built` and `scripts/sbom.sh` |
+| Build, lockfile and SBOM | `cargo build`; the doctests without the test features, which must include the compile-fail doctest showing that `ExecSandbox`'s loopback method is absent without its feature; `scripts/v8-archive-test.sh`, `scripts/lock-resolves.sh`, `scripts/lock-check.sh v8-built`, `scripts/lock-check.sh kept-out` and `scripts/sbom.sh` |
 | Rust (ubuntu-24.04) | Passes only when every job above passes |
 
 Pushes to main also run two macOS jobs in parallel. "Clippy (macos-15)" runs
@@ -837,10 +837,12 @@ twice against a local scripted Responses endpoint. Each time, the sandboxed
 `cmd.exe` must copy a fixture file in its worktree, hash the copy and receive
 access denied when reading private Atomic state.
 
-To package a build locally:
+To package a build locally, build it as `release.yml` does, with the
+checkout's and cargo's home's paths remapped; `scripts/release-package.sh`
+refuses a binary that holds the checkout's path:
 
 ```bash
-scripts/dev.sh cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu
+scripts/dev.sh bash -c 'RUSTFLAGS="--remap-path-prefix=$PWD=/atomic --remap-path-prefix=$CARGO_HOME=/cargo" cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu'
 scripts/dev.sh python3 scripts/release-helper-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 scripts/dev.sh scripts/release-package.sh x86_64-unknown-linux-gnu   # writes target/dist/
 ```

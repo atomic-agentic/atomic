@@ -23,6 +23,7 @@ feature-depth = 1
 # dependency graph, which atomic's lockfile follows (scripts/lock-check.sh), so
 # they leave with a Codex bump; re-check this list at each one.
 ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10: the Marvin timing side channel in RSA decryption; no fixed release exists. It needs an attacker who can time many RSA decryptions with the victim's key; the only callers are WebCrypto and node:crypto RSA in the embedded Deno runtime (deno_crypto, deno_node_crypto), inside a script's own limited child; remove when rsa ships a constant-time release that Deno takes" },
     { id = "RUSTSEC-2024-0388", reason = "derivative: unmaintained, no known vulnerability; via starlark in codex-execpolicy; remove when Codex drops it" },
     { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained, no known vulnerability; via starlark; remove when Codex drops it" },
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml: unmaintained, no known vulnerability; via serde_yaml in Codex's skills and plugins; atomic reads YAML with its own restricted loader; remove when Codex drops serde_yaml" },
