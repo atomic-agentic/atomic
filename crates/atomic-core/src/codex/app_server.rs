@@ -1571,6 +1571,7 @@ pub async fn person_shell_command(
         endpoint: &endpoint,
         instructions: Arc::new(NoHostInstructions),
         socket_dir: home,
+        windows_sockets_in: home,
     })
     .await?;
     let mut config = new_config(&endpoint, home, cwd, CodexPaths::without_helpers().0).await?;
