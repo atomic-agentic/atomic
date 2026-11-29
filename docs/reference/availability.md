@@ -209,6 +209,15 @@ the matching `--json` commands' shapes, with conditional GET; there is no
 endpoint yet for a list of runs, definitions or eval reports. Its decisions
 in the browser and its screens on the project's own records are not built
 yet.
+For v0.3, `atomic exec` is built on Linux and macOS: Codex's non-interactive
+mode, linked unmodified, on one prompt in the working directory under session
+permissions, with Codex's flags, `--json` event stream and exit codes
+([CLI reference](cli.md#one-prompt-with-codex)). It runs Codex's app-server
+inside the command, not attached to a running atomic's, since Codex's
+non-interactive mode has no remote mode at the pinned revision; it saves no
+session; and it refuses a ChatGPT sign-in. Its commands are denied what atom
+commands are denied, which only Codex's Linux sandbox helper enforces; on
+macOS that is not verified, as for atoms. Windows is refused.
 For v0.3, every Codex atom runs as a thread on Codex's app-server, which
 atomic hosts in its own process: one server for each Codex home and sign-in a
 process uses, listening on a Unix socket advertised in the project's state
