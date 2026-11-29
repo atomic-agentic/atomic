@@ -5017,13 +5017,53 @@ pub async fn host_app_server(
         records: server_records.as_deref(),
         endpoint,
         instructions: Arc::new(NoHostInstructions),
-        socket_dir: match guard {
-            StateGuard::Deny(private) => &private.state_dir,
-            StateGuard::NoProjectState => codex_home,
-        },
+        socket_dir: socket_dir_of(guard, codex_home),
     })
     .await
     .map(drop)
+}
+
+/// Why an attended turn is refused where an atom's commands can reach the
+/// app-server, and so answer an approval themselves.
+const ATTENDED_PLATFORM: &str = "attended atoms run on Linux only for now: elsewhere an exec \
+     atom's commands run unconfined, can reach the app-server's socket and could answer an \
+     attended atom's approvals";
+
+/// Why an attended turn is refused when its thread would run on a server
+/// no client finds at the project's link.
+const ATTENDED_UNLINKED: &str = "an attended atom's turn runs only on the app-server named by the \
+     project's app-server.sock, where a person's client finds it: run it under `atomic serve`, \
+     `atomic run` or `atomic runs resume`, which hold the project's execution lock";
+
+/// How long an attended turn may wait, in all, when its atom's budget sets
+/// no time limit: an approval nobody answers does not hold the step for
+/// ever.
+#[cfg(not(test))]
+pub(crate) const ATTENDED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// The same, short, for tests that wait it out.
+#[cfg(test)]
+pub(crate) const ATTENDED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why an attended turn with no time limit of its own fails at
+/// [`ATTENDED_PATIENCE`].
+const ATTENDED_TIMED_OUT: &str = "the attended turn waited as long as atomic lets one wait, \
+     with nobody answering its approval";
+
+/// Whether attended atoms may run on operating system `os`: only where no
+/// atom's command can reach the app-server's socket, which on Linux every
+/// kind of atom's command runs masked from.
+fn attended_runs_on(os: &str) -> bool {
+    // `scripts/controls/attended-linux-only.row` switches this off.
+    os == "linux"
+}
+
+/// Where the server of threads under `guard` is advertised: the project's
+/// state directory, or, with no project state, the Codex home.
+fn socket_dir_of<'a>(guard: &'a StateGuard, codex_home: &'a Path) -> &'a Path {
+    match guard {
+        StateGuard::Deny(private) => &private.state_dir,
+        StateGuard::NoProjectState => codex_home,
+    }
 }
 
 /// Why an attended turn is refused when its sandbox denies nothing.
@@ -5094,6 +5134,9 @@ where
     }
     config.developer_instructions = spec.developer_instructions.clone();
     let attended = spec.approvals == crate::typed::Approvals::Attended;
+    if attended && !attended_runs_on(std::env::consts::OS) {
+        bail!(ATTENDED_PLATFORM);
+    }
     config.permissions = Permissions::from_approval_and_profile(
         Constrained::allow_any(approval_policy(spec.approvals)),
         Constrained::allow_any(deny_also(
@@ -5198,10 +5241,7 @@ where
         records: records.as_deref(),
         endpoint: &endpoint,
         instructions: user_instructions_provider,
-        socket_dir: match guard {
-            StateGuard::Deny(private) => &private.state_dir,
-            StateGuard::NoProjectState => codex_home,
-        },
+        socket_dir: socket_dir_of(guard, codex_home),
     })
     .await?;
     if endpoint.sign_in.is_some() && hosted.auth().auth().await.is_none() {
@@ -5209,6 +5249,11 @@ where
             "no one is signed in with ChatGPT: sign in with `atomic model login`, or configure a \
              model endpoint"
         );
+    }
+    // A person's client finds only the server the project's link names.
+    // `scripts/controls/attended-linked-server.row` switches this off.
+    if attended && !hosted.named_by_link(socket_dir_of(guard, codex_home)) {
+        bail!(ATTENDED_UNLINKED);
     }
     let tools = match &spec.native_tools {
         Some(host) => Some(native_tool_contributor(Arc::clone(host))?),
@@ -5268,7 +5313,13 @@ where
             said: None,
         };
         let (turn, progress) = span
-            .run(run_turn(&mut thread, &current, limit.time, &mut recorder))
+            .run(run_turn(
+                &mut thread,
+                &current,
+                // `scripts/controls/attended-bounded.row` switches this off.
+                limit.time.or(attended.then_some(ATTENDED_PATIENCE)),
+                &mut recorder,
+            ))
             .await;
         if let (Err(e), Some(span)) = (&turn, span.span()) {
             // What this turn says of itself, for this step's span and its
@@ -5320,6 +5371,11 @@ where
             break Err(meter_error(e));
         }
         match turn {
+            // An attended turn with no time limit of its own, cut off at
+            // atomic's bound: nobody answered its approval in time.
+            Err(e) if e.downcast_ref::<CutOff>().is_some() && limit.time.is_none() => {
+                break Err(e.context(ATTENDED_TIMED_OUT));
+            }
             // A turn cut off at its reserved time used up the active time
             // its atom had left: the run parks, as at any other cap.
             Err(e) if e.downcast_ref::<CutOff>().is_some() => {

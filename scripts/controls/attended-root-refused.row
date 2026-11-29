@@ -1,0 +1,1 @@
+attended-root-refused|crates/atomic-core/src/codex/app_server.rs|            (&event.call_id, [event.grant_root.is_some(), false, false])|            (&event.call_id, [false, false, false]) // CONTROL_OFF: a writable root is put to a person|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::only_an_attended_call_within_the_sandbox_is_put_to_a_person

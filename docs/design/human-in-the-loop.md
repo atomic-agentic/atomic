@@ -30,10 +30,20 @@ following the thread and takes the first answer. An `attended` atom's thread
 runs under Codex's `untrusted` approval policy, asking before each command and
 file change that Codex's rules do not allow, and atomic's own connection leaves
 those requests for a person; an `unattended` one runs under `never` and asks
-nothing. An approval never takes a command out of the atom's sandbox: under
-`untrusted` Codex refuses the model's requests to escalate, and it offers to
-run a refused command again unconfined only when the sandbox denies nothing,
-which atomic's never does; an attended turn without a denial is refused. The commands of a Codex atom's turn cannot
+nothing. Codex itself would let a person's approval take a command out of its
+sandbox, when the model asks for that, and would keep the rules or session
+approvals a client sends whether or not they were offered. So atomic, as the
+server's host (a second hook in its Codex fork), decides each approval of an
+atom's thread before any client sees it: it refuses every call that asks to
+leave or widen the sandbox, network access, writable roots, terminal input and
+any call it did not see the model make, and it takes from a client only an
+approval of that one command or change, a refusal or a cancellation. An
+approved command then runs in the atom's sandbox, which always denies
+atomic's private state, so Codex offers no unconfined retry; an attended turn
+without a denial is refused. Attended atoms run on Linux only, where no
+atom's command can reach the socket, and only on the server the project's
+link names; an attended turn waits an hour at most when its budget sets no
+time limit. The commands of a Codex atom's turn cannot
 reach the socket, which Codex's sandbox hides, nor on Linux can an exec atom's
 commands, which run under the same sandbox helper; on macOS an exec atom's
 commands run unconfined and can. Codex's
@@ -125,8 +135,8 @@ terminal client.
   project's state directory guarantees that two processes never run workflows
   against the same database. From v0.3 the local half is built: bare `atomic`
   probes the project's `app-server.sock`, which the lock's holder names its
-  app-server by and starts as it starts, and attaches when a server answers
-  there; with nothing answering, the lock decides.
+  app-server by and starts as it starts, and the lock decides: refused it,
+  bare `atomic` attaches; given it, it runs the project.
 - **Closing a client.** Closing a client that is attached to a service running
   on its own leaves the service up. In all-in-one mode, closing the client stops
   the runtime inside it, and nothing hands the work to a background process.

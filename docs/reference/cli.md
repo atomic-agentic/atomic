@@ -322,16 +322,34 @@ such as `atomic eval`, keeps its server under its own name,
 `app-server-<pid>-<n>.sock`, beside it.
 
 A Codex atom's turn asks for approvals only when the atom declares
-`approvals: attended` (see [atom files](atom-files.md#configuration)). Its
-thread then asks before each command and file change that Codex's own rules
-do not allow, and the turn waits, within its time limit, until a client
-following the thread answers: atomic's own connection leaves those approvals
-alone. An approved command still runs in the atom's sandbox: Codex refuses the
-model's requests to run a command outside it, and offers no unconfined second
-run of a command the sandbox refused, since the sandbox of every atom's turn
-denies atomic's private state, and an attended turn without such a denial is
-refused. An unattended atom, the default, never asks. Any client of the same
-user that reaches the socket can answer an approval; gate decisions are not
+`approvals: attended` (see [atom files](atom-files.md#configuration)), on
+Linux only: elsewhere an exec atom's commands run unconfined and could reach
+the socket and answer, so an attended turn is refused there. Its thread then
+asks before each command and file change that Codex's own rules do not allow,
+and the turn waits until a client following the thread answers: atomic's own
+connection leaves those approvals alone. It waits within the atom's time
+limit, or, when the atom's budget sets none, at most an hour, and then fails.
+An attended turn runs only on the server the project's link names, so in a
+process holding the execution lock (`atomic serve`, `atomic run`, `atomic
+runs resume`); elsewhere, as under `atomic eval`, it is refused.
+
+An approval never takes a command out of the atom's sandbox, or gives it more:
+
+- atomic refuses, before anyone is asked, every approval whose call asks to
+  run outside the sandbox (`sandbox_permissions` other than `use_default`),
+  for extra permissions or for a rule to keep, network access, a writable root
+  for a file change, input to a running command, and any call it did not see
+  the model make;
+- a client may approve the one command or change it is shown, refuse it or
+  cancel the turn; an approval for the rest of the session, a command rule to
+  keep or a network rule is taken as a refusal, and nothing is written;
+- an approved command runs in the atom's sandbox, which denies atomic's
+  private state, so Codex offers no unconfined second run of a command the
+  sandbox refused; an attended turn whose sandbox denies nothing is refused.
+
+An unattended atom, the default, never asks. Any process of the same user
+that reaches the socket can answer an attended atom's approval: on Linux no
+atom's command can, but your own other processes can. Gate decisions are not
 made there, and need atomic-admin's human credential.
 
 ### The local console
@@ -479,15 +497,16 @@ or eval reports: no `--json` command prints them today.
 
 Bare `atomic`, with no command, in a project is `atomic serve` with the console,
 on a shared store too, since it is the operator's own command on this machine
-(it says so there). It attaches first: when an app-server answers, within 5
-seconds, at the project's link `<state>/app-server.sock` (see
-[attach a Codex client](#attach-a-codex-client)), another process is
-executing the project's runs, and bare `atomic` starts no control plane of its
-own. It says that the server answers there and how to attach a Codex client,
-takes no lock and recovers nothing, and goes on as below for a process that
-holds the lock. A link that is missing, that names a server that has stopped,
-or that cannot be followed leaves the decision to the execution lock, which it
-takes before the console's address. `atomic serve`, and bare `atomic` holding
+(it says so there). It looks for the running control plane first: whether
+Codex's app-server answers, within 5 seconds, at the project's link
+`<state>/app-server.sock` (see [attach a Codex client](#attach-a-codex-client)).
+The execution lock still decides, and bare `atomic` takes it before the
+console's address. Refused it, bare `atomic` starts no control plane of its
+own: when the server answered, it says so and how to attach a Codex client,
+then goes on as below for a process that holds the lock. Given it, it runs the
+project, whatever answered at the link: a link that answers while the lock is
+free is no control plane of the project's, and bare `atomic` says so, removes
+it and names its own server there. `atomic serve`, and bare `atomic` holding
 the lock, start that app-server before recovering any run and print `atomic
 serve: Codex clients attach with ...` with the link; one that cannot start is a
 warning, and an atom's turn starts it later.

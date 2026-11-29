@@ -238,17 +238,25 @@ that is, lists and follows the atoms' threads and answers their approvals
 (see [attach a Codex client](cli.md#attach-a-codex-client)); whoever takes the
 lock removes the link the last holder left. `atomic serve` and bare `atomic`
 start that server when they start, before any atom runs. A second bare
-`atomic` in the project attaches first: when a server answers at that link it
-starts no control plane of its own, names the running one and its console,
-and exits (or serves the console alone when that process serves none);
-nothing answering there, the execution lock decides as before. Attaching to a
-remote control plane, and opening Codex's terminal client from bare `atomic`,
-are not built yet. The server stops when its process does. An atom that declares `approvals: attended` asks before each command and
-file change its turn runs that Codex's own rules do not allow, and waits for a
-client to answer; atomic's own connection answers none, and an approved
-command still runs in the atom's sandbox. Approvals are not recorded in the
-step's human actions yet. Windows has no such link: a client there needs the
-server's own socket.
+`atomic` in the project looks for that server first, and the execution lock
+decides: refused it, bare `atomic` starts no control plane of its own, says
+where the running one's server answers, names its console and exits (or
+serves the console alone when that process serves none); given it, it runs the
+project, whatever answered at the link. Attaching to a remote control plane,
+and opening Codex's terminal client from bare `atomic`, are not built yet. The
+server stops when its process does. On Linux, an atom that declares
+`approvals: attended` asks before each command and file change its turn runs
+that Codex's own rules do not allow, and waits, an hour at most when its budget
+sets no time limit, for a client to answer; atomic's own connection answers
+none. atomic refuses, before anyone is asked, every approval that would take a
+command out of its sandbox or give it more, and takes from a client only an
+approval of that one command or change, a refusal or a cancellation, so an
+approved command still runs in the atom's sandbox and no rule is kept. An
+attended turn is refused on other systems, on a server the project's link
+does not name and with a sandbox that denies nothing. Any process of the same
+user that reaches the socket can answer; on Linux no atom's command can.
+Approvals are not recorded in the step's human actions yet. Windows has no
+such link: a client there needs the server's own socket.
 `--profile` on `config`, `check`, `run`, `eval`, `serve` and `runs resume`
 selects a project or workspace member's `atomic.<profile>.yaml`, with
 `ATOMIC_PROFILE` as the fallback; invalid names and missing selected files

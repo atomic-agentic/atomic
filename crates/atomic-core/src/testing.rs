@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[cfg(unix)]
+pub mod stock;
+
 /// One scripted reply.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reply {

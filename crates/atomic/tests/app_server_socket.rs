@@ -21,7 +21,7 @@ mod support;
 
 use atomic_core::Sandbox;
 use atomic_core::codex::{CodexPaths, ModelEndpoint, PrivateState, StateGuard, TurnSpec};
-use atomic_core::testing::{FakeModel, Reply, on_codex_runtime};
+use atomic_core::testing::{FakeModel, Reply, on_codex_runtime, stock};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -189,6 +189,166 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
                 .any(|l| l.starts_with("seen ") || l.starts_with("connected ")),
             "{output}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A project for an attended turn under Codex's real Linux sandbox, on
+/// `model`: its directory, its state directory, and its runtime.
+fn sandboxed(
+    tag: &str,
+    model: &FakeModel,
+) -> (PathBuf, PathBuf, atomic_core::runtime::CodexRuntime) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("atomic-attended-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["project", "state/codex", "state/private", "bin"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let dir = std::fs::canonicalize(dir).unwrap();
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_atomic"),
+        dir.join("bin/codex-linux-sandbox"),
+    )
+    .unwrap();
+    let state = dir.join("state");
+    let runtime = atomic_core::runtime::CodexRuntime {
+        paths: CodexPaths::with_helpers(
+            PathBuf::from(env!("CARGO_BIN_EXE_atomic")),
+            dir.join("bin/codex-linux-sandbox"),
+        ),
+        codex_home: state.join("codex"),
+        cwd: dir.join("project"),
+        endpoint: ModelEndpoint {
+            base_url: model.base_url(),
+            model: "synthetic".into(),
+            api_key_env: None,
+            sign_in: None,
+        },
+        defaults: Default::default(),
+        artifacts: atomic_core::runtime::Artifacts::none(),
+        caches: None,
+        meter: atomic_core::usage::Metering::none(),
+        guard: StateGuard::Deny(PrivateState {
+            state_dir: state.clone(),
+            private: state.join("private"),
+            also: Vec::new(),
+        }),
+    };
+    atomic_core::codex::advertise_app_server(&state);
+    (dir, state, runtime)
+}
+
+/// A model that calls `exec_command` with `arguments`, then answers
+/// `Done.` once it has the command's outcome.
+async fn caller_of(arguments: serde_json::Value) -> FakeModel {
+    FakeModel::respond(move |request| {
+        if request.to_string().contains("function_call_output") {
+            Reply::Text("Done.".into())
+        } else {
+            Reply::Tool {
+                name: "exec_command".into(),
+                arguments: arguments.clone(),
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// An attended, workspace-write turn named `name` on `runtime`, as its own
+/// task.
+fn attended(
+    runtime: atomic_core::runtime::CodexRuntime,
+    dir: &Path,
+    name: &str,
+) -> tokio::task::JoinHandle<Result<String, String>> {
+    let exec =
+        atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(dir.join("scratch-root")))
+            .unwrap();
+    let spec = TurnSpec {
+        prompt: "Run it.".into(),
+        sandbox: Sandbox::WorkspaceWrite,
+        approvals: atomic_core::Approvals::Attended,
+        thread_name: Some(name.into()),
+        ..TurnSpec::default()
+    };
+    tokio::spawn(async move {
+        atomic_core::runtime::run_turn(&runtime, &exec, &spec)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// The outcome of the first tool call that reached `model`.
+fn call_outcome(model: &FakeModel) -> String {
+    model
+        .requests()
+        .iter()
+        .map(serde_json::Value::to_string)
+        .find(|r| r.contains("function_call_output"))
+        .expect("the call's outcome reached the model")
+}
+
+/// A command a person approves from a stock client runs, in the atom's
+/// sandbox: it writes its workspace and nothing outside it.
+#[test]
+fn an_approved_command_runs_in_the_atoms_sandbox() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let outside = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("atomic-outside-approved-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        let cmd = format!("touch inside.txt && touch {}", outside.display());
+        let model = caller_of(json!({"cmd": cmd, "yield_time_ms": 20000})).await;
+        let (dir, state, runtime) = sandboxed("approved", &model);
+        let turn = attended(runtime, &dir, "check · approved");
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        stock::wait_for(&link).await;
+        let mut client = stock::StockClient::attach(&link).await;
+        client.follow("check · approved").await;
+        let approval = client
+            .next_approval(std::time::Duration::from_secs(60))
+            .await
+            .expect("no approval reached the stock client within a minute");
+        client
+            .answer(&approval, json!({ "decision": "accept" }))
+            .await;
+        assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
+        let outcome = call_outcome(&model);
+        assert!(outcome.contains("Read-only file system"), "{outcome}");
+        assert!(dir.join("project/inside.txt").exists(), "{outcome}");
+        assert!(
+            !outside.exists(),
+            "an approved command wrote outside its sandbox"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A command whose call asks to run outside the sandbox is refused by
+/// atomic before anyone is asked, under the real sandbox as without it: it
+/// never runs, and writes nothing outside.
+#[test]
+fn an_escalated_command_is_refused_under_the_real_sandbox() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let outside = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("atomic-outside-escalated-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        let model = caller_of(json!({
+            "cmd": format!("touch {}", outside.display()),
+            "yield_time_ms": 20000,
+            "sandbox_permissions": "require_escalated",
+            "justification": "Allow it?",
+        }))
+        .await;
+        let (dir, _, runtime) = sandboxed("escalated", &model);
+        let turn = attended(runtime, &dir, "check · escalated");
+        assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
+        let outcome = call_outcome(&model);
+        assert!(outcome.contains("out of its sandbox"), "{outcome}");
+        assert!(!outside.exists(), "an escalated command ran");
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

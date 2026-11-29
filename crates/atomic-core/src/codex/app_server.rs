@@ -11,7 +11,11 @@
 //! link, [`APP_SERVER_LINK`], where such a client finds it. An attended
 //! thread's command and file-change approvals are left to such a client: the
 //! server takes the first answer, and atomic's own connection gives none.
-//! A thread is started
+//! atomic first decides, as host, each approval an atom's thread waits on: it
+//! refuses one whose call asks to leave or widen the sandbox, and anything it
+//! cannot tell is within it, before any client is asked, and takes from a
+//! client only an approval of that one command or change, a refusal or a
+//! cancellation (see [`AtomHost`]). A thread is started
 //! with `thread/start`, named for its step and run with `thread/name/set`,
 //! and each turn sent with `turn/start` and the atom's output schema.
 //!
@@ -29,13 +33,16 @@
 use super::*;
 use codex_app_server::{
     AppServerExit, AppServerHost, AppServerHostHandle, AppServerRuntimeOptions, AppServerTransport,
-    PluginStartupTasks, RemoteControlStartupMode,
+    PluginStartupTasks, RemoteControlStartupMode, ThreadApproval,
 };
 use codex_app_server_protocol::ThreadStartParams;
 use codex_core_api::{CodexThread, Op};
 use codex_extension_api::{ExtensionEventSink, ExtensionRegistry, ExtensionRegistryBuilder};
 use codex_protocol::ThreadId;
+use codex_protocol::approvals::ExecApprovalKind;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::Event;
+use codex_protocol::protocol::{EventMsg, ReviewDecision};
 use futures_util::stream::{SplitSink, StreamExt};
 use futures_util::{FutureExt, SinkExt};
 use serde_json::{Value, json};
@@ -143,6 +150,14 @@ pub async fn app_server_answers(socket: &Path, patience: Duration) -> anyhow::Re
     }
 }
 
+/// Whether `initialized`, the answer to `initialize`, is Codex's
+/// app-server's: a user agent and a Codex home, both non-empty text.
+fn is_app_server_greeting(initialized: &Value) -> bool {
+    let text = |key: &str| initialized[key].as_str().is_some_and(|s| !s.is_empty());
+    // `scripts/controls/app-server-identified.row` switches this off.
+    text("userAgent") && text("codexHome")
+}
+
 /// Name `hosted` by [`APP_SERVER_LINK`] in `dir`, if this process keeps the
 /// link there and no running server of its own has it yet. A link that
 /// cannot be made is said and left: it is how other clients find the
@@ -199,6 +214,12 @@ fn link_as(_dir: &Path, _socket: &Path) -> std::io::Result<()> {
 struct ThreadHooks {
     events: mpsc::UnboundedSender<Event>,
     tools: Option<Arc<NativeToolContributor>>,
+    /// Whether a person on a client may answer the thread's approvals.
+    attended: bool,
+    /// Each tool call the model has made in the thread, by its call id, and
+    /// whether it asks for more than the thread's sandbox (see
+    /// [`asks_past_the_sandbox`]).
+    calls: HashMap<String, bool>,
 }
 
 impl ThreadHooks {
@@ -208,6 +229,109 @@ impl ThreadHooks {
 }
 
 type Threads = Arc<Mutex<HashMap<ThreadId, ThreadHooks>>>;
+
+/// Why an approval of an atom's thread is refused before anyone is asked:
+/// the call asks to leave the thread's sandbox, or for more than it.
+const PAST_THE_SANDBOX: &str = "atomic does not let an approval take an atom's command or file \
+     change out of its sandbox, or give it more than its sandbox allows";
+
+/// Why an approval of an unattended atom's thread is refused.
+const NOBODY_ASKED: &str = "this atom is unattended: nobody is asked to approve its commands";
+
+/// Why a client's decision on an atom's approval is refused: it would let
+/// later commands run unasked, or keep a rule.
+const ONLY_THIS_ONCE: &str = "atomic accepts only an approval of this one command or change, a \
+     refusal or a cancellation for an atom's thread; nothing that lets later ones run unasked";
+
+/// What atomic decides, before any client is asked, for an approval an
+/// atom's thread with `hooks` waits on: a refusal, unless the thread is
+/// attended and the approval is of a command or file change atomic saw the
+/// model ask for and saw ask for nothing past the sandbox, which is put to a
+/// person (`None`). Network access, extra permissions, a writable root, a
+/// kind of approval other than a command's, and a call atomic never saw,
+/// are refused.
+fn atom_decision(hooks: &ThreadHooks, approval: ThreadApproval<'_>) -> Option<ReviewDecision> {
+    // `scripts/controls/unattended-approvals-refused.row` switches this off.
+    if !hooks.attended {
+        return Some(ReviewDecision::denied(NOBODY_ASKED));
+    }
+    // `scripts/controls/attended-kind-refused.row`,
+    // `scripts/controls/attended-network-refused.row`,
+    // `scripts/controls/attended-permissions-refused.row` and
+    // `scripts/controls/attended-root-refused.row` switch these off.
+    let (call_id, refused) = match approval {
+        ThreadApproval::Command(event) => (
+            &event.call_id,
+            [
+                !matches!(event.kind, ExecApprovalKind::Command),
+                event.network_approval_context.is_some(),
+                event.additional_permissions.is_some(),
+            ],
+        ),
+        ThreadApproval::FileChange(event) => {
+            (&event.call_id, [event.grant_root.is_some(), false, false])
+        }
+    };
+    let beyond = refused.contains(&true);
+    // `scripts/controls/attended-past-sandbox-refused.row` switches this off.
+    let within = !beyond && hooks.calls.get(call_id) == Some(&false);
+    if within {
+        None
+    } else {
+        Some(ReviewDecision::denied(PAST_THE_SANDBOX))
+    }
+}
+
+/// Whether the arguments of a tool call ask for more than its thread's
+/// sandbox: a sandbox override other than `use_default`, extra
+/// permissions, a rule to keep, or anything atomic cannot read. Only plain
+/// arguments that ask for none of these are within it.
+fn asks_past_the_sandbox(arguments: &str) -> bool {
+    let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(arguments) else {
+        return true;
+    };
+    let overrides = match arguments.get("sandbox_permissions") {
+        None => false,
+        Some(Value::String(s)) => s != "use_default",
+        Some(_) => true,
+    };
+    overrides
+        || [
+            "additional_permissions",
+            "prefix_rule",
+            "with_escalated_permissions",
+        ]
+        .iter()
+        .any(|key| arguments.contains_key(*key))
+}
+
+/// The tool call `item` is, by its call id, and whether it asks for more
+/// than its thread's sandbox; `None` for an item that calls no tool.
+fn tool_call(item: &ResponseItem) -> Option<(String, bool)> {
+    match item {
+        ResponseItem::FunctionCall {
+            call_id,
+            arguments,
+            encrypted_function_args,
+            ..
+        } => {
+            // `scripts/controls/tool-call-encrypted.row` switches this off.
+            let unreadable = encrypted_function_args.is_some();
+            Some((
+                call_id.clone(),
+                unreadable || asks_past_the_sandbox(arguments),
+            ))
+        }
+        // A free-form call, such as a patch, and a local shell call carry no
+        // sandbox override.
+        ResponseItem::CustomToolCall { call_id, .. } => Some((call_id.clone(), false)),
+        ResponseItem::LocalShellCall {
+            call_id: Some(call_id),
+            ..
+        } => Some((call_id.clone(), false)),
+        _ => None,
+    }
+}
 
 /// atomic as the app-server's host.
 pub(super) struct AtomHost {
@@ -223,6 +347,9 @@ pub(super) struct AtomHost {
     /// The threads the server has started, as it hands them over, so that
     /// atomic can interrupt and shut down its own.
     started: Mutex<HashMap<ThreadId, Weak<CodexThread>>>,
+    /// Every atom's thread this server has run, running or stopped, whose
+    /// approvals are atomic's to decide.
+    atoms: Mutex<std::collections::HashSet<ThreadId>>,
 }
 
 impl AppServerHost for AtomHost {
@@ -287,10 +414,54 @@ impl AppServerHost for AtomHost {
     }
 
     fn on_thread_event(&self, thread_id: ThreadId, event: &Event) {
-        let threads = self.threads.lock().expect("hosted threads");
-        if let Some(hooks) = threads.get(&thread_id) {
+        let mut threads = self.threads.lock().expect("hosted threads");
+        if let Some(hooks) = threads.get_mut(&thread_id) {
+            // What each call asks for, before any approval it needs is
+            // asked: the server hears a call's item before it runs the call.
+            if let EventMsg::RawResponseItem(raw) = &event.msg
+                && let Some((call_id, past)) = tool_call(&raw.item)
+            {
+                hooks.calls.insert(call_id, past);
+            }
             // A turn that stopped listening has nothing left to hear.
             let _ = hooks.events.send(event.clone());
+        }
+    }
+
+    fn decide_approval(
+        &self,
+        thread_id: ThreadId,
+        approval: ThreadApproval<'_>,
+    ) -> Option<ReviewDecision> {
+        let threads = self.threads.lock().expect("hosted threads");
+        let Some(hooks) = threads.get(&thread_id) else {
+            // A thread another client started is the server's to decide; an
+            // atom's that has stopped is atomic's, and refused.
+            return self
+                .atoms
+                .lock()
+                .expect("atom threads")
+                .contains(&thread_id)
+                .then(|| ReviewDecision::denied(NOBODY_ASKED));
+        };
+        atom_decision(hooks, approval)
+    }
+
+    fn client_decision(&self, thread_id: ThreadId, decision: ReviewDecision) -> ReviewDecision {
+        if !self
+            .atoms
+            .lock()
+            .expect("atom threads")
+            .contains(&thread_id)
+        {
+            return decision;
+        }
+        match decision {
+            ReviewDecision::Approved | ReviewDecision::Denied { .. } | ReviewDecision::Abort => {
+                decision
+            }
+            // `scripts/controls/attended-once-only.row` switches this off.
+            _ => ReviewDecision::denied(ONLY_THIS_ONCE),
         }
     }
 }
@@ -429,6 +600,7 @@ impl Hosted {
             pending: Mutex::new(HashMap::new()),
             threads: Arc::new(Mutex::new(HashMap::new())),
             started: Mutex::new(HashMap::new()),
+            atoms: Mutex::new(std::collections::HashSet::new()),
         });
         let options = AppServerRuntimeOptions {
             plugin_startup_tasks: PluginStartupTasks::Skip,
@@ -500,6 +672,18 @@ impl Hosted {
         })
     }
 
+    /// Whether this server is the one the project's link in `dir` names
+    /// (see [`APP_SERVER_LINK`]), so that a client attached there reaches
+    /// its threads.
+    pub(super) fn named_by_link(self: &Arc<Self>, dir: &Path) -> bool {
+        let advertised = ADVERTISED.lock().expect("advertised servers");
+        advertised
+            .as_ref()
+            .and_then(|a| a.get(dir))
+            .and_then(Option::as_ref)
+            .is_some_and(|named| Weak::ptr_eq(named, &Arc::downgrade(self)))
+    }
+
     /// The authentication every thread of this server uses.
     pub(super) fn auth(&self) -> &Arc<AuthManager> {
         &self.host.auth
@@ -544,11 +728,18 @@ impl Hosted {
             .and_then(|thread| thread.upgrade())
             .context("the app-server did not hand over the thread it started")?;
         let (events, received) = mpsc::unbounded_channel();
+        self.host
+            .atoms
+            .lock()
+            .expect("atom threads")
+            .insert(thread_id);
         self.host.threads.lock().expect("hosted threads").insert(
             thread_id,
             ThreadHooks {
                 events,
                 tools: tools.map(Arc::new),
+                attended,
+                calls: HashMap::new(),
             },
         );
         // From here on, however this ends, the thread is stopped and its
@@ -1011,7 +1202,7 @@ impl Client {
             next: AtomicI64::new(1),
             reader,
         };
-        client
+        let initialized = client
             .request(
                 "initialize",
                 json!({
@@ -1021,6 +1212,14 @@ impl Client {
             )
             .await
             .context("initialize atomic's app-server connection")?;
+        // What Codex's app-server answers: its user agent and home. Anything
+        // else that answers there is no app-server.
+        if !is_app_server_greeting(&initialized) {
+            bail!(
+                "what answers at {} is not Codex's app-server",
+                socket.display()
+            );
+        }
         client.notify("initialized").await?;
         Ok(client)
     }
@@ -1086,6 +1285,8 @@ impl Drop for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::testing::stock::{ApprovalKind, StockClient};
     use crate::testing::{FakeModel, Reply};
 
     #[derive(Debug)]
@@ -1218,6 +1419,8 @@ mod tests {
                 tools: Some(Arc::new(
                     native_tool_contributor(Arc::new(OneTool)).expect("tools"),
                 )),
+                attended: false,
+                calls: HashMap::new(),
             },
         );
         let tools = ThreadTools(Arc::clone(&threads));
@@ -1865,22 +2068,29 @@ mod tests {
     #[cfg(unix)]
     const PATCH: &str = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: approved.txt\n+hi\n*** End Patch\nEOF\n";
 
-    /// A model that asks to run `cmd`, and once it has the command's outcome
-    /// answers `Done.`.
+    /// A model that calls `exec_command` with `arguments`, and once it has
+    /// the command's outcome answers `Done.`.
     #[cfg(unix)]
-    async fn command_caller(cmd: &'static str) -> FakeModel {
+    async fn caller_of(arguments: Value) -> FakeModel {
         FakeModel::respond(move |request| {
             if request.to_string().contains("function_call_output") {
                 Reply::Text("Done.".into())
             } else {
                 Reply::Tool {
                     name: "exec_command".into(),
-                    arguments: json!({"cmd": cmd, "yield_time_ms": 20000}),
+                    arguments: arguments.clone(),
                 }
             }
         })
         .await
         .expect("fake model")
+    }
+
+    /// A model that asks to run `cmd`, and once it has the command's outcome
+    /// answers `Done.`.
+    #[cfg(unix)]
+    async fn command_caller(cmd: &'static str) -> FakeModel {
+        caller_of(json!({"cmd": cmd, "yield_time_ms": 20000})).await
     }
 
     /// One attended turn of `prompt`, named `name`, on a thread of the
@@ -1914,106 +2124,26 @@ mod tests {
         })
     }
 
-    /// A stock Codex client attached to `socket`, as `codex --remote
-    /// unix://<socket>` attaches.
+    /// A stock client following the thread named `name` of the project at
+    /// `state`, attached by the project's link, and the thread's id.
     #[cfg(unix)]
-    async fn stock_client(socket: &Path) -> codex_app_server_client::RemoteAppServerClient {
-        use codex_app_server_client::{RemoteAppServerClient, RemoteAppServerConnectArgs};
-        RemoteAppServerClient::connect(RemoteAppServerConnectArgs {
-            required_human_approval: false,
-            endpoint: codex_app_server_client::RemoteAppServerEndpoint::UnixSocket {
-                socket_path: AbsolutePathBuf::from_absolute_path(socket).expect("absolute"),
-            },
-            client_name: "codex-tui".into(),
-            client_version: "0.0.0".into(),
-            experimental_api: true,
-            mcp_server_openai_form_elicitation: false,
-            opt_out_notification_methods: Vec::new(),
-            channel_capacity: 1024,
-        })
-        .await
-        .expect("a stock client attached to the socket")
+    async fn follower(state: &Path, name: &str) -> (StockClient, String) {
+        let link = state.join(APP_SERVER_LINK);
+        crate::testing::stock::wait_for(&link).await;
+        let client = StockClient::attach(&link).await;
+        let id = client.follow(name).await;
+        (client, id)
     }
 
-    /// `method` with `params`, from the stock client.
+    /// The outcome of the first tool call that reached `model`.
     #[cfg(unix)]
-    async fn stock_request(
-        client: &codex_app_server_client::RemoteAppServerClient,
-        id: i64,
-        method: &str,
-        params: Value,
-    ) -> Value {
-        client
-            .request_handle()
-            .request_json_rpc(codex_app_server_protocol::JSONRPCRequest {
-                id: codex_app_server_protocol::RequestId::Integer(id),
-                method: method.into(),
-                params: Some(params),
-                trace: None,
-            })
-            .await
-            .expect("the request was sent")
-            .unwrap_or_else(|e| panic!("{method} failed: {e:?}"))
-    }
-
-    /// The id of the loaded thread named `name`, as the stock client lists it.
-    #[cfg(unix)]
-    async fn thread_named(
-        client: &codex_app_server_client::RemoteAppServerClient,
-        name: &str,
-    ) -> String {
-        let until = std::time::Instant::now() + Duration::from_secs(60);
-        for id in 100.. {
-            let listed = stock_request(client, id, "thread/list", json!({})).await;
-            let found = listed["data"]
-                .as_array()
-                .expect("a list")
-                .iter()
-                .find(|t| t["name"] == json!(name))
-                .and_then(|t| t["id"].as_str())
-                .map(str::to_owned);
-            if let Some(found) = found {
-                return found;
-            }
-            assert!(
-                std::time::Instant::now() < until,
-                "no thread named {name}: {listed}"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        unreachable!()
-    }
-
-    /// The next approval request the stock client is sent, within a minute:
-    /// a command's or a file change's.
-    #[cfg(unix)]
-    async fn next_approval(
-        client: &mut codex_app_server_client::RemoteAppServerClient,
-    ) -> codex_app_server_protocol::ServerRequest {
-        use codex_app_server_client::AppServerEvent;
-        use codex_app_server_protocol::ServerRequest;
-        let wait = tokio::time::timeout(Duration::from_secs(60), async {
-            loop {
-                match client.next_event().await {
-                    Some(AppServerEvent::ServerRequest(request)) => {
-                        if matches!(
-                            *request,
-                            ServerRequest::CommandExecutionRequestApproval { .. }
-                                | ServerRequest::FileChangeRequestApproval { .. }
-                        ) {
-                            return *request;
-                        }
-                    }
-                    Some(AppServerEvent::Disconnected { message }) => {
-                        panic!("the stock client was disconnected: {message}")
-                    }
-                    Some(_) => {}
-                    None => panic!("the stock client's events ended"),
-                }
-            }
-        });
-        wait.await
-            .expect("no approval reached the stock client within a minute")
+    fn call_outcome(model: &FakeModel) -> String {
+        model
+            .requests()
+            .iter()
+            .map(Value::to_string)
+            .find(|r| r.contains("function_call_output"))
+            .expect("the call's outcome reached the model")
     }
 
     /// The acceptance of the project's app-server on its socket: a stock
@@ -2029,58 +2159,40 @@ mod tests {
             advertise_app_server(&state);
             let model = command_caller(TOUCH).await;
             let turn = attended_turn(&state, guard, &model, "check · run-1");
-            let link = state.join(APP_SERVER_LINK);
-            let until = std::time::Instant::now() + Duration::from_secs(60);
-            while link.symlink_metadata().is_err() {
-                assert!(std::time::Instant::now() < until, "no {}", link.display());
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            let mut client = stock_client(&link).await;
-            let id = thread_named(&client, "check · run-1").await;
-            // Following the thread, as a terminal client does, which is
-            // shown a pending approval as it resumes or as it is asked.
-            stock_request(&client, 1, "thread/resume", json!({ "threadId": id })).await;
-            let codex_app_server_protocol::ServerRequest::CommandExecutionRequestApproval {
-                request_id: request,
-                params,
-            } = next_approval(&mut client).await
-            else {
-                panic!("the approval is not a command's");
-            };
-            assert_eq!(params.thread_id, id);
+            let (mut client, id) = follower(&state, "check · run-1").await;
+            let approval = client
+                .next_approval(Duration::from_secs(60))
+                .await
+                .expect("no approval reached the stock client within a minute");
+            assert_eq!(approval.kind, ApprovalKind::Command);
+            assert_eq!(approval.params["threadId"], json!(id));
+            let command = approval.params["command"]
+                .as_str()
+                .expect("the approval names its command");
+            assert!(command.contains(TOUCH), "{}", approval.params);
             // The transcript so far, the atom's prompt, and the thread
             // waiting on the approval.
-            let read = stock_request(
-                &client,
-                2,
-                "thread/read",
-                json!({ "threadId": id, "includeTurns": true }),
-            )
-            .await;
-            let transcript = read["thread"]["turns"].to_string();
-            assert!(transcript.contains("Run it."), "{read}");
+            let read = client
+                .request(
+                    "thread/read",
+                    json!({ "threadId": id, "includeTurns": true }),
+                )
+                .await;
+            assert!(
+                read["thread"]["turns"].to_string().contains("Run it."),
+                "{read}"
+            );
             assert_eq!(
                 read["thread"]["status"]["activeFlags"],
                 json!(["waitingOnApproval"]),
                 "{read}"
             );
-            let command = params
-                .command
-                .clone()
-                .expect("the approval names its command");
-            assert!(command.contains(TOUCH), "{params:?}");
             client
-                .resolve_server_request(request, json!({ "decision": "decline" }))
-                .await
-                .expect("the answer was sent");
+                .answer(&approval, json!({ "decision": "decline" }))
+                .await;
             let (answer, _) = turn.await.expect("the turn's task").expect("the turn");
             assert_eq!(answer, "Done.");
-            let outcome = model
-                .requests()
-                .iter()
-                .map(Value::to_string)
-                .find(|r| r.contains("function_call_output"))
-                .expect("the command's outcome reached the model");
+            let outcome = call_outcome(&model);
             assert!(outcome.contains("rejected by user"), "{outcome}");
             assert!(
                 !state.join("approved.txt").exists(),
@@ -2099,35 +2211,19 @@ mod tests {
             advertise_app_server(&state);
             let model = command_caller(PATCH).await;
             let turn = attended_turn(&state, guard, &model, "check · run-3");
-            let link = state.join(APP_SERVER_LINK);
-            let until = std::time::Instant::now() + Duration::from_secs(60);
-            while link.symlink_metadata().is_err() {
-                assert!(std::time::Instant::now() < until, "no {}", link.display());
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            let mut client = stock_client(&link).await;
-            let id = thread_named(&client, "check · run-3").await;
-            stock_request(&client, 1, "thread/resume", json!({ "threadId": id })).await;
-            let codex_app_server_protocol::ServerRequest::FileChangeRequestApproval {
-                request_id,
-                params,
-            } = next_approval(&mut client).await
-            else {
-                panic!("the approval is not a file change's");
-            };
-            assert_eq!(params.thread_id, id);
-            client
-                .resolve_server_request(request_id, json!({ "decision": "decline" }))
+            let (mut client, id) = follower(&state, "check · run-3").await;
+            let approval = client
+                .next_approval(Duration::from_secs(60))
                 .await
-                .expect("the answer was sent");
+                .expect("no approval reached the stock client within a minute");
+            assert_eq!(approval.kind, ApprovalKind::FileChange);
+            assert_eq!(approval.params["threadId"], json!(id));
+            client
+                .answer(&approval, json!({ "decision": "decline" }))
+                .await;
             let (answer, _) = turn.await.expect("the turn's task").expect("the turn");
             assert_eq!(answer, "Done.");
-            let outcome = model
-                .requests()
-                .iter()
-                .map(Value::to_string)
-                .find(|r| r.contains("function_call_output"))
-                .expect("the change's outcome reached the model");
+            let outcome = call_outcome(&model);
             assert!(outcome.contains("rejected by user"), "{outcome}");
             assert!(
                 !state.join("approved.txt").exists(),
@@ -2136,55 +2232,283 @@ mod tests {
         });
     }
 
-    /// A command a person approves still runs in the atom's sandbox: here,
-    /// with no sandbox helper to start, it does not run at all, and the
-    /// model hears why, rather than the command running unconfined.
-    #[cfg(target_os = "linux")]
+    /// A command whose call asks to leave the sandbox, or for more than it,
+    /// is refused by atomic before any client is asked: the model hears
+    /// why, and the stock client following the thread is never asked.
+    #[cfg(unix)]
     #[test]
-    fn an_approved_command_still_runs_only_in_its_sandbox() {
+    fn a_call_past_the_sandbox_is_refused_before_anyone_is_asked() {
         crate::testing::on_codex_runtime(async {
-            let (state, guard) = project_state("attended-accept");
+            let (state, guard) = project_state("attended-escalation");
             advertise_app_server(&state);
-            let model = command_caller(TOUCH).await;
-            let turn = attended_turn(&state, guard, &model, "check · run-2");
-            let link = state.join(APP_SERVER_LINK);
-            let until = std::time::Instant::now() + Duration::from_secs(60);
-            while link.symlink_metadata().is_err() {
-                assert!(std::time::Instant::now() < until, "no {}", link.display());
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            let mut client = stock_client(&link).await;
-            let id = thread_named(&client, "check · run-2").await;
-            stock_request(&client, 1, "thread/resume", json!({ "threadId": id })).await;
-            let request = next_approval(&mut client).await;
-            assert!(
-                matches!(
-                    request,
-                    codex_app_server_protocol::ServerRequest::CommandExecutionRequestApproval { .. }
-                ),
-                "{request:?}"
-            );
-            client
-                .resolve_server_request(request.id().clone(), json!({ "decision": "accept" }))
-                .await
-                .expect("the answer was sent");
+            let model = caller_of(json!({
+                "cmd": TOUCH,
+                "yield_time_ms": 20000,
+                "sandbox_permissions": "require_escalated",
+                "justification": "Allow it?",
+            }))
+            .await;
+            let turn = attended_turn(&state, guard, &model, "check · run-4");
+            let (mut client, _) = follower(&state, "check · run-4").await;
             let (answer, _) = turn.await.expect("the turn's task").expect("the turn");
             assert_eq!(answer, "Done.");
-            let outcome = model
-                .requests()
-                .iter()
-                .map(Value::to_string)
-                .find(|r| r.contains("function_call_output"))
-                .expect("the command's outcome reached the model");
+            let outcome = call_outcome(&model);
+            assert!(outcome.contains(PAST_THE_SANDBOX), "{outcome}");
             assert!(
-                outcome.contains("LandlockSandboxExecutableNotProvided"),
-                "{outcome}"
+                client.next_approval(Duration::ZERO).await.is_none(),
+                "a client was asked"
             );
-            assert!(
-                !state.join("approved.txt").exists(),
-                "the command ran unconfined"
-            );
+            assert!(!state.join("approved.txt").exists(), "the command ran");
         });
+    }
+
+    /// Only an approval of this one command, a refusal or a cancellation is
+    /// taken from a client for an atom's thread: an approval for the rest
+    /// of the session, a rule to keep or a network rule is refused, and no
+    /// rule is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_may_approve_an_atoms_command_once_only() {
+        use codex_app_server_protocol::{
+            CommandExecutionApprovalDecision as Decision, ExecPolicyAmendment,
+            NetworkPolicyAmendment, NetworkPolicyRuleAction,
+        };
+        crate::testing::on_codex_runtime(async {
+            for (n, decision) in [
+                Decision::AcceptForSession,
+                Decision::AcceptWithExecpolicyAmendment {
+                    execpolicy_amendment: ExecPolicyAmendment {
+                        command: vec!["touch".into()],
+                    },
+                },
+                Decision::ApplyNetworkPolicyAmendment {
+                    network_policy_amendment: NetworkPolicyAmendment {
+                        host: "example.com".into(),
+                        action: NetworkPolicyRuleAction::Allow,
+                    },
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (state, guard) = project_state(&format!("attended-once-{n}"));
+                advertise_app_server(&state);
+                let model = command_caller(TOUCH).await;
+                let name = format!("check · once-{n}");
+                let turn = attended_turn(&state, guard, &model, &name);
+                let (mut client, _) = follower(&state, &name).await;
+                let approval = client
+                    .next_approval(Duration::from_secs(60))
+                    .await
+                    .expect("no approval reached the stock client within a minute");
+                let decision = serde_json::to_value(decision).expect("a decision");
+                client
+                    .answer(&approval, json!({ "decision": decision }))
+                    .await;
+                let (answer, _) = turn.await.expect("the turn's task").expect("the turn");
+                assert_eq!(answer, "Done.");
+                let outcome = call_outcome(&model);
+                assert!(outcome.contains(ONLY_THIS_ONCE), "{decision}: {outcome}");
+                assert!(!state.join("approved.txt").exists(), "{decision}: it ran");
+                let rules = state.join("codex/rules");
+                assert!(
+                    rules.symlink_metadata().is_err(),
+                    "{decision}: a rule was kept"
+                );
+            }
+        });
+    }
+
+    /// An approval of an atom's thread is put to a person only when the
+    /// thread is attended and atomic saw the model's call, asking for
+    /// nothing past the sandbox; every other approval is refused.
+    #[test]
+    fn only_an_attended_call_within_the_sandbox_is_put_to_a_person() {
+        use codex_protocol::approvals::ApplyPatchApprovalRequestEvent;
+        use codex_protocol::protocol::ExecApprovalRequestEvent;
+        let command = |extra: Value| -> ExecApprovalRequestEvent {
+            let mut event = json!({
+                "call_id": "seen", "started_at_ms": 0, "command": ["touch", "a"],
+                "cwd": "/w", "parsed_cmd": [],
+            });
+            for (k, v) in extra.as_object().expect("fields") {
+                event[k] = v.clone();
+            }
+            serde_json::from_value(event).expect("an approval request")
+        };
+        let change = |extra: Value| -> ApplyPatchApprovalRequestEvent {
+            let mut event = json!({"call_id": "seen", "started_at_ms": 0, "changes": {}});
+            for (k, v) in extra.as_object().expect("fields") {
+                event[k] = v.clone();
+            }
+            serde_json::from_value(event).expect("an approval request")
+        };
+        let hooks = |attended: bool, calls: &[(&str, bool)]| ThreadHooks {
+            events: mpsc::unbounded_channel().0,
+            tools: None,
+            attended,
+            calls: calls.iter().map(|(c, p)| ((*c).to_owned(), *p)).collect(),
+        };
+        fn asked(hooks: &ThreadHooks, approval: ThreadApproval<'_>) -> bool {
+            atom_decision(hooks, approval).is_none()
+        }
+        let attended = hooks(true, &[("seen", false)]);
+        let plain = command(json!({}));
+        assert!(asked(&attended, ThreadApproval::Command(&plain)));
+        assert!(asked(
+            &attended,
+            ThreadApproval::FileChange(&change(json!({})))
+        ));
+        // Unattended, or a call atomic never saw, or one past the sandbox.
+        assert!(!asked(
+            &hooks(false, &[("seen", false)]),
+            ThreadApproval::Command(&plain)
+        ));
+        assert!(!asked(&hooks(true, &[]), ThreadApproval::Command(&plain)));
+        assert!(!asked(
+            &hooks(true, &[("seen", true)]),
+            ThreadApproval::Command(&plain)
+        ));
+        for extra in [
+            json!({"kind": "write_stdin"}),
+            json!({"kind": "human_command"}),
+            json!({"network_approval_context": {"host": "example.com", "protocol": "https"}}),
+            json!({"additional_permissions": {"network": {"enabled": true}}}),
+        ] {
+            let event = command(extra.clone());
+            assert!(
+                !asked(&attended, ThreadApproval::Command(&event)),
+                "{extra}"
+            );
+        }
+        let rooted = change(json!({"grant_root": "/"}));
+        assert!(!asked(&attended, ThreadApproval::FileChange(&rooted)));
+    }
+
+    /// A call's arguments ask past the sandbox unless they are plain: any
+    /// sandbox override but `use_default`, extra permissions, a rule, or
+    /// arguments atomic cannot read.
+    #[test]
+    fn a_calls_arguments_ask_past_the_sandbox_unless_they_are_plain() {
+        for plain in [
+            r#"{"cmd":"ls"}"#,
+            r#"{"cmd":"ls","sandbox_permissions":"use_default"}"#,
+        ] {
+            assert!(!asks_past_the_sandbox(plain), "{plain}");
+        }
+        for past in [
+            r#"{"cmd":"ls","sandbox_permissions":"require_escalated"}"#,
+            r#"{"cmd":"ls","sandbox_permissions":"with_additional_permissions"}"#,
+            r#"{"cmd":"ls","sandbox_permissions":null}"#,
+            r#"{"cmd":"ls","additional_permissions":{}}"#,
+            r#"{"cmd":"ls","prefix_rule":["ls"]}"#,
+            r#"{"cmd":"ls","with_escalated_permissions":true}"#,
+            r#"["ls"]"#,
+            "not json",
+        ] {
+            assert!(asks_past_the_sandbox(past), "{past}");
+        }
+    }
+
+    /// A tool call whose arguments atomic cannot read, because the model's
+    /// provider sent them encrypted, asks past the sandbox; a free-form call
+    /// does not; an item that calls no tool is none.
+    #[test]
+    fn encrypted_arguments_ask_past_the_sandbox() {
+        let call = |extra: Value| -> ResponseItem {
+            let mut item = json!({
+                "type": "function_call", "name": "exec_command",
+                "arguments": "{\"cmd\":\"ls\"}", "call_id": "c",
+            });
+            for (k, v) in extra.as_object().expect("fields") {
+                item[k] = v.clone();
+            }
+            serde_json::from_value(item).expect("a function call")
+        };
+        assert_eq!(tool_call(&call(json!({}))), Some(("c".to_owned(), false)));
+        assert_eq!(
+            tool_call(&call(json!({"encrypted_function_args": ["x"]}))),
+            Some(("c".to_owned(), true))
+        );
+        let custom: ResponseItem = serde_json::from_value(json!({
+            "type": "custom_tool_call", "call_id": "p", "name": "apply_patch", "input": "x",
+        }))
+        .expect("a custom call");
+        assert_eq!(tool_call(&custom), Some(("p".to_owned(), false)));
+        let message: ResponseItem = serde_json::from_value(json!({
+            "type": "message", "role": "assistant", "content": [],
+        }))
+        .expect("a message");
+        assert_eq!(tool_call(&message), None);
+    }
+
+    /// An attended turn waits for an answer no longer than atomic's bound
+    /// when its atom sets no time limit: with nobody attached, it ends, and
+    /// says why.
+    #[cfg(unix)]
+    #[test]
+    fn an_attended_turn_nobody_answers_ends_at_atomics_bound() {
+        crate::testing::on_codex_runtime(async {
+            let (state, guard) = project_state("attended-unanswered");
+            advertise_app_server(&state);
+            let model = command_caller(TOUCH).await;
+            let turn = attended_turn(&state, guard, &model, "check · run-5");
+            let ended = tokio::time::timeout(ATTENDED_PATIENCE * 12, turn)
+                .await
+                .expect("the attended turn waited past atomic's bound")
+                .expect("the turn's task");
+            let Err(e) = ended else {
+                panic!("an unanswered turn answered");
+            };
+            assert!(format!("{e:#}").contains(ATTENDED_TIMED_OUT), "{e:#}");
+        });
+    }
+
+    /// An attended turn runs only on the server the project's link names,
+    /// where a person's client finds it; elsewhere it is refused before the
+    /// model is called.
+    #[cfg(unix)]
+    #[test]
+    fn an_attended_turn_on_a_server_the_link_does_not_name_is_refused() {
+        crate::testing::on_codex_runtime(async {
+            let (state, guard) = project_state("attended-unlinked");
+            let model = command_caller(TOUCH).await;
+            let refused = attended_turn(&state, guard, &model, "check · run-6")
+                .await
+                .expect("the turn's task")
+                .expect_err("an attended turn no client can find");
+            assert_eq!(refused.to_string(), ATTENDED_UNLINKED);
+            assert_eq!(model.calls(), 0);
+        });
+    }
+
+    /// Only an answer to `initialize` with a user agent and a Codex home is
+    /// taken for Codex's app-server's.
+    #[test]
+    fn only_an_app_servers_greeting_is_taken_for_one() {
+        assert!(is_app_server_greeting(
+            &json!({"userAgent": "codex/0.169", "codexHome": "/h", "platformOs": "linux"})
+        ));
+        for other in [
+            json!({}),
+            json!(null),
+            json!({"userAgent": "codex/0.169"}),
+            json!({"userAgent": "", "codexHome": "/h"}),
+            json!({"userAgent": 1, "codexHome": "/h"}),
+            json!({"serverInfo": {"name": "something else"}}),
+        ] {
+            assert!(!is_app_server_greeting(&other), "{other}");
+        }
+    }
+
+    /// Attended atoms run on Linux only, where no atom's command can reach
+    /// the app-server's socket.
+    #[test]
+    fn attended_atoms_run_on_linux_only() {
+        assert!(attended_runs_on("linux"));
+        for os in ["macos", "windows", "freebsd", ""] {
+            assert!(!attended_runs_on(os), "{os}");
+        }
     }
 
     /// A stock client attached to a server whose threads use an endpoint of
@@ -2197,9 +2521,10 @@ mod tests {
             let home = scratch("account");
             let model = FakeModel::start(Vec::new()).await.expect("fake model");
             let server = hosted(&home, &model).await;
-            let client = stock_client(&server.socket).await;
-            let account =
-                stock_request(&client, 1, "account/read", json!({ "refreshToken": false })).await;
+            let client = StockClient::attach(&server.socket).await;
+            let account = client
+                .request("account/read", json!({ "refreshToken": false }))
+                .await;
             assert_eq!(account["requiresOpenaiAuth"], json!(false), "{account}");
         });
     }
@@ -2235,7 +2560,7 @@ mod tests {
         });
     }
 
-    /// Only a process that keeps the project's app-server link names its
+    /// Only the process that keeps the project's app-server link names its
     /// server there: another process's server, such as an evaluation's
     /// beside a running serve, keeps only its own name.
     #[cfg(unix)]
@@ -2257,6 +2582,7 @@ mod tests {
                 std::fs::read_link(&link).expect("the project's link"),
                 server.socket
             );
+            assert!(server.named_by_link(&kept));
             app_server_answers(&link, Duration::from_secs(30))
                 .await
                 .expect("the server answers by the project's link");

@@ -1,0 +1,1 @@
+attended-once-only|crates/atomic-core/src/codex/app_server.rs|            _ => ReviewDecision::denied(ONLY_THIS_ONCE),|            other => other, // CONTROL_OFF: a client may approve for the session or keep a rule|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_client_may_approve_an_atoms_command_once_only
