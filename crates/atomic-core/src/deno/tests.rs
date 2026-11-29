@@ -696,7 +696,10 @@ fn a_script_past_its_heap_limit_is_stopped() {
     request.heap = 64 * 1024 * 1024;
     script.args[1] = serde_json::to_string(&request).expect("request");
     let error = run_command(&script, b"", LIMIT).expect_err("stopped");
-    assert!(error.contains("exceeded its memory limit"), "{error}");
+    assert_eq!(
+        error,
+        "the script exceeded its memory limit: atomic: the script reached its V8 heap limit"
+    );
 }
 
 #[test]

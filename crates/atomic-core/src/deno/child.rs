@@ -141,15 +141,17 @@ pub(crate) fn undeclared<'a>(
     names: impl Iterator<Item = &'a std::ffi::OsStr>,
     checked: &Checked,
 ) -> Vec<std::ffi::OsString> {
-    names
-        .filter(|name| {
-            *name == HOME
-                || !name
-                    .to_str()
-                    .is_some_and(|name| checked.env.iter().any(|declared| declared == name))
-        })
-        .map(std::ffi::OsStr::to_os_string)
-        .collect()
+    let mut dropped = Vec::new();
+    for name in names {
+        let declared = name
+            .to_str()
+            .is_some_and(|name| checked.env.iter().any(|declared| declared == name));
+        let keep = declared && name != HOME;
+        if !keep {
+            dropped.push(name.to_os_string());
+        }
+    }
+    dropped
 }
 
 /// Limits this process's writable memory (except on macOS, where the parent

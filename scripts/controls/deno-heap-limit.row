@@ -1,0 +1,1 @@
+deno-heap-limit|crates/atomic-core/src/deno/child.rs|                .heap_limits(0, heap)|                .heap_limits(0, 1 << 40) // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_script_past_its_heap_limit_is_stopped

@@ -210,15 +210,15 @@ impl Declaration {
             let name = joined
                 .file_name()
                 .ok_or_else(|| format!("the script's {what} {} names no file", joined.display()))?;
-            let resolved = resolve(what, parent)?.join(name);
-            if !resolved.starts_with(&project) {
+            let placed = resolve(what, parent)?.join(name);
+            if !placed.starts_with(&project) {
                 return Err(format!(
                     "the script's {what} {} is outside the project {}",
                     relative.display(),
                     project.display()
                 ));
             }
-            Ok(resolved)
+            Ok(placed)
         };
         let entry = resolve(
             "entry module",
@@ -318,10 +318,16 @@ fn check_host(host: &str) -> Result<(), String> {
 
 /// A variable's name, literally: no wildcard, `=` or NUL, and not empty.
 fn check_env_name(name: &str) -> Result<(), String> {
-    if name.is_empty() || name.contains(['=', '\0', '*']) {
-        return Err(format!(
+    let refused = || {
+        Err(format!(
             "the script declares the environment variable {name:?}, which is not a variable's name"
-        ));
+        ))
+    };
+    if name.is_empty() {
+        return refused();
+    }
+    if name.contains(['=', '\0', '*']) {
+        return refused();
     }
     Ok(())
 }
