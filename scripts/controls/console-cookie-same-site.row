@@ -1,0 +1,1 @@
+console-cookie-same-site|crates/atomic/src/console/session.rs|                "{}={session}; HttpOnly; SameSite=Strict; Path=/",|                "{}={session}; HttpOnly; Path=/", // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_on_a_terminal_prints_a_link_that_opens_one_session_once

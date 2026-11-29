@@ -1,0 +1,12 @@
+---
+interface Props {
+  title: string;
+  variant?: 'panel-heading' | 'heading-strip' | 'heading-actions' | 'settings-heading';
+}
+const { title, variant = 'panel-heading' } = Astro.props;
+---
+
+<div class={variant}>
+  <h2 class={variant === 'heading-strip' ? 'heading' : 'section-title'}>{title}</h2>
+  <slot />
+</div>

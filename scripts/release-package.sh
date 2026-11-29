@@ -74,6 +74,10 @@ license_dir = os.path.join(root, "crates", "atomic-core", "assets")
 for filename in sorted(os.listdir(license_dir)):
     if "LICENSE" in filename or filename.endswith("LEGAL.txt"):
         members.append(("licenses/" + filename, os.path.join(license_dir, filename), 0o644))
+# The licences of the npm packages the embedded console ships.
+console_licenses = os.path.join(root, "crates", "atomic", "assets", "console-licenses")
+for filename in sorted(os.listdir(console_licenses)):
+    members.append(("licenses/console/" + filename, os.path.join(console_licenses, filename), 0o644))
 if os.path.basename(binary) == "atomic.exe":
     import datetime, zipfile
     archive = os.path.join(dist, f"{name}.zip")

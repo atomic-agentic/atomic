@@ -1,0 +1,19 @@
+---
+import Console from '../../layouts/Console.astro';
+import PageHeader from '../../components/PageHeader.astro';
+import { decided, queue } from '../../data/decisions';
+---
+<Console active="decisions" title="Decision history · Atomic">
+  <PageHeader title="History" parent={{ href: '/decisions/', label: 'Decisions' }}>
+    <button type="button" class="action-secondary" data-demo-reset hidden>Reset sample decisions</button>
+  </PageHeader>
+  <section class="console-panel" aria-label="Decision history">
+    {queue.map((item) => (
+      <div class="line-item history-line" data-demo-result={item.panel} hidden>
+        <a class="record-stack quiet-link" href={`/decisions/${item.panel}/`}><strong>{item.title}</strong><small data-result-note></small></a>
+        <span class="mono-secondary" data-result-outcome></span>
+      </div>
+    ))}
+    {decided.map((item) => <div class="line-item history-line"><strong>{item.title}</strong><span class="mono-secondary">{item.how}</span></div>)}
+  </section>
+</Console>

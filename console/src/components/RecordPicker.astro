@@ -1,0 +1,37 @@
+---
+interface Props { initial: string; class?: string }
+const { initial, class: className } = Astro.props;
+---
+<console-picker class={className} data-initial={initial}><slot /></console-picker>
+
+<script>
+  class ConsolePicker extends HTMLElement {
+    connectedCallback() {
+      const links = [...this.querySelectorAll<HTMLAnchorElement>('[data-record-link]')];
+      const panels = [...this.querySelectorAll<HTMLElement>('[data-record-panel]')];
+      const select = () => {
+        const requested = location.hash.slice(1);
+        const selected = panels.find((panel) => panel.id === requested) ?? panels.find((panel) => panel.id === this.dataset.initial);
+        for (const panel of panels) panel.hidden = panel !== selected;
+        for (const link of links) {
+          if (link.hash === `#${selected?.id}`) link.setAttribute('aria-current', 'location');
+          else link.removeAttribute('aria-current');
+        }
+        return selected;
+      };
+      for (const link of links) {
+        link.addEventListener('click', (event) => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          if (location.hash !== link.hash) history.pushState(null, '', link.hash);
+          const selected = select();
+          if (window.matchMedia('(max-width: 1050px)').matches) selected?.focus();
+        });
+      }
+      window.addEventListener('hashchange', select);
+      window.addEventListener('popstate', select);
+      select();
+    }
+  }
+  customElements.define('console-picker', ConsolePicker);
+</script>

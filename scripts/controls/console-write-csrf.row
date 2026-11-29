@@ -1,0 +1,1 @@
+console-write-csrf|crates/atomic/src/console.rs|        if !session::Sessions::csrf_matches(given, &csrf) {|        if false && session::Sessions::csrf_matches(given, &csrf) { // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_write_needs_its_session_its_own_origin_and_its_csrf_token

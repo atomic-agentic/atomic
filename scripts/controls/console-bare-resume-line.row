@@ -1,0 +1,1 @@
+console-bare-resume-line|crates/atomic/src/runs.rs|    if args.bare {|    if false { // CONTROL_OFF|-p atomic-agentic --test console_cli -- bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere

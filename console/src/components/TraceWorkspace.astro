@@ -1,0 +1,55 @@
+---
+import Console from '../layouts/Console.astro';
+import PageHeader from './PageHeader.astro';
+import RecordPicker from './RecordPicker.astro';
+import StatePill from './StatePill.astro';
+import { attrs, traces, spansFor } from '../data/traces';
+import { depth, placed } from '../lib/geometry';
+interface Props { traceId?: string }
+const { traceId } = Astro.props;
+const trace = traces.find(({ id }) => traceId === id) ?? traces[0];
+const spans = spansFor(trace);
+const selectedSpan = Math.max(0, spans.findIndex((span) => span.selected));
+const status = { ok: 'Succeeded', open: 'Open', stopped: 'Stopped', error: 'Failed' };
+const tones = { ok: 'green', open: 'blue', stopped: 'neutral', error: 'red' } as const;
+---
+<Console active="traces" title="Traces · Atomic">
+  <PageHeader title="Traces"><span class="screen-context">Local buffer</span></PageHeader>
+  <div class="inspect-workspace trace-workspace" data-subpage={!!traceId || undefined}>
+    <section class="console-panel record-list" aria-label="Recent traces">
+      <div class="panel-bar"><h2>Recent</h2><span class="panel-count">{traces.length}</span></div>
+      {traces.map((item) => <a class="inspect-link record-link" href={`/traces/${item.id}/`} aria-current={item.id === trace.id ? 'page' : undefined}>
+        <span class="record-stack"><strong>{item.workflow}</strong><code>{item.run} · #{item.attempt}</code></span><span class="record-stack trace-row-meta"><small>{status[item.state]}</small><code>{item.duration}</code></span>
+      </a>)}
+    </section>
+    <div class="console-panel trace-inspector">
+      <div class="record-heading">
+        <a class="quiet-link mobile-back" href="/traces/">‹ Recent traces</a>
+        <div class="decision-kicker"><StatePill tone={tones[trace.state]}>{status[trace.state]}</StatePill><a class="quiet-link" href={`/runs/${trace.run}/`}>Open run <span aria-hidden="true">↗</span></a></div>
+        <h2>{trace.workflow}</h2>
+        <code>{trace.run} · Execution {trace.attempt} · {trace.duration}</code>
+      </div>
+      <RecordPicker initial={`span-${selectedSpan}`}>
+        <div class="waterfall trace-waterfall" aria-label="Span timeline">
+          {spans.map((span, index) => (
+            <a href={`#span-${index}`} data-record-link class="span-row record-link" aria-current={index === selectedSpan ? 'location' : undefined}>
+              <span data-kind={span.kind} data-root={span.depth === 0 || undefined} class:list={['span-name', depth(span.depth)]}>{span.name}</span>
+              <span role="img" aria-label={span.label} class="waterfall-track"><span class:list={['waterfall-bar', placed(span.startPercent, span.durationPercent)]} data-kind={span.kind}></span></span>
+              <span class="span-time">{span.time}</span>
+            </a>
+          ))}
+        </div>
+        {spans.map((span, index) => (
+          <section class="span-inspector" id={`span-${index}`} data-record-panel tabindex="-1" aria-label={`Span ${index + 1} attributes`}>
+            <div class="record-stack"><strong>{span.name}</strong><small>{span.time}</small></div>
+            {trace.state === 'error' && span.selected ? (
+              <dl class="span-attributes">{attrs.map(({ k, v }) => <Fragment><dt class="attribute-name">{k}</dt><dd class="attribute-value">{v}</dd></Fragment>)}</dl>
+            ) : (
+              <dl class="span-attributes"><dt class="attribute-name">run.id</dt><dd class="attribute-value">{trace.run}</dd><dt class="attribute-name">span.duration</dt><dd class="attribute-value">{span.time}</dd></dl>
+            )}
+          </section>
+        ))}
+      </RecordPicker>
+    </div>
+  </div>
+</Console>

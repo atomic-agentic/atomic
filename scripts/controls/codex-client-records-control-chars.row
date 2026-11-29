@@ -1,0 +1,1 @@
+codex-client-records-control-chars|crates/atomic-core/src/codex_client.rs|    if text.chars().any(char::is_control) {|    if false { // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- codex_client::tests::a_records_path_that_cannot_be_written_exactly_is_refused

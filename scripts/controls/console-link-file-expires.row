@@ -1,0 +1,1 @@
+console-link-file-expires|crates/atomic/src/console/session.rs|        let in_time = made_within(made, self.lifetime);|        let in_time = { let _ = made; true }; // CONTROL_OFF|-p atomic-agentic --test console_cli -- bare_atomic_on_a_terminal_gives_a_link_to_the_console_a_running_serve_serves

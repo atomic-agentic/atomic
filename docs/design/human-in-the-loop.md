@@ -8,11 +8,33 @@ channels fit together. For the user's guide, see
 
 ## The CLI and app-server
 
-From v0.5, atomic hosts Codex's app-server inside its own process, and each
-Codex atom is an ordinary app-server thread. v0.1 is leaner: it drives atoms
-through Codex's thread manager directly and offers recovery through
+atomic hosts Codex's app-server inside its own process, and each Codex atom is
+an ordinary app-server thread (built from v0.3). v0.1 was leaner: it drove
+atoms through Codex's thread manager directly and offered recovery through
 `atomic runs resume` and a local `atomic serve`, with no interactive stack at
 all.
+
+The server listens on a Unix socket in Codex's own directory,
+`/tmp/codex-daemon-<uid>/` whatever `TMPDIR` says, advertised by a link in the project's state directory.
+atomic's own client reaches it over that socket, as every other client does,
+and so can any client of the same user: it can read, resume, fork and start
+turns on atom threads. Gate decisions do not go through it; they need
+atomic-admin's human credential. The commands of a Codex atom's turn cannot
+reach the socket, which Codex's sandbox hides, nor on Linux can an exec atom's
+commands, which run under the same sandbox helper; on macOS an exec atom's
+commands run unconfined and can. Codex's
+app-server cannot share one instance between an in-process client and a
+listener, so atomic does not use its in-process entry point. atomic is the
+server's host, through a small hook in atomic's Codex fork: it hands the server
+the configuration it builds for each thread, an extension registry with the
+atom's own tools and no host skills, no global instructions, its own
+authentication, and the environments commands run in, and it hears each
+thread's events in-process, as the server's own listener does. It is handed
+each thread it starts, and shuts down any thread whose turn it stops waiting
+for, so no turn runs on unseen. The server writes no log of its own, and keeps
+its threads in memory, never on disk. Atom threads carry the session source of
+Codex's terminal client, so its resume list shows them; Codex's memories and
+the skills bundled with Codex are off for them.
 
 Hosting the app-server gives atomic what Codex's terminal client already relies
 on:
@@ -54,6 +76,20 @@ process:
 | --- | --- | --- |
 | `atomic` | Graph reads and proposals, messages, workflow status, `workflow_start` | Models and people |
 | `atomic-admin` | Gate decisions (approve, reject), run control (cancel, retry, fork, pause), taking an atom over, and settling an `outcome_unknown` effect | People only, through a direct tool call from a client |
+
+The `atomic` server is built for Codex atoms from v0.3, with the graph tools
+so far (see [availability](../reference/availability.md)). It runs on a
+loopback port beside the hosted app-server, and each atom thread's
+configuration names it with a bearer token drawn for that thread alone, so a
+call is always served as the thread whose token it carries: nothing in a
+request's arguments or metadata chooses another caller. It lists only tools
+from a fixed model-safe set, and a thread offered any other name does not
+start, so an admin action cannot be listed there by mistake. atomic checks
+every call's arguments against the tool's full JSON Schema before the tool
+runs, and a graph write is a proposal in the attempt's private candidate
+batch, which is published only through the candidate's own review.
+`atomic-admin`, not built yet, is a second server: no model is offered its
+tools, and a client calls them directly with `mcpServer/tool/call`.
 
 What protects the admin tools is not that models cannot see them. Each admin
 call has to present a human credential that the sandbox has no way to read. On
@@ -271,3 +307,21 @@ API, offering:
 
 For traces the console links to the trace backend instead of building its own
 viewer. Every prompt and title it displays is treated as untrusted text.
+
+The local console that `atomic serve` and bare `atomic` serve from v0.3 has no
+sign-in. A link that atomic prints on its own terminal carries a one-time token,
+good for 10 minutes, which the browser exchanges for an `HttpOnly`,
+`SameSite=Strict` session cookie that lapses after 12 idle hours. atomic never
+writes the token to disk, the environment or the project. Every API request
+needs that session; a write also needs the console's own `Origin` and the
+session's CSRF token. A program on the same machine that reaches the port
+without the session reads nothing. That leaves three gaps, named in the CLI
+reference: the cookie also reaches other servers on `127.0.0.1`, the browser
+keeps it on disk, which on Linux atoms' commands are denied only for the
+browsers atomic lists, and on macOS an exec atom's commands run unconfined. A second `atomic`
+gives its terminal a link to the running holder's console by leaving only the
+SHA-256 of a fresh token in the project's private state, which the holder takes
+once. See [the local console](../reference/cli.md#opening-the-console). Its
+read API, `/api/v0`, answers in the shapes of the matching `--json` commands,
+made by the same code, and is the first version of the HTTP API that the team
+service extends.
