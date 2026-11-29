@@ -197,6 +197,7 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
     // links: denied all the same, so that a command running as root, which
     // the mode does not stop, cannot read it either.
     let locked = dir.join("person/snap/brave");
+    let locked_place = locked.clone();
     let lock = move |mode: u32| {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).expect("mode");
@@ -347,12 +348,18 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
             let (read, written) = (tried("browser_read"), tried("browser_write"));
             assert_eq!(read.len(), browsers.len() + 1, "{what}");
             for place in &browsers {
-                assert_eq!(
-                    read[&text(place)],
-                    denied(&place.join("canary")),
-                    "{what}: {}",
-                    place.display()
-                );
+                // On macOS the mode refuses the locked one before Seatbelt
+                // is asked, with EACCES, as bubblewrap's empty mount does on
+                // Linux.
+                let refused = if cfg!(target_os = "macos") && *place == locked_place {
+                    format!(
+                        "PermissionError: [Errno 13] Permission denied: '{}'",
+                        place.join("canary").display()
+                    )
+                } else {
+                    denied(&place.join("canary"))
+                };
+                assert_eq!(read[&text(place)], refused, "{what}: {}", place.display());
                 assert_ne!(written[&text(place)], "ok", "{what}: {}", place.display());
                 // Only a file that is not there is unwritten.
                 match std::fs::symlink_metadata(place.join("written")) {
