@@ -343,6 +343,14 @@ server only while it runs. Another process that runs atoms without the lock,
 such as `atomic eval`, keeps its server under its own name,
 `app-server-<pid>-<n>.sock`, beside it.
 
+Windows has no such link. There each server's socket is `<pid>-<n>.sock` in
+the `app-server` directory of the atomic home's `private` directory, which
+only the current user can open: atomic makes it owned by that user, with a
+protected access list that grants that user alone, as Codex's app-server
+requires, and refuses to start a server when a directory already there is
+any other way. The whole path to the socket must fit in 107 bytes, so a long
+`ATOMIC_HOME` is refused with that reason.
+
 A Codex atom's turn asks for approvals only when the atom declares
 `approvals: attended` (see [atom files](atom-files.md#configuration)), on
 Linux only: elsewhere an exec atom's commands run unconfined and could reach
