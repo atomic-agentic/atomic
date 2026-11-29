@@ -5061,7 +5061,6 @@ where
         codex_home,
         records: records.as_deref(),
         endpoint: &endpoint,
-        config: &config,
         instructions: user_instructions_provider,
         socket_dir: match guard {
             StateGuard::Deny(private) => &private.state_dir,
@@ -5203,9 +5202,12 @@ where
             },
         }
     };
-    // atomic stops listening; the server unloads the thread.
-    drop(thread);
-    outcome
+    // However the conversation ended, the thread is shut down and waited
+    // for before the workspace it ran in is closed.
+    let stopped = thread.stop().await;
+    let outcome = outcome?;
+    stopped?;
+    Ok(outcome)
 }
 
 /// Codex finds repository instructions on its own: it walks up from a
@@ -5224,6 +5226,18 @@ where
 /// on the answer in [`ATOMIC_NEEDS_HOST_SKILLS`], and [`NoHostInstructions`]
 /// replaces Codex's host provider. With nothing read, a step's repair and
 /// resume turns see the same instructions as its first.
+fn no_bundled_skills() -> codex_config::TomlValue {
+    use codex_config::TomlValue;
+    let table = |key: &str, value: TomlValue| {
+        let mut table = TomlValue::Table(Default::default());
+        if let TomlValue::Table(entries) = &mut table {
+            entries.insert(key.to_owned(), value);
+        }
+        table
+    };
+    table("bundled", table("enabled", TomlValue::Boolean(false)))
+}
+
 fn no_repository_instructions() -> (usize, Option<TrustLevel>) {
     (0, Some(TrustLevel::Untrusted))
 }
@@ -5290,6 +5304,10 @@ async fn new_config_reading(
             "chatgpt_base_url".to_owned(),
             codex_config::TomlValue::String(chatgpt_base_url.clone()),
         );
+        // No skill bundled with Codex either, and none installed in the
+        // Codex home for one: an atom's inputs are what its file declares.
+        // `scripts/controls/bundled-skills-off.row` switches this off.
+        table.insert("skills".to_owned(), no_bundled_skills());
     }
     // Preserve auth restrictions for every manager rebuilt from Config without importing
     // execution settings, plugins, or hooks from the bootstrap configuration.
@@ -5980,19 +5998,13 @@ async fn run_turn(
     recorder: &mut ProgressLog<'_>,
 ) -> (anyhow::Result<String>, Progress) {
     let mut progress = Progress::default();
-    let mut turn_id = None;
     let ended = match time {
-        None => turn(thread, spec, &mut progress, recorder, &mut turn_id).await,
+        None => turn(thread, spec, &mut progress, recorder).await,
         Some(time) => {
-            match tokio::time::timeout(
-                time,
-                turn(thread, spec, &mut progress, recorder, &mut turn_id),
-            )
-            .await
-            {
+            match tokio::time::timeout(time, turn(thread, spec, &mut progress, recorder)).await {
                 Ok(ended) => ended,
                 Err(_) => {
-                    interrupt(thread, turn_id.as_deref(), &mut progress).await;
+                    interrupt(thread, &mut progress).await;
                     Err(anyhow::Error::new(CutOff(time)))
                 }
             }
@@ -6004,12 +6016,8 @@ async fn run_turn(
 /// Interrupt the running turn and wait, briefly, for it to stop, keeping
 /// any usage it reports on the way. A turn that completed before the
 /// interrupt took says so; one aborted keeps where it was when stopped.
-async fn interrupt(
-    thread: &mut app_server::HostedThread,
-    turn_id: Option<&str>,
-    progress: &mut Progress,
-) {
-    if thread.interrupt(turn_id).await.is_err() {
+async fn interrupt(thread: &mut app_server::HostedThread, progress: &mut Progress) {
+    if thread.interrupt().await.is_err() {
         return;
     }
     let _ = tokio::time::timeout(INTERRUPT_PATIENCE, async {
@@ -6036,14 +6044,13 @@ async fn turn(
     spec: &TurnSpec,
     progress: &mut Progress,
     recorder: &mut ProgressLog<'_>,
-    turn_id: &mut Option<String>,
 ) -> anyhow::Result<String> {
     // Codex sends TurnComplete before it marks the thread idle, and a
     // `turn/start` on a busy thread steers the turn it is busy with. That
     // window is short: wait, for a bounded time, until the server says the
     // thread is idle.
     thread.await_idle(NOT_IDLE_PATIENCE).await?;
-    *turn_id = Some(thread.start_turn(spec).await?);
+    thread.start_turn(spec).await?;
 
     loop {
         let event = thread.next_event().await.context("read Codex event")?;

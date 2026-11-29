@@ -126,6 +126,34 @@ uhsuBPQ3DUDGwvqgzzvxwQwVpx+OJY+pMbtIW9KeONvbBzl4NU/jopna
 -----END PRIVATE KEY-----
 ";
 
+/// Run the ignored test `test` (its full path) of this test binary in a
+/// process of its own, with `CODEX_CA_CERTIFICATE` naming [`test_ca_file`]
+/// and `env` besides, and panic unless that one test passes. Every Codex client of a process
+/// reads the variable as it is built, so it is set only where one test runs
+/// alone, never changed under another's feet.
+pub fn run_trusting_test_ca(test: &str, env: &[(&str, &str)]) {
+    let ca = test_ca_file().expect("the test CA's file");
+    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            "--ignored",
+            "--exact",
+            test,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CODEX_CA_CERTIFICATE", ca)
+        .envs(env.iter().copied())
+        .output()
+        .expect("run the test in a process of its own");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{test} in its own process: {}\nstdout: {stdout}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A file holding [`TEST_CA_PEM`], written once for the process in its
 /// temporary directory.
 pub fn test_ca_file() -> std::io::Result<std::path::PathBuf> {

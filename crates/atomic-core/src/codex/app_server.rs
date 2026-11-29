@@ -27,14 +27,15 @@ use codex_app_server::{
     PluginStartupTasks, RemoteControlStartupMode,
 };
 use codex_app_server_protocol::ThreadStartParams;
+use codex_core_api::{CodexThread, Op};
 use codex_extension_api::{ExtensionEventSink, ExtensionRegistry, ExtensionRegistryBuilder};
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::Event;
 use futures_util::stream::{SplitSink, StreamExt};
 use futures_util::{FutureExt, SinkExt};
 use serde_json::{Value, json};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -53,6 +54,21 @@ const START_PATIENCE: Duration = Duration::from_secs(60);
 /// How long a request waits for its reply.
 const REQUEST_PATIENCE: Duration = Duration::from_secs(120);
 
+/// How long a thread atomic stops has to shut down.
+const STOP_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Whether the hosted server writes logs of its own: its standard-error
+/// printer, its log database and its feedback buffer. It does not: what it
+/// would log is outside atomic's redaction and its `--json` output.
+/// `scripts/controls/hosted-server-logs.row` switches this off.
+const SERVER_LOGS: bool = false;
+
+/// Why a turn ends when the thread's server stops under it.
+const SERVER_STOPPED: &str = "Codex's app-server stopped while the turn ran";
+
+/// Why a turn ends when its thread stops under it.
+const THREAD_STOPPED: &str = "the Codex thread stopped while the turn ran";
+
 /// One app-server for one Codex home and sign-in, hosted on the runtime
 /// that started it. It stops with that runtime; stopping it sooner, and
 /// atomic's own signal handling around it, are left to the process's
@@ -69,8 +85,10 @@ type ServerKey = (PathBuf, Option<PathBuf>);
 
 static SERVERS: Mutex<Option<HashMap<ServerKey, Arc<Hosted>>>> = Mutex::new(None);
 
-/// Held while a server is looked up and, if need be, started.
-static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Held, for one key, while its server is looked up and, if need be,
+/// started: two turns never start two servers for one home, and a start
+/// for one home never waits on another's.
+static STARTING: Mutex<Option<HashMap<ServerKey, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
 
 /// Servers started by this process, so each has a socket of its own.
 static STARTED: AtomicU64 = AtomicU64::new(0);
@@ -100,6 +118,9 @@ pub(super) struct AtomHost {
     /// `thread/start` names.
     pending: Mutex<HashMap<String, Config>>,
     threads: Threads,
+    /// The threads the server has started, as it hands them over, so that
+    /// atomic can interrupt and shut down its own.
+    started: Mutex<HashMap<ThreadId, Weak<CodexThread>>>,
 }
 
 impl AppServerHost for AtomHost {
@@ -153,6 +174,16 @@ impl AppServerHost for AtomHost {
         Box::pin(std::future::ready(answer))
     }
 
+    fn on_thread_started(&self, thread_id: ThreadId, thread: &Arc<CodexThread>) {
+        let mut started = self.started.lock().expect("started threads");
+        started.retain(|_, thread| thread.strong_count() > 0);
+        started.insert(thread_id, Arc::downgrade(thread));
+    }
+
+    fn installs_tracing(&self) -> bool {
+        SERVER_LOGS
+    }
+
     fn on_thread_event(&self, thread_id: ThreadId, event: &Event) {
         let threads = self.threads.lock().expect("hosted threads");
         if let Some(hooks) = threads.get(&thread_id) {
@@ -196,8 +227,6 @@ pub(super) struct ServerPlan<'a> {
     /// commands are denied, or else its Codex home.
     pub(super) records: Option<&'a Path>,
     pub(super) endpoint: &'a ModelEndpoint,
-    /// A thread's configuration, which the server's is made from.
-    pub(super) config: &'a Config,
     /// Where threads' global instructions come from.
     pub(super) instructions: Arc<dyn UserInstructionsProvider>,
     /// Where the server's socket is advertised: the project's state
@@ -215,9 +244,15 @@ impl Hosted {
                 .as_ref()
                 .map(|s| s.auth_home().to_path_buf()),
         );
-        // One start at a time, so two turns never start two servers for
-        // one home.
-        let _starting = STARTING.lock().await;
+        let starting = Arc::clone(
+            STARTING
+                .lock()
+                .expect("hosted server starts")
+                .get_or_insert_with(HashMap::new)
+                .entry(key.clone())
+                .or_default(),
+        );
+        let _starting = starting.lock().await;
         if let Some(running) = SERVERS
             .lock()
             .expect("hosted servers")
@@ -257,7 +292,11 @@ impl Hosted {
             // `scripts/controls/hosted-socket-unseen.row` switches this off.
             Err(e) => return Err(stale_socket_unseen(e, &socket)),
         }
-        let mut config = plan.config.clone();
+        forget_dead_servers(socket_dir).await;
+        // The server's own configuration, built for no thread: a thread
+        // started without atomic's key, by another client, gets nothing of
+        // an atom's settings.
+        let mut config = new_config(plan.endpoint, home, home, plan.paths.0.clone()).await?;
         config.codex_home =
             AbsolutePathBuf::from_absolute_path(home).context("resolve the server's home")?;
         config.sqlite = SqliteConfig::from_sqlite_home_with_nfs_enforcement(
@@ -269,13 +308,12 @@ impl Hosted {
         // Threads are kept, named and listed for as long as the server runs,
         // and never written down: what a turn sends and what a provider
         // echoes back stays off the disk, as it did before atoms ran here.
-        config.experimental_thread_store = ThreadStoreConfig::InMemory {
-            id: format!("atomic-{}-{n}", std::process::id()),
-        };
-        let auth = server_auth(plan.endpoint, plan.config).await?;
+        // `scripts/controls/hosted-thread-store.row` switches this off.
+        config.experimental_thread_store = in_memory_store(n);
+        let auth = server_auth(plan.endpoint, &config).await?;
         let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
-            plan.config.codex_self_exe.clone(),
-            plan.config.codex_linux_sandbox_exe.clone(),
+            config.codex_self_exe.clone(),
+            config.codex_linux_sandbox_exe.clone(),
         )?;
         let environments = Arc::new(local_environment(local_runtime_paths).await?);
         let host = Arc::new(AtomHost {
@@ -285,6 +323,7 @@ impl Hosted {
             instructions: Arc::clone(&plan.instructions),
             pending: Mutex::new(HashMap::new()),
             threads: Arc::new(Mutex::new(HashMap::new())),
+            started: Mutex::new(HashMap::new()),
         });
         let options = AppServerRuntimeOptions {
             plugin_startup_tasks: PluginStartupTasks::Skip,
@@ -303,7 +342,7 @@ impl Hosted {
         };
         let mut server = tokio::spawn(codex_app_server::run_main_with_transport_options(
             plan.paths.0.clone(),
-            server_overrides(plan.config),
+            server_overrides(&host.config),
             codex_config::LoaderOverrides::default(),
             /*strict_config*/ false,
             /*default_analytics_enabled*/ false,
@@ -368,31 +407,31 @@ impl Hosted {
         tools: Option<NativeToolContributor>,
         name: Option<&str>,
     ) -> anyhow::Result<HostedThread> {
-        let client = Client::connect(&self.socket).await?;
         let key = thread_key()?;
-        self.host
-            .pending
-            .lock()
-            .expect("pending threads")
-            .insert(key.clone(), config);
+        // Taken by the server, or, however this ends, never to be.
+        let pending = Pending::insert(Arc::clone(&self.host), key.clone(), config);
+        let client = Client::connect(&self.socket).await?;
         let started = client
             .request(
                 "thread/start",
                 json!({ "config": { THREAD_KEY: key }, "ephemeral": false }),
             )
             .await;
-        // Taken by the server, or never to be.
-        self.host
-            .pending
-            .lock()
-            .expect("pending threads")
-            .remove(&key);
+        drop(pending);
         let started = started.context("start Codex thread")?;
         let id = started["thread"]["id"]
             .as_str()
             .context("thread/start answered with no thread id")?
             .to_owned();
         let thread_id = ThreadId::from_string(&id).context("thread/start answered a bad id")?;
+        let codex_thread = self
+            .host
+            .started
+            .lock()
+            .expect("started threads")
+            .remove(&thread_id)
+            .and_then(|thread| thread.upgrade())
+            .context("the app-server did not hand over the thread it started")?;
         let (events, received) = mpsc::unbounded_channel();
         self.host.threads.lock().expect("hosted threads").insert(
             thread_id,
@@ -401,24 +440,106 @@ impl Hosted {
                 tools: tools.map(Arc::new),
             },
         );
-        let thread = HostedThread {
+        // From here on, however this ends, the thread is stopped and its
+        // hooks are removed.
+        let mut thread = HostedThread {
             hosted: Arc::clone(self),
             client,
             id,
             thread_id,
+            thread: codex_thread,
             events: received,
+            stopped: false,
         };
         if let Some(name) = name {
-            thread
+            let named = thread
                 .client
                 .request(
                     "thread/name/set",
                     json!({ "threadId": thread.id, "name": name }),
                 )
                 .await
-                .context("name the Codex thread")?;
+                .context("name the Codex thread");
+            if let Err(e) = named {
+                let _ = thread.stop().await;
+                return Err(e);
+            }
         }
         Ok(thread)
+    }
+}
+
+/// A configuration waiting under its key for the `thread/start` that names
+/// it, removed when this is dropped, whether the start was answered, failed
+/// or was abandoned.
+struct Pending {
+    host: Arc<AtomHost>,
+    key: String,
+}
+
+impl Pending {
+    fn insert(host: Arc<AtomHost>, key: String, config: Config) -> Self {
+        host.pending
+            .lock()
+            .expect("pending threads")
+            .insert(key.clone(), config);
+        Self { host, key }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.host
+            .pending
+            .lock()
+            .expect("pending threads")
+            .remove(&self.key);
+    }
+}
+
+/// The in-memory thread store of server `n`.
+fn in_memory_store(n: u64) -> ThreadStoreConfig {
+    ThreadStoreConfig::InMemory {
+        id: format!("atomic-{}-{n}", std::process::id()),
+    }
+}
+
+/// Remove the links, in `dir`, of servers that are gone: a link
+/// `app-server-<pid>-<n>.sock` of another process whose socket no longer
+/// answers, and that socket too. A socket that answers is a live server's,
+/// whatever its pid, and stays. This is tidying, not a check: whatever it
+/// cannot tell is left as it is.
+async fn forget_dead_servers(dir: &Path) {
+    let own = format!("app-server-{}-", std::process::id());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("app-server-") || !name.ends_with(".sock") || name.starts_with(&own) {
+            continue;
+        }
+        let link = entry.path();
+        let Ok(target) = std::fs::read_link(&link) else {
+            continue;
+        };
+        let target = dir.join(target);
+        match codex_uds::UnixStream::connect(&target).await {
+            Ok(_) => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                let _ = std::fs::remove_file(&link);
+                if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+            Err(_) => continue,
+        }
     }
 }
 
@@ -473,24 +594,51 @@ async fn server_auth(
 }
 
 /// One running thread on a hosted server, with atomic's own connection to
-/// it. Dropping it stops listening: the server unloads the thread once no
-/// client is subscribed to it.
+/// it and the thread itself. It is shut down by [`HostedThread::stop`], or,
+/// if that never runs, as the step that ran it is abandoned, when this is
+/// dropped: a turn atomic stops waiting for never runs on.
 pub(super) struct HostedThread {
     hosted: Arc<Hosted>,
     client: Client,
     /// The thread's id, as the protocol spells it.
     pub(super) id: String,
     thread_id: ThreadId,
+    thread: Arc<CodexThread>,
     events: mpsc::UnboundedReceiver<Event>,
+    stopped: bool,
 }
 
 impl HostedThread {
-    /// The thread's next event.
+    /// The thread's next event. Fails, rather than waits on, a thread that
+    /// has stopped or a server that has.
     pub(super) async fn next_event(&mut self) -> anyhow::Result<Event> {
-        self.events
-            .recv()
-            .await
-            .context("the app-server stopped sending the thread's events")
+        let mut check = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            tokio::select! {
+                biased;
+                event = self.events.recv() => {
+                    return event.context("the app-server stopped sending the thread's events");
+                }
+                () = self.thread.wait_until_terminated() => bail!(THREAD_STOPPED),
+                _ = check.tick() => {
+                    // `scripts/controls/hosted-server-gone.row` switches this off.
+                    if self.hosted.server.is_finished() {
+                        bail!(SERVER_STOPPED);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shut the thread down and wait for it, a bounded time: whatever turn it
+    /// runs ends, and it makes no further model call. Fails if it does not.
+    pub(super) async fn stop(&mut self) -> anyhow::Result<()> {
+        self.stopped = true;
+        match tokio::time::timeout(STOP_PATIENCE, self.thread.shutdown_and_wait()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(anyhow::Error::new(e).context("shut down the Codex thread")),
+            Err(_) => bail!("the Codex thread did not stop within {STOP_PATIENCE:?}"),
+        }
     }
 
     /// Wait until the thread is idle, as `thread/read` reports it, so the
@@ -535,40 +683,13 @@ impl HostedThread {
             .context("turn/start answered with no turn id")
     }
 
-    /// Ask the server to interrupt turn `turn`, or, when its id never came
-    /// back, the thread's turn still in progress.
-    pub(super) async fn interrupt(&self, turn: Option<&str>) -> anyhow::Result<()> {
-        let turn = match turn {
-            Some(turn) => turn.to_owned(),
-            None => {
-                let read = self
-                    .client
-                    .request(
-                        "thread/read",
-                        json!({ "threadId": self.id, "includeTurns": true }),
-                    )
-                    .await?;
-                let running = read["thread"]["turns"].as_array().and_then(|turns| {
-                    turns
-                        .iter()
-                        .rev()
-                        .find(|t| t["status"] == "inProgress")
-                        .and_then(|t| t["id"].as_str())
-                        .map(str::to_owned)
-                });
-                match running {
-                    Some(turn) => turn,
-                    None => return Ok(()),
-                }
-            }
-        };
-        self.client
-            .request(
-                "turn/interrupt",
-                json!({ "threadId": self.id, "turnId": turn }),
-            )
+    /// Interrupt the thread's running turn, if it has one.
+    pub(super) async fn interrupt(&self) -> anyhow::Result<()> {
+        self.thread
+            .submit(Op::Interrupt)
             .await
             .map(|_| ())
+            .context("interrupt the Codex turn")
     }
 }
 
@@ -580,6 +701,33 @@ impl Drop for HostedThread {
             .lock()
             .expect("hosted threads")
             .remove(&self.thread_id);
+        if !self.stopped {
+            // `scripts/controls/hosted-thread-dropped.row` switches this off.
+            stop_on_drop(Arc::clone(&self.thread));
+        }
+    }
+}
+
+/// Shut down `thread`, whose step was abandoned before it stopped it, and
+/// wait for it as [`HostedThread::stop`] does, before going on: on a
+/// multi-thread runtime, by blocking this worker; on any other, the
+/// shutdown is started and not waited for, and that is said.
+fn stop_on_drop(thread: Arc<CodexThread>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        // No runtime: the process is ending, and the thread with it.
+        return;
+    };
+    let stop = async move { tokio::time::timeout(STOP_PATIENCE, thread.shutdown_and_wait()).await };
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        handle.spawn(stop);
+        crate::log_line!("an abandoned Codex thread is being shut down without waiting");
+        return;
+    }
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::task::block_in_place(|| handle.block_on(stop))
+    }));
+    if !matches!(stopped, Ok(Ok(Ok(())))) {
+        crate::log_line!("an abandoned Codex thread did not shut down within {STOP_PATIENCE:?}");
     }
 }
 
@@ -815,15 +963,11 @@ mod tests {
             sign_in: None,
         };
         let paths = CodexPaths::without_helpers();
-        let config = new_config(&endpoint, home, home, paths.0.clone())
-            .await
-            .expect("a thread's configuration");
         Hosted::for_plan(ServerPlan {
             paths: &paths,
             codex_home: home,
             records: None,
             endpoint: &endpoint,
-            config: &config,
             instructions: Arc::new(NoHostInstructions),
             socket_dir: home,
         })
@@ -847,9 +991,6 @@ mod tests {
                 sign_in: None,
             };
             let paths = CodexPaths::without_helpers();
-            let config = new_config(&endpoint, &home, &home, paths.0.clone())
-                .await
-                .expect("a thread's configuration");
             std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000))
                 .expect("make the home unsearchable");
             let started = Hosted::for_plan(ServerPlan {
@@ -857,7 +998,6 @@ mod tests {
                 codex_home: &home,
                 records: None,
                 endpoint: &endpoint,
-                config: &config,
                 instructions: Arc::new(NoHostInstructions),
                 socket_dir: &home,
             })
@@ -1005,6 +1145,371 @@ mod tests {
                 "{} is not in {ids:?}",
                 report.thread_id
             );
+        });
+    }
+
+    fn endpoint_of(model: &FakeModel) -> ModelEndpoint {
+        ModelEndpoint {
+            base_url: model.base_url(),
+            model: "synthetic".into(),
+            api_key_env: None,
+            sign_in: None,
+        }
+    }
+
+    /// One turn of `prompt` on a hosted thread of `home`, with `meter`.
+    async fn one_hosted_turn(
+        home: &Path,
+        model: &FakeModel,
+        meter: &Metering,
+        prompt: &str,
+        tools: Option<Arc<dyn NativeToolHost>>,
+    ) -> anyhow::Result<(String, ThreadReport)> {
+        converse_async(
+            &CodexPaths::without_helpers(),
+            home,
+            home,
+            &endpoint_of(model),
+            meter,
+            &StateGuard::NoProjectState,
+            &TurnSpec {
+                prompt: prompt.into(),
+                native_tools: tools,
+                ..TurnSpec::default()
+            },
+            |_| std::future::ready(None),
+        )
+        .await
+    }
+
+    /// A model that answers its first call three seconds late with a call
+    /// of a tool no thread has, which, were the turn still running, Codex
+    /// would answer and call the model again.
+    async fn slow_tool_caller() -> FakeModel {
+        FakeModel::start(vec![
+            Reply::Delayed {
+                after: Duration::from_secs(3),
+                reply: Box::new(Reply::Tool {
+                    name: "graph_absent".into(),
+                    arguments: json!({}),
+                }),
+            },
+            Reply::Text("pong".into()),
+        ])
+        .await
+        .expect("fake model")
+    }
+
+    /// A meter that gives every turn one second.
+    struct OneSecond;
+
+    impl crate::usage::Meter for OneSecond {
+        fn admit(&self, call: crate::usage::Call) -> crate::usage::MeterFuture<'_, Ticket> {
+            Box::pin(async move {
+                Ok(Ticket {
+                    request: "run-1:step:0".into(),
+                    attempt: 1,
+                    model: call.model,
+                    admitted: std::time::Instant::now(),
+                    limit: crate::usage::Limit {
+                        output_tokens: None,
+                        time: Some(Duration::from_secs(1)),
+                    },
+                    bounded_by: None,
+                    release: crate::usage::Release::default(),
+                })
+            })
+        }
+
+        fn settle(&self, _: Ticket, _: Outcome) -> crate::usage::MeterFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A turn cut off at its reserved time makes no model call after atomic
+    /// has returned from it: its thread is shut down, not left running on
+    /// the server.
+    #[test]
+    fn a_cut_off_turn_makes_no_model_call_after_atomic_returns() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("cut-off");
+            let model = slow_tool_caller().await;
+            let ended = one_hosted_turn(
+                &home,
+                &model,
+                &Metering::new(Arc::new(OneSecond)),
+                "ping",
+                None,
+            )
+            .await;
+            let error = ended.expect_err("cut off");
+            assert!(format!("{error:#}").contains("cut off"), "{error:#}");
+            assert_eq!(model.calls(), 1, "calls when atomic returned");
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert_eq!(model.calls(), 1, "a call made after atomic returned");
+        });
+    }
+
+    /// Nor does a turn whose step is abandoned, its future dropped, as a
+    /// caller's timeout drops it: the thread is shut down as it is dropped.
+    #[test]
+    fn an_abandoned_turn_makes_no_model_call_after_its_step_is_dropped() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("abandoned");
+            let model = slow_tool_caller().await;
+            {
+                let meter = Metering::none();
+                let turn = one_hosted_turn(&home, &model, &meter, "ping", None);
+                tokio::pin!(turn);
+                // Driven until its model call is in flight, then dropped, as
+                // a caller's timeout would drop it.
+                let until = std::time::Instant::now() + Duration::from_secs(30);
+                while model.calls() < 1 {
+                    assert!(std::time::Instant::now() < until, "the turn never called");
+                    tokio::select! {
+                        ended = &mut turn => panic!("the turn ended: {ended:?}"),
+                        () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                }
+            }
+            assert_eq!(model.calls(), 1, "calls when the step was dropped");
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert_eq!(model.calls(), 1, "a call made after the step was dropped");
+        });
+    }
+
+    /// A turn whose server stops under it fails, and says so, instead of
+    /// waiting forever for events that will not come.
+    #[test]
+    fn a_turn_whose_server_stops_fails_and_says_so() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("server-stops");
+            let gate = home.join("never");
+            let model = FakeModel::start(vec![Reply::Gated {
+                file: gate,
+                reply: Box::new(Reply::Text("pong".into())),
+            }])
+            .await
+            .expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let turn = tokio::spawn({
+                let home = home.clone();
+                async move {
+                    let model = model;
+                    let ended =
+                        one_hosted_turn(&home, &model, &Metering::none(), "ping", None).await;
+                    (ended, model)
+                }
+            });
+            // Once the turn waits on the model, the server goes.
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while !hosted
+                .host
+                .threads
+                .lock()
+                .expect("threads")
+                .values()
+                .next()
+                .is_some()
+            {
+                assert!(std::time::Instant::now() < until, "the turn never started");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            hosted.server.abort();
+            let (ended, _model) = tokio::time::timeout(Duration::from_secs(30), turn)
+                .await
+                .expect("the turn ended")
+                .expect("the turn's task");
+            let error = ended.expect_err("the server stopped");
+            assert!(format!("{error:#}").contains(SERVER_STOPPED), "{error:#}");
+        });
+    }
+
+    /// Every file under `dir`, at any depth.
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut queue = vec![dir.to_owned()];
+        while let Some(dir) = queue.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => queue.push(entry.path()),
+                    Ok(kind) if kind.is_file() => found.push(entry.path()),
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    /// A hosted turn leaves nothing of itself on disk: no skill bundled
+    /// with Codex installed in the home, no rollout or thread record (the
+    /// server keeps its threads in memory), and no log of the server's own
+    /// holding what the turn sent; the server writes no log at all.
+    #[test]
+    fn a_hosted_turn_leaves_no_skill_log_or_record_on_disk() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("nothing-on-disk");
+            let model = FakeModel::start(vec![Reply::Text("pong".into())])
+                .await
+                .expect("fake model");
+            let canary = "HOSTED-TURN-CANARY-a8f3";
+            let (answer, _) = one_hosted_turn(&home, &model, &Metering::none(), canary, None)
+                .await
+                .expect("one turn");
+            assert_eq!(answer, "pong");
+            assert!(
+                model.requests()[0].to_string().contains(canary),
+                "the turn sent it"
+            );
+            assert!(
+                !home.join("skills").exists(),
+                "bundled skills were installed"
+            );
+            assert!(!home.join("sessions").exists(), "a rollout was written");
+            for file in files_under(&home) {
+                let bytes = std::fs::read(&file).unwrap_or_default();
+                assert!(
+                    !bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                    "{} holds what the turn sent",
+                    file.display()
+                );
+            }
+            let hosted = hosted(&home, &model).await;
+            let client = Client::connect(&hosted.socket).await.expect("a client");
+            let upload = client
+                .request("feedback/upload", json!({ "classification": "bug" }))
+                .await
+                .expect_err("feedback upload");
+            assert!(format!("{upload:#}").contains("disabled"), "{upload:#}");
+        });
+    }
+
+    /// A thread start abandoned before it was answered, or refused, leaves
+    /// no configuration waiting under its key, and no hooks.
+    #[test]
+    fn a_thread_start_abandoned_or_refused_leaves_nothing_waiting() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("abandoned-start");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let endpoint = endpoint_of(&model);
+            let config = || new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0);
+            // Abandoned: polled once, as far as its first wait, then dropped.
+            {
+                let start = hosted.start_thread(config().await.expect("config"), None, None);
+                tokio::pin!(start);
+                let polled = futures_util::poll!(start.as_mut());
+                assert!(polled.is_pending(), "the start finished at once");
+                assert_eq!(
+                    hosted.host.pending.lock().expect("pending").len(),
+                    1,
+                    "the configuration waits while the start does"
+                );
+            }
+            assert!(hosted.host.pending.lock().expect("pending").is_empty());
+            assert!(hosted.host.threads.lock().expect("threads").is_empty());
+            // Refused after it started: a name the server will not set.
+            let refused = hosted
+                .start_thread(config().await.expect("config"), None, Some("   "))
+                .await;
+            let error = refused.err().expect("a thread named with nothing");
+            assert!(
+                format!("{error:#}").contains("name the Codex thread"),
+                "{error:#}"
+            );
+            assert!(hosted.host.pending.lock().expect("pending").is_empty());
+            assert!(hosted.host.threads.lock().expect("threads").is_empty());
+        });
+    }
+
+    /// Two atoms' threads on one server, at once: the one with native tools
+    /// is offered them, the other, asking through the same registry by its
+    /// own thread, is not.
+    #[test]
+    fn only_the_thread_given_native_tools_is_offered_them() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("tools-per-thread");
+            let gate = home.join("release");
+            let model = FakeModel::respond({
+                let gate = gate.clone();
+                move |request| {
+                    if request.to_string().contains("WITH-TOOLS") {
+                        Reply::Gated {
+                            file: gate.clone(),
+                            reply: Box::new(Reply::Text("with".into())),
+                        }
+                    } else {
+                        Reply::Text("without".into())
+                    }
+                }
+            })
+            .await
+            .expect("fake model");
+            let model = Arc::new(model);
+            let with = tokio::spawn({
+                let (home, model) = (home.clone(), Arc::clone(&model));
+                async move {
+                    one_hosted_turn(
+                        &home,
+                        &model,
+                        &Metering::none(),
+                        "WITH-TOOLS",
+                        Some(Arc::new(OneTool)),
+                    )
+                    .await
+                }
+            });
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while model.calls() < 1 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the first turn never called"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (answer, _) = one_hosted_turn(&home, &model, &Metering::none(), "PLAIN", None)
+                .await
+                .expect("the plain turn");
+            assert_eq!(answer, "without");
+            std::fs::write(&gate, "").expect("release the first turn");
+            let (answer, _) = with
+                .await
+                .expect("the first turn's task")
+                .expect("the first turn");
+            assert_eq!(answer, "with");
+            let offered = |marker: &str| {
+                model
+                    .requests()
+                    .iter()
+                    .find(|r| r.to_string().contains(marker))
+                    .map(|r| r["tools"].to_string().contains("graph_ping"))
+                    .expect("a request")
+            };
+            assert!(
+                offered("WITH-TOOLS"),
+                "the thread with tools was not offered them"
+            );
+            assert!(!offered("PLAIN"), "the other thread was offered them");
+        });
+    }
+
+    /// Codex's memories, which read and write across a person's sessions,
+    /// are off in every thread's configuration.
+    #[test]
+    fn codex_memories_are_off_for_atom_threads() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("memories");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("config");
+            assert!(!config.features.enabled(Feature::MemoryTool));
         });
     }
 }

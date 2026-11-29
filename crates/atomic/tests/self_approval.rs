@@ -1083,6 +1083,19 @@ fn an_atom_shell_cannot_create_a_human_graph_item() {
 #[test]
 fn a_signed_in_threads_command_cannot_read_the_sign_in() {
     support::require_sandbox();
+    // Codex's app-server, which the thread runs on, looks up the workspace a
+    // sign-in routes to, and reaches a ChatGPT backend only over HTTPS: the
+    // stand-in is served so, with a certificate Codex is told to trust, in a
+    // process of its own.
+    atomic_core::testing::run_trusting_test_ca(
+        "a_signed_in_threads_command_cannot_read_the_sign_in_trusting_the_test_ca",
+        &[],
+    );
+}
+
+#[test]
+#[ignore = "run by a_signed_in_threads_command_cannot_read_the_sign_in"]
+fn a_signed_in_threads_command_cannot_read_the_sign_in_trusting_the_test_ca() {
     on_codex_runtime(async {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("atomic-signed-in-sandbox-{}", std::process::id()));
@@ -1126,16 +1139,6 @@ fn a_signed_in_threads_command_cannot_read_the_sign_in() {
             dir.join("credentials").display(),
             seen.display()
         );
-        // Codex's app-server, which the thread runs on, looks up the
-        // workspace a sign-in routes to, and reaches a ChatGPT backend only
-        // over HTTPS: the stand-in is served so, with a certificate Codex is
-        // told to trust. Only this test reads or writes CODEX_CA_CERTIFICATE.
-        let ca = atomic_core::testing::test_ca_file().unwrap();
-        // SAFETY: nothing else in this binary touches it.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("CODEX_CA_CERTIFICATE", &ca);
-        }
         let model = FakeModel::start_tls(vec![
             Reply::Tool {
                 name: "exec_command".into(),

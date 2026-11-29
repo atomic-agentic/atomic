@@ -14,17 +14,25 @@ atoms through Codex's thread manager directly and offered recovery through
 `atomic runs resume` and a local `atomic serve`, with no interactive stack at
 all.
 
-The server listens on a Unix socket in the project's state directory, and
-atomic's own client reaches it over that socket, as every other client does. Codex's
+The server listens on a Unix socket in Codex's own directory under the system's
+temporary directory, advertised by a link in the project's state directory.
+atomic's own client reaches it over that socket, as every other client does,
+and so can any client of the same user: it can read, resume, fork and start
+turns on atom threads. Gate decisions do not go through it; they need
+atomic-admin's human credential. Commands an atom runs cannot reach the
+socket, which Codex's sandbox hides. Codex's
 app-server cannot share one instance between an in-process client and a
 listener, so atomic does not use its in-process entry point. atomic is the
 server's host, through a small hook in atomic's Codex fork: it hands the server
 the configuration it builds for each thread, an extension registry with the
 atom's own tools and no host skills, no global instructions, its own
 authentication, and the environments commands run in, and it hears each
-thread's events in-process, as the server's own listener does. Atom threads
-carry the session source of Codex's terminal client, so its resume list shows
-them; Codex's memories are off for them.
+thread's events in-process, as the server's own listener does. It is handed
+each thread it starts, and shuts down any thread whose turn it stops waiting
+for, so no turn runs on unseen. The server writes no log of its own, and keeps
+its threads in memory, never on disk. Atom threads carry the session source of
+Codex's terminal client, so its resume list shows them; Codex's memories and
+the skills bundled with Codex are off for them.
 
 Hosting the app-server gives atomic what Codex's terminal client already relies
 on:

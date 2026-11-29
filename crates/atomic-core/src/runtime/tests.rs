@@ -2635,17 +2635,20 @@ fn chrono_like(secs: u64) -> String {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key() {
+    // Codex's app-server looks up the workspace a sign-in routes to, and
+    // reaches a ChatGPT backend only over HTTPS: the stand-in is served so,
+    // with a certificate Codex is told to trust, in a process of its own.
+    crate::testing::run_trusting_test_ca(
+        "runtime::tests::a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key_trusting_the_test_ca",
+        &[("CODEX_API_KEY", "sk-from-the-environment")],
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run by a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key"]
+fn a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key_trusting_the_test_ca() {
     on_codex_runtime(async {
-        // Codex's app-server looks up the workspace a sign-in routes to, and
-        // reaches a ChatGPT backend only over HTTPS: the stand-in is served
-        // so, with a certificate Codex is told to trust. Only this test reads
-        // or writes CODEX_CA_CERTIFICATE.
-        let ca = crate::testing::test_ca_file().expect("the test CA's file");
-        // SAFETY: as below; nothing else in this binary touches it.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("CODEX_CA_CERTIFICATE", &ca);
-        }
         let model = FakeModel::start_tls(vec![Reply::Text(
             r#"{"category": "bug", "summary": "Export crashes.", "line": null}"#.into(),
         )])
@@ -2660,13 +2663,9 @@ fn a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key() {
             api_key_env: None,
             sign_in: Some(signed_in(&auth, &backend)),
         };
-        // A key in the environment does not replace the sign-in. Only this
-        // test reads or writes CODEX_API_KEY.
-        // SAFETY: as above; nothing else in this binary touches it.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("CODEX_API_KEY", "sk-from-the-environment");
-        }
+        // A key in the environment, which this test's own process is given,
+        // does not replace the sign-in.
+        assert!(std::env::var_os("CODEX_API_KEY").is_some());
         let (out, _) = run_codex_atom(
             &Classify,
             &Note {
@@ -2713,11 +2712,6 @@ fn a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key() {
             1,
             "{every:?}"
         );
-        // SAFETY: as above.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::remove_var("CODEX_API_KEY");
-        }
     });
 }
 

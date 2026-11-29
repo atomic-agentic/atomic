@@ -211,9 +211,15 @@ that socket, and builds the thread's configuration, extensions and instructions
 itself, as it did before. Each thread is named for its step and run
 (`<step> · <run id>`), is kept in memory for as long as the server runs and
 never written to disk, and carries the session source of Codex's terminal
-client. On a ChatGPT sign-in
-the server also looks up, at the ChatGPT backend and only over HTTPS, the
-workspace the sign-in routes to, as Codex's own clients do. Attaching another
+client. A turn atomic stops waiting for, because it was cut off, failed or
+its step was abandoned, is shut down with its thread. The server writes no
+log of its own and installs none of the skills bundled with Codex; its state
+databases (goals, memories, queue) are created, empty of atom threads, in the
+private records. Any client of the same user that reaches the socket can read,
+resume and start turns on atom threads; an atom's commands cannot reach it.
+On a ChatGPT sign-in the server also looks up, at the ChatGPT backend and only
+over HTTPS, the workspace the sign-in routes to, as Codex's own clients do.
+Attaching another
 client to the socket is not supported yet: its name changes with each process,
 and the server stops when the process does.
 `--profile` on `config`, `check`, `run`, `eval`, `serve` and `runs resume`
