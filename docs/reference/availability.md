@@ -378,7 +378,8 @@ checkpoints, and every project's
 Codex records; the credential and key directories; the default atomic home's
 data and configuration when `ATOMIC_HOME` points elsewhere; your own atomic
 configuration directory; the places in your home directory where credentials,
-shell startup files and history are kept (under both `$HOME` and the home
+shell startup files and history are kept, and the profiles and caches of the
+browsers atomic lists, read and write (under both `$HOME` and the home
 directory the system records for your user, and wherever the variables that
 move them, such as `XDG_CONFIG_HOME`, `GNUPGHOME`, `CARGO_HOME` or
 `KUBECONFIG`, put them); workload credentials (the files AWS's, Azure's and

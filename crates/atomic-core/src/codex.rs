@@ -299,9 +299,12 @@ pub struct PrivateState {
 /// Where, under the home directory, people and their tools keep
 /// credentials: denied to every atom's commands, which a model chooses.
 /// Shell startup files and history are among them, since they often export
-/// a token or hold one typed at the prompt. Entries under `.config/`,
-/// `.local/share/` and `.cache/` are denied where `XDG_CONFIG_HOME`,
-/// `XDG_DATA_HOME` and `XDG_CACHE_HOME` move them as well.
+/// a token or hold one typed at the prompt, and so are the browsers'
+/// profiles and caches, which hold every site's cookies, the local
+/// console's session among them, and the pages they cached. Entries under
+/// `.config/`, `.local/share/` and `.cache/` are denied where
+/// `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` move them as
+/// well.
 pub const HOME_SECRETS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -352,6 +355,67 @@ pub const HOME_SECRETS: &[&str] = &[
     ".psql_history",
     ".config/fish",
     ".local/share/fish",
+    // The browsers' profiles and caches: Firefox's, LibreWolf's, Chrome's
+    // in each channel, Chromium's, Brave's, Edge's, Vivaldi's and Opera's,
+    // installed natively, as a Flatpak or as a snap on Linux; then where
+    // they, and Safari, keep them on macOS, and on Windows.
+    ".mozilla",
+    ".cache/mozilla",
+    ".librewolf",
+    ".cache/librewolf",
+    ".config/google-chrome",
+    ".config/google-chrome-beta",
+    ".config/google-chrome-unstable",
+    ".cache/google-chrome",
+    ".cache/google-chrome-beta",
+    ".cache/google-chrome-unstable",
+    ".config/chromium",
+    ".cache/chromium",
+    ".config/BraveSoftware",
+    ".cache/BraveSoftware",
+    ".config/microsoft-edge",
+    ".config/microsoft-edge-beta",
+    ".config/microsoft-edge-dev",
+    ".cache/microsoft-edge",
+    ".cache/microsoft-edge-beta",
+    ".cache/microsoft-edge-dev",
+    ".config/vivaldi",
+    ".cache/vivaldi",
+    ".config/opera",
+    ".cache/opera",
+    ".var/app/org.mozilla.firefox",
+    ".var/app/io.gitlab.librewolf-community",
+    ".var/app/com.google.Chrome",
+    ".var/app/org.chromium.Chromium",
+    ".var/app/com.brave.Browser",
+    ".var/app/com.microsoft.Edge",
+    ".var/app/com.vivaldi.Vivaldi",
+    ".var/app/com.opera.Opera",
+    "snap/firefox",
+    "snap/chromium",
+    "snap/brave",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Vivaldi",
+    "Library/Caches/Google/Chrome",
+    "Library/Caches/Chromium",
+    "Library/Caches/Firefox",
+    "Library/Caches/BraveSoftware",
+    "Library/Caches/Microsoft Edge",
+    "Library/Caches/Vivaldi",
+    "Library/Caches/com.apple.Safari",
+    "Library/Cookies",
+    "Library/Safari",
+    "Library/Containers/com.apple.Safari",
+    "AppData/Local/Google/Chrome/User Data",
+    "AppData/Local/Chromium/User Data",
+    "AppData/Local/BraveSoftware",
+    "AppData/Local/Microsoft/Edge/User Data",
+    "AppData/Local/Mozilla",
+    "AppData/Roaming/Mozilla",
 ];
 
 /// Variables that move a credential file or directory elsewhere, each with
