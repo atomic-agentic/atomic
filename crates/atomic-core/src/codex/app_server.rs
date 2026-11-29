@@ -121,6 +121,87 @@ static STARTING: Mutex<Option<HashMap<ServerKey, Arc<tokio::sync::Mutex<()>>>>> 
 /// Servers started by this process, so each has a socket of its own.
 static STARTED: AtomicU64 = AtomicU64::new(0);
 
+/// How the name of each server's socket starts: `app-server-<pid>-<n>.sock`.
+/// On Windows, in a directory of servers' sockets alone, it is
+/// `<pid>-<n>.sock`: there the socket's whole path must fit in
+/// `WINDOWS_SOCKET_PATH_MAX` bytes.
+const SOCKET_PREFIX: &str = if cfg!(windows) { "" } else { "app-server-" };
+
+/// The directory, in [`ServerPlan::windows_sockets_in`], of servers' sockets
+/// on Windows.
+#[cfg(windows)]
+const WINDOWS_SOCKET_DIR: &str = "app-server";
+
+/// The longest path, in bytes, at which Windows binds a Unix socket: its
+/// `sun_path` holds 108, the last of them the terminating nul.
+#[cfg(windows)]
+const WINDOWS_SOCKET_PATH_MAX: usize = 107;
+
+/// The directory of servers' sockets in `within`, on Windows, made as
+/// Codex's app-server requires the directory it listens in to be there:
+/// owned by the current user, with a DACL protected from inheritance whose
+/// one entry grants that user, and that user alone, full access, inherited
+/// by everything made in it (Codex's own `prepare_private_socket_directory`
+/// makes it so). No sandboxed command can open it: Codex runs one as
+/// another user or with a restricted token, neither of which that entry
+/// admits. A directory already there with any other owner or ACL is
+/// refused, as Codex refuses it, and never repaired: a changed DACL does not
+/// take back a handle another user already holds.
+#[cfg(windows)]
+async fn windows_socket_dir(within: &Path) -> anyhow::Result<PathBuf> {
+    let dir = within.join(WINDOWS_SOCKET_DIR);
+    codex_uds::prepare_private_socket_directory(&dir)
+        .await
+        .with_context(|| {
+            format!(
+                "make {} private to the current user for the app-server's socket: a directory \
+                 already there must be owned by this user, with a protected DACL whose one entry \
+                 grants this user alone full access; remove it, and atomic makes it so",
+                dir.display()
+            )
+        })?;
+    Ok(dir)
+}
+
+/// Refuse, on Windows, a socket whose path is longer than Windows binds one
+/// at, measured as Codex binds it: below the canonical path of its
+/// directory's parent, which carries the extended-length prefix.
+#[cfg(windows)]
+fn windows_socket_fits(socket: &Path) -> anyhow::Result<()> {
+    let (Some(dir), Some(name)) = (socket.parent(), socket.file_name()) else {
+        bail!(
+            "the app-server's socket {} has no directory",
+            socket.display()
+        );
+    };
+    let (Some(parent), Some(dir_name)) = (dir.parent(), dir.file_name()) else {
+        bail!(
+            "the app-server's socket directory {} has no parent",
+            dir.display()
+        );
+    };
+    let bound = std::fs::canonicalize(parent)
+        .with_context(|| format!("resolve {}", parent.display()))?
+        .join(dir_name)
+        .join(name);
+    let Some(text) = bound.to_str() else {
+        bail!(
+            "the app-server's socket path {} is not UTF-8, which Windows needs of a Unix socket's \
+             path",
+            bound.display()
+        );
+    };
+    if text.len() > WINDOWS_SOCKET_PATH_MAX {
+        bail!(
+            "the app-server's socket would be at {text}, {} bytes, and Windows binds a Unix \
+             socket only at a path of at most {WINDOWS_SOCKET_PATH_MAX}: give atomic a home \
+             with a shorter path (ATOMIC_HOME)",
+            text.len()
+        );
+    }
+    Ok(())
+}
+
 /// The name of the link, in a project's state directory, at which the
 /// app-server of the process executing the project's runs is reached, the
 /// same name whichever process that is: `codex --remote
@@ -990,6 +1071,12 @@ pub(super) struct ServerPlan<'a> {
     pub(super) project: Option<&'a Path>,
     /// What every backend of the project denies its commands.
     pub(super) denied: &'a [PathBuf],
+    /// Where, on Windows, the server's socket is: in the directory
+    /// `WINDOWS_SOCKET_DIR` here, the atomic home's private directory,
+    /// which every project's commands are denied whole, or, with no project
+    /// state, the Codex home (see `windows_socket_dir`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) windows_sockets_in: &'a Path,
 }
 
 impl Hosted {
@@ -1041,8 +1128,15 @@ impl Hosted {
         // the sandbox unable to start. Every entry of the Codex home, and
         // every link in the private state, is denied as what it points at.
         // `scripts/controls/hosted-socket-place.row` switches this off.
+        #[cfg(not(windows))]
         let socket_dir = plan.socket_dir;
-        let socket = socket_dir.join(format!("app-server-{}-{n}.sock", std::process::id()));
+        // On Windows the socket is no link: it is where it is advertised, in
+        // a directory of servers' sockets that only this user can open.
+        #[cfg(windows)]
+        let socket_dir = &windows_socket_dir(plan.windows_sockets_in).await?;
+        let socket = socket_dir.join(format!("{SOCKET_PREFIX}{}-{n}.sock", std::process::id()));
+        #[cfg(windows)]
+        windows_socket_fits(&socket)?;
         // A link left by a server of an earlier process with this name.
         match std::fs::symlink_metadata(&socket) {
             Ok(_) => std::fs::remove_file(&socket)
@@ -1143,10 +1237,13 @@ impl Hosted {
         }
         // atomic's own client goes to the real socket, never through the
         // advertised link, which it would otherwise follow anew each time.
+        // On Windows the advertised path is the socket, which Windows's
+        // `read_link` reads as a reparse point of a kind it does not know.
         // `scripts/controls/hosted-socket-real.row` switches this off.
+        #[cfg(unix)]
         let socket = match std::fs::read_link(&socket) {
             Ok(real) => socket_dir.join(real),
-            // Not a link: the socket itself, as on Windows.
+            // Not a link: the socket itself.
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => socket,
             Err(e) => {
                 server.abort();
@@ -1334,22 +1431,28 @@ fn in_memory_store(n: u64) -> ThreadStoreConfig {
 /// `app-server-<pid>-<n>.sock` of another process whose socket no longer
 /// answers, and that socket too. A socket that answers is a live server's,
 /// whatever its pid, and stays. This is tidying, not a check: whatever it
-/// cannot tell is left as it is.
+/// cannot tell is left as it is. On Windows, where `dir` is the directory
+/// of servers' sockets that only this user can open, each `<pid>-<n>.sock`
+/// there is the socket itself, and is removed when it no longer answers.
 async fn forget_dead_servers(dir: &Path) {
-    let own = format!("app-server-{}-", std::process::id());
+    let own = format!("{SOCKET_PREFIX}{}-", std::process::id());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.starts_with("app-server-") || !name.ends_with(".sock") || name.starts_with(&own) {
+        if !name.starts_with(SOCKET_PREFIX) || !name.ends_with(".sock") || name.starts_with(&own) {
             continue;
         }
         let link = entry.path();
+        #[cfg(windows)]
+        let target = link.clone();
+        #[cfg(not(windows))]
         let Ok(target) = std::fs::read_link(&link) else {
             continue;
         };
+        #[cfg(not(windows))]
         let target = dir.join(target);
         match codex_uds::UnixStream::connect(&target).await {
             Ok(_) => continue,
@@ -1395,6 +1498,7 @@ fn names_no_socket(e: &std::io::Error) -> bool {
 /// only place a server's socket is. Anything else a link names, such as a
 /// file a crafted link points at, is left where it is, as is anything whose
 /// kind cannot be read.
+#[cfg(unix)]
 async fn is_dead_codex_socket(target: &Path) -> bool {
     let Ok(sockets) = codex_uds::shared_daemon_socket_directory() else {
         return false;
@@ -1405,6 +1509,14 @@ async fn is_dead_codex_socket(target: &Path) -> bool {
     // `scripts/controls/stale-socket-kind.row` switches this off.
     let a_socket = codex_uds::is_stale_socket_path(target).await;
     in_place && matches!(a_socket, Ok(true))
+}
+
+/// Off Unix Codex keeps no shared socket directory: a server's socket is the
+/// path it advertises, removed with the entry itself, so nothing more is
+/// removed here.
+#[cfg(not(unix))]
+async fn is_dead_codex_socket(_target: &Path) -> bool {
+    false
 }
 
 /// What the server reads besides its host's configuration. It reloads its
@@ -1884,6 +1996,7 @@ pub async fn person_shell_command(
         guard: &StateGuard::NoProjectState,
         project: None,
         denied: &[],
+        windows_sockets_in: home,
     })
     .await?;
     let mut config = new_config(&endpoint, home, cwd, CodexPaths::without_helpers().0).await?;
@@ -2057,6 +2170,7 @@ mod tests {
             guard: &StateGuard::NoProjectState,
             project: None,
             denied: &[],
+            windows_sockets_in: home,
         })
         .await
         .expect("a hosted app-server")
@@ -2090,6 +2204,7 @@ mod tests {
                 guard: &StateGuard::NoProjectState,
                 project: None,
                 denied: &[],
+                windows_sockets_in: &home,
             })
             .await;
             std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))

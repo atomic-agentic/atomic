@@ -343,6 +343,14 @@ server only while it runs. Another process that runs atoms without the lock,
 such as `atomic eval`, keeps its server under its own name,
 `app-server-<pid>-<n>.sock`, beside it.
 
+Windows has no such link. There each server's socket is `<pid>-<n>.sock` in
+the `app-server` directory of the atomic home's `private` directory, which
+only the current user can open: atomic makes it owned by that user, with a
+protected access list that grants that user alone, as Codex's app-server
+requires, and refuses to start a server when a directory already there is
+any other way. The whole path to the socket must fit in 107 bytes, so a long
+`ATOMIC_HOME` is refused with that reason.
+
 A thread a client starts there itself, without atomic's key, such as the
 session bare `atomic` opens in Codex's terminal client or one a stock `codex
 --remote` starts, is configured by atomic as it configures an atom's thread,
