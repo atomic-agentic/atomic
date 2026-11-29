@@ -29,6 +29,8 @@ Codex's files from the fork at that commit.
 | --- | --- | --- | --- |
 | `a4b0cac` | `utils/pty`: the parent-death signal is best effort where `prctl` is refused (`EPERM`, `EACCES`, `ENOSYS`) | AWS Lambda's seccomp policy refuses every `prctl` call, so no command could start there in any sandbox mode. Found in atomic-deploy's AWS spikes | To offer |
 | `f8e52f3` | `utils/pty`: skip the parent-PID check when no parent-death signal was armed; `EINVAL` is also "unavailable" | On iSH (openai/codex#40454) `prctl` answers `EINVAL` and the check then kills every child; the check only closes the race for an armed signal | To offer, with the commit above |
+| `36233c0` | `app-server`: a test's model provider names `reject_redirects` | The field came with the redirect rejection commit and the crate's tests did not compile without it | With that commit |
+| `6e25704` | `app-server`: an embedding host (`AppServerRuntimeOptions::host`) may supply the server's configuration, authentication and command environments, the threads' extension registry and global instructions, and each thread's configuration, and sees every thread event in-process; without a host nothing changes | atomic hosts the app-server its atoms run on and must keep each thread as it builds it: its whole configuration, no host skills or instruction files, its own native tools, and usage read from the thread's own events, not from notifications | To offer |
 
 Keep the branch small and each commit something upstream could take: when a
 release includes a commit's change, drop the commit at the next bump, and when

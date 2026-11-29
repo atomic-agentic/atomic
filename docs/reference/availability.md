@@ -202,6 +202,17 @@ console from the binary on loopback (`atomic serve` not on a shared store unless
 records for now
 ([CLI reference](cli.md#the-local-console)); its read API, its decisions in the
 browser and its screens on the project's own records are not built yet.
+For v0.3, every Codex atom runs as a thread on Codex's app-server, which
+atomic hosts in its own process: one server for each Codex home and sign-in a
+process uses, listening on a Unix socket in the project's Codex home,
+`app-server-<pid>-<n>.sock`, a link to the socket Codex keeps under the
+system's temporary directory. atomic's own client drives the thread over that
+socket, and builds the thread's configuration, extensions and instructions
+itself, as it did before. Each thread is named for its step and run
+(`<step> · <run id>`), is kept with the project's private Codex records, and
+carries the session source of Codex's terminal client. Attaching another
+client to the socket is not supported yet: its name changes with each process,
+and the server stops when the process does.
 `--profile` on `config`, `check`, `run`, `eval`, `serve` and `runs resume`
 selects a project or workspace member's `atomic.<profile>.yaml`, with
 `ATOMIC_PROFILE` as the fallback; invalid names and missing selected files

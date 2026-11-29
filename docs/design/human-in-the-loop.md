@@ -8,11 +8,23 @@ channels fit together. For the user's guide, see
 
 ## The CLI and app-server
 
-From v0.5, atomic hosts Codex's app-server inside its own process, and each
-Codex atom is an ordinary app-server thread. v0.1 is leaner: it drives atoms
-through Codex's thread manager directly and offers recovery through
+atomic hosts Codex's app-server inside its own process, and each Codex atom is
+an ordinary app-server thread (built from v0.3). v0.1 was leaner: it drove
+atoms through Codex's thread manager directly and offered recovery through
 `atomic runs resume` and a local `atomic serve`, with no interactive stack at
 all.
+
+The server listens on a Unix socket in the project's Codex home, and atomic's
+own client reaches it over that socket, as every other client does. Codex's
+app-server cannot share one instance between an in-process client and a
+listener, so atomic does not use its in-process entry point. atomic is the
+server's host, through a small hook in atomic's Codex fork: it hands the server
+the configuration it builds for each thread, an extension registry with the
+atom's own tools and no host skills, no global instructions, its own
+authentication, and the environments commands run in, and it hears each
+thread's events in-process, as the server's own listener does. Atom threads
+carry the session source of Codex's terminal client, so its resume list shows
+them; Codex's memories are off for them.
 
 Hosting the app-server gives atomic what Codex's terminal client already relies
 on:

@@ -32,9 +32,9 @@ upstream = "https://github.com/openai/codex"
 # The upstream release commit the fork's pin branch starts from (deps/codex.toml's tag).
 upstream_base = "d32063f96c2dff1dc96af839b3952abb6acfeda4"
 branch = "atomic"
-rev = "f08195033e1e1585b9a7c6fd0b9d0e068c18a726"
+rev = "6e25704ada5fbb830ce39c5378e99a670e08f222"
 licence = "Apache-2.0"
-why = "makes parent-death signalling best effort where prctl is refused, rejects redirects for configured-key model requests, and bounds direct proxy dials"
+why = "makes parent-death signalling best effort where prctl is refused, rejects redirects for configured-key model requests, bounds direct proxy dials, and lets the program that hosts the app-server decide its threads' configuration, extensions, instructions and authentication and observe their events"
 crates = ["codex-app-server", "codex-core-api", "codex-extension-api", "codex-model-provider", "codex-model-provider-info", "codex-network-proxy", "codex-utils-pty"]
 
 [[fork]]

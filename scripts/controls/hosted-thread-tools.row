@@ -1,0 +1,1 @@
+hosted-thread-tools|crates/atomic-core/src/codex/app_server.rs|        let own = threads.get(&thread_id).and_then(|h| h.tools.as_ref());|        let own = threads.values().find_map(|h| h.tools.as_ref()); // CONTROL_OFF: any thread's tools|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_thread_is_given_only_its_own_native_tools
