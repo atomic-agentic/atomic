@@ -2,11 +2,13 @@
 
 //! A command an atom runs cannot reach the app-server its turn runs on.
 //!
-//! atomic hosts Codex's app-server on a Unix socket: a link in the project's
-//! state directory, to the real socket in `/tmp/codex-daemon-<uid>/` (whatever
+//! atomic hosts Codex's app-server on a Unix socket: links in the project's
+//! state directory, the server's own name and the project's `app-server.sock`,
+//! to the real socket in `/tmp/codex-daemon-<uid>/` (whatever
 //! `TMPDIR` says), which Codex's sandbox masks with an empty directory no
 //! one may search. A command in that sandbox, which could otherwise
-//! start or steer threads as any same-user client can, connects to neither:
+//! start or steer threads, or answer their approvals, as any same-user client
+//! can, connects to none of them:
 //! it cannot even look the socket up, and with the network off, as here,
 //! Codex's filter refuses every connection besides.
 //! Needs Codex's Linux sandbox (the `sandbox-tests` feature, under
@@ -19,7 +21,7 @@ mod support;
 
 use atomic_core::Sandbox;
 use atomic_core::codex::{CodexPaths, ModelEndpoint, PrivateState, StateGuard, TurnSpec};
-use atomic_core::testing::{FakeModel, Reply, on_codex_runtime};
+use atomic_core::testing::{FakeModel, Reply, on_codex_runtime, stock};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -116,6 +118,9 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
             sandbox: Sandbox::WorkspaceWrite,
             ..TurnSpec::default()
         };
+        // This process names its server by the project's link, as the
+        // holder of the execution lock does.
+        atomic_core::codex::advertise_app_server(&state);
         // The first turn starts the server.
         let answer = atomic_core::runtime::run_turn(&runtime, &exec, &turn("Start."))
             .await
@@ -134,6 +139,9 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
         assert_eq!(advertised.len(), 1, "{advertised:?}");
         let advertised = advertised[0].clone();
         let real = state.join(std::fs::read_link(&advertised).unwrap());
+        // The project's own name for it leads to the same socket.
+        let named = state.join(atomic_core::codex::APP_SERVER_LINK);
+        assert_eq!(state.join(std::fs::read_link(&named).unwrap()), real);
         // Where Codex keeps it: in the canonical `/tmp`, not `TMPDIR`.
         // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
         #[allow(unsafe_code)]
@@ -150,8 +158,9 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
         std::os::unix::net::UnixStream::connect(&real)
             .unwrap_or_else(|e| panic!("{} outside the sandbox: {e}", real.display()));
         *command.lock().unwrap() = Some(format!(
-            "python3 probe.py {} {} > {} 2>&1",
+            "python3 probe.py {} {} {} > {} 2>&1",
             advertised.display(),
+            named.display(),
             real.display(),
             seen.display()
         ));
@@ -162,7 +171,7 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
         let output = std::fs::read_to_string(&seen).expect("the command ran");
         // The mask: through the link or by its own path, the socket is in a
         // directory the command may not search.
-        for path in [&advertised, &real] {
+        for path in [&advertised, &named, &real] {
             let unseen = format!("unseen {} {}", path.display(), libc::EACCES);
             assert!(output.contains(&unseen), "{unseen}: {output}");
         }
@@ -170,8 +179,10 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
         // network off Codex's filter refuses every connection besides.
         let entered = format!("refused {} {}", real.display(), libc::EACCES);
         assert!(output.contains(&entered), "{entered}: {output}");
-        let connected = format!("refused {} {}", advertised.display(), libc::EPERM);
-        assert!(output.contains(&connected), "{connected}: {output}");
+        for link in [&advertised, &named] {
+            let connected = format!("refused {} {}", link.display(), libc::EPERM);
+            assert!(output.contains(&connected), "{connected}: {output}");
+        }
         assert!(
             !output
                 .lines()
@@ -179,5 +190,256 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
             "{output}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A project for an attended turn under Codex's real Linux sandbox, on
+/// `model`: its directory, its state directory, and its runtime.
+fn sandboxed(
+    tag: &str,
+    model: &FakeModel,
+) -> (PathBuf, PathBuf, atomic_core::runtime::CodexRuntime) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("atomic-attended-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["project", "state/codex", "state/private", "bin"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let dir = std::fs::canonicalize(dir).unwrap();
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_atomic"),
+        dir.join("bin/codex-linux-sandbox"),
+    )
+    .unwrap();
+    let state = dir.join("state");
+    let runtime = atomic_core::runtime::CodexRuntime {
+        paths: CodexPaths::with_helpers(
+            PathBuf::from(env!("CARGO_BIN_EXE_atomic")),
+            dir.join("bin/codex-linux-sandbox"),
+        ),
+        codex_home: state.join("codex"),
+        cwd: dir.join("project"),
+        endpoint: ModelEndpoint {
+            base_url: model.base_url(),
+            model: "synthetic".into(),
+            api_key_env: None,
+            sign_in: None,
+        },
+        defaults: Default::default(),
+        artifacts: atomic_core::runtime::Artifacts::none(),
+        caches: None,
+        meter: atomic_core::usage::Metering::none(),
+        guard: StateGuard::Deny(PrivateState {
+            state_dir: state.clone(),
+            private: state.join("private"),
+            also: Vec::new(),
+        }),
+    };
+    atomic_core::codex::advertise_app_server(&state);
+    (dir, state, runtime)
+}
+
+/// A model that calls `exec_command` with `arguments`, then answers
+/// `Done.` once it has the command's outcome.
+async fn caller_of(arguments: serde_json::Value) -> FakeModel {
+    FakeModel::respond(move |request| {
+        if request.to_string().contains("function_call_output") {
+            Reply::Text("Done.".into())
+        } else {
+            Reply::Tool {
+                name: "exec_command".into(),
+                arguments: arguments.clone(),
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// An attended, workspace-write turn named `name` on `runtime`, as its own
+/// task.
+fn attended(
+    runtime: atomic_core::runtime::CodexRuntime,
+    dir: &Path,
+    name: &str,
+) -> tokio::task::JoinHandle<Result<String, String>> {
+    let exec =
+        atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(dir.join("scratch-root")))
+            .unwrap();
+    let spec = TurnSpec {
+        prompt: "Run it.".into(),
+        sandbox: Sandbox::WorkspaceWrite,
+        approvals: atomic_core::Approvals::Attended,
+        thread_name: Some(name.into()),
+        ..TurnSpec::default()
+    };
+    tokio::spawn(async move {
+        atomic_core::runtime::run_turn(&runtime, &exec, &spec)
+            .await
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// The outcome of the first tool call that reached `model`.
+fn call_outcome(model: &FakeModel) -> String {
+    model
+        .requests()
+        .iter()
+        .map(serde_json::Value::to_string)
+        .find(|r| r.contains("function_call_output"))
+        .expect("the call's outcome reached the model")
+}
+
+/// A command a person approves from a stock client runs, in the atom's
+/// sandbox: it writes its workspace and nothing outside it.
+#[test]
+fn an_approved_command_runs_in_the_atoms_sandbox() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let outside = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("atomic-outside-approved-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        let cmd = format!("touch inside.txt && touch {}", outside.display());
+        let model = caller_of(json!({"cmd": cmd, "yield_time_ms": 20000})).await;
+        let (dir, state, runtime) = sandboxed("approved", &model);
+        let turn = attended(runtime, &dir, "check · approved");
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        stock::wait_for(&link).await;
+        let mut client = stock::StockClient::attach(&link).await;
+        client.follow("check · approved").await;
+        let approval = client
+            .next_approval(std::time::Duration::from_secs(60))
+            .await
+            .expect("no approval reached the stock client within a minute");
+        client
+            .answer(&approval, json!({ "decision": "accept" }))
+            .await;
+        assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
+        let outcome = call_outcome(&model);
+        assert!(outcome.contains("Read-only file system"), "{outcome}");
+        assert!(dir.join("project/inside.txt").exists(), "{outcome}");
+        assert!(
+            !outside.exists(),
+            "an approved command wrote outside its sandbox"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A command whose call asks to run outside the sandbox is refused by
+/// atomic before anyone is asked, under the real sandbox as without it: it
+/// never runs, and writes nothing outside.
+#[test]
+fn an_escalated_command_is_refused_under_the_real_sandbox() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let outside = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("atomic-outside-escalated-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        let model = caller_of(json!({
+            "cmd": format!("touch {}", outside.display()),
+            "yield_time_ms": 20000,
+            "sandbox_permissions": "require_escalated",
+            "justification": "Allow it?",
+        }))
+        .await;
+        let (dir, _, runtime) = sandboxed("escalated", &model);
+        let turn = attended(runtime, &dir, "check · escalated");
+        assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
+        let outcome = call_outcome(&model);
+        assert!(outcome.contains("out of its sandbox"), "{outcome}");
+        assert!(!outside.exists(), "an escalated command ran");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A patch adding `path`, run as a command, which Codex applies as a file
+/// change.
+fn patch_adding(path: &str) -> String {
+    format!("apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: {path}\n+hi\n*** End Patch\nEOF\n")
+}
+
+/// Under the real sandbox, an attended atom's file change is refused before
+/// anyone is asked, inside its workspace or out, and never written: Codex
+/// asks for every patch under `untrusted`, and applies an approved one
+/// outside the sandbox. A change to the Codex home's `config.toml`, which
+/// atomic creates empty, leaves it empty.
+#[test]
+fn an_attended_atoms_file_change_is_refused_and_never_written() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let outside = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("atomic-outside-patch-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        for (tag, path) in [
+            ("patch-inside", None),
+            ("patch-outside", Some(outside.clone())),
+            ("patch-codex-config", Some(PathBuf::from("CODEX_CONFIG"))),
+        ] {
+            // The paths are known once the project is: a model that waits
+            // for its command.
+            let command: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let model = FakeModel::respond({
+                let command = Arc::clone(&command);
+                move |request| {
+                    if request.to_string().contains("function_call_output") {
+                        Reply::Text("Done.".into())
+                    } else {
+                        Reply::Tool {
+                            name: "exec_command".into(),
+                            arguments: json!({
+                                "cmd": command.lock().unwrap().clone().unwrap(),
+                                "yield_time_ms": 20000,
+                            }),
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let (dir, state, runtime) = sandboxed(tag, &model);
+            let target = match &path {
+                None => dir.join("project/inside.txt"),
+                Some(p) if p == Path::new("CODEX_CONFIG") => state.join("codex/config.toml"),
+                Some(p) => p.clone(),
+            };
+            *command.lock().unwrap() = Some(patch_adding(&target.display().to_string()));
+            let name = format!("check · {tag}");
+            let turn = attended(runtime, &dir, &name);
+            let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+            stock::wait_for(&link).await;
+            let mut client = stock::StockClient::attach(&link).await;
+            client.follow(&name).await;
+            assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()), "{tag}");
+            let outcome = call_outcome(&model);
+            assert!(
+                outcome.contains("approvals cover commands only"),
+                "{tag}: {outcome}"
+            );
+            assert!(
+                client
+                    .next_approval(std::time::Duration::ZERO)
+                    .await
+                    .is_none(),
+                "{tag}: a client was asked"
+            );
+            // Nothing written: no file, or atomic's own empty config.toml.
+            let left = if tag == "patch-codex-config" {
+                Some(String::new())
+            } else {
+                None
+            };
+            assert_eq!(
+                std::fs::read_to_string(&target).ok(),
+                left,
+                "{tag}: {}",
+                target.display()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(
+            !outside.exists(),
+            "a change outside the workspace was written"
+        );
     });
 }
