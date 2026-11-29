@@ -443,3 +443,180 @@ fn an_attended_atoms_file_change_is_refused_and_never_written() {
         );
     });
 }
+
+/// What the model is asked, in a thread a stock client starts, to read.
+const KEYLESS_PROMPT: &str = "Read the three files.";
+
+/// A call of the shell tool `request` offers, running `cmd`.
+fn shell_call(request: &serde_json::Value, cmd: &str) -> Reply {
+    let mut names = Vec::new();
+    for tool in request["tools"].as_array().into_iter().flatten() {
+        if let Some(name) = tool["name"].as_str() {
+            names.push(name.to_owned());
+        }
+    }
+    let (name, arguments) = if names.iter().any(|n| n == "exec_command") {
+        (
+            "exec_command",
+            json!({ "cmd": cmd, "yield_time_ms": 20000 }),
+        )
+    } else if names.iter().any(|n| n == "shell_command") {
+        ("shell_command", json!({ "command": cmd }))
+    } else if names.iter().any(|n| n == "shell") {
+        ("shell", json!({ "command": ["bash", "-lc", cmd] }))
+    } else {
+        return Reply::Text(format!("no shell tool among {names:?}"));
+    };
+    Reply::Tool {
+        name: name.into(),
+        arguments,
+    }
+}
+
+/// A model that answers atomic's own turns `Ready.` and, in a thread whose
+/// prompt is [`KEYLESS_PROMPT`], runs each of `commands` in turn, then
+/// answers `Done reading.`.
+async fn reader_of(commands: Arc<Mutex<Vec<String>>>) -> FakeModel {
+    FakeModel::respond(move |request| {
+        let text = request.to_string();
+        if !text.contains(KEYLESS_PROMPT) {
+            return Reply::Text("Ready.".into());
+        }
+        let done = text.matches("\"type\":\"function_call_output\"").count();
+        match commands.lock().unwrap().get(done) {
+            Some(cmd) => shell_call(request, cmd),
+            None => Reply::Text("Done reading.".into()),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// The outcomes of the commands run in the thread whose prompt is
+/// [`KEYLESS_PROMPT`], once its last request after the first `after`
+/// reached `model` (a minute at most): every such request, as text.
+async fn keyless_outcomes(model: &FakeModel, after: usize, commands: usize) -> String {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let finished: Vec<String> = model.requests()[after..]
+            .iter()
+            .map(serde_json::Value::to_string)
+            .filter(|r| r.contains(KEYLESS_PROMPT))
+            .collect();
+        if finished
+            .iter()
+            .any(|r| r.matches("\"type\":\"function_call_output\"").count() >= commands)
+        {
+            return finished.join("\n");
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the thread's commands did not all run within a minute: {finished:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// A thread a stock client starts on a project's app-server, without
+/// atomic's key, is denied what atoms' commands are, under the real
+/// sandbox: its commands cannot read the project's private state nor a
+/// credential place, while they read the project, whether it asks for a
+/// read-only or a workspace-write sandbox.
+#[test]
+fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let model = reader_of(Arc::clone(&commands)).await;
+        let (dir, state, mut runtime) = sandboxed("keyless", &model);
+        let secrets = dir.join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        runtime.guard = StateGuard::Deny(PrivateState {
+            state_dir: state.clone(),
+            private: state.join("private"),
+            also: vec![secrets.clone()],
+        });
+        std::fs::write(state.join("private/canary.txt"), "PRIVATE-CANARY\n").unwrap();
+        std::fs::write(secrets.join("token"), "SECRET-CANARY\n").unwrap();
+        std::fs::write(dir.join("project/notes.txt"), "PROJECT-READABLE\n").unwrap();
+        *commands.lock().unwrap() = vec![
+            format!("cat {}", state.join("private/canary.txt").display()),
+            format!("cat {}", secrets.join("token").display()),
+            format!("cat {}", dir.join("project/notes.txt").display()),
+        ];
+        // An atom's turn starts the project's server.
+        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
+            dir.join("scratch-root"),
+        ))
+        .unwrap();
+        let start = TurnSpec {
+            prompt: "Start.".into(),
+            sandbox: Sandbox::ReadOnly,
+            ..TurnSpec::default()
+        };
+        let answer = atomic_core::runtime::run_turn(&runtime, &exec, &start)
+            .await
+            .unwrap();
+        assert_eq!(answer, "Ready.");
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        for sandbox in ["read-only", "workspace-write"] {
+            let before = model.requests().len();
+            let started = client
+                .request(
+                    "thread/start",
+                    json!({
+                        "cwd": dir.join("project"),
+                        "sandbox": sandbox,
+                        "approvalPolicy": "never",
+                        "ephemeral": true,
+                    }),
+                )
+                .await;
+            let id = started["thread"]["id"].as_str().unwrap().to_owned();
+            client
+                .request(
+                    "turn/start",
+                    json!({
+                        "threadId": id,
+                        "input": [{ "type": "text", "text": KEYLESS_PROMPT }],
+                    }),
+                )
+                .await;
+            let outcomes = keyless_outcomes(&model, before, 3).await;
+            let ran: Vec<String> = model.requests()[before..]
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect();
+            let ran = ran.join("\n");
+            assert!(ran.contains("PROJECT-READABLE"), "{sandbox}: {outcomes}");
+            // It named no model, and runs on the project's.
+            assert!(
+                ran.contains("\"model\":\"synthetic\""),
+                "{sandbox}: {outcomes}"
+            );
+            assert!(!ran.contains("PRIVATE-CANARY"), "{sandbox}: {ran}");
+            assert!(!ran.contains("SECRET-CANARY"), "{sandbox}: {ran}");
+        }
+        // Full access, which would deny nothing, Codex refuses under the
+        // requirement: here with approvals off, the thread does not start.
+        let refused = client
+            .try_request(
+                "thread/start",
+                json!({
+                    "cwd": dir.join("project"),
+                    "sandbox": "danger-full-access",
+                    "approvalPolicy": "never",
+                    "ephemeral": true,
+                }),
+            )
+            .await
+            .expect_err("full access refused");
+        assert!(
+            refused
+                .contains("requirements do not allow `sandbox_mode = \\\"danger-full-access\\\"`"),
+            "{refused}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

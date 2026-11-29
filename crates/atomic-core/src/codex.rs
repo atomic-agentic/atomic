@@ -4926,6 +4926,7 @@ pub async fn host_app_server(
         endpoint,
         instructions: Arc::new(NoHostInstructions),
         socket_dir: socket_dir_of(guard, codex_home),
+        guard,
     })
     .await
     .map(drop)
@@ -5158,6 +5159,7 @@ where
         endpoint: &endpoint,
         instructions: user_instructions_provider,
         socket_dir: socket_dir_of(guard, codex_home),
+        guard,
     })
     .await?;
     if endpoint.sign_in.is_some() && hosted.auth().auth().await.is_none() {

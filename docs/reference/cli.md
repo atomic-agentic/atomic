@@ -321,6 +321,32 @@ server only while it runs. Another process that runs atoms without the lock,
 such as `atomic eval`, keeps its server under its own name,
 `app-server-<pid>-<n>.sock`, beside it.
 
+A thread a client starts there itself, without atomic's key, such as the
+session bare `atomic` opens in Codex's terminal client or one a stock `codex
+--remote` starts, is configured by Codex from the server's settings and the
+client's request, under a Codex managed requirement that atomic writes for
+the server (`[permissions.filesystem] deny_read`, in a `requirements.toml` in
+the project's private state). The commands Codex sandboxes for such a thread
+cannot read what atoms' commands cannot:
+
+- every project's private state under the atomic home: the store, the
+  console's links and records, Codex's records of threads;
+- atomic's credentials and keys, and the credential places in the home
+  directory atoms are denied (`~/.ssh`, `~/.aws`, `~/.netrc`, the browsers'
+  profiles and the rest);
+- the files in the project's Codex home, but its `tmp/`.
+
+They read the project, and write it when the thread's sandbox lets them. Codex
+keeps the denial in every sandbox the thread is given or changes to, and
+refuses it full access: with approvals off such a thread does not start, and
+otherwise it falls back to read-only. A command a person approves to run
+without the sandbox is not under it. Where atomic cannot write the
+requirement, such threads are refused: on Windows, and where the machine keeps
+Codex requirements of its own in `/etc/codex/requirements.toml`, in whose
+place a server loads the one file it is given. A thread whose client names no
+model runs on the project's; bare `atomic`'s client names it, and a stock
+client names its own.
+
 A Codex atom's turn asks for approvals only when the atom declares
 `approvals: attended` (see [atom files](atom-files.md#configuration)), on
 Linux only: elsewhere an exec atom's commands run unconfined and could reach
@@ -570,6 +596,10 @@ line redacted, instead of drawing over the client; when the client closes the
 count of those lines and the last 20 of them are printed. A panic is written
 through atomic's redaction while the client is open too, although Codex's
 client installs a panic hook of its own as it starts: atomic puts its own back.
+
+What the person's session can read: the project, and whatever its sandbox
+allows elsewhere, but not what atoms' commands are denied (see [attach a Codex
+client](#attach-a-codex-client)).
 
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,

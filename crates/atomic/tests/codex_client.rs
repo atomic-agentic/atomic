@@ -20,6 +20,9 @@
 #![allow(clippy::unwrap_used, unsafe_code)]
 
 use atomic_core::testing::{FakeModel, Reply};
+
+#[cfg(feature = "sandbox-tests")]
+mod support;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
@@ -1000,13 +1003,14 @@ fn lock_held(lock: &Path) -> bool {
     }
 }
 
-/// The first request whose input holds `prompt`, as JSON text.
+/// The first turn's request whose input holds `prompt`, as JSON text: not
+/// the request Codex's client makes beside it for the session's title.
 fn asked(model: &FakeModel, prompt: &str) -> Option<String> {
     model
         .requests()
         .iter()
         .map(|r| r.to_string())
-        .find(|r| r.contains(prompt))
+        .find(|r| r.contains(prompt) && !r.contains("Generate a concise, single-line task title"))
 }
 
 /// Bare `atomic` on a terminal, in a project nothing else runs, is the
@@ -1320,5 +1324,113 @@ fn bare_atomic_started_outside_its_project_opens_the_session_in_the_project() {
         request.contains(&format!("<cwd>{}</cwd>", root.display())),
         "the session's directory is the project's root: {request}"
     );
+    assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
+}
+
+/// A call of the shell tool `request` offers, running `cmd`.
+#[cfg(feature = "sandbox-tests")]
+fn shell_call(request: &serde_json::Value, cmd: &str) -> Reply {
+    let mut names = Vec::new();
+    for tool in request["tools"].as_array().into_iter().flatten() {
+        if let Some(name) = tool["name"].as_str() {
+            names.push(name.to_owned());
+        }
+    }
+    let (name, arguments) = if names.iter().any(|n| n == "exec_command") {
+        (
+            "exec_command",
+            serde_json::json!({ "cmd": cmd, "yield_time_ms": 20000 }),
+        )
+    } else if names.iter().any(|n| n == "shell_command") {
+        ("shell_command", serde_json::json!({ "command": cmd }))
+    } else if names.iter().any(|n| n == "shell") {
+        (
+            "shell",
+            serde_json::json!({ "command": ["bash", "-lc", cmd] }),
+        )
+    } else {
+        return Reply::Text(format!("no shell tool among {names:?}"));
+    };
+    Reply::Tool {
+        name: name.into(),
+        arguments,
+    }
+}
+
+/// The person's own session in bare atomic's terminal client is denied
+/// what atoms' commands are, under the real sandbox: a command the model
+/// runs there cannot read the project's private state nor a credential
+/// place in the person's home, while it reads the project.
+// needs_sandbox
+#[cfg(feature = "sandbox-tests")]
+#[test]
+fn the_persons_session_in_bare_atomic_is_denied_what_atoms_are() {
+    support::require_sandbox();
+    const PROMPT: &str = "Read the three files for me.";
+    let rt = runtime();
+    let commands: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let model = rt
+        .block_on(FakeModel::respond({
+            let commands = std::sync::Arc::clone(&commands);
+            move |request| {
+                let text = request.to_string();
+                if !text.contains(PROMPT) || text.contains("Generate a concise") {
+                    return Reply::Text("A title".into());
+                }
+                let done = text.matches("\"type\":\"function_call_output\"").count();
+                match commands.lock().unwrap().get(done) {
+                    Some(cmd) => shell_call(request, cmd),
+                    None => Reply::Text("Done reading.".into()),
+                }
+            }
+        }))
+        .unwrap();
+    let p = Project::new("bare-denied");
+    let private = p.private(&model);
+    let state = p.state(&model);
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(private.join("canary.txt"), "PRIVATE-CANARY\n").unwrap();
+    let ssh = p.dir.join("home/.ssh");
+    std::fs::create_dir_all(&ssh).unwrap();
+    std::fs::write(ssh.join("id_canary"), "SSH-CANARY\n").unwrap();
+    std::fs::write(p.root().join("notes.txt"), "PROJECT-READABLE\n").unwrap();
+    *commands.lock().unwrap() = vec![
+        format!("cat {}", private.join("canary.txt").display()),
+        format!("cat {}", ssh.join("id_canary").display()),
+        format!("cat {}", p.root().join("notes.txt").display()),
+    ];
+    // The person's client asks for no approvals, so that a command its
+    // sandbox refuses is not offered again outside it.
+    std::fs::create_dir_all(state.join("codex")).unwrap();
+    std::fs::write(
+        state.join("codex/config.toml"),
+        "approval_policy = \"never\"\n",
+    )
+    .unwrap();
+
+    let mut session = Session::start(p.atomic(&model, &[]));
+    let opening = "atomic: opening Codex's terminal client on this project's app-server";
+    let prompted = session.prompt(opening, PROMPT);
+    let read = prompted
+        && session.wait_until(Duration::from_secs(90), |text| {
+            text.contains("Done reading.")
+        });
+    let status = session.quit(Duration::from_secs(60));
+    session.keep(&p.dir.join("screen.txt"));
+    let text = session.text();
+    assert!(read, "the model's commands ran and it answered: {text}");
+    let asked: String = model
+        .requests()
+        .iter()
+        .map(|r| r.to_string())
+        .filter(|r| r.contains(PROMPT))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        asked.contains("PROJECT-READABLE"),
+        "the session read its project: {asked}"
+    );
+    assert!(!asked.contains("PRIVATE-CANARY"), "{asked}");
+    assert!(!asked.contains("SSH-CANARY"), "{asked}");
     assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
 }

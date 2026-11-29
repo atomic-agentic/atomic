@@ -219,6 +219,140 @@ fn link_as(_dir: &Path, _socket: &Path) -> std::io::Result<()> {
     ))
 }
 
+/// Why a thread another client starts on atomic's server, without atomic's
+/// key, is refused.
+const KEYLESS_REFUSED: &str =
+    "atomic refuses a thread another client starts on its app-server here";
+
+/// The file in which a machine keeps the Codex requirements its
+/// administrator sets, which Codex reads in place of none.
+const MACHINE_REQUIREMENTS: &str = "/etc/codex/requirements.toml";
+
+#[cfg(test)]
+std::thread_local! {
+    /// The machine's requirements file, as a test on this thread names it.
+    static TEST_MACHINE_REQUIREMENTS: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Where the machine's Codex requirements are: [`MACHINE_REQUIREMENTS`],
+/// or in a test the file it names on its own thread.
+fn machine_requirements() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_MACHINE_REQUIREMENTS.with(|p| p.borrow().clone()) {
+        return path;
+    }
+    PathBuf::from(MACHINE_REQUIREMENTS)
+}
+
+/// The managed requirement, in Codex's own form (`requirements.toml`,
+/// `[permissions.filesystem] deny_read`), that denies a thread another
+/// client starts on this server what atom threads' commands are denied
+/// under `guard`: every project's private state, the credential places
+/// (among them [`HOME_SECRETS`]) and what is in the Codex home but its
+/// `tmp/`, as [`denied_paths_with`] lists them for a thread with no working
+/// directory and nothing writable. Codex keeps a managed `deny_read` in every
+/// profile such a thread is given or changes to, and refuses it full access;
+/// what it allows such a thread otherwise is unchanged. Written as
+/// `requirements.toml` in `home`, the server's own home, private, for the
+/// server to load in place of [`MACHINE_REQUIREMENTS`], which it can take
+/// the place of only where there is none.
+///
+/// `None` under [`StateGuard::NoProjectState`], which denies atom threads'
+/// commands nothing, so nothing is denied such a thread either. `Err` says
+/// why there is no requirement where one is needed, and then such threads
+/// are refused: Windows, a machine's own requirements file, or anything
+/// that cannot be listed or written.
+fn keyless_requirements(
+    guard: &StateGuard,
+    codex_home: &Path,
+    home: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let StateGuard::Deny(private) = guard else {
+        return Ok(None);
+    };
+    if cfg!(windows) {
+        return Err("on Windows atomic cannot deny it what atoms' commands are denied".into());
+    }
+    let machine = machine_requirements();
+    let held = match std::fs::symlink_metadata(&machine) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(_) => true,
+        // `scripts/controls/keyless-machine-unseen.row` switches this off.
+        Err(e) => return Err(unseen_requirements(&machine, &e)),
+    };
+    // `scripts/controls/keyless-machine-requirements.row` switches this off.
+    if held {
+        return Err(format!(
+            "{} holds this machine's Codex requirements, in whose place atomic would have to \
+             load its own to deny such a thread what atoms' commands are denied",
+            machine.display()
+        ));
+    }
+    for name in CODEX_HOME_FILES {
+        planted_never(&codex_home.join(name)).map_err(|e| format!("{e:#}"))?;
+    }
+    let (paths, globs) =
+        denied_paths_with(private, codex_home, None, &[], &[]).map_err(|e| format!("{e:#}"))?;
+    let mut entries = Vec::with_capacity(paths.len() + globs.len());
+    for path in &paths {
+        let text = path
+            .to_str()
+            .ok_or_else(|| format!("{} is not valid Unicode", path.display()))?;
+        entries.push(text.to_owned());
+    }
+    entries.extend(globs);
+    let mut text = String::from("[permissions.filesystem]\ndeny_read = [\n");
+    for entry in &entries {
+        // A JSON string with no control characters is a TOML basic string.
+        if entry.chars().any(char::is_control) {
+            return Err(format!("{entry:?} holds a control character"));
+        }
+        let quoted = serde_json::to_string(entry).map_err(|e| e.to_string())?;
+        text.push_str(&format!("  {quoted},\n"));
+    }
+    text.push_str("]\n");
+    let file = home.join("requirements.toml");
+    write_private(&file, &text).map_err(|e| format!("write {}: {e}", file.display()))?;
+    Ok(Some(file))
+}
+
+/// Why atomic cannot tell whether `machine` holds the machine's Codex
+/// requirements.
+fn unseen_requirements(machine: &Path, e: &std::io::Error) -> String {
+    format!(
+        "cannot tell whether {} holds this machine's Codex requirements: {e}",
+        machine.display()
+    )
+}
+
+/// Write `text` to `path` in place of what is there, readable by its owner
+/// only: a new file renamed over it, never written through a link.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let partial = path.with_extension(format!("{}.partial", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // `scripts/controls/keyless-requirements-private.row` switches this off.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match std::fs::remove_file(&partial) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let written = options
+        .open(&partial)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())
+                .and_then(|()| file.sync_all())
+        })
+        .and_then(|()| std::fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
+}
+
 /// What one thread's turns hear, and what atomic decides of its approvals,
 /// while it runs.
 struct ThreadHooks {
@@ -461,6 +595,10 @@ pub(super) struct AtomHost {
     /// Every atom's thread this server has run, running or stopped, whose
     /// approvals are atomic's to decide.
     atoms: Mutex<std::collections::HashSet<ThreadId>>,
+    /// Whether a thread another client starts, without atomic's key, gets
+    /// what atom threads' commands are denied: `Err` says why it cannot,
+    /// and then such a thread is refused.
+    keyless: Result<(), String>,
 }
 
 impl AppServerHost for AtomHost {
@@ -503,8 +641,14 @@ impl AppServerHost for AtomHost {
             .and_then(Value::as_str)
             .and_then(|key| self.pending.lock().expect("pending threads").remove(key));
         let answer = match (key, waiting) {
-            // A thread some other client starts is the server's to configure.
-            (None, _) => None,
+            // A thread some other client starts is the server's to
+            // configure, under the requirement that denies its commands
+            // what atom threads' are denied; without that, it is refused.
+            // `scripts/controls/keyless-thread-refused.row` switches this off.
+            (None, _) => match &self.keyless {
+                Ok(()) => None,
+                Err(why) => Some(Err(format!("{KEYLESS_REFUSED}: {why}"))),
+            },
             (Some(_), Some(config)) => Some(Ok(config)),
             // Never a thread on Codex's own configuration in its place.
             // `scripts/controls/hosted-thread-key.row` switches this off.
@@ -597,6 +741,9 @@ pub(super) struct ServerPlan<'a> {
     /// Where the server's socket is advertised: the project's state
     /// directory, or, with no project state, the Codex home.
     pub(super) socket_dir: &'a Path,
+    /// What atom threads' commands are denied, which a thread another
+    /// client starts is denied too (see [`keyless_requirements`]).
+    pub(super) guard: &'a StateGuard,
 }
 
 impl Hosted {
@@ -687,6 +834,18 @@ impl Hosted {
         // Its MCP server, on this runtime, which the server runs on too: the
         // two stop together.
         let atomic_mcp = AtomicMcp::start().await.map_err(|e| format!("{e:#}"));
+        // A thread another client starts, such as the person's own session
+        // in Codex's terminal client, is denied what atom threads' commands
+        // are, by Codex's own managed requirement.
+        let keyless = keyless_requirements(plan.guard, plan.codex_home, home);
+        // `scripts/controls/keyless-thread-denials.row` switches this off.
+        let loader = match &keyless {
+            Ok(Some(file)) => codex_config::LoaderOverrides {
+                system_requirements_path: Some(file.clone()),
+                ..codex_config::LoaderOverrides::default()
+            },
+            Ok(None) | Err(_) => codex_config::LoaderOverrides::default(),
+        };
         let host = Arc::new(AtomHost {
             config,
             auth,
@@ -696,6 +855,7 @@ impl Hosted {
             threads: Arc::new(Mutex::new(HashMap::new())),
             started: Mutex::new(HashMap::new()),
             atoms: Mutex::new(std::collections::HashSet::new()),
+            keyless: keyless.map(drop),
         });
         let options = AppServerRuntimeOptions {
             plugin_startup_tasks: PluginStartupTasks::Skip,
@@ -715,7 +875,7 @@ impl Hosted {
         let mut server = tokio::spawn(codex_app_server::run_main_with_transport_options(
             plan.paths.0.clone(),
             server_overrides(&host.config),
-            codex_config::LoaderOverrides::default(),
+            loader,
             /*strict_config*/ false,
             /*default_analytics_enabled*/ false,
             transport,
@@ -1011,6 +1171,12 @@ fn server_overrides(config: &Config) -> codex_utils_cli::CliConfigOverrides {
         "chatgpt_base_url={}",
         Value::String(config.chatgpt_base_url.clone())
     )];
+    // The project's model, for a thread another client starts that names
+    // none.
+    // `scripts/controls/keyless-thread-model.row` switches this off.
+    if let Some(model) = &config.model {
+        raw_overrides.push(format!("model={}", Value::String(model.clone())));
+    }
     let provider = &config.model_provider;
     // `scripts/controls/hosted-server-provider.row` switches this off.
     if config.model_provider_id == ENDPOINT_PROVIDER_ID {
@@ -1548,6 +1714,7 @@ mod tests {
             endpoint: &endpoint,
             instructions: Arc::new(NoHostInstructions),
             socket_dir: home,
+            guard: &StateGuard::NoProjectState,
         })
         .await
         .expect("a hosted app-server")
@@ -1578,6 +1745,7 @@ mod tests {
                 endpoint: &endpoint,
                 instructions: Arc::new(NoHostInstructions),
                 socket_dir: &home,
+                guard: &StateGuard::NoProjectState,
             })
             .await;
             std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))
@@ -2197,6 +2365,119 @@ mod tests {
                 "a server with no MCP server was used again"
             );
             first.server.abort();
+        });
+    }
+
+    /// A server as a project's process hosts it, for a project whose state
+    /// is under `dir`: its Codex home, private state and a credential place
+    /// denied, and a project directory.
+    async fn hosted_denying(dir: &Path, model: &FakeModel) -> Arc<Hosted> {
+        for sub in [
+            "state/codex",
+            "state/records",
+            "private",
+            "secrets",
+            "project",
+        ] {
+            std::fs::create_dir_all(dir.join(sub)).expect("a directory");
+        }
+        let endpoint = ModelEndpoint {
+            base_url: model.base_url(),
+            model: "synthetic".into(),
+            api_key_env: None,
+            sign_in: None,
+        };
+        let paths = CodexPaths::without_helpers();
+        let guard = StateGuard::Deny(PrivateState {
+            state_dir: dir.join("state"),
+            private: dir.join("private"),
+            also: vec![dir.join("secrets")],
+        });
+        Hosted::for_plan(ServerPlan {
+            paths: &paths,
+            codex_home: &dir.join("state/codex"),
+            records: Some(&dir.join("state/records")),
+            endpoint: &endpoint,
+            instructions: Arc::new(NoHostInstructions),
+            socket_dir: &dir.join("state"),
+            guard: &guard,
+        })
+        .await
+        .expect("a hosted app-server")
+    }
+
+    /// Where atomic cannot deny a thread another client starts what atom
+    /// threads' commands are denied, it refuses the thread, before it starts:
+    /// where the machine keeps Codex requirements of its own, or atomic
+    /// cannot tell whether it does (here a directory it may not search).
+    /// Where it can, the requirement it writes for the server lists what
+    /// atoms' commands are denied, and is its owner's alone.
+    #[test]
+    fn a_thread_another_client_starts_is_refused_where_it_cannot_be_denied() {
+        crate::testing::on_codex_runtime(async {
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let refused = |hosted: Arc<Hosted>| async move {
+                let client = Client::connect(&hosted.socket, Answers::Refuse)
+                    .await
+                    .expect("a client");
+                let refused = client
+                    .request("thread/start", json!({ "ephemeral": true }))
+                    .await
+                    .expect_err("refused");
+                format!("{refused:#}")
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir = scratch("keyless-written");
+                let _hosted = hosted_denying(&dir, &model).await;
+                let file = dir.join("state/records/requirements.toml");
+                let written = std::fs::read_to_string(&file).expect("the requirement");
+                for path in [
+                    dir.join("private"),
+                    dir.join("secrets"),
+                    dir.join("state/codex/config.toml"),
+                ] {
+                    let quoted = serde_json::to_string(&path).expect("a path");
+                    assert!(written.contains(&quoted), "{quoted} in {written}");
+                }
+                assert!(written.starts_with("[permissions.filesystem]\ndeny_read = [\n"));
+                let mode = std::fs::metadata(&file)
+                    .expect("its mode")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o600, "the requirement is its owner's alone");
+                let dir = scratch("keyless-machine");
+                let machine = dir.join("requirements.toml");
+                std::fs::write(&machine, "").expect("a machine's requirements");
+                TEST_MACHINE_REQUIREMENTS.with(|p| *p.borrow_mut() = Some(machine.clone()));
+                let why = refused(hosted_denying(&dir.join("held"), &model).await).await;
+                assert!(
+                    why.contains(&format!(
+                        "{KEYLESS_REFUSED}: {} holds this machine's Codex requirements",
+                        machine.display()
+                    )),
+                    "{why}"
+                );
+                let closed = dir.join("closed");
+                std::fs::create_dir(&closed).expect("a directory");
+                let unseen = closed.join("requirements.toml");
+                TEST_MACHINE_REQUIREMENTS.with(|p| *p.borrow_mut() = Some(unseen.clone()));
+                std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
+                    .expect("close the directory");
+                let why = refused(hosted_denying(&dir.join("unseen"), &model).await).await;
+                std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700))
+                    .expect("open the directory");
+                TEST_MACHINE_REQUIREMENTS.with(|p| *p.borrow_mut() = None);
+                assert!(
+                    why.contains(&format!(
+                        "{KEYLESS_REFUSED}: cannot tell whether {} holds this machine's Codex \
+                         requirements: Permission denied (os error 13)",
+                        unseen.display()
+                    )),
+                    "{why}"
+                );
+            }
         });
     }
 

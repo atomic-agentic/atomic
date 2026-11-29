@@ -46,7 +46,9 @@ client itself, on that same server: its own, when it runs the project
 lock. In all-in-one mode, closing the client stops the runtime; closing a
 client attached to a supervised `atomic serve` leaves the serve running. See
 [the local console](../reference/cli.md#the-local-console) for what it opens
-and where it keeps what it writes.
+and where it keeps what it writes. The person's session there, like any
+session a client starts on that server, cannot read atomic's private state or
+the credential places atoms' commands are denied.
 
 ## Inspect local work before adding a backend
 

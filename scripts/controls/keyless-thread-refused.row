@@ -1,0 +1,1 @@
+keyless-thread-refused|crates/atomic-core/src/codex/app_server.rs|                Err(why) => Some(Err(format!("{KEYLESS_REFUSED}: {why}"))),|                Err(_) => None, // CONTROL_OFF: an undeniable thread starts anyway|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_thread_another_client_starts_is_refused_where_it_cannot_be_denied

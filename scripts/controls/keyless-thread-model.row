@@ -1,0 +1,1 @@
+keyless-thread-model|crates/atomic-core/src/codex/app_server.rs|        raw_overrides.push(format!("model={}", Value::String(model.clone())));|        let _ = model; // CONTROL_OFF: a thread naming no model gets Codex's default|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_thread_a_stock_client_starts_is_denied_what_atoms_are
