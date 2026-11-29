@@ -211,6 +211,9 @@ fn exec_answers_on_atomics_endpoint_and_exits_zero() {
         ]))
         .unwrap();
     let s = Scratch::new("answers");
+    // Named before the session, not after: a later atomic command moves the
+    // databases it finds in the Codex home into the private records.
+    let codex_home = s.state_dir().join("codex");
     let out = s.run(s.atomic(&model.base_url(), &["exec", "Say hello."]));
     let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
     assert_eq!(
@@ -234,8 +237,6 @@ fn exec_answers_on_atomics_endpoint_and_exits_zero() {
         "on atomic's model: {:?}",
         requests.iter().map(|r| &r["model"]).collect::<Vec<_>>()
     );
-    let state = s.state_dir();
-    let codex_home = state.join("codex");
     let saved: Vec<_> = files(&codex_home)
         .into_iter()
         .filter(|p| {
@@ -251,6 +252,19 @@ fn exec_answers_on_atomics_endpoint_and_exits_zero() {
             .iter()
             .any(|p| p.extension().is_some_and(|e| e == "sqlite")),
         "no database in the Codex home"
+    );
+    let records = codex_home
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .unwrap()
+        .join("private")
+        .join(codex_home.parent().and_then(Path::file_name).unwrap())
+        .join("codex");
+    assert!(
+        records.join("state_5.sqlite").is_file(),
+        "Codex's state database is in the private records: {:?}",
+        files(&records)
     );
 }
 

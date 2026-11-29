@@ -85,7 +85,7 @@ pub struct Exec {
     pub args: Vec<OsString>,
     /// The Codex home [`crate::codex::dispatch`] pointed `CODEX_HOME` at.
     pub codex_home: PathBuf,
-    /// Where Codex keeps its state databases, and its logs in `log/`: a
+    /// Where Codex keeps its state databases, its logs database among them: a
     /// private directory, made if missing, that the session's commands are
     /// denied ([`crate::state::ProjectState::codex_records`]).
     pub records: PathBuf,
@@ -474,10 +474,10 @@ impl Session {
         };
         let text = |s: &str| TomlValue::String(s.to_owned());
         let mut settings = vec![
+            // Its logs database too: with no `log_dir` set, Codex keeps it
+            // under the same directory.
             // `scripts/controls/codex-exec-sqlite-home.row` switches this off.
             format!("sqlite_home={}", toml_path(records)?),
-            // `scripts/controls/codex-exec-log-dir.row` switches this off.
-            format!("log_dir={}", toml_path(&records.join("log"))?),
             "check_for_update_on_startup=false".to_owned(),
             "analytics.enabled=false".to_owned(),
             "feedback.enabled=false".to_owned(),
@@ -1021,6 +1021,8 @@ mod tests {
         assert!(inline(&TomlValue::Float(1.5)).is_err());
     }
 
+    // A Unix path: on Windows `/a[b]` is not absolute.
+    #[cfg(unix)]
     #[test]
     fn a_path_codex_would_read_as_a_pattern_is_refused() {
         let policy = FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(

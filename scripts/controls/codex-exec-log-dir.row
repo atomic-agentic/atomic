@@ -1,1 +1,0 @@
-codex-exec-log-dir|crates/atomic-core/src/codex_client/exec.rs|            format!("log_dir={}", toml_path(&records.join("log"))?),|            "check_for_update_on_startup=false".to_owned(), // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test codex_exec -- exec_answers_on_atomics_endpoint_and_exits_zero
