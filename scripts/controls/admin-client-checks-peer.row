@@ -1,0 +1,1 @@
+admin-client-checks-peer|crates/atomic/src/gates.rs|    if !ours {|    if ours && !ours { // CONTROL_OFF: any peer|-p atomic-agentic --test gate_prompt --features sandbox-tests -- the_cli_sends_its_credential_only_to_the_process_running_the_project

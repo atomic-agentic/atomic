@@ -1,0 +1,1 @@
+admin-connections|crates/atomic-core/src/admin.rs|        let Ok(permit) = Arc::clone(&open).try_acquire_owned() else {|        let Ok(permit) = Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned() else { // CONTROL_OFF: unbounded|-p atomic-agentic-core --lib --features fake-model -- admin::tests::connections_are_bounded

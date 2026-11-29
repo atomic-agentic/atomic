@@ -1,0 +1,1 @@
+admin-private-descriptor|crates/atomic-core/src/admin.rs|    if !alone {|    if !meta.is_dir() { // CONTROL_OFF: any owner and mode|-p atomic-agentic-core --lib --features fake-model -- admin::tests::a_client_refuses_a_directory_others_can_enter

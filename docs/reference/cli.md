@@ -219,6 +219,28 @@ directory readable by you only (`$ATOMIC_HOME/credentials`, or
 Credentialed decisions are available on Linux only for now (see
 [availability](availability.md)).
 
+While a process runs the project's work, `atomic gates approve`, `reject` and
+`answer` send the decision, with your credential, to the `atomic-admin`
+server that process serves on `admin.sock` in the project's private state,
+and that process records it and wakes the run. The credential goes only to
+the process holding the project's execution lock; with no such process, or
+if the connection fails before the decision is sent, they decide in their
+own. Either way it is the same decision, under the same `--command-id`.
+
+From Codex's terminal client, in the session opened in the project, type
+`!atomic gates approve <gate-id>`: a `!` command runs as you, outside the
+sandbox, in the session's directory. From a session whose directory is not
+the project, name it: `!atomic --project <root> gates approve <gate-id>`.
+Never run it on an atom's thread: a `!` command there runs outside the
+sandbox too, but in the atom's working directory and with the atom's
+environment, which the atom wrote.
+
+`atomic-admin` is for a person's own commands only: `atomic gates` today, and
+the extended terminal client's gates pane later. Never configure it into an
+agent or any MCP client a model drives. A call carries your enrolled secret,
+so a model given the tool would decide gates with your credential, and what
+`gates_list` returns includes text atoms wrote.
+
 Live-thread cancel, pause and take-over command spellings and keyboard shortcuts
 remain unspecified. Run recovery uses the v0.1 command above. The
 [control guide](../guides/controlling-agents.md) describes live controls without inventing flags.
@@ -320,6 +342,14 @@ removes the link the previous holder left, and the link names that holder's
 server only while it runs. Another process that runs atoms without the lock,
 such as `atomic eval`, keeps its server under its own name,
 `app-server-<pid>-<n>.sock`, beside it.
+
+Windows has no such link. There each server's socket is `<pid>-<n>.sock` in
+the `app-server` directory of the atomic home's `private` directory, which
+only the current user can open: atomic makes it owned by that user, with a
+protected access list that grants that user alone, as Codex's app-server
+requires, and refuses to start a server when a directory already there is
+any other way. The whole path to the socket must fit in 107 bytes, so a long
+`ATOMIC_HOME` is refused with that reason.
 
 A Codex atom's turn asks for approvals only when the atom declares
 `approvals: attended` (see [atom files](atom-files.md#configuration)), on

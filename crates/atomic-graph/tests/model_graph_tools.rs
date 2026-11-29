@@ -469,6 +469,15 @@ fn codex_model_call_reaches_private_graph_buffer() {
                 assert!(!listed.contains(admin), "{listed} is offered to the model");
             }
         }
+        // Nor any tool atomic-admin serves, by its own name.
+        #[cfg(target_os = "linux")]
+        for tool in atomic_core::admin::TOOLS {
+            assert!(
+                offered.iter().all(|(_, name)| name != tool.name),
+                "{} is offered to the model",
+                tool.name
+            );
+        }
         let tool_result = model.requests()[1]["input"]
             .as_array()
             .expect("second model input")

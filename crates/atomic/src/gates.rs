@@ -222,15 +222,22 @@ async fn list(rt: &Durare, all: bool, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The local operator's credential for this project, from the configured
-/// store.
-pub(crate) fn operator_credential(state: &ProjectState) -> anyhow::Result<HumanCredential> {
+/// The local operator's account, principal and secret for this project,
+/// from the configured store.
+fn operator_secret(state: &ProjectState) -> anyhow::Result<(String, Principal, String)> {
     let (user, principal) = operator();
     let store = credential::configured_store(state.root())?;
     let account = credential::operator_account(state, &user);
     let secret = credential::operator_secret(store.as_ref(), &account)?.with_context(|| {
         format!("{principal} has no operator credential here; run atomic gates enroll")
     })?;
+    Ok((user, principal, secret))
+}
+
+/// The local operator's credential for this project, from the configured
+/// store.
+pub(crate) fn operator_credential(state: &ProjectState) -> anyhow::Result<HumanCredential> {
+    let (_, principal, secret) = operator_secret(state)?;
     Ok(HumanCredential::new(principal, secret))
 }
 
@@ -248,24 +255,72 @@ pub(crate) async fn decide_as_operator(
     command_id: Option<String>,
 ) -> anyhow::Result<gate::Decision> {
     let credential = operator_credential(state)?;
-    let command_id = match command_id {
-        Some(id) => id,
-        None => format!(
-            "cli-{}",
-            credential::fresh_secret()?.get(..32).unwrap_or_default()
-        ),
-    };
-    let store =
-        atomic_core::artifact::LocalStore::for_project(state).context("the artifact store")?;
     let command = DecisionCommand {
-        command_id,
+        command_id: command_id_or_new(command_id)?,
         gate: found.id.clone(),
         verdict,
         comment,
         proposal: proposal.unwrap_or_else(|| found.proposal.clone()),
         answer,
     };
-    let decision = decide_keeping_what_it_names(rt, &store, &credential, command).await?;
+    decide_with(rt, state, &credential, found, command).await
+}
+
+/// The longest a decision's gate, command id, proposal or comment may be,
+/// whoever sends it: `atomic-admin`'s schema says the same.
+pub(crate) const MAX_DECISION_TEXT: usize = 4096;
+
+/// The most an answer may take, serialized, whoever sends it:
+/// `atomic-admin`'s bound on a call's arguments is the same.
+pub(crate) const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
+/// Refused, naming the field and never quoting it, when a part of
+/// `command` is longer than a decision takes.
+fn within_limits(command: &DecisionCommand) -> anyhow::Result<()> {
+    // `scripts/controls/decision-limits.row` switches this off.
+    for (field, text) in [
+        ("gate", Some(&command.gate)),
+        ("command id", Some(&command.command_id)),
+        ("proposal", Some(&command.proposal)),
+        ("comment", command.comment.as_ref()),
+    ] {
+        if text.is_some_and(|t| t.chars().count() > MAX_DECISION_TEXT) {
+            bail!("the decision's {field} is longer than {MAX_DECISION_TEXT} characters");
+        }
+    }
+    if let Some(answer) = &command.answer
+        && serde_json::to_vec(answer)?.len() > MAX_ANSWER_BYTES
+    {
+        bail!("the decision's answer takes more than {MAX_ANSWER_BYTES} bytes");
+    }
+    Ok(())
+}
+
+/// `command_id`, or a new one.
+fn command_id_or_new(command_id: Option<String>) -> anyhow::Result<String> {
+    Ok(match command_id {
+        Some(id) => id,
+        None => format!(
+            "cli-{}",
+            credential::fresh_secret()?.get(..32).unwrap_or_default()
+        ),
+    })
+}
+
+/// Record `command`, on `found`, as the person `credential` proves, and
+/// wake its run: the one decision path of every person's command, the
+/// terminal's prompt, `atomic gates` and `atomic-admin` alike.
+pub(crate) async fn decide_with(
+    rt: &Durare,
+    state: &ProjectState,
+    credential: &HumanCredential,
+    found: &gate::Gate,
+    command: DecisionCommand,
+) -> anyhow::Result<gate::Decision> {
+    within_limits(&command)?;
+    let store =
+        atomic_core::artifact::LocalStore::for_project(state).context("the artifact store")?;
+    let decision = decide_keeping_what_it_names(rt, &store, credential, command).await?;
     // The decision is recorded; waking the run is not part of it. Say so if
     // it fails, rather than leave the run to its deadline unannounced.
     if let Err(e) = gate::redeliver(rt).await {
@@ -320,23 +375,43 @@ async fn decide(
 ) -> anyhow::Result<()> {
     // Raw: an error is redacted, then escaped, where it is reported.
     let missing = format!("no gate {gate_id}");
+    let missing = format!(
+        "{missing} in the project at {}; run this in the gate's project, or name it with \
+         --project",
+        state.root().display()
+    );
     let found = gate::find(rt, gate_id).await?.context(missing)?;
     // Read as the prompt reads it.
     let answer = answer.map(|text| match &found.question {
         Some(q) => shown::answer(q, &text),
         None => serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
     });
-    let decision = decide_as_operator(
-        rt,
+    let decision = match through_admin(
         state,
         &found,
         verdict,
-        args.comment,
-        answer,
-        args.proposal,
-        args.command_id,
+        &args.comment,
+        &answer,
+        &args.proposal,
+        &args.command_id,
     )
-    .await?;
+    .await?
+    {
+        Some(decision) => decision,
+        None => {
+            decide_as_operator(
+                rt,
+                state,
+                &found,
+                verdict,
+                args.comment,
+                answer,
+                args.proposal,
+                args.command_id,
+            )
+            .await?
+        }
+    };
     let what = match &decision.answer {
         Some(a) => format!("answered {}", shown::value(a)),
         None => format!("{:?}", decision.verdict).to_lowercase(),
@@ -348,6 +423,122 @@ async fn decide(
         shown::line(&decision.command)
     );
     Ok(())
+}
+
+/// Send the decision to `atomic-admin`, when the process running the
+/// project serves it, with the operator's credential: the run's own process
+/// records it and wakes the run. `None` when nothing serves it here, so
+/// the decision is made in this process, on the same path.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)] // each is one part of the decision
+async fn through_admin(
+    state: &ProjectState,
+    found: &gate::Gate,
+    verdict: Verdict,
+    comment: &Option<String>,
+    answer: &Option<serde_json::Value>,
+    proposal: &Option<String>,
+    command_id: &Option<String>,
+) -> anyhow::Result<Option<gate::Decision>> {
+    use atomic_core::admin::{AdminClient, Presented, Reply};
+    let here = |why: String| {
+        atomic_core::redact::Line::new()
+            .plain("atomic: ")
+            .redacted(&why)
+            .plain("; deciding in this process instead")
+            .log();
+        Ok(None)
+    };
+    // Nothing is sent yet: whatever fails here, the decision is made in
+    // this process, on the same path, with the same credential.
+    // `scripts/controls/admin-client-falls-back.row` switches this off.
+    let mut client = match AdminClient::connect(&state.private_dir()).await {
+        Ok(Some(client)) => client,
+        Ok(None) => return Ok(None),
+        Err(e) => return here(format!("atomic-admin did not answer: {e}")),
+    };
+    // The credential goes only to the process that runs the project's
+    // work, as its execution lock names it. The owner file names a pid only
+    // while the lock is held: a holder that died leaves its pid there, for
+    // whatever process has it next.
+    let held = match state.execution_lock_is_held() {
+        Ok(held) => held,
+        Err(e) => {
+            return here(format!(
+                "cannot tell whether the project's execution lock is held: {e}"
+            ));
+        }
+    };
+    // `scripts/controls/admin-client-lock-held.row` switches this off.
+    if !held {
+        return here(
+            "nothing holds the project's execution lock, so what answers atomic-admin's socket \
+             is not running the project's work"
+                .into(),
+        );
+    }
+    let holder = state.lock_holder().map(|h| h.pid);
+    // `scripts/controls/admin-client-checks-peer.row` switches this off.
+    let answering = client.peer_pid().and_then(|p| u32::try_from(p).ok());
+    let ours = holder.is_some() && answering == holder;
+    if !ours {
+        return here(format!(
+            "the process answering at atomic-admin's socket ({}) is not the one running the \
+             project's work ({})",
+            client
+                .peer_pid()
+                .map_or_else(|| "unknown".into(), |p| format!("pid {p}")),
+            holder.map_or_else(|| "none".into(), |p| format!("pid {p}"))
+        ));
+    }
+    let (user, _, secret) = operator_secret(state)?;
+    let mut arguments = serde_json::json!({
+        "gate": found.id,
+        "command_id": command_id_or_new(command_id.clone())?,
+        "proposal": proposal.clone().unwrap_or_else(|| found.proposal.clone()),
+    });
+    if let Some(comment) = comment {
+        arguments["comment"] = comment.clone().into();
+    }
+    if let Some(answer) = answer {
+        arguments["answer"] = answer.clone();
+    }
+    let tool = match verdict {
+        Verdict::Approve => "gate_approve",
+        Verdict::Reject => "gate_reject",
+    };
+    let sent = client
+        .call(tool, arguments.clone(), Some(&Presented::new(user, secret)))
+        .await
+        .with_context(|| {
+            format!(
+                "send the decision to atomic-admin (command {}; if it was sent, sending it \
+                 again with --command-id acts once)",
+                arguments["command_id"].as_str().unwrap_or_default()
+            )
+        })?;
+    match sent {
+        Reply::Done(done) => Ok(Some(
+            serde_json::from_value(done["decided"].clone())
+                .context("atomic-admin's answer names no decision")?,
+        )),
+        Reply::Refused { message, .. } => Err(anyhow::anyhow!(message)),
+    }
+}
+
+/// No `atomic-admin` is served off Linux.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+async fn through_admin(
+    _state: &ProjectState,
+    _found: &gate::Gate,
+    _verdict: Verdict,
+    _comment: &Option<String>,
+    _answer: &Option<serde_json::Value>,
+    _proposal: &Option<String>,
+    _command_id: &Option<String>,
+) -> anyhow::Result<Option<gate::Decision>> {
+    Ok(None)
 }
 
 #[cfg(test)]

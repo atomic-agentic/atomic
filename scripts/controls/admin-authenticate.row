@@ -1,0 +1,1 @@
+admin-authenticate|crates/atomic-durable/src/gate/credential.rs|        Verified::Mismatch => Err(super::DecideError::BadCredential(by)),|        Verified::Mismatch => Ok(()), // CONTROL_OFF: any secret authenticates|-p atomic-agentic-durable --lib -- gate::tests::sqlite::only_the_enrolled_credential_authenticates
