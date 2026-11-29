@@ -759,19 +759,41 @@ fn a_script_past_its_time_limit_is_killed() {
     assert!(started.elapsed() < Duration::from_secs(20));
 }
 
+// The stop must be this heap limit's, at this heap limit. The child's
+// memory limit is far above a 64 MiB heap, and V8 can call the near-heap
+// callback at its own ceiling too, so a script that ran on to either of
+// those could still end with the heap's status and line: the script counts
+// what it holds, and the count shows where it stopped.
 #[test]
 fn a_script_past_its_heap_limit_is_stopped() {
+    const HEAP: usize = 64 * 1024 * 1024;
+    // Each array holds a million small integers, at least 4 bytes apiece.
+    const ARRAY_BYTES: usize = 4_000_000;
     let fixture = Fixture::new("heap");
-    fixture
-        .script("const kept = []; while (true) { kept.push(new Array(1e6).fill(kept.length)); }\n");
+    let held = fixture.path("scratch/held.txt");
+    fixture.script(&format!(
+        "const kept = []; while (true) {{ Deno.writeTextFileSync({held:?}, String(kept.length)); kept.push(new Array(1e6).fill(kept.length)); }}\n"
+    ));
     let mut script = command(&fixture.declaration, LIMIT).expect("command");
     let mut request: Request = serde_json::from_str(&script.args[1]).expect("request");
-    request.heap = 64 * 1024 * 1024;
+    request.heap = HEAP;
     script.args[1] = serde_json::to_string(&request).expect("request");
     let error = run_command(&script, b"", LIMIT).expect_err("stopped");
     assert_eq!(
         error,
-        "the script ended with exit status 81, the status its runtime gives when the script reaches its memory limit: atomic: the script reached its V8 heap limit"
+        format!(
+            "the script ended with exit status {}, the status its runtime gives when the script reaches its memory limit: atomic: the script reached its V8 heap limit",
+            crate::child_exit::HEAP
+        )
+    );
+    let arrays: usize = std::fs::read_to_string(&held)
+        .expect("the script counted what it held")
+        .parse()
+        .expect("a count");
+    // The callback lets the heap double while the script unwinds.
+    assert!(
+        arrays > 0 && arrays * ARRAY_BYTES <= 2 * HEAP,
+        "the script held {arrays} arrays when it stopped, past a {HEAP}-byte heap"
     );
 }
 
