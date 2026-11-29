@@ -156,15 +156,21 @@ async fn enroll(rt: &Durare, state: &ProjectState, replace: bool) -> anyhow::Res
     Ok(())
 }
 
-async fn list(rt: &Durare, all: bool, json: bool) -> anyhow::Result<()> {
-    let gates = gate::gates(
+/// The project's gates, open ones only unless `all`: what `atomic gates
+/// list --json` prints, and the console's API answers.
+pub(crate) async fn listed(rt: &Durare, all: bool) -> anyhow::Result<Vec<gate::Gate>> {
+    Ok(gate::gates(
         rt,
         GateFilter {
             open_only: !all,
             run: None,
         },
     )
-    .await?;
+    .await?)
+}
+
+async fn list(rt: &Durare, all: bool, json: bool) -> anyhow::Result<()> {
+    let gates = listed(rt, all).await?;
     if json {
         // For a program, but often read on a terminal: what a model wrote
         // in a gate is escaped there too, and reads as the same JSON.

@@ -1,0 +1,1 @@
+codex-client-no-daemon|crates/atomic-core/src/codex_client.rs|    inner.no_daemon = !remote;|    inner.no_daemon = !remote && false; // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- codex_client::tests::the_daemon_is_off_unless_attaching_to_a_remote_server

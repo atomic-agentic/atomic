@@ -1,0 +1,1 @@
+atomic-mcp-cancel|crates/atomic-core/src/codex/atomic_mcp.rs|    let ran = tokio::select! { biased; () = cancelled.cancelled() => None, ran = ran => Some(ran) };|    let ran = Some(ran.await); // CONTROL_OFF: a cancelled call runs on|-p atomic-agentic-core --lib --features fake-model -- codex::atomic_mcp::tests::a_cancelled_call_is_dropped_where_it_stands

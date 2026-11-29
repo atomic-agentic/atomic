@@ -32,16 +32,17 @@ Declarative atoms now use Astro exclusively. The production loader supports loca
 components, named slots with fallback content, frontmatter locals, template
 literals, bounded TypeScript-shaped expressions, typed validators,
 [TypeScript helpers](atom-files.md#typescript-helpers), which run in a fresh,
-bounded Boa isolate in a short-lived child with the step's recorded clock, and
+bounded V8 isolate in a short-lived child with the step's recorded clock, and
 [literal Markdown imports](atom-files.md#literal-prompt-examples), which bind a
 project file's text as authored prompt content.
-On macOS, compiler and helper children have allocator quotas and a parent
-memory monitor, not a hard whole-process memory cap. The compiler has 1 GiB
-heap and buffer allocation budgets and a 2.5 GiB physical-footprint threshold;
+On macOS, compiler and helper children have V8 heap limits, ArrayBuffer
+budgets and a parent memory monitor, not a hard whole-process memory cap. The
+compiler has a 1 GiB V8 heap limit, a 1 GiB ArrayBuffer budget and a 2.5 GiB
+physical-footprint threshold;
 a helper call defaults to a 128 MiB heap, 64 MiB of ArrayBuffers and a process
 threshold of about 700 MiB. The parent requests a footprint reading every
 2 ms while the child runs and kills it after an observed overage or an unreadable
-running child. Native allocations outside the quotas are stopped only if their
+running child. Native allocations outside those limits are stopped only if their
 footprint is observed over the threshold; reserved address space and brief
 peaks can escape the monitor. See the [compiler and helper limit details](../development.md#astro-compiler).
 `atomic check` checks source and generates editor types, including
@@ -195,6 +196,76 @@ the operator starts a new run; completed review turns remain checkpointed.
 
 `atomic init`, `atomic run`, `atomic runs resume`, `atomic runs show`,
 `atomic config --explain` and a local foreground `atomic serve` are built.
+For v0.3, `atomic serve`, and bare `atomic` in a project, serve the local web
+console from the binary on loopback (`atomic serve` not on a shared store unless
+`--console-addr` is given; bare `atomic` on any store), its pages on sample
+records for now
+([CLI reference](cli.md#the-local-console)). A link printed on atomic's own
+terminal opens a browser session once, within 10 minutes, and the session
+lapses after 12 idle hours; everything under `/api/v0/` needs that session,
+and a write also the console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (one at a time), gates, parks,
+the work graph (ready, show, search), goals and the resolved configuration in
+the matching `--json` commands' shapes, with conditional GET; there is no
+endpoint yet for a list of runs, definitions or eval reports. Its decisions
+in the browser and its screens on the project's own records are not built
+yet.
+For v0.3, every Codex atom runs as a thread on Codex's app-server, which
+atomic hosts in its own process: one server for each Codex home and sign-in a
+process uses, listening on a Unix socket advertised in the project's state
+directory, `app-server-<pid>-<n>.sock`, a link to the socket Codex keeps in
+`/tmp/codex-daemon-<uid>/`, whatever `TMPDIR` says. atomic's own client drives the thread over
+that socket, and builds the thread's configuration, extensions and instructions
+itself, as it did before. Each thread is named for its step and run
+(`<step> · <run id>`), is kept in memory for as long as the server runs and
+never written to disk, and carries the session source of Codex's terminal
+client. When its conversation ends the thread is shut down and waited for, 60
+seconds after a turn that answered and 10 after one that failed or was cut
+off, or the step fails; a thread whose step was abandoned is shut down too. The server installs no logger of
+its own and none of the skills bundled with Codex. It creates its state
+databases in the private records, `state_5`, `logs_2`, `goals_1`, `memories_1`
+and `queue_1` (each a `.sqlite` file), and none holds anything a turn sent.
+Any client of the same user that reaches the socket can read, resume and start
+turns on atom threads. The commands of a Codex atom's turn, which run in
+Codex's sandbox, cannot reach it, nor on Linux can an exec atom's commands,
+which run under the same sandbox helper; on macOS an exec atom's commands run
+unconfined and can.
+A Codex atom given atomic's graph tools (a step that claims a graph item and
+runs in a worktree) reaches them through atomic's `atomic` MCP server, not as
+tools of its own thread: one server for each hosted app-server, on a loopback
+port, speaking MCP's Streamable HTTP with rmcp at Codex's pinned revision. The
+thread's configuration names the server with a bearer token
+drawn for that thread and forgotten when it stops, with the MCP sessions it
+opened; a request without a token the server knows is refused, a session
+serves only the token that opened it, and each call is served with the tools
+of the thread its own token was drawn for. Codex's MCP client cannot be told
+to skip proxies, so a turn whose requests to the server it would send by a
+proxy is refused before its thread starts, naming `NO_PROXY` as the fix. The
+decision is the client's own, asked of the same matcher: the proxy variables
+(`HTTP_PROXY` or `ALL_PROXY`, in either case, the first of each pair that
+holds text, with `HTTP_PROXY` ignored in a CGI request) and, on macOS and
+Windows, the system's proxy settings, whose bypass list it does not read, so a
+system HTTP proxy there refuses the turn unless `NO_PROXY` names `127.0.0.1`.
+The server holds at most 128 connections and closes one that sends no request
+headers within 10 seconds; another process of the same user that holds all
+128 makes every atom thread given atomic tools fail to start. A call whose
+caller sends MCP's cancellation notice is dropped where it stands once the
+notice arrives. If the server cannot listen when its app-server starts, only
+threads given atomic tools fail, until the process is restarted. The server lists only model-safe tools:
+`graph_ready` and `graph_show`, and the proposals `graph_create`,
+`graph_close`, `graph_dep_add` and `graph_remember`, which land in the
+attempt's private candidate batch and commit nothing. A thread offered any
+other name does not start. Every call's arguments are checked against the
+tool's full JSON Schema before the tool runs. The model sees the tools in the
+`mcp__atomic` namespace, and a client of the socket can call them on an atom's
+thread, as that atom, with `mcpServer/tool/call`; a thread another client
+starts has no `atomic` server. Message tools, workflow status and
+`workflow_start` are not on it yet, and `atomic-admin`, the server for gate
+decisions and the other human-only actions, is not built.
+On a ChatGPT sign-in the server also looks up, at the ChatGPT backend and only
+over HTTPS, the workspace the sign-in routes to, as Codex's own clients do.
+Attaching another
+client to the socket is not supported yet: its name changes with each process,
+and the server stops when the process does.
 `--profile` on `config`, `check`, `run`, `eval`, `serve` and `runs resume`
 selects a project or workspace member's `atomic.<profile>.yaml`, with
 `ATOMIC_PROFILE` as the fallback; invalid names and missing selected files
@@ -366,7 +437,8 @@ checkpoints, and every project's
 Codex records; the credential and key directories; the default atomic home's
 data and configuration when `ATOMIC_HOME` points elsewhere; your own atomic
 configuration directory; the places in your home directory where credentials,
-shell startup files and history are kept (under both `$HOME` and the home
+shell startup files and history are kept, and the profiles and caches of the
+browsers atomic lists, read and write (under both `$HOME` and the home
 directory the system records for your user, and wherever the variables that
 move them, such as `XDG_CONFIG_HOME`, `GNUPGHOME`, `CARGO_HOME` or
 `KUBECONFIG`, put them); workload credentials (the files AWS's, Azure's and

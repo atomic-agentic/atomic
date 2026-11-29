@@ -5,10 +5,11 @@
 
 //! Running atoms on Codex: the entry point and one thread turn.
 //!
-//! In v0.1 atomic drives Codex threads through `ThreadManager` directly. The
-//! `Config` below is built in full, as Codex's own sample does, so nothing is
-//! read from the user's Codex configuration: Codex's home is the project's
-//! state directory (see [`crate::state`]).
+//! Each atom runs as a thread on Codex's app-server, which atomic hosts in
+//! its own process (see [`app_server`]). The thread's `Config` below is
+//! built in full, as Codex's own sample does, and handed to the server as
+//! the thread's, so nothing is read from the user's Codex configuration:
+//! Codex's home is the project's state directory (see [`crate::state`]).
 
 use crate::usage::{Call, Exhausted, MeterError, Metering, Outcome, Ticket, Usage, meter_error};
 use anyhow::Context;
@@ -21,8 +22,6 @@ use codex_core_api::AskForApproval;
 use codex_core_api::AuthKeyringBackendKind;
 use codex_core_api::AuthManager;
 use codex_core_api::AutoCompactTokenLimitScope;
-use codex_core_api::CodexAppsToolsCache;
-use codex_core_api::CodexThread;
 use codex_core_api::Config;
 use codex_core_api::ConfigLayerStack;
 use codex_core_api::ConfigLoadOptions;
@@ -32,7 +31,6 @@ use codex_core_api::Constrained;
 use codex_core_api::EnvironmentManager;
 use codex_core_api::EventMsg;
 use codex_core_api::ExecServerRuntimeOptions;
-use codex_core_api::ExtensionRegistryBuilder;
 use codex_core_api::Feature;
 use codex_core_api::Features;
 use codex_core_api::GhostSnapshotConfig;
@@ -41,13 +39,9 @@ use codex_core_api::LoadInstructionsFuture;
 use codex_core_api::LoadedUserInstructions;
 use codex_core_api::MemoriesConfig;
 use codex_core_api::ModelAvailabilityNuxConfig;
-use codex_core_api::ModelCatalogSettings;
 use codex_core_api::MultiAgentV2Config;
-use codex_core_api::NewThread;
-use codex_core_api::NotSubmittedReason;
 use codex_core_api::Notice;
 use codex_core_api::OPENAI_PROVIDER_ID;
-use codex_core_api::Op;
 use codex_core_api::OtelConfig;
 use codex_core_api::PermissionProfile;
 use codex_core_api::Permissions;
@@ -58,41 +52,30 @@ use codex_core_api::SessionPickerViewMode;
 use codex_core_api::SessionSource;
 use codex_core_api::ShellEnvironmentPolicy;
 use codex_core_api::SqliteConfig;
-use codex_core_api::StartIfIdleSubmission;
-use codex_core_api::StartThreadOptions;
 use codex_core_api::TerminalResizeReflowConfig;
-use codex_core_api::ThreadManager;
-use codex_core_api::ThreadStoreBuilder;
 use codex_core_api::ThreadStoreConfig;
 use codex_core_api::ToolSuggestConfig;
 use codex_core_api::TuiKeymap;
 use codex_core_api::TuiNotificationSettings;
 use codex_core_api::TuiPetAnchor;
-use codex_core_api::TurnInputRequest;
 use codex_core_api::UriBasedFileOpener;
-use codex_core_api::UserInput;
 use codex_core_api::UserInstructionsProvider;
 use codex_core_api::WebSearchMode;
 use codex_core_api::arg0_dispatch_or_else;
 use codex_core_api::bootstrap_auth_config;
 use codex_core_api::built_in_model_providers;
-use codex_core_api::init_state_db;
 use codex_core_api::load_config_toml_with_layer_stack;
-use codex_core_api::local_agent_graph_store_from_state_db;
-use codex_core_api::passthrough_image_store;
 use codex_core_api::resolve_bootstrap_respect_system_proxy;
-use codex_core_api::resolve_installation_id;
 use codex_extension_api::SkillInvocationContributor;
-use codex_extension_api::{
-    FunctionCallError, JsonToolOutput, ResponsesApiTool, ToolCall, ToolContributor, ToolExecutor,
-    ToolExecutorFuture, ToolName, ToolOutput, ToolSpec, parse_tool_input_schema,
-};
 use codex_protocol::config_types::TrustLevel;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+mod app_server;
+mod atomic_mcp;
 
 /// The provider id atomic registers for its model endpoint.
 const ENDPOINT_PROVIDER_ID: &str = "atomic-endpoint";
@@ -140,9 +123,14 @@ pub struct TurnSpec {
     /// directory, which it may not write, is out of its reach too: it cannot
     /// even list it.
     pub denied: Vec<PathBuf>,
-    /// Host-owned tools for this attempt. The host supplies a fixed, bounded
-    /// list; model calls cannot add tools or grant themselves authority.
+    /// Host-owned atomic tools for this attempt, which the thread reaches
+    /// through atomic's `atomic` MCP server. The host supplies a fixed,
+    /// bounded list of model-safe tools; model calls cannot add tools or
+    /// grant themselves authority.
     pub native_tools: Option<Arc<dyn NativeToolHost>>,
+    /// The name the thread is listed under, such as `implement · item-42`
+    /// for a step and its run. Only a first turn's is used.
+    pub thread_name: Option<String>,
 }
 
 /// Model-visible definition of one host-owned tool.
@@ -154,8 +142,6 @@ pub struct NativeToolSpec {
     pub description: &'static str,
     /// Advertised JSON argument shape; the host validates again at execution.
     pub parameters: serde_json::Value,
-    /// Read responses contain graph text and are treated as external context.
-    pub external_context: bool,
 }
 
 /// A capability attached by the host to one turn, never by an atom's input.
@@ -170,95 +156,6 @@ pub trait NativeToolHost: Send + Sync + std::fmt::Debug {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
     >;
-}
-
-struct NativeToolContributor {
-    tools: Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>>,
-}
-
-impl ToolContributor for NativeToolContributor {
-    fn tools(
-        &self,
-        _session_store: &codex_extension_api::ExtensionData,
-        _thread_store: &codex_extension_api::ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
-        self.tools.clone()
-    }
-}
-
-struct NativeToolExecutor {
-    host: Arc<dyn NativeToolHost>,
-    name: &'static str,
-    spec: ToolSpec,
-    external_context: bool,
-}
-
-impl<'call> ToolExecutor<ToolCall<'call>> for NativeToolExecutor {
-    fn tool_name(&self) -> ToolName {
-        ToolName::new(None, self.name)
-    }
-    fn spec(&self) -> ToolSpec {
-        self.spec.clone()
-    }
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> ToolExecutorFuture<'a>
-    where
-        ToolCall<'call>: 'a,
-    {
-        Box::pin(async move {
-            let raw = call.function_arguments()?;
-            if raw.len() > 16 * 1024 {
-                return Err(FunctionCallError::RespondToModel(
-                    "tool argument exceeds 16 KiB".into(),
-                ));
-            }
-            let arguments = serde_json::from_str(raw).map_err(|e| {
-                FunctionCallError::RespondToModel(format!("invalid tool argument: {e}"))
-            })?;
-            let value = self
-                .host
-                .call(self.name, arguments)
-                .await
-                .map_err(FunctionCallError::RespondToModel)?;
-            let output = JsonToolOutput::new(value);
-            let output = if self.external_context {
-                output.with_external_context()
-            } else {
-                output
-            };
-            Ok(Box::new(output) as Box<dyn ToolOutput>)
-        })
-    }
-}
-
-fn native_tool_contributor(host: Arc<dyn NativeToolHost>) -> anyhow::Result<NativeToolContributor> {
-    let mut tools: Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> = Vec::new();
-    let specs = host.specs();
-    anyhow::ensure!(specs.len() <= 16, "too many native tools");
-    let mut names = std::collections::HashSet::new();
-    for spec in specs {
-        anyhow::ensure!(names.insert(spec.name), "duplicate native tool name");
-        anyhow::ensure!(
-            spec.name.starts_with("graph_"),
-            "unsupported native tool name"
-        );
-        let parameters = parse_tool_input_schema(&spec.parameters)
-            .with_context(|| format!("parse {} tool schema", spec.name))?;
-        let tool = ToolSpec::Function(ResponsesApiTool {
-            name: spec.name.to_owned(),
-            description: spec.description.to_owned(),
-            strict: false,
-            defer_loading: None,
-            parameters,
-            output_schema: None,
-        });
-        tools.push(Arc::new(NativeToolExecutor {
-            host: Arc::clone(&host),
-            name: spec.name,
-            spec: tool,
-            external_context: spec.external_context,
-        }));
-    }
-    Ok(NativeToolContributor { tools })
 }
 
 /// What a thread's commands are kept out of. It has no default: every
@@ -299,9 +196,12 @@ pub struct PrivateState {
 /// Where, under the home directory, people and their tools keep
 /// credentials: denied to every atom's commands, which a model chooses.
 /// Shell startup files and history are among them, since they often export
-/// a token or hold one typed at the prompt. Entries under `.config/`,
-/// `.local/share/` and `.cache/` are denied where `XDG_CONFIG_HOME`,
-/// `XDG_DATA_HOME` and `XDG_CACHE_HOME` move them as well.
+/// a token or hold one typed at the prompt, and so are the browsers'
+/// profiles and caches, which hold every site's cookies, the local
+/// console's session among them, and the pages they cached. Entries under
+/// `.config/`, `.local/share/` and `.cache/` are denied where
+/// `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` move them as
+/// well.
 pub const HOME_SECRETS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -352,6 +252,67 @@ pub const HOME_SECRETS: &[&str] = &[
     ".psql_history",
     ".config/fish",
     ".local/share/fish",
+    // The browsers' profiles and caches: Firefox's, LibreWolf's, Chrome's
+    // in each channel, Chromium's, Brave's, Edge's, Vivaldi's and Opera's,
+    // installed natively, as a Flatpak or as a snap on Linux; then where
+    // they, and Safari, keep them on macOS, and on Windows.
+    ".mozilla",
+    ".cache/mozilla",
+    ".librewolf",
+    ".cache/librewolf",
+    ".config/google-chrome",
+    ".config/google-chrome-beta",
+    ".config/google-chrome-unstable",
+    ".cache/google-chrome",
+    ".cache/google-chrome-beta",
+    ".cache/google-chrome-unstable",
+    ".config/chromium",
+    ".cache/chromium",
+    ".config/BraveSoftware",
+    ".cache/BraveSoftware",
+    ".config/microsoft-edge",
+    ".config/microsoft-edge-beta",
+    ".config/microsoft-edge-dev",
+    ".cache/microsoft-edge",
+    ".cache/microsoft-edge-beta",
+    ".cache/microsoft-edge-dev",
+    ".config/vivaldi",
+    ".cache/vivaldi",
+    ".config/opera",
+    ".cache/opera",
+    ".var/app/org.mozilla.firefox",
+    ".var/app/io.gitlab.librewolf-community",
+    ".var/app/com.google.Chrome",
+    ".var/app/org.chromium.Chromium",
+    ".var/app/com.brave.Browser",
+    ".var/app/com.microsoft.Edge",
+    ".var/app/com.vivaldi.Vivaldi",
+    ".var/app/com.opera.Opera",
+    "snap/firefox",
+    "snap/chromium",
+    "snap/brave",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Vivaldi",
+    "Library/Caches/Google/Chrome",
+    "Library/Caches/Chromium",
+    "Library/Caches/Firefox",
+    "Library/Caches/BraveSoftware",
+    "Library/Caches/Microsoft Edge",
+    "Library/Caches/Vivaldi",
+    "Library/Caches/com.apple.Safari",
+    "Library/Cookies",
+    "Library/Safari",
+    "Library/Containers/com.apple.Safari",
+    "AppData/Local/Google/Chrome/User Data",
+    "AppData/Local/Chromium/User Data",
+    "AppData/Local/BraveSoftware",
+    "AppData/Local/Microsoft/Edge/User Data",
+    "AppData/Local/Mozilla",
+    "AppData/Roaming/Mozilla",
 ];
 
 /// Variables that move a credential file or directory elsewhere, each with
@@ -1345,6 +1306,12 @@ impl StateGuard {
 /// [`dispatch`] points it at atomic's own.
 static PERSON_CODEX_HOME: std::sync::OnceLock<Option<std::ffi::OsString>> =
     std::sync::OnceLock::new();
+
+/// Whether this process started through [`dispatch`], which points
+/// `CODEX_HOME` at atomic's own Codex home before any thread starts.
+pub(crate) fn dispatched() -> bool {
+    PERSON_CODEX_HOME.get().is_some()
+}
 
 /// The person's environment, as atomic was started with it: `CODEX_HOME`
 /// as it was before [`dispatch`] replaced it.
@@ -2694,6 +2661,12 @@ impl CodexPaths {
     /// executable, run under the helper's name.
     pub fn linux_sandbox(&self) -> Option<&Path> {
         self.0.codex_linux_sandbox_exe.as_deref()
+    }
+
+    /// Codex's own form of these paths, for Codex's terminal client
+    /// ([`crate::codex_client`]).
+    pub(crate) fn arg0(&self) -> Arg0DispatchPaths {
+        self.0.clone()
     }
 
     /// Paths for a process that did not start through [`dispatch`], such as
@@ -5152,10 +5125,14 @@ where
     }
     let mut config = new_config(&endpoint, codex_home, cwd, paths.0.clone()).await?;
     // What Codex records of its threads goes with the project's private
-    // state, which every project's commands are denied by one entry.
-    if let Some(records) = codex_records(guard)? {
+    // state, which every project's commands are denied by one entry: the
+    // server the thread runs on keeps them there, in its home (see the
+    // server plan below), and the thread's configuration names the same.
+    // `scripts/controls/codex-records-private.row` switches this off.
+    let records = codex_records(guard)?;
+    if let Some(records) = &records {
         config.sqlite = SqliteConfig::from_sqlite_home_with_nfs_enforcement(
-            AbsolutePathBuf::from_absolute_path(&records)
+            AbsolutePathBuf::from_absolute_path(records)
                 .context("resolve the Codex records' directory")?,
             /*enforce_delete_on_nfs*/ false,
         );
@@ -5238,91 +5215,66 @@ where
         .features
         .set_enabled(Feature::ShellSnapshot, false)
         .context("turn shell snapshots off")?;
-    let state_db = init_state_db(&config).await;
-
     if let Some(sign_in) = &endpoint.sign_in {
         crate::signin::protected()?;
         // Codex's login restrictions hold for the sign-in as for its own.
         sign_in.allowed_by(&config.auth_config())?;
     }
-    let auth_manager = match &endpoint.sign_in {
-        // The developer's own sign-in, kept apart from every project (see
-        // `crate::signin`); never a key from the environment. Codex loads it
-        // only from the workspaces its restrictions allow.
-        Some(sign_in) => Arc::new(
-            AuthManager::new(
-                sign_in.auth_home().to_path_buf(),
-                /*enable_codex_api_key_env*/ false,
-                sign_in.store(),
-                config.auth_config().effective_chatgpt_workspaces(),
-                Some(config.chatgpt_base_url.clone()),
-                sign_in.keyring_kind(),
-                config.auth_route_config(),
-            )
-            .await,
-        ),
-        None => {
-            AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false).await?
-        }
-    };
-    if endpoint.sign_in.is_some() && auth_manager.auth().await.is_none() {
+    // The host declares no instructions of its own, so it reads none from
+    // the Codex home (see [`NoHostInstructions`]).
+    let user_instructions_provider: Arc<dyn UserInstructionsProvider> =
+        Arc::new(NoHostInstructions);
+    let hosted = app_server::Hosted::for_plan(app_server::ServerPlan {
+        paths,
+        codex_home,
+        records: records.as_deref(),
+        endpoint: &endpoint,
+        instructions: user_instructions_provider,
+        socket_dir: match guard {
+            StateGuard::Deny(private) => &private.state_dir,
+            StateGuard::NoProjectState => codex_home,
+        },
+    })
+    .await?;
+    if endpoint.sign_in.is_some() && hosted.auth().auth().await.is_none() {
         bail!(
             "no one is signed in with ChatGPT: sign in with `atomic model login`, or configure a \
              model endpoint"
         );
     }
-    let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
-        config.codex_self_exe.clone(),
-        config.codex_linux_sandbox_exe.clone(),
-    )?;
-    let thread_store = ThreadStoreBuilder::from_config(&config, state_db.clone()).build();
-    let environment_manager = Arc::new(local_environment(local_runtime_paths).await?);
-    let installation_id = resolve_installation_id(&config.codex_home).await?;
-    // The host declares no instructions of its own, so it reads none from
-    // the Codex home (see [`NoHostInstructions`]).
-    let user_instructions_provider: Arc<dyn UserInstructionsProvider> =
-        Arc::new(NoHostInstructions);
-    // No extension gives a thread tools or context: an atom's tools are the
-    // ones its file declares. The one entry answers the question Codex asks
-    // before it searches the checkout for `.agents/skills` (see
-    // [`ATOMIC_NEEDS_HOST_SKILLS`]).
-    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
-    extensions.skill_invocation_contributor(Arc::new(NoSkillCatalog));
-    if let Some(host) = &spec.native_tools {
-        extensions.tool_contributor(Arc::new(native_tool_contributor(Arc::clone(host))?));
-    }
-    let startup = codex_core_api::build_startup_models(
-        &config,
-        Arc::clone(&auth_manager),
-        installation_id,
-        Arc::new(ModelCatalogSettings::disk(config.codex_home.to_path_buf())),
-    );
-    let thread_manager = ThreadManager::new(
-        &config,
-        startup,
-        CodexAppsToolsCache::default(),
-        SessionSource::Exec,
-        environment_manager,
-        Arc::new(extensions.build()),
-        user_instructions_provider,
-        /*analytics_events_client*/ None,
-        passthrough_image_store(),
-        Arc::clone(&thread_store),
-        local_agent_graph_store_from_state_db(state_db.as_ref()),
-        /*attestation_provider*/ None,
-        /*external_time_provider*/ None,
-    );
-
-    let NewThread {
-        thread_id, thread, ..
-    } = thread_manager
-        .start_thread(StartThreadOptions::new(config))
-        .await
-        .context("start Codex thread")?;
+    // The thread's atomic tools, on the server's `atomic` MCP server under a
+    // token of the thread's own, which only its configuration and its
+    // binding hold. The token never goes to a proxy: a turn whose requests
+    // to the server one would carry is refused.
+    // A thread given no tools has no `atomic` server.
+    // `scripts/controls/atomic-mcp-only-given.row` switches this off.
+    let tools = match &spec.native_tools {
+        Some(host) => {
+            let binding = hosted.atomic_tools(Arc::clone(host))?;
+            if let Some(why) = atomic_mcp::proxied(binding.url()) {
+                bail!(why);
+            }
+            config.mcp_servers = Constrained::allow_any(HashMap::from([(
+                atomic_mcp::SERVER_NAME.to_owned(),
+                binding.server_config(),
+            )]));
+            Some(binding)
+        }
+        None => None,
+    };
+    // Kept, under a name for its step and run, so another client of the
+    // server lists and reads it; gone from the server once atomic stops
+    // listening to it.
+    config.ephemeral = false;
+    config.thread_unload_delay = std::time::Duration::ZERO;
+    let mut thread = hosted
+        .start_thread(config, tools, spec.thread_name.as_deref())
+        .await?;
+    let thread_id = thread.id.clone();
 
     let mut current = spec.clone();
     let mut report = ThreadReport {
-        thread_id: thread_id.to_string(),
+        thread_id,
         ..ThreadReport::default()
     };
     // The thread's running totals as last reported: each turn's usage is
@@ -5364,7 +5316,7 @@ where
             said: None,
         };
         let (turn, progress) = span
-            .run(run_turn(&thread, &current, limit.time, &mut recorder))
+            .run(run_turn(&mut thread, &current, limit.time, &mut recorder))
             .await;
         if let (Err(e), Some(span)) = (&turn, span.span()) {
             // What this turn says of itself, for this step's span and its
@@ -5434,12 +5386,26 @@ where
             },
         }
     };
-    let shutdown_result = thread.shutdown_and_wait().await;
-    let _ = thread_manager.remove_thread(&thread_id).await;
-
-    let outcome = outcome?;
-    shutdown_result.context("shut down Codex thread")?;
-    Ok(outcome)
+    // However the conversation ended, the thread is shut down and waited
+    // for before the workspace it ran in is closed. A thread whose turn
+    // answered is given longer: its work is done.
+    let patience = if outcome.is_ok() {
+        app_server::STOP_PATIENCE_ANSWERED
+    } else {
+        app_server::STOP_PATIENCE
+    };
+    let stopped = thread.stop(patience).await;
+    match (outcome, stopped) {
+        (Ok(outcome), Ok(())) => Ok(outcome),
+        (Ok(_), Err(stop)) => Err(stop),
+        (Err(e), Ok(())) => Err(e),
+        // The turn's own error is the step's; the failed stop is still
+        // said, through the redacting log.
+        (Err(e), Err(stop)) => {
+            crate::log_line!("{stop:#}, after the turn failed");
+            Err(e)
+        }
+    }
 }
 
 /// Codex finds repository instructions on its own: it walks up from a
@@ -5458,6 +5424,18 @@ where
 /// on the answer in [`ATOMIC_NEEDS_HOST_SKILLS`], and [`NoHostInstructions`]
 /// replaces Codex's host provider. With nothing read, a step's repair and
 /// resume turns see the same instructions as its first.
+fn no_bundled_skills() -> codex_config::TomlValue {
+    use codex_config::TomlValue;
+    let table = |key: &str, value: TomlValue| {
+        let mut table = TomlValue::Table(Default::default());
+        if let TomlValue::Table(entries) = &mut table {
+            entries.insert(key.to_owned(), value);
+        }
+        table
+    };
+    table("bundled", table("enabled", TomlValue::Boolean(false)))
+}
+
 fn no_repository_instructions() -> (usize, Option<TrustLevel>) {
     (0, Some(TrustLevel::Untrusted))
 }
@@ -5502,10 +5480,40 @@ async fn new_config_reading(
     let auth_config = bootstrap_auth_config(codex_home.as_path(), &bootstrap)?;
     let requirements = bootstrap.config_layer_stack.requirements();
     let requirements_toml = bootstrap.config_layer_stack.requirements_toml();
+    // Every ChatGPT route, not only the model's: nothing reaches the real
+    // backend from a test.
+    let (chatgpt_base_url, chatgpt_base_url_is_explicit) =
+        match endpoint.sign_in.as_ref().and_then(|s| s.backend()) {
+            Some(backend) => (format!("{backend}/"), true),
+            None => (
+                auth_config
+                    .chatgpt_base_url
+                    .clone()
+                    .unwrap_or_else(|| "https://chatgpt.com/backend-api/".to_string()),
+                auth_config.chatgpt_base_url.is_some(),
+            ),
+        };
+    // The ChatGPT backend is also the thread's one layer: Codex's app-server
+    // rebuilds a thread's configuration from its layers for the lookups it
+    // makes for it, such as the workspace a sign-in routes to.
+    let mut session_layer = codex_config::TomlValue::Table(Default::default());
+    if let codex_config::TomlValue::Table(table) = &mut session_layer {
+        table.insert(
+            "chatgpt_base_url".to_owned(),
+            codex_config::TomlValue::String(chatgpt_base_url.clone()),
+        );
+        // No skill bundled with Codex either, and none installed in the
+        // Codex home for one: an atom's inputs are what its file declares.
+        // `scripts/controls/bundled-skills-off.row` switches this off.
+        table.insert("skills".to_owned(), no_bundled_skills());
+    }
     // Preserve auth restrictions for every manager rebuilt from Config without importing
     // execution settings, plugins, or hooks from the bootstrap configuration.
     let config_layer_stack = ConfigLayerStack::new(
-        Vec::new(),
+        vec![codex_config::ConfigLayerEntry::new(
+            codex_config::ConfigLayerSource::SessionFlags,
+            session_layer,
+        )],
         ConfigRequirements {
             allowed_login_methods: requirements.allowed_login_methods.clone(),
             allowed_chatgpt_workspaces: requirements.allowed_chatgpt_workspaces.clone(),
@@ -5708,11 +5716,8 @@ async fn new_config_reading(
         model_reasoning_summary: None,
         model_catalog: None,
         model_verbosity: None,
-        chatgpt_base_url: auth_config
-            .chatgpt_base_url
-            .clone()
-            .unwrap_or_else(|| "https://chatgpt.com/backend-api/".to_string()),
-        chatgpt_base_url_is_explicit: auth_config.chatgpt_base_url.is_some(),
+        chatgpt_base_url,
+        chatgpt_base_url_is_explicit,
         respect_system_proxy,
         apps_mcp_product_sku: None,
         responses_api_metadata: BTreeMap::new(),
@@ -5760,12 +5765,6 @@ async fn new_config_reading(
         tool_suggest: ToolSuggestConfig::default(),
         otel: OtelConfig::default(),
     };
-    if let Some(backend) = endpoint.sign_in.as_ref().and_then(|s| s.backend()) {
-        // Every ChatGPT route, not only the model's: nothing reaches the
-        // real backend from a test.
-        config.chatgpt_base_url = format!("{backend}/");
-        config.chatgpt_base_url_is_explicit = true;
-    }
     config
         .features
         .set(Features::with_defaults())
@@ -5857,6 +5856,9 @@ const ATOMIC_OFF: &[Feature] = &[
     Feature::WebSearchRequest,
     Feature::WebSearchCached,
     Feature::StandaloneWebSearch,
+    // Codex's memories read and write across a person's sessions; an atom's
+    // inputs are what its file declares.
+    Feature::MemoryTool,
 ];
 
 /// OpenAI's API, the one endpoint the OpenAI provider's organization and
@@ -6188,7 +6190,7 @@ fn progress_warning(run: &str, request: &str, why: &str, recorded: bool) -> Stri
 /// where it got to, the thread's running totals as last reported among it,
 /// whether or not it succeeded.
 async fn run_turn(
-    thread: &CodexThread,
+    thread: &mut app_server::HostedThread,
     spec: &TurnSpec,
     time: Option<std::time::Duration>,
     recorder: &mut ProgressLog<'_>,
@@ -6212,8 +6214,8 @@ async fn run_turn(
 /// Interrupt the running turn and wait, briefly, for it to stop, keeping
 /// any usage it reports on the way. A turn that completed before the
 /// interrupt took says so; one aborted keeps where it was when stopped.
-async fn interrupt(thread: &CodexThread, progress: &mut Progress) {
-    if thread.submit(Op::Interrupt).await.is_err() {
+async fn interrupt(thread: &mut app_server::HostedThread, progress: &mut Progress) {
+    if thread.interrupt().await.is_err() {
         return;
     }
     let _ = tokio::time::timeout(INTERRUPT_PATIENCE, async {
@@ -6236,37 +6238,17 @@ async fn interrupt(thread: &CodexThread, progress: &mut Progress) {
 }
 
 async fn turn(
-    thread: &CodexThread,
+    thread: &mut app_server::HostedThread,
     spec: &TurnSpec,
     progress: &mut Progress,
     recorder: &mut ProgressLog<'_>,
 ) -> anyhow::Result<String> {
-    // Codex sends TurnComplete before it marks the thread idle, so a follow-up
-    // turn submitted straight after one can be declined as NotIdle. That
-    // window is short: retry for a bounded time, and only for that reason.
-    let until = std::time::Instant::now() + NOT_IDLE_PATIENCE;
-    loop {
-        let mut request = TurnInputRequest::user_input(vec![UserInput::Text {
-            text: spec.prompt.clone(),
-            text_elements: Vec::new(),
-        }]);
-        request.start.final_output_json_schema = spec.output_schema.clone();
-        match thread
-            .start_turn_if_idle(request)
-            .await
-            .context("submit user input")?
-        {
-            StartIfIdleSubmission::Started { .. } => break,
-            StartIfIdleSubmission::NotSubmitted {
-                reason: NotSubmittedReason::NotIdle,
-            } if std::time::Instant::now() < until => {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            StartIfIdleSubmission::NotSubmitted { reason } => {
-                bail!("turn input was not submitted: {reason:?}")
-            }
-        }
-    }
+    // Codex sends TurnComplete before it marks the thread idle, and a
+    // `turn/start` on a busy thread steers the turn it is busy with. That
+    // window is short: wait, for a bounded time, until the server says the
+    // thread is idle.
+    thread.await_idle(NOT_IDLE_PATIENCE).await?;
+    thread.start_turn(spec).await?;
 
     loop {
         let event = thread.next_event().await.context("read Codex event")?;

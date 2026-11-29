@@ -385,7 +385,7 @@ fn a_shared_store_or_serve_refuses_the_personal_sign_in() {
     assert!(t.contains("the store is shared"), "{t}");
     // `atomic serve`, on the project's own SQLite store.
     let out = f
-        .atomic_within(&["serve"], &model, 60)
+        .atomic_within(&["serve", "--no-console"], &model, 60)
         .expect("serve started with the sign-in");
     let t = text(&out);
     assert!(!out.status.success(), "{t}");
@@ -403,7 +403,7 @@ fn where_the_sign_in_is_refused_nothing_takes_its_place_and_it_says_what_to_do()
         ("OPENAI_API_KEY", "sk-not-used"),
     ];
     let out = f
-        .atomic_within(&["serve"], &env, 60)
+        .atomic_within(&["serve", "--no-console"], &env, 60)
         .expect("serve stopped");
     let t = text(&out);
     assert!(!out.status.success(), "it fell back to the key: {t}");
@@ -665,7 +665,7 @@ fn a_running_atomic_cannot_be_read_through_proc_by_its_own_user() {
     // A command that starts Codex: atomic serve.
     read_while_running(
         &f,
-        &["serve"],
+        &["serve", "--no-console"],
         &[
             ("ATOMIC_MODEL_BASE_URL", "http://127.0.0.1:9/v1"),
             ("ATOMIC_MODEL", "synthetic"),

@@ -1,0 +1,1 @@
+console-api-unknown-parameter|crates/atomic/src/console/api.rs|        if !allowed.contains(&name.as_ref()) {|        if false { // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_read_api_answers_what_each_json_command_prints_on_the_same_store
