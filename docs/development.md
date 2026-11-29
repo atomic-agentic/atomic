@@ -808,7 +808,10 @@ A release starts from a tag `v<version>` whose version equals the
 
 1. builds `atomic` in release mode for `x86_64-unknown-linux-gnu`,
    `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`, with the checkout and cargo paths remapped out of
-   the binary;
+   the binary, and checks that each binary, run with `PATH` empty, checks a
+   copy of `examples/08-templating` and renders its two helper layouts exactly
+   as their tracked snapshots (`scripts/release-helper-smoke.py`; on Windows
+   the fresh-machine test runs it on the extracted `atomic.exe`);
 2. packages each binary with `LICENSE`, `NOTICE` and
    `THIRD-PARTY-NOTICES.md` into a deterministic archive. Windows uses a ZIP
    containing `atomic.exe` and the three sandbox helpers built from the Codex pin.
@@ -838,6 +841,7 @@ To package a build locally:
 
 ```bash
 scripts/dev.sh cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu
+scripts/dev.sh python3 scripts/release-helper-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 scripts/dev.sh scripts/release-package.sh x86_64-unknown-linux-gnu   # writes target/dist/
 ```
 

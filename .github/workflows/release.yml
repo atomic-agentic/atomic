@@ -110,6 +110,11 @@ jobs:
       - name: The binary runs
         run: target/${{ matrix.target }}/release/atomic --version
 
+      # The catalog checks and a captured helper renders with PATH empty: the
+      # Astro compiler and the helper isolate come from the binary alone.
+      - name: Helper atoms render with an empty PATH
+        run: python3 scripts/release-helper-smoke.py target/${{ matrix.target }}/release/atomic
+
       - name: Package
         run: scripts/release-package.sh ${{ matrix.target }}
 
