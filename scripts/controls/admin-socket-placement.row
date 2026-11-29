@@ -1,0 +1,1 @@
+admin-socket-placement|crates/atomic/src/admin.rs|        let private = state.private_dir();|        let private = state.dir().to_path_buf(); // CONTROL_OFF: the state directory|-p atomic-agentic --test gate_prompt --features sandbox-tests -- a_gate_approved_through_atomic_admin_resumes_the_workflow

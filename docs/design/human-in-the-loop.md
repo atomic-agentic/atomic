@@ -16,10 +16,40 @@ all.
 
 The server listens on a Unix socket in Codex's own directory,
 `/tmp/codex-daemon-<uid>/` whatever `TMPDIR` says, advertised by a link in the project's state directory.
+The process that holds the project's execution lock also names its server by a
+link whose name never changes, `<state>/app-server.sock`, so `codex --remote
+unix://<state>/app-server.sock` reaches whichever process runs the project's
+work; taking the lock removes the one an earlier holder left.
 atomic's own client reaches it over that socket, as every other client does,
 and so can any client of the same user: it can read, resume, fork and start
-turns on atom threads. Gate decisions do not go through it; they need
-atomic-admin's human credential. The commands of a Codex atom's turn cannot
+turns on atom threads, and answer an attended atom's approvals. Gate decisions
+do not go through it; they need atomic-admin's human credential.
+
+An approval inside a turn is Codex's own: the server sends it to every client
+following the thread and takes the first answer. An `attended` atom's thread
+runs under Codex's `untrusted` approval policy, asking before each command
+that Codex's rules do not allow, and atomic's own connection leaves those
+requests for a person; an `unattended` one runs under `never` and asks
+nothing. Under `untrusted` Codex also asks before every patch, but it applies
+an approved patch itself, outside the sandbox, so a patch could write any path
+the sandbox does not deny; atomic refuses every file change of an atom's
+before anyone is asked, and the model makes its changes with commands. Its
+check that a change stays inside the atom's writable directories is kept for
+when patches are applied in the sandbox. Codex itself would let a person's approval take a command out of its
+sandbox, when the model asks for that, and would keep the rules or session
+approvals a client sends whether or not they were offered. So atomic, as the
+server's host (a second hook in its Codex fork), decides each approval of an
+atom's thread before any client sees it: it refuses every call that asks to
+leave or widen the sandbox, network access, every file change, terminal
+input, any call it did not see the model make and any call id the model used
+twice, and it takes from a client only an approval of that one command, a
+refusal or a cancellation. An
+approved command then runs in the atom's sandbox, which always denies
+atomic's private state, so Codex offers no unconfined retry; an attended turn
+without a denial is refused. Attended atoms run on Linux only, where no
+atom's command can reach the socket, and only on the server the project's
+link names; an attended turn waits an hour at most when its budget sets no
+time limit. The commands of a Codex atom's turn cannot
 reach the socket, which Codex's sandbox hides, nor on Linux can an exec atom's
 commands, which run under the same sandbox helper; on macOS an exec atom's
 commands run unconfined and can. Codex's
@@ -88,14 +118,27 @@ start, so an admin action cannot be listed there by mistake. atomic checks
 every call's arguments against the tool's full JSON Schema before the tool
 runs, and a graph write is a proposal in the attempt's private candidate
 batch, which is published only through the candidate's own review.
-`atomic-admin`, not built yet, is a second server: no model is offered its
-tools, and a client calls them directly with `mcpServer/tool/call`.
+`atomic-admin` is a second server, built for gates on Linux from v0.3: no
+model is offered its tools, and it is not on Codex's app-server at all, so
+neither a model nor a client of the app-server's socket reaches it. A
+person's own command speaks MCP to it directly, over its own socket, a Unix
+stream socket in the project's private state, which the process running the
+project's work serves. Codex's terminal client has no way to call an MCP tool
+itself, so from the session opened in the project a person runs `!atomic
+gates approve <gate-id>`, a command of their own that runs outside every
+sandbox and sends the decision to `atomic-admin`. The extended TUI (M10) can
+call it from its gates pane. It is never configured into an agent or an MCP
+client a model drives: each call carries the person's enrolled secret.
 
 What protects the admin tools is not that models cannot see them. Each admin
 call has to present a human credential that the sandbox has no way to read. On
 a laptop that is a per-user token in the OS keyring, used over an admin socket
 placed outside anything a runner can read; on a server it is the person's OIDC
-token (M27). With Postgres, the two servers also connect as different database
+token (M27). The socket is a stream socket: Codex's sandbox refuses a
+command with no network every `connect`, but not a datagram `sendmsg`, and
+one whose network goes through atomic's proxy any Unix socket; the kernel
+refuses a datagram sent to a stream socket wherever it is. macOS serves no
+admin socket until it keeps an operator credential. With Postgres, the two servers also connect as different database
 roles, and the role used for model-driven work cannot decide a gate, change
 policy, or promote stored text to a higher trust level. Both roles
 live in one process, so this is an extra layer rather than the only one.
@@ -123,7 +166,10 @@ terminal client.
 - **Attach first.** atomic looks for a local `atomic serve` on its Unix socket,
   then for a `--remote` URL or a configured remote. An exclusive lock on the
   project's state directory guarantees that two processes never run workflows
-  against the same database.
+  against the same database. From v0.3 the local half is built: bare `atomic`
+  probes the project's `app-server.sock`, which the lock's holder names its
+  app-server by and starts as it starts, and the lock decides: refused it,
+  bare `atomic` attaches; given it, it runs the project.
 - **Closing a client.** Closing a client that is attached to a service running
   on its own leaves the service up. In all-in-one mode, closing the client stops
   the runtime inside it, and nothing hands the work to a background process.

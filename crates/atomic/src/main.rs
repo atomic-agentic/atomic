@@ -13,6 +13,8 @@ use atomic_core::state::ProjectState;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+mod admin;
 mod console;
 mod delivery;
 mod delivery_remote;
@@ -357,7 +359,11 @@ fn real_main() -> anyhow::Result<()> {
         let json = cli.json;
         // Nothing this process started outlives it, or the execution lock it
         // may hold, however the command ends.
-        if let Err(e) = run(cli, paths, state).await {
+        let ran = run(cli, paths, state).await;
+        // The atomic-admin it served, if any, stops with the command.
+        #[cfg(target_os = "linux")]
+        admin::stop();
+        if let Err(e) = ran {
             failure::report(&failure::analyze(&e), json);
             flush_spans().await;
             atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("atomic: {what}"));

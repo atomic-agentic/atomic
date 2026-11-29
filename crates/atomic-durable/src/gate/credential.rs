@@ -236,6 +236,30 @@ pub async fn replace_enrollment<R: DurableRuntime>(
     .await
 }
 
+/// Refused, as a decision it carried would be, unless `credential` is the
+/// one its principal enrolled: for a human-only action that is not itself a
+/// decision, such as reading the gates through `atomic-admin`.
+pub async fn authenticate<R: DurableRuntime>(
+    rt: &R,
+    credential: &HumanCredential,
+) -> std::result::Result<(), super::DecideError> {
+    let key = enrollment_key(rt, credential.principal());
+    let presented = credential.clone();
+    let verified = rt
+        .control_transaction(move |mut tx| {
+            let (key, presented) = (key.clone(), presented.clone());
+            Box::pin(async move { verify(&mut tx, &key, &presented).await })
+        })
+        .await?;
+    let by = credential.principal().clone();
+    // `scripts/controls/admin-authenticate.row` switches this off.
+    match verified {
+        Verified::Yes => Ok(()),
+        Verified::NotEnrolled => Err(super::DecideError::NotEnrolled(by)),
+        Verified::Mismatch => Err(super::DecideError::BadCredential(by)),
+    }
+}
+
 /// Whether `principal` has a credential enrolled.
 pub async fn enrolled<R: DurableRuntime>(rt: &R, principal: &Principal) -> Result<bool> {
     let principal = enrollment_key(rt, principal);
