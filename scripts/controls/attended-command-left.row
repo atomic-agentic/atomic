@@ -1,0 +1,1 @@
+attended-command-left|crates/atomic-core/src/codex/app_server.rs|    "item/commandExecution/requestApproval",|    // CONTROL_OFF: atomic's connection refuses a command's approval first|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_stock_client_reads_an_attended_atoms_thread_and_answers_its_approval

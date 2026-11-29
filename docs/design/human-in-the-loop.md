@@ -16,10 +16,40 @@ all.
 
 The server listens on a Unix socket in Codex's own directory,
 `/tmp/codex-daemon-<uid>/` whatever `TMPDIR` says, advertised by a link in the project's state directory.
+The process that holds the project's execution lock also names its server by a
+link whose name never changes, `<state>/app-server.sock`, so `codex --remote
+unix://<state>/app-server.sock` reaches whichever process runs the project's
+work; taking the lock removes the one an earlier holder left.
 atomic's own client reaches it over that socket, as every other client does,
 and so can any client of the same user: it can read, resume, fork and start
-turns on atom threads. Gate decisions do not go through it; they need
-atomic-admin's human credential. The commands of a Codex atom's turn cannot
+turns on atom threads, and answer an attended atom's approvals. Gate decisions
+do not go through it; they need atomic-admin's human credential.
+
+An approval inside a turn is Codex's own: the server sends it to every client
+following the thread and takes the first answer. An `attended` atom's thread
+runs under Codex's `untrusted` approval policy, asking before each command
+that Codex's rules do not allow, and atomic's own connection leaves those
+requests for a person; an `unattended` one runs under `never` and asks
+nothing. Under `untrusted` Codex also asks before every patch, but it applies
+an approved patch itself, outside the sandbox, so a patch could write any path
+the sandbox does not deny; atomic refuses every file change of an atom's
+before anyone is asked, and the model makes its changes with commands. Its
+check that a change stays inside the atom's writable directories is kept for
+when patches are applied in the sandbox. Codex itself would let a person's approval take a command out of its
+sandbox, when the model asks for that, and would keep the rules or session
+approvals a client sends whether or not they were offered. So atomic, as the
+server's host (a second hook in its Codex fork), decides each approval of an
+atom's thread before any client sees it: it refuses every call that asks to
+leave or widen the sandbox, network access, every file change, terminal
+input, any call it did not see the model make and any call id the model used
+twice, and it takes from a client only an approval of that one command, a
+refusal or a cancellation. An
+approved command then runs in the atom's sandbox, which always denies
+atomic's private state, so Codex offers no unconfined retry; an attended turn
+without a denial is refused. Attended atoms run on Linux only, where no
+atom's command can reach the socket, and only on the server the project's
+link names; an attended turn waits an hour at most when its budget sets no
+time limit. The commands of a Codex atom's turn cannot
 reach the socket, which Codex's sandbox hides, nor on Linux can an exec atom's
 commands, which run under the same sandbox helper; on macOS an exec atom's
 commands run unconfined and can. Codex's
@@ -136,7 +166,10 @@ terminal client.
 - **Attach first.** atomic looks for a local `atomic serve` on its Unix socket,
   then for a `--remote` URL or a configured remote. An exclusive lock on the
   project's state directory guarantees that two processes never run workflows
-  against the same database.
+  against the same database. From v0.3 the local half is built: bare `atomic`
+  probes the project's `app-server.sock`, which the lock's holder names its
+  app-server by and starts as it starts, and the lock decides: refused it,
+  bare `atomic` attaches; given it, it runs the project.
 - **Closing a client.** Closing a client that is attached to a service running
   on its own leaves the service up. In all-in-one mode, closing the client stops
   the runtime inside it, and nothing hands the work to a background process.

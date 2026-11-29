@@ -1,0 +1,1 @@
+attended-linked-server|crates/atomic-core/src/codex.rs|    if attended && !hosted.named_by_link(socket_dir_of(guard, codex_home)) {|    if false { // CONTROL_OFF: an attended turn runs on a server no client finds|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::an_attended_turn_on_a_server_the_link_does_not_name_is_refused

@@ -39,6 +39,11 @@
 //!                 (see [`crate::fixture`]), each made whole before it
 //!                 appears
 //!   tmp/          each turn's own temporary directory
+//!   app-server.sock  a link to the socket of the app-server the lock's
+//!                 holder runs atom threads on, for other clients; removed
+//!                 whenever the lock is taken (Linux and macOS)
+//!   app-server-<pid>-<n>.sock  a link to the socket of each app-server any
+//!                 process runs this project's atom threads on
 //! ```
 //!
 //! Atom threads therefore never mix with the user's own Codex sessions.
@@ -685,6 +690,14 @@ impl ProjectState {
         }
     }
 
+    /// The link at which the app-server of the lock's holder is reached,
+    /// `<state>/app-server.sock` (see [`crate::codex::APP_SERVER_LINK`]). It
+    /// is the holder's only while it holds the lock: whoever takes the lock
+    /// next, for any command, removes it first.
+    pub fn app_server_link(&self) -> PathBuf {
+        self.dir().join(crate::codex::APP_SERVER_LINK)
+    }
+
     /// Who holds the execution lock, as its holder wrote beside it once it
     /// took it: `None` when nothing readable of that shape is there. It says
     /// who took the lock last, which a caller that does not hold the lock
@@ -745,6 +758,18 @@ impl ProjectState {
                  the execution lock left: {e}; it names a token this process does not write, so \
                  no bare atomic believes it",
                 record.display()
+            );
+        }
+        // So is the app-server link: one left behind names an earlier
+        // holder's server, which is gone with it; a client that follows it
+        // finds nothing there, and a bare atomic falls back on this lock.
+        let link = self.app_server_link();
+        // `scripts/controls/lock-removes-app-server-link.row` switches this off.
+        if let Err(e) = remove_if_there(&link) {
+            crate::log_line!(
+                "atomic: warning: cannot remove the app-server link {} that an earlier holder of \
+                 the execution lock left: {e}; it names a server that has stopped",
+                link.display()
             );
         }
         // Then who took the lock, with a token of this taking, beside it. If
@@ -3016,6 +3041,34 @@ mod tests {
             !state.console_record_file().exists(),
             "the previous holder's console record survived the lock"
         );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whoever takes the lock, for any command, starts with no app-server
+    /// link: one a previous holder left names a server that stopped with
+    /// it, a link to itself included; one that cannot be removed refuses no
+    /// command.
+    #[cfg(unix)]
+    #[test]
+    fn taking_the_lock_removes_a_previous_holders_app_server_link() {
+        let (dir, state) = lock_scratch("app-server-link");
+        let link = state.app_server_link();
+        assert_eq!(link, state.dir().join("app-server.sock"));
+        for target in [dir.join("gone.sock"), link.clone()] {
+            std::os::unix::fs::symlink(&target, &link).expect("a left link");
+            let held = state.lock_execution("atomic serve").expect("free");
+            assert!(
+                link.symlink_metadata().is_err(),
+                "the previous holder's link to {} survived the lock",
+                target.display()
+            );
+            drop(held);
+        }
+        std::fs::create_dir_all(link.join("inside")).expect("a directory");
+        let held = state.lock_execution("atomic run").expect("taken");
+        assert!(held.token().is_some());
+        assert!(link.join("inside").is_dir(), "the directory was removed");
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }

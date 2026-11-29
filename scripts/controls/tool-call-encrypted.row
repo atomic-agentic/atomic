@@ -1,0 +1,1 @@
+tool-call-encrypted|crates/atomic-core/src/codex/app_server.rs|            let unreadable = encrypted_function_args.is_some();|            let unreadable = false; // CONTROL_OFF: encrypted arguments are taken as plain|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::encrypted_arguments_ask_past_the_sandbox

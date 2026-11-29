@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+#[cfg(unix)]
+pub mod stock;
+
 /// One scripted reply.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reply {
@@ -30,6 +33,9 @@ pub enum Reply {
         /// Its arguments.
         arguments: Value,
     },
+    /// Several function calls in one response, each `(call id, tool name,
+    /// arguments)`, in order. Streamed only, on a Responses call.
+    Calls(Vec<(String, String, Value)>),
     /// A function call to a tool of the named MCP server, as Codex lists
     /// it to the model: by its own name, in the server's namespace,
     /// `mcp__<server>`.
@@ -518,9 +524,29 @@ fn output_item(reply: &Reply) -> Value {
             "namespace": format!("mcp__{server}"), "name": name,
             "arguments": arguments.to_string(), "status": "completed"
         }),
-        Reply::Http { .. } | Reply::Delayed { .. } | Reply::Gated { .. } | Reply::Json(_) => {
-            Value::Null
-        }
+        Reply::Http { .. }
+        | Reply::Delayed { .. }
+        | Reply::Gated { .. }
+        | Reply::Json(_)
+        | Reply::Calls(_) => Value::Null,
+    }
+}
+
+/// The output items of one reply: several for [`Reply::Calls`], else one.
+fn output_items(reply: &Reply) -> Vec<Value> {
+    match reply {
+        Reply::Calls(calls) => calls
+            .iter()
+            .enumerate()
+            .map(|(i, (call_id, name, arguments))| {
+                json!({
+                    "type": "function_call", "id": format!("fc_synthetic_{i}"),
+                    "call_id": call_id, "name": name, "arguments": arguments.to_string(),
+                    "status": "completed"
+                })
+            })
+            .collect(),
+        reply => vec![output_item(reply)],
     }
 }
 
@@ -529,7 +555,7 @@ fn output_item(reply: &Reply) -> Value {
 fn completed(request: &Value, reply: &Reply) -> Value {
     let mut done = json!({
         "id": "resp_synthetic", "object": "response", "status": "completed",
-        "model": model_of(request), "output": [output_item(reply)],
+        "model": model_of(request), "output": output_items(reply),
         "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
     });
     if let (Reply::WithoutUsage(_), Some(d)) = (reply, done.as_object_mut()) {
@@ -561,9 +587,11 @@ fn chat_completion(request: &Value, reply: &Reply) -> Value {
         Reply::Text(text) | Reply::WithoutUsage(text) | Reply::Broken(text) => {
             json!({"role": "assistant", "content": text})
         }
-        Reply::Http { .. } | Reply::Delayed { .. } | Reply::Gated { .. } | Reply::Json(_) => {
-            Value::Null
-        }
+        Reply::Http { .. }
+        | Reply::Delayed { .. }
+        | Reply::Gated { .. }
+        | Reply::Json(_)
+        | Reply::Calls(_) => Value::Null,
     };
     let mut done = json!({
         "id": "chatcmpl_synthetic", "object": "chat.completion", "model": model_of(request),
@@ -607,7 +635,6 @@ fn stream(request: &Value, reply: &Reply) -> String {
         .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
         .collect();
     }
-    let item = output_item(reply);
     let done = completed(request, reply);
     let mut response = done.clone();
     response["status"] = json!("in_progress");
@@ -615,24 +642,24 @@ fn stream(request: &Value, reply: &Reply) -> String {
     if let Some(r) = response.as_object_mut() {
         r.remove("usage");
     }
-    let events = [
-        (
-            "response.created",
-            json!({"type": "response.created", "response": response}),
-        ),
-        (
+    let mut events = vec![(
+        "response.created",
+        json!({"type": "response.created", "response": response}),
+    )];
+    for (i, item) in output_items(reply).into_iter().enumerate() {
+        events.push((
             "response.output_item.added",
-            json!({"type": "response.output_item.added", "output_index": 0, "item": item}),
-        ),
-        (
+            json!({"type": "response.output_item.added", "output_index": i, "item": item}),
+        ));
+        events.push((
             "response.output_item.done",
-            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-        ),
-        (
-            "response.completed",
-            json!({"type": "response.completed", "response": done}),
-        ),
-    ];
+            json!({"type": "response.output_item.done", "output_index": i, "item": item}),
+        ));
+    }
+    events.push((
+        "response.completed",
+        json!({"type": "response.completed", "response": done}),
+    ));
     events
         .iter()
         .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
