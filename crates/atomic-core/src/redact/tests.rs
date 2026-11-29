@@ -2313,8 +2313,9 @@ fn opening_held_json_never_shows_what_redaction_hid_before() {
 }
 
 /// What redacts in JSON held in a string as written, a secret's name and
-/// value pair or flag, or a token after an escaped `/`, still redacts once
-/// the string is opened, as it does unopened.
+/// value pair or flag, or a token after an escaped `/` or after an escape
+/// that stands for a word's character (`x\u002d` + a token), still redacts
+/// once the string is opened, as it does unopened.
 #[test]
 fn held_json_hides_what_unopened_json_hides() {
     let credential = concat!("Zx81", "kQ0pL2mN4bV6");
@@ -2325,6 +2326,11 @@ fn held_json_hides_what_unopened_json_hides() {
         json!({"credentials": {"env": [{"name": "DB_PASSWORD", "value": "correct horse"}]}}),
         json!({"key": format!("{{\"a\": \"{credential}\", \"url\": \"see https:\\/\\/h\\/t\\/{SAMPLE} ok\"}}")}),
         json!({"key": format!("{{\"a\": \"{credential}\", \"url\": \"see x\\u002b{SAMPLE} ok\"}}")}),
+        // An escape that stands for a word's character: unopened, the
+        // escape ends the word before the token; opened, the token is
+        // inside a longer word, where no rule finds it.
+        json!({"key": format!("{{\"a\": \"{credential}\", \"url\": \"see x\\u002d{SAMPLE} ok\"}}")}),
+        json!({"key": format!("{{\"a\": \"{credential}\", \"url\": \"see x\\u0061{SAMPLE} ok\"}}")}),
     ]
     .into_iter()
     .enumerate()
