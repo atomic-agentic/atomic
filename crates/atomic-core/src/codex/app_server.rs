@@ -12,10 +12,10 @@
 //! thread's command and file-change approvals are left to such a client: the
 //! server takes the first answer, and atomic's own connection gives none.
 //! atomic first decides, as host, each approval an atom's thread waits on: it
-//! refuses one whose call asks to leave or widen the sandbox, and anything it
-//! cannot tell is within it, before any client is asked, and takes from a
-//! client only an approval of that one command or change, a refusal or a
-//! cancellation (see [`AtomHost`]); the assumptions that rests on are listed
+//! refuses every file change, one whose call asks to leave or widen the
+//! sandbox, and anything it cannot tell is within it, before any client is
+//! asked, and takes from a client only an approval of that one command, a
+//! refusal or a cancellation (see [`AtomHost`]); the assumptions that rests on are listed
 //! at [`atom_decision`], to re-check on every Codex bump. A thread is started
 //! with `thread/start`, named for its step and run with `thread/name/set`,
 //! and each turn sent with `turn/start` and the atom's output schema.
@@ -239,6 +239,10 @@ type Threads = Arc<Mutex<HashMap<ThreadId, ThreadHooks>>>;
 const PAST_THE_SANDBOX: &str = "atomic does not let an approval take an atom's command or file \
      change out of its sandbox, or give it more than its sandbox allows";
 
+/// Why every file change an attended atom's turn asks to make is refused.
+const NO_FILE_CHANGES: &str = "atomic does not put an atom's file changes to a person yet: an \
+     attended atom's approvals cover commands only, so make the change with a command";
+
 /// Why an approval of an unattended atom's thread is refused.
 const NOBODY_ASKED: &str = "this atom is unattended: nobody is asked to approve its commands";
 
@@ -249,12 +253,12 @@ const ONLY_THIS_ONCE: &str = "atomic accepts only an approval of this one comman
 
 /// What atomic decides, before any client is asked, for an approval an
 /// atom's thread with `hooks` waits on: a refusal, unless the thread is
-/// attended and the approval is of a command or file change atomic saw the
-/// model ask for and saw ask for nothing past the sandbox, which is put to a
-/// person (`None`). Network access, extra permissions, a writable root, a
-/// file change outside the thread's writable directories, a kind of
-/// approval other than a command's, a call atomic never saw, and a call id
-/// the model used twice, are refused.
+/// attended and the approval is of a command atomic saw the model ask for
+/// and saw ask for nothing past the sandbox, which is put to a person
+/// (`None`). Every file change, network access, extra permissions, a kind
+/// of approval other than a command's, a call atomic never saw, and a call
+/// id the model used twice, are refused (see [`within_the_sandbox`] for the
+/// file changes it would refuse once file changes are put to people).
 ///
 /// This trusts that every approval Codex asks names the call the model made
 /// by its call id, and that each call reaches the host as a raw response
@@ -267,6 +271,24 @@ fn atom_decision(hooks: &ThreadHooks, approval: ThreadApproval<'_>) -> Option<Re
     if !hooks.attended {
         return Some(ReviewDecision::denied(NOBODY_ASKED));
     }
+    // Codex applies an approved patch itself, outside the sandbox, after
+    // the approval: a command of the same turn could by then have turned a
+    // directory the change names into a link out. Until the patch is applied
+    // in the sandbox, or checked again as it is applied, no file change of an
+    // atom's is put to a person; the check of its paths below is the second
+    // layer for when it is.
+    // `scripts/controls/attended-file-changes-refused.row` switches this off.
+    if matches!(approval, ThreadApproval::FileChange(_)) {
+        return Some(ReviewDecision::denied(NO_FILE_CHANGES));
+    }
+    within_the_sandbox(hooks, approval)
+}
+
+/// What atomic decides for an approval of an attended atom's thread that
+/// it does not refuse outright: a refusal unless atomic saw the model make
+/// the call and ask for nothing past the sandbox, and, for a file change,
+/// every path it touches lies inside the thread's writable directories.
+fn within_the_sandbox(hooks: &ThreadHooks, approval: ThreadApproval<'_>) -> Option<ReviewDecision> {
     // `scripts/controls/attended-kind-refused.row`,
     // `scripts/controls/attended-network-refused.row`,
     // `scripts/controls/attended-permissions-refused.row` and
@@ -1202,15 +1224,15 @@ enum Answers {
     LeaveApprovals,
 }
 
-/// The requests an attended thread's approvals reach clients by: a command
-/// and a file change. The server sends each to every client following the
-/// thread and takes the first answer, so atomic's connection, which follows
-/// its threads, answering one would decide it before any person could.
+/// The requests an attended thread's approvals reach clients by: a
+/// command's. The server sends each to every client following the thread
+/// and takes the first answer, so atomic's connection, which follows its
+/// threads, answering one would decide it before any person could. A file
+/// change never reaches a client: atomic refuses it first (see
+/// [`atom_decision`]).
 const LEFT_FOR_PEOPLE: &[&str] = &[
     // `scripts/controls/attended-command-left.row` switches this off.
     "item/commandExecution/requestApproval",
-    // `scripts/controls/attended-change-left.row` switches this off.
-    "item/fileChange/requestApproval",
 ];
 type Replies = Arc<Mutex<Option<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>>;
 
@@ -2310,33 +2332,29 @@ mod tests {
         });
     }
 
-    /// A file change an attended atom's turn makes waits for a person as a
-    /// command does: the stock client is asked, and its answer decides.
+    /// A file change an attended atom's turn asks to make, even one inside
+    /// its workspace, is refused before any client is asked: the model hears
+    /// why, the turn goes on, and nothing is written.
     #[cfg(unix)]
     #[test]
-    fn a_stock_client_answers_an_attended_atoms_file_change() {
+    fn an_attended_atoms_file_change_is_refused_before_anyone_is_asked() {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-patch");
             advertise_app_server(&state);
             let model = command_caller(PATCH).await;
             let turn = attended_turn(&state, guard, &model, "check · run-3");
-            let (mut client, id) = follower(&state, "check · run-3").await;
-            let approval = client
-                .next_approval(Duration::from_secs(60))
-                .await
-                .expect("no approval reached the stock client within a minute");
-            assert_eq!(approval.kind, ApprovalKind::FileChange);
-            assert_eq!(approval.params["threadId"], json!(id));
-            client
-                .answer(&approval, json!({ "decision": "decline" }))
-                .await;
+            let (mut client, _) = follower(&state, "check · run-3").await;
             let (answer, _) = turn.await.expect("the turn's task").expect("the turn");
             assert_eq!(answer, "Done.");
             let outcome = call_outcome(&model);
-            assert!(outcome.contains("rejected by user"), "{outcome}");
+            assert!(outcome.contains(NO_FILE_CHANGES), "{outcome}");
+            assert!(
+                client.next_approval(Duration::ZERO).await.is_none(),
+                "a client was asked"
+            );
             assert!(
                 !state.join("work/approved.txt").exists(),
-                "a declined change was made"
+                "a refused change was made"
             );
         });
     }
@@ -2465,13 +2483,21 @@ mod tests {
         fn asked(hooks: &ThreadHooks, approval: ThreadApproval<'_>) -> bool {
             atom_decision(hooks, approval).is_none()
         }
+        fn within(hooks: &ThreadHooks, approval: ThreadApproval<'_>) -> bool {
+            within_the_sandbox(hooks, approval).is_none()
+        }
         let attended = hooks(true, &[("seen", false)]);
         let plain = command(json!({}));
         assert!(asked(&attended, ThreadApproval::Command(&plain)));
-        assert!(asked(
-            &attended,
-            ThreadApproval::FileChange(&change(json!({})))
-        ));
+        // Every file change is refused first, however plain, while a patch
+        // is applied outside the sandbox; the second layer, below, would put
+        // a plain one to a person.
+        let plain_change = change(json!({}));
+        assert_eq!(
+            atom_decision(&attended, ThreadApproval::FileChange(&plain_change)),
+            Some(ReviewDecision::denied(NO_FILE_CHANGES))
+        );
+        assert!(within(&attended, ThreadApproval::FileChange(&plain_change)));
         // Unattended, or a call atomic never saw, or one past the sandbox.
         assert!(!asked(
             &hooks(false, &[("seen", false)]),
@@ -2495,7 +2521,7 @@ mod tests {
             );
         }
         let rooted = change(json!({"grant_root": "/"}));
-        assert!(!asked(&attended, ThreadApproval::FileChange(&rooted)));
+        assert!(!within(&attended, ThreadApproval::FileChange(&rooted)));
     }
 
     /// A call id the model uses twice is past the sandbox, whichever of

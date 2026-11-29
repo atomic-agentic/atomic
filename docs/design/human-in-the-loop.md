@@ -27,19 +27,23 @@ do not go through it; they need atomic-admin's human credential.
 
 An approval inside a turn is Codex's own: the server sends it to every client
 following the thread and takes the first answer. An `attended` atom's thread
-runs under Codex's `untrusted` approval policy, asking before each command and
-file change that Codex's rules do not allow, and atomic's own connection leaves
-those requests for a person; an `unattended` one runs under `never` and asks
-nothing. Codex itself would let a person's approval take a command out of its
+runs under Codex's `untrusted` approval policy, asking before each command
+that Codex's rules do not allow, and atomic's own connection leaves those
+requests for a person; an `unattended` one runs under `never` and asks
+nothing. Under `untrusted` Codex also asks before every patch, but it applies
+an approved patch itself, outside the sandbox, so a patch could write any path
+the sandbox does not deny; atomic refuses every file change of an atom's
+before anyone is asked, and the model makes its changes with commands. Its
+check that a change stays inside the atom's writable directories is kept for
+when patches are applied in the sandbox. Codex itself would let a person's approval take a command out of its
 sandbox, when the model asks for that, and would keep the rules or session
 approvals a client sends whether or not they were offered. So atomic, as the
 server's host (a second hook in its Codex fork), decides each approval of an
 atom's thread before any client sees it: it refuses every call that asks to
-leave or widen the sandbox, network access, writable roots, a file change
-outside the directories the atom may write, terminal input, any call it did
-not see the model make and any call id the model used twice, and it takes
-from a client only an
-approval of that one command or change, a refusal or a cancellation. An
+leave or widen the sandbox, network access, every file change, terminal
+input, any call it did not see the model make and any call id the model used
+twice, and it takes from a client only an approval of that one command, a
+refusal or a cancellation. An
 approved command then runs in the atom's sandbox, which always denies
 atomic's private state, so Codex offers no unconfined retry; an attended turn
 without a denial is refused. Attended atoms run on Linux only, where no

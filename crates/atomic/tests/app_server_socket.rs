@@ -359,53 +359,87 @@ fn patch_adding(path: &str) -> String {
     format!("apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: {path}\n+hi\n*** End Patch\nEOF\n")
 }
 
-/// Under the real sandbox, a file change outside the atom's workspace is
-/// refused before anyone is asked and never written, while one inside it is
-/// put to a person and, approved, written.
+/// Under the real sandbox, an attended atom's file change is refused before
+/// anyone is asked, inside its workspace or out, and never written: Codex
+/// asks for every patch under `untrusted`, and applies an approved one
+/// outside the sandbox. A change to the Codex home's `config.toml`, which
+/// atomic creates empty, leaves it empty.
 #[test]
-fn an_approved_file_change_is_written_only_inside_the_workspace() {
+fn an_attended_atoms_file_change_is_refused_and_never_written() {
     support::require_sandbox();
     on_codex_runtime(async {
         let outside = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("atomic-outside-patch-{}", std::process::id()));
         let _ = std::fs::remove_file(&outside);
-        let model = caller_of(json!({
-            "cmd": patch_adding(&outside.display().to_string()),
-            "yield_time_ms": 20000,
-        }))
-        .await;
-        let (dir, _, runtime) = sandboxed("patch-outside", &model);
-        let turn = attended(runtime, &dir, "check · patch-outside");
-        assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
-        let outcome = call_outcome(&model);
-        assert!(outcome.contains("out of its sandbox"), "{outcome}");
+        for (tag, path) in [
+            ("patch-inside", None),
+            ("patch-outside", Some(outside.clone())),
+            ("patch-codex-config", Some(PathBuf::from("CODEX_CONFIG"))),
+        ] {
+            // The paths are known once the project is: a model that waits
+            // for its command.
+            let command: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let model = FakeModel::respond({
+                let command = Arc::clone(&command);
+                move |request| {
+                    if request.to_string().contains("function_call_output") {
+                        Reply::Text("Done.".into())
+                    } else {
+                        Reply::Tool {
+                            name: "exec_command".into(),
+                            arguments: json!({
+                                "cmd": command.lock().unwrap().clone().unwrap(),
+                                "yield_time_ms": 20000,
+                            }),
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let (dir, state, runtime) = sandboxed(tag, &model);
+            let target = match &path {
+                None => dir.join("project/inside.txt"),
+                Some(p) if p == Path::new("CODEX_CONFIG") => state.join("codex/config.toml"),
+                Some(p) => p.clone(),
+            };
+            *command.lock().unwrap() = Some(patch_adding(&target.display().to_string()));
+            let name = format!("check · {tag}");
+            let turn = attended(runtime, &dir, &name);
+            let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+            stock::wait_for(&link).await;
+            let mut client = stock::StockClient::attach(&link).await;
+            client.follow(&name).await;
+            assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()), "{tag}");
+            let outcome = call_outcome(&model);
+            assert!(
+                outcome.contains("approvals cover commands only"),
+                "{tag}: {outcome}"
+            );
+            assert!(
+                client
+                    .next_approval(std::time::Duration::ZERO)
+                    .await
+                    .is_none(),
+                "{tag}: a client was asked"
+            );
+            // Nothing written: no file, or atomic's own empty config.toml.
+            let left = if tag == "patch-codex-config" {
+                Some(String::new())
+            } else {
+                None
+            };
+            assert_eq!(
+                std::fs::read_to_string(&target).ok(),
+                left,
+                "{tag}: {}",
+                target.display()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         assert!(
             !outside.exists(),
             "a change outside the workspace was written"
         );
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let model =
-            caller_of(json!({"cmd": patch_adding("inside.txt"), "yield_time_ms": 20000})).await;
-        let (dir, state, runtime) = sandboxed("patch-inside", &model);
-        let turn = attended(runtime, &dir, "check · patch-inside");
-        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
-        stock::wait_for(&link).await;
-        let mut client = stock::StockClient::attach(&link).await;
-        client.follow("check · patch-inside").await;
-        let approval = client
-            .next_approval(std::time::Duration::from_secs(60))
-            .await
-            .expect("no approval reached the stock client within a minute");
-        assert_eq!(approval.kind, stock::ApprovalKind::FileChange);
-        client
-            .answer(&approval, json!({ "decision": "accept" }))
-            .await;
-        assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
-        assert_eq!(
-            std::fs::read_to_string(dir.join("project/inside.txt")).expect("the change"),
-            "hi\n"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     });
 }

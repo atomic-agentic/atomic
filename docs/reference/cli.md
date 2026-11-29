@@ -324,10 +324,17 @@ such as `atomic eval`, keeps its server under its own name,
 A Codex atom's turn asks for approvals only when the atom declares
 `approvals: attended` (see [atom files](atom-files.md#configuration)), on
 Linux only: elsewhere an exec atom's commands run unconfined and could reach
-the socket and answer, so an attended turn is refused there. Its thread then
-asks before each command and file change that Codex's own rules do not allow,
-and the turn waits until a client following the thread answers: atomic's own
-connection leaves those approvals alone. It waits within the atom's time
+the socket and answer, so an attended turn is refused there. Attended covers
+commands only. Its thread asks before each command that Codex's own rules do
+not allow, and the turn waits until a client following the thread answers:
+atomic's own connection leaves those approvals alone. Under Codex's
+`untrusted` policy every file change the model makes with Codex's patch tool
+asks too, and atomic refuses each one before anyone is asked, inside the
+atom's workspace or out: the model is told to make the change with a command,
+which is then asked like any other and runs in the sandbox. (Codex applies an
+approved patch itself, outside the sandbox: it writes any path the sandbox
+does not deny, even outside the workspace, so atomic puts none to a
+person.) It waits within the atom's time
 limit, or, when the atom's budget sets none, at most an hour, and then fails.
 An attended turn runs only on the server the project's link names, so in a
 process holding the execution lock (`atomic serve`, `atomic run`, `atomic
@@ -337,13 +344,10 @@ An approval never takes a command out of the atom's sandbox, or gives it more:
 
 - atomic refuses, before anyone is asked, every approval whose call asks to
   run outside the sandbox (`sandbox_permissions` other than `use_default`),
-  for extra permissions or for a rule to keep, network access, a writable root
-  for a file change, a file change to any path outside the directories the
-  atom's sandbox lets it write (a moved file's destination included, with
-  links and `..` resolved, and any path atomic cannot resolve counted as
-  outside), input to a running command, any call it did not see the model
+  for extra permissions or for a rule to keep, network access, every file
+  change, input to a running command, any call it did not see the model
   make, and every call whose id the model used twice;
-- a client may approve the one command or change it is shown, refuse it or
+- a client may approve the one command it is shown, refuse it or
   cancel the turn; an approval for the rest of the session, a command rule to
   keep or a network rule is taken as a refusal, and nothing is written;
 - an approved command runs in the atom's sandbox, which denies atomic's

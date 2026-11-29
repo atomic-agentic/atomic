@@ -245,13 +245,15 @@ serves the console alone when that process serves none); given it, it runs the
 project, whatever answered at the link. Attaching to a remote control plane,
 and opening Codex's terminal client from bare `atomic`, are not built yet. The
 server stops when its process does. On Linux, an atom that declares
-`approvals: attended` asks before each command and file change its turn runs
-that Codex's own rules do not allow, and waits, an hour at most when its budget
-sets no time limit, for a client to answer; atomic's own connection answers
-none. atomic refuses, before anyone is asked, every approval that would take a
-command out of its sandbox or give it more, or let a file change write outside
-the directories the sandbox lets the atom write, and takes from a client only an
-approval of that one command or change, a refusal or a cancellation, so an
+`approvals: attended` asks before each command its turn runs that Codex's own
+rules do not allow, and waits, an hour at most when its budget sets no time
+limit, for a client to answer; atomic's own connection answers none. Attended
+covers commands only: every file change made with Codex's patch tool, which
+asks under `untrusted`, is refused before anyone is asked and never written,
+since Codex would apply an approved one outside the sandbox. atomic also
+refuses, before anyone is asked, every approval that would take a command out
+of its sandbox or give it more, and takes from a client only an approval of
+that one command, a refusal or a cancellation, so an
 approved command still runs in the atom's sandbox and no rule is kept. An
 attended turn is refused on other systems, on a server the project's link
 does not name and with a sandbox that denies nothing. Any process of the same

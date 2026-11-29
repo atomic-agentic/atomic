@@ -37,10 +37,11 @@ pub enum Approvals {
     /// them.
     #[default]
     Unattended,
-    /// Each command and file change Codex's own rules do not allow waits for
-    /// a person on a Codex client attached to the project's app-server, who
-    /// may approve it once, refuse it or cancel it; an approved one still
-    /// runs in the atom's sandbox. On Linux only.
+    /// Each command Codex's own rules do not allow waits for a person on a
+    /// Codex client attached to the project's app-server, who may approve it
+    /// once, refuse it or cancel it; an approved one still runs in the
+    /// atom's sandbox. A file change made with Codex's patch tool is refused
+    /// before anyone is asked. On Linux only.
     Attended,
 }
 
