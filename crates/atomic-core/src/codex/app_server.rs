@@ -2859,6 +2859,7 @@ mod tests {
             endpoint: &endpoint,
             instructions: Arc::new(NoHostInstructions),
             socket_dir: &dir.join("state"),
+            windows_sockets_in: &dir.join("state"),
             guard: &guard,
             project: None,
             denied: &[],
