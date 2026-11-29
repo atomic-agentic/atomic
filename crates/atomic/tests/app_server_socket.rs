@@ -707,7 +707,8 @@ fn overrides(
         (
             "thread/settings/update",
             settings(json!({ "approvalPolicy": "never" })),
-            "invalid value for `approval_policy`: `Never` is not in the allowed set [OnRequest], which atomic gives this thread",
+            // A session's is OnRequest, an attended atom's UnlessTrusted.
+            "invalid value for `approval_policy`: `Never` is not in the allowed set [",
         ),
         (
             "thread/settings/update",
