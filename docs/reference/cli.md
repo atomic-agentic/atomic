@@ -403,8 +403,12 @@ the project's private state, where a link file can be left, as they can its
 store. A browser sends a cookie to every port of the host it was set for, so
 the session cookie also reaches another server you open in that browser at
 `127.0.0.1` on another port. And a browser keeps its cookies on disk, in its
-profile, which atoms' commands can read today: while a session is open, a
-command that reads the cookie there and reaches the port can use it.
+profile. On Linux atoms' commands cannot read the profiles and caches of the
+browsers listed under [configuration](atom-files.md#configuration), but a
+browser not listed there, or a profile kept elsewhere, they can read, as
+they can on macOS, where their commands are not confined yet: while a
+session is open, a command that reads the cookie there and reaches the port
+can use it.
 
 #### The read API
 

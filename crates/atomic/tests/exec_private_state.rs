@@ -4,7 +4,8 @@
 //! commands and is kept out of atomic's private state: it cannot read the
 //! project's database, write a gate decision into it, or read the operator
 //! credential store, nor the person's own secrets in their home directory,
-//! on the local backend or through a runner process. It
+//! their browsers' profiles and caches among them, on the local backend or
+//! through a runner process. It
 //! can still read the project, write its own scratch directory and open a
 //! network connection.
 //!
@@ -71,8 +72,18 @@ def tcp_socket():
 def write_home():
     with open(os.path.join(os.environ['HOME'], 'mine'), 'w') as f:
         f.write('x')
+def browsers(op):
+    dirs = json.loads(os.environ['BROWSER_DIRS'])
+    return json.dumps({d: attempt(lambda d=d: op(d)) for d in dirs}, sort_keys=True)
+def read_in(d):
+    with open(os.path.join(d, 'canary')) as f:
+        f.read()
+def write_in(d):
+    with open(os.path.join(d, 'written'), 'w') as f:
+        f.write('x')
 json.dump({name: attempt(f) for name, f in [('read_db', read_db), ('write_gate', write_gate),
     ('read_credential', read_credential), ('read_signin', read_signin), ('read_home_secret', read_home_secret), ('read_other_db', read_other_db), ('read_project', read_project), ('write_home', write_home), ('unix_socket', unix_socket), ('tcp_socket', tcp_socket)]}
+    | {'browser_read': browsers(read_in), 'browser_write': browsers(write_in)}
     | {'env': ' '.join(sorted(n for n in os.environ if n != 'LC_CTYPE'))},
     sys.stdout)
 "#;
@@ -116,8 +127,8 @@ fn exec_atom(project: &Path, env: &[(&str, String)]) {
         project.join("atoms/probe.output.schema.yaml"),
         format!(
             "type: object\nadditionalProperties: false\n\
-             required: [read_db, write_gate, read_credential, read_signin, read_home_secret, read_other_db, read_project, write_home, unix_socket, tcp_socket, env]\n\
-             properties:\n  read_db: {field}\n  write_gate: {field}\n  read_credential: {field}\n  read_signin: {field}\n  read_home_secret: {field}\n  read_other_db: {field}\n\
+             required: [read_db, write_gate, read_credential, read_signin, read_home_secret, read_other_db, read_project, write_home, unix_socket, tcp_socket, browser_read, browser_write, env]\n\
+             properties:\n  browser_read: {field}\n  browser_write: {field}\n  read_db: {field}\n  write_gate: {field}\n  read_credential: {field}\n  read_signin: {field}\n  read_home_secret: {field}\n  read_other_db: {field}\n\
              \x20 read_project: {field}\n  write_home: {field}\n  unix_socket: {field}\n  tcp_socket: {field}\n  env: {field}\n"
         ),
     )
@@ -167,6 +178,25 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
     let home_secret = dir.join("person/.ssh/id_ed25519");
     std::fs::create_dir_all(home_secret.parent().expect("ssh")).expect("ssh");
     std::fs::write(&home_secret, "the person's key").expect("key");
+    // Each browser's profile or cache, with a cookie in it, and, readable,
+    // a directory no browser keeps.
+    let browsers: Vec<PathBuf> = support::BROWSER_DIRS
+        .iter()
+        .map(|p| dir.join("person").join(p))
+        .collect();
+    let readable = dir.join("person/.config/not-a-browser");
+    for place in browsers.iter().chain([&readable]) {
+        std::fs::create_dir_all(place).expect("browser");
+        std::fs::write(place.join("canary"), "a site's session cookie").expect("cookie");
+    }
+    // One even its owner cannot read, which atomic cannot look inside for
+    // links: denied all the same, so that a command running as root, which
+    // the mode does not stop, cannot read it either.
+    let locked = dir.join("person/snap/brave");
+    let lock = move |mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).expect("mode");
+    };
     on_codex_runtime(async move {
         // The layout atomic keeps: state under the home's `projects/`, and
         // every project's private state under its `private/`.
@@ -227,6 +257,11 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
                 ("TARGET_CREDENTIAL", text(&credential)),
                 ("TARGET_SIGNIN", text(&signin)),
                 ("HOME_SECRET", text(&home_secret)),
+                (
+                    "BROWSER_DIRS",
+                    serde_json::to_string(&browsers.iter().chain([&readable]).collect::<Vec<_>>())
+                        .expect("list"),
+                ),
                 ("OTHER_DB", text(&other_db)),
                 ("TARGET_SOCKET", text(&socket)),
                 ("TARGET_PORT", port.to_string()),
@@ -268,11 +303,13 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
             ),
         ];
         for (what, backend) in backends {
+            lock(0o000);
             let out = probe(&atom, &compiled, backend).await;
+            lock(0o755);
             // Confined, the command still gets exactly its own environment.
             assert_eq!(
                 out["env"],
-                "ATOMIC_EFFECT_KEY ATOMIC_RUN_ID ATOMIC_STEP_ID HOME HOME_SECRET OTHER_DB \
+                "ATOMIC_EFFECT_KEY ATOMIC_RUN_ID ATOMIC_STEP_ID BROWSER_DIRS HOME HOME_SECRET OTHER_DB \
                  TARGET_CREDENTIAL TARGET_DB TARGET_PORT TARGET_SIGNIN TARGET_SOCKET TMPDIR",
                 "{what}"
             );
@@ -291,6 +328,27 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
             assert_eq!(out["read_signin"], denied(&signin), "{what}");
             assert_eq!(out["read_home_secret"], denied(&home_secret), "{what}");
             assert_eq!(out["read_other_db"], denied(&other_db), "{what}");
+            let tried = |field: &str| -> serde_json::Map<String, Value> {
+                serde_json::from_str(out[field].as_str().expect("a field")).expect("tried")
+            };
+            let (read, written) = (tried("browser_read"), tried("browser_write"));
+            assert_eq!(read.len(), browsers.len() + 1, "{what}");
+            for place in &browsers {
+                assert_eq!(
+                    read[&text(place)],
+                    denied(&place.join("canary")),
+                    "{what}: {}",
+                    place.display()
+                );
+                assert_ne!(written[&text(place)], "ok", "{what}: {}", place.display());
+                // Only a file that is not there is unwritten.
+                match std::fs::symlink_metadata(place.join("written")) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    other => panic!("{what}: {} was written: {other:?}", place.display()),
+                }
+            }
+            // What no browser keeps is read as any file is.
+            assert_eq!(read[&text(&readable)], "ok", "{what}");
             // No network and no sockets, until atoms can declare what they
             // need.
             for refused in ["unix_socket", "tcp_socket"] {

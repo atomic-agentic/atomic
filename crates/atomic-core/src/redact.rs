@@ -606,6 +606,21 @@ fn escape_len(after: &str) -> usize {
     }
 }
 
+/// How many bytes the percent-encoded byte starting `rest` takes: `%2F`,
+/// or `%252F` when it was encoded twice, and so on; 0 when none starts it.
+fn percent_len(rest: &str) -> usize {
+    let b = rest.as_bytes();
+    let hex = |at: usize| b.len() >= at + 2 && b[at..at + 2].iter().all(u8::is_ascii_hexdigit);
+    if b.first() != Some(&b'%') {
+        return 0;
+    }
+    let mut len = 1;
+    while b[len..].starts_with(b"25") && hex(len + 2) {
+        len += 2;
+    }
+    if hex(len) { len + 2 } else { 0 }
+}
+
 std::thread_local! {
     /// How many steps this thread's scans have taken, for the tests that
     /// check a scan stays linear.
@@ -699,14 +714,17 @@ fn after_private_key<'a>(body: &'a str, label: &str) -> Option<&'a str> {
 }
 
 /// Replace each private key block, and each token of a known format, with
-/// [`REDACTED`]. A key block with no end runs to the end of the text. Each
-/// character is looked at a bounded number of times.
-fn shapes(input: &str) -> Option<String> {
+/// [`REDACTED`]; `None` when there is none. A key block with no end runs to
+/// the end of the text. A token starts after anything that cannot be part
+/// of one, but `/` and `+` (of a path or base64 text) unless `wide`, and,
+/// only when `wide`, after a percent-encoded byte and at the letter of an
+/// escape (see [`text`], which reads both ways). Each character is looked
+/// at a bounded number of times.
+fn shapes(input: &str, wide: bool) -> Option<String> {
     let mut out = String::new();
     let mut copied = 0;
     let mut at = 0;
-    // Whether a token may start at `at`: not inside a longer word, a path
-    // or base64 text, such as after `/` or `+`.
+    // Whether a token may start at `at`: not inside a longer word.
     let mut boundary = true;
     while at < input.len() {
         step(1);
@@ -739,7 +757,34 @@ fn shapes(input: &str) -> Option<String> {
         }
         let c = rest.chars().next().unwrap_or_default();
         if c == '\\' {
-            at += 1 + escape_len(&rest[1..]);
+            let escape = escape_len(&rest[1..]);
+            // A key can start at the letter an escape would take, as in the
+            // path `C:\Users\me\npm_…`: it is hidden, and the letter is
+            // kept, so escaped text stays escaped. A key's first letter is
+            // its format's, never its secret.
+            if wide
+                && escape > 0
+                && let Some(len) = known_shape(&rest[1..])
+            {
+                out.push_str(&input[copied..at + 2]);
+                out.push_str(REDACTED);
+                at += 1 + len;
+                copied = at;
+                boundary = false;
+                continue;
+            }
+            at += 1 + escape;
+            boundary = true;
+            continue;
+        }
+        // A percent-encoded byte, `%2F` in a URL's path say, is passed over
+        // as an escape is, so a key right after it starts a token. No key's
+        // format starts with two hex digits (a test checks), so no key
+        // starts at the first digit passed over, where a token would start
+        // without this.
+        let encoded = if wide { percent_len(rest) } else { 0 };
+        if encoded > 0 {
+            at += encoded;
             boundary = true;
             continue;
         }
@@ -756,7 +801,11 @@ fn shapes(input: &str) -> Option<String> {
             boundary = false;
             continue;
         }
-        boundary = !is_token_char(c) && c != '/' && c != '+';
+        // The `/` of a path and the `+` of a query or of base64 text join
+        // what is either side, unless `wide`: then a key after either, in a
+        // URL's path say, starts a token.
+        let joining = if wide { "" } else { "/+" };
+        boundary = !is_token_char(c) && !joining.contains(c);
         at += c.len_utf8();
     }
     if copied == 0 {
@@ -2158,12 +2207,35 @@ fn redact_userinfo(captures: &Captures<'_>) -> String {
 /// hidden whole.
 const TEXT_PASSES: usize = 4;
 
-/// Replaces secrets in text, read again until a reading changes nothing,
-/// so redacting the result again changes nothing; text still changing
-/// after [`TEXT_PASSES`] readings is hidden whole, since what a further
-/// reading would hide cannot be told. Linear in the length of `input`;
-/// callers with text of unknown length bound it first (see [`excerpt`]).
+/// Replaces secrets in text, so redacting the result again changes
+/// nothing. Linear in the length of `input`; callers with text of unknown
+/// length bound it first (see [`excerpt`]).
+///
+/// It is read by every rule until a reading changes nothing ([`settled`]),
+/// and then for keys of a known format that start where a token of a
+/// longer one could: after `/` or `+`, a percent-encoded byte, or at the
+/// letter of an escape, as a key does in a URL's path, a query, or a
+/// Windows path (`C:\Users\me\npm_…`). What that hides is hidden after
+/// every other rule has read the text, so no rule reads less for it: a key
+/// that runs into a secret's name (`…/npm_…token=value`) does not take the
+/// name from the rule that hides the value. Whatever it hides, the text is
+/// read again by every rule; text still changing after [`TEXT_PASSES`]
+/// rounds is hidden whole.
 pub fn text(input: &str) -> Cow<'_, str> {
+    let mut output = settled(input);
+    for _ in 0..=TEXT_PASSES {
+        let Some(wide) = shapes(&output, true) else {
+            return output;
+        };
+        output = Cow::Owned(settled(&wide).into_owned());
+    }
+    Cow::Owned(REDACTED.to_owned())
+}
+
+/// `input` read by every text rule until a reading changes nothing; text
+/// still changing after [`TEXT_PASSES`] readings is hidden whole, since
+/// what a further reading would hide cannot be told.
+fn settled(input: &str) -> Cow<'_, str> {
     let mut output = match text_once(input) {
         Cow::Owned(once) if once != input => once,
         _ => return Cow::Borrowed(input),
@@ -2505,7 +2577,7 @@ fn header_read(c: &Captures<'_>, levels: usize) -> String {
 
 /// One reading of `input` by every text rule (see [`text`]).
 fn text_once(input: &str) -> Cow<'_, str> {
-    let mut output = match shapes(input) {
+    let mut output = match shapes(input, false) {
         Some(shaped) => Cow::Owned(shaped),
         None => Cow::Borrowed(input),
     };
