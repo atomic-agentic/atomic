@@ -130,7 +130,7 @@ first. These checks also run locally:
 scripts/codex-pin.sh check     # the [patch] block and toolchain match deps/codex.toml
 scripts/forks-check.sh         # each fork in deps/forks.toml resolves at its pinned rev
 scripts/lock-check.sh          # crates shared with Codex keep Codex's locked versions
-scripts/lock-check-test.sh     # exercise the one-V8 rule on small lockfiles
+scripts/lock-check-test.sh     # exercise the one-V8 and git-source rules on small lockfiles
 scripts/v8-archive-test.sh     # a tampered V8 archive or binding, or an unpinned target, is refused
 scripts/deno-vendor-check.sh   # third_party/deno is the pinned crates.io releases plus pr-36665.diff
 scripts/dev.sh scripts/lock-check.sh v8-built   # each V8 version deps/v8.toml lists as unbuilt stays out of the build

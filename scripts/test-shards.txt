@@ -38,6 +38,7 @@ test bd_memory_interop
 test change_request
 test change_request_example
 test change_review_helpers
+test codex_client
 test catalog_checker
 test coding_tasks
 test command_environment

@@ -14,6 +14,7 @@ pub mod cassette;
 mod child_exit;
 mod child_memory;
 pub mod codex;
+pub mod codex_client;
 pub mod collections;
 pub mod compile;
 pub mod compiler_host;

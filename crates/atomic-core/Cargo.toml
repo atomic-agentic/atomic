@@ -84,6 +84,11 @@ ctor = { workspace = true, optional = true }
 codex-keyring-store = { workspace = true }
 codex-login = { workspace = true }
 codex-process-hardening = { workspace = true }
+# Codex's terminal client (codex_client), unforked.
+codex-tui = { workspace = true }
+codex-utils-cli = { workspace = true }
+codex-config = { workspace = true }
+clap = { workspace = true }
 url = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -93,7 +98,6 @@ seccompiler = { workspace = true }
 # Package the service binary from the same locked Codex graph as atomic.exe.
 codex-windows-sandbox-service = { workspace = true }
 codex-windows-sandbox = { workspace = true }
-codex-config = { workspace = true }
 codex-core = { workspace = true }
 dunce = "1"
 windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
@@ -109,3 +113,6 @@ codex-http-client = { workspace = true }
 futures-util = "=0.3.34"
 tokio-tungstenite = "=0.28.0"
 tempfile = "=3.27.0"
+# Reads the licences of the syntaxes and themes Codex's terminal client
+# embeds through two-face, to check the copy release archives ship.
+two-face = { version = "0.5", default-features = false, features = ["syntect-onig"] }
