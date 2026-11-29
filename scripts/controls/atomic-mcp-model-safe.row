@@ -1,0 +1,1 @@
+atomic-mcp-model-safe|crates/atomic-core/src/codex/atomic_mcp.rs|                MODEL_SAFE_TOOLS.contains(&spec.name),|                !spec.name.is_empty(), // CONTROL_OFF: any tool name is listed|-p atomic-agentic-core --lib --features fake-model -- codex::atomic_mcp::tests::no_admin_action_is_a_model_safe_tool

@@ -1,0 +1,1 @@
+console-write-api-only|crates/atomic/src/console.rs|    let write = request.method() == Method::POST && request.uri().path().starts_with("/api/v0/");|    let write = request.method() == Method::POST; // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_request_for_another_host_or_with_another_method_is_refused

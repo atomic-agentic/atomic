@@ -1,0 +1,22 @@
+---
+import StatusMark from './StatusMark.astro';
+import type { StepRow } from '../lib/run-view';
+import type { QueueItem } from '../data/decisions';
+
+interface Props {
+  step: StepRow;
+  decision?: QueueItem;
+}
+const { step, decision } = Astro.props;
+const panel = decision && step.name === decision.step ? decision.panel : undefined;
+---
+<div class="run-step" data-sub={step.sub || undefined} data-current={step.state === 'open' || undefined}>
+  <StatusMark state={step.state} />
+  <span class="record-stack"><strong>{step.name}</strong><small>{step.what}</small></span>
+  <div class="step-result record-stack">
+    <span class="step-status" data-state={step.state} data-demo-unresolved={panel}>{step.outcome}</span>
+    {panel && <span data-demo-result={panel} hidden><span class="success-text" data-result-outcome></span><span data-result-note hidden></span></span>}
+    {step.from && <small>{step.from}</small>}
+  </div>
+  <span class="duration muted">{step.time || '—'}</span>
+</div>

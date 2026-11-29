@@ -1,0 +1,1 @@
+console-api-config-url-masked|crates/atomic/src/settings.rs|                    shown = Value::String(mask_url(url));|                    shown = Value::String(url.to_owned()); // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_configurations_answer_shows_the_model_endpoint_masked

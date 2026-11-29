@@ -1,0 +1,16 @@
+---
+interface Props {
+  title: string;
+  parent?: { href: string; label: string };
+  context?: string;
+}
+const { title, parent, context } = Astro.props;
+---
+<header class="screen-header">
+  <div class="screen-heading">
+    {parent && <a class="screen-parent" href={parent.href}>{parent.label}<span aria-hidden="true">/</span></a>}
+    <h1>{title}</h1>
+    {context && <span class="screen-context">{context}</span>}
+  </div>
+  <div class="screen-actions"><slot /></div>
+</header>

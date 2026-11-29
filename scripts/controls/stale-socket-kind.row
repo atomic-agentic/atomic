@@ -1,0 +1,1 @@
+stale-socket-kind|crates/atomic-core/src/codex/app_server.rs|    let a_socket = codex_uds::is_stale_socket_path(target).await;|    let a_socket: std::io::Result<bool> = Ok(true); // CONTROL_OFF: any file in the directory is removed|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::only_a_dead_codex_socket_is_removed_with_its_link

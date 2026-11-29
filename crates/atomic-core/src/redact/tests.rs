@@ -184,11 +184,128 @@ fn a_shape_right_after_an_escape_or_a_colour_is_found() {
     );
 }
 
+/// One key of every format redaction knows, built from its lists, so a
+/// format added to them is tested too.
+fn a_key_of_every_format() -> Vec<String> {
+    let body = "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0UvWxYz1234567890";
+    let mut keys: Vec<String> = KEY_PREFIXES
+        .iter()
+        .map(|(prefix, least)| format!("{prefix}{}", &body[..least + 4]))
+        .collect();
+    keys.extend(
+        DOTTED_PREFIXES
+            .iter()
+            .map(|(prefix, least)| format!("{prefix}{}", &body[..least + 4])),
+    );
+    keys.push(format!("SG.{}.{}", &body[..20], &body[1..21]));
+    keys.push(concat!("AKIA", "1234567890ABCDEF").to_owned());
+    keys.push(concat!("ASIA", "1234567890ABCDEF").to_owned());
+    keys.push(SHAPES[11].to_owned());
+    for key in &keys {
+        assert!(known_shape(key) == Some(key.len()), "a key not of a format");
+    }
+    keys
+}
+
+/// A key is found wherever a token can start: after `/` in a path or a
+/// URL's path, after `:`, `@`, `=`, `?`, `&`, `#` and `+`, after a
+/// percent-encoded byte, once or twice encoded, and after a backslash in a
+/// Windows path, even one that reads as an escape (`\npm_…`).
+#[test]
+fn a_key_after_a_slash_or_any_separator_is_found() {
+    let contexts: &[(&str, &str)] = &[
+        ("x /", " y"),
+        ("x http://127.0.0.1:7357/open/", " y"),
+        ("GET https://api.example.com/v1/", "/items?page=2 y"),
+        ("read /home/me/.config/app/", ".json: failed"),
+        ("read ./", " y"),
+        ("read ~/keys/", " y"),
+        ("read C:\\Users\\me\\", "\\x y"),
+        (r#"{"u":"http:\/\/h\/"#, r#""}"#),
+        ("x error:", " y"),
+        ("x me@", " y"),
+        ("x a=", " y"),
+        ("https://h/p?", " y"),
+        ("https://h/p?a=1&", "&b=2 y"),
+        ("https://h/p#", " y"),
+        ("q=a+", "+b y"),
+        ("https://h/open%2F", " y"),
+        ("https://h/open%2f", " y"),
+        ("https://h/open%252F", " y"),
+        ("x %20", " y"),
+    ];
+    let keys = a_key_of_every_format();
+    let mut wrong = Vec::new();
+    for (c, (before, after)) in contexts.iter().enumerate() {
+        for (k, key) in keys.iter().enumerate() {
+            // After a backslash that reads as an escape, the escape's letter
+            // is kept: it is the format's first letter.
+            let kept = if before.ends_with('\\') && escape_len(key) > 0 {
+                &key[..1]
+            } else {
+                ""
+            };
+            let input = format!("{before}{key}{after}");
+            if text(&input) != format!("{before}{kept}{REDACTED}{after}") {
+                wrong.push((c, k));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "(context, key) {wrong:?} kept the key");
+    // The cases that showed the key whole before, as a log line writes
+    // them.
+    let key = concat!("sk-", "proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345");
+    for (line, expected) in [
+        (format!("x /{key} y"), "x /[REDACTED] y"),
+        (
+            format!("x http://127.0.0.1:7357/open/{key} y"),
+            "x http://127.0.0.1:7357/open/[REDACTED] y",
+        ),
+        (
+            format!("/usr/lib/{key}/libx.so"),
+            "/usr/lib/[REDACTED]/libx.so",
+        ),
+    ] {
+        assert!(logged(&line) == expected, "{expected}");
+    }
+}
+
+/// A key found where a token of a longer one could start, after `/` or at
+/// an escape's letter, is hidden after the other rules have read the text,
+/// so a key that runs into a secret's name leaves the name to the rule that
+/// hides the value after it, as before.
+#[test]
+fn a_key_after_a_slash_leaves_the_other_rules_their_reading() {
+    let first = concat!("npm_", "Zq0001Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0");
+    let second = concat!("glpat-", "Zq0002Ab1Cd2Ef3Gh4Ij");
+    let third = concat!("rk_test_", "Zq0003Ab1Cd2Ef3Gh4Ij5K");
+    for input in [
+        format!("http://h/{first}token=-{second} y"),
+        format!("C:\\keys\\{third}password: r{third} y"),
+        format!("--key --key %20{first}+eyJ{second} y"),
+    ] {
+        let out = text(&input);
+        let shown: Vec<&str> = ["Zq0001", "Zq0002", "Zq0003"]
+            .into_iter()
+            .filter(|marker| out.contains(marker))
+            .collect();
+        assert!(shown.is_empty(), "{shown:?} showed");
+        assert!(text(&out) == out, "redacting again changed it");
+    }
+}
+
+/// A percent-encoded byte is passed over whole, so a key that started at
+/// its first digit would be missed: no format starts with two hex digits.
+#[test]
+fn no_key_starts_with_two_hex_digits() {
+    let hex = |key: &str| key.bytes().take(2).all(|b| b.is_ascii_hexdigit());
+    assert!(!a_key_of_every_format().iter().any(|key| hex(key)));
+}
+
 #[test]
 fn a_known_shape_inside_a_longer_word_is_not_one() {
     assert_kept(&[
         concat!("task-", "abcdefghijklmnopqrstuvwxyz0123456789ABCD"),
-        concat!("/usr/lib/sk-", "abcdefghijklmnopqrstuvwxyz0123456789ABCD"),
         concat!("xAKIA", "1234567890ABCDEF"),
         "sk-short",
     ]);
@@ -2196,8 +2313,9 @@ fn opening_held_json_never_shows_what_redaction_hid_before() {
 }
 
 /// What redacts in JSON held in a string as written, a secret's name and
-/// value pair or flag, or a token after an escaped `/`, still redacts once
-/// the string is opened, as it does unopened.
+/// value pair or flag, or a token after an escaped `/` or after an escape
+/// that stands for a word's character (`x\u002d` + a token), still redacts
+/// once the string is opened, as it does unopened.
 #[test]
 fn held_json_hides_what_unopened_json_hides() {
     let credential = concat!("Zx81", "kQ0pL2mN4bV6");
@@ -2208,6 +2326,11 @@ fn held_json_hides_what_unopened_json_hides() {
         json!({"credentials": {"env": [{"name": "DB_PASSWORD", "value": "correct horse"}]}}),
         json!({"key": format!("{{\"a\": \"{credential}\", \"url\": \"see https:\\/\\/h\\/t\\/{SAMPLE} ok\"}}")}),
         json!({"key": format!("{{\"a\": \"{credential}\", \"url\": \"see x\\u002b{SAMPLE} ok\"}}")}),
+        // An escape that stands for a word's character: unopened, the
+        // escape ends the word before the token; opened, the token is
+        // inside a longer word, where no rule finds it.
+        json!({"key": format!("{{\"a\": \"{credential}\", \"url\": \"see x\\u002d{SAMPLE} ok\"}}")}),
+        json!({"key": format!("{{\"a\": \"{credential}\", \"url\": \"see x\\u0061{SAMPLE} ok\"}}")}),
     ]
     .into_iter()
     .enumerate()
@@ -4616,4 +4739,49 @@ fn json_readable_only_without_a_value_as_written_is_hidden_whole() {
             "under {parent}: the header's value showed"
         );
     }
+}
+
+#[test]
+fn the_console_link_is_written_whole_and_nothing_else_is() {
+    let token = "0123456789abcdef".repeat(4);
+    for url in [
+        "http://127.0.0.1:7357/",
+        "http://localhost:40001/",
+        "http://[::1]:7357/",
+    ] {
+        let line = console_link_line("atomic", url, &token);
+        assert!(line.contains(&format!("{url}open/{token}")), "{line}");
+    }
+    // Anything but atomic's console address and a token of 64 lowercase hex
+    // digits is redacted as any line is: the token does not reach the
+    // terminal whole.
+    let secret = concat!("sk-", "proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345");
+    for (url, token) in [
+        ("https://127.0.0.1:7357/", token.clone()),
+        ("http://example.com:7357/", token.clone()),
+        ("http://127.0.0.1/", token.clone()),
+        ("http://user:pass@127.0.0.1:7357/", token.clone()),
+        ("http://127.0.0.1:7357/x/", token.clone()),
+        ("http://127.0.0.1:7357/?q=1", token.clone()),
+        ("http://127.0.0.1:7357", token.clone()),
+        ("http://127.0.0.1:7357/", secret.to_owned()),
+        ("http://127.0.0.1:7357/", token.to_uppercase()),
+        ("http://127.0.0.1:7357/", token[..63].to_owned()),
+    ] {
+        let line = console_link_line("atomic", url, &token);
+        assert_eq!(
+            line,
+            logged(&format!(
+                "atomic: open the console with {url}open/{token} (it opens once, in one browser, \
+             within 10 minutes)"
+            )),
+            "{url} {token}"
+        );
+    }
+    // Made safe for a terminal, as every log line is.
+    let line = console_link_line("atomic\u{1b}]0;t\u{7}", "http://127.0.0.1:7357/", &token);
+    assert!(
+        !line.contains('\u{1b}') && !line.contains('\u{7}'),
+        "{line:?}"
+    );
 }

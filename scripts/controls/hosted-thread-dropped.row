@@ -1,0 +1,1 @@
+hosted-thread-dropped|crates/atomic-core/src/codex/app_server.rs|            stop_on_drop(Arc::clone(&self.thread));|            let _ = &self.thread; // CONTROL_OFF: an abandoned thread runs on|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::an_abandoned_turn_makes_no_model_call_after_its_step_is_dropped
