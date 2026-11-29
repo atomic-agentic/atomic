@@ -1,0 +1,1 @@
+decision-limits|crates/atomic/src/gates.rs|t.chars().count() > MAX_DECISION_TEXT)|t.chars().count() > usize::MAX) /* CONTROL_OFF */|-p atomic-agentic --test gates_cli -- a_gate_is_approved_from_a_second_terminal_while_the_run_waits

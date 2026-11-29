@@ -118,14 +118,27 @@ start, so an admin action cannot be listed there by mistake. atomic checks
 every call's arguments against the tool's full JSON Schema before the tool
 runs, and a graph write is a proposal in the attempt's private candidate
 batch, which is published only through the candidate's own review.
-`atomic-admin`, not built yet, is a second server: no model is offered its
-tools, and a client calls them directly with `mcpServer/tool/call`.
+`atomic-admin` is a second server, built for gates on Linux from v0.3: no
+model is offered its tools, and it is not on Codex's app-server at all, so
+neither a model nor a client of the app-server's socket reaches it. A
+person's own command speaks MCP to it directly, over its own socket, a Unix
+stream socket in the project's private state, which the process running the
+project's work serves. Codex's terminal client has no way to call an MCP tool
+itself, so from the session opened in the project a person runs `!atomic
+gates approve <gate-id>`, a command of their own that runs outside every
+sandbox and sends the decision to `atomic-admin`. The extended TUI (M10) can
+call it from its gates pane. It is never configured into an agent or an MCP
+client a model drives: each call carries the person's enrolled secret.
 
 What protects the admin tools is not that models cannot see them. Each admin
 call has to present a human credential that the sandbox has no way to read. On
 a laptop that is a per-user token in the OS keyring, used over an admin socket
 placed outside anything a runner can read; on a server it is the person's OIDC
-token (M27). With Postgres, the two servers also connect as different database
+token (M27). The socket is a stream socket: Codex's sandbox refuses a
+command with no network every `connect`, but not a datagram `sendmsg`, and
+one whose network goes through atomic's proxy any Unix socket; the kernel
+refuses a datagram sent to a stream socket wherever it is. macOS serves no
+admin socket until it keeps an operator credential. With Postgres, the two servers also connect as different database
 roles, and the role used for model-driven work cannot decide a gate, change
 policy, or promote stored text to a higher trust level. Both roles
 live in one process, so this is an extra layer rather than the only one.

@@ -78,6 +78,11 @@ mod app_server;
 mod atomic_mcp;
 pub use app_server::{APP_SERVER_LINK, advertise_app_server, app_server_answers};
 
+/// Run a command as Codex's terminal client runs a person's `!` command,
+/// for tests (see [`app_server::person_shell_command`]).
+#[cfg(any(test, feature = "fake-model"))]
+pub use app_server::person_shell_command;
+
 /// The provider id atomic registers for its model endpoint.
 const ENDPOINT_PROVIDER_ID: &str = "atomic-endpoint";
 

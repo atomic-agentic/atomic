@@ -37,6 +37,10 @@
 //! own atomic may hold: a test build reads its default from
 //! `ATOMIC_TEST_CONSOLE_DEFAULT_ADDR`, and each test gives its own free port.
 
+// The read API's test needs operator credentials, which only Linux keeps
+// for now, so on other platforms the helpers only it uses are unused.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -189,8 +193,8 @@ impl Running {
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         };
         assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
@@ -2171,7 +2175,8 @@ fn api_get(browser: &Browser, path: &str) -> (u16, Option<String>, serde_json::V
     (response.status, etag, doc)
 }
 
-#[cfg(unix)]
+// Its fixture enrolls an operator, whose credential store only Linux opens.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     let dir = scratch("api");

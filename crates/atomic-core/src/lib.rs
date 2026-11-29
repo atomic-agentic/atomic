@@ -4,6 +4,8 @@
 //!
 //! This is the only atomic crate that depends on Codex.
 
+#[cfg(target_os = "linux")]
+pub mod admin;
 pub mod artifact;
 pub mod astro;
 pub mod atom;
