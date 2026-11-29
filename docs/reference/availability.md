@@ -222,7 +222,10 @@ For v0.3, every Codex atom runs as a thread on Codex's app-server, which
 atomic hosts in its own process: one server for each Codex home and sign-in a
 process uses, listening on a Unix socket advertised in the project's state
 directory, `app-server-<pid>-<n>.sock`, a link to the socket Codex keeps in
-`/tmp/codex-daemon-<uid>/`, whatever `TMPDIR` says. atomic's own client drives the thread over
+`/tmp/codex-daemon-<uid>/`, whatever `TMPDIR` says (on Windows the socket
+itself, `<pid>-<n>.sock` in `private\app-server\` under the atomic home, a
+directory atomic makes with an access list that admits the current user alone).
+atomic's own client drives the thread over
 that socket, and builds the thread's configuration, extensions and instructions
 itself, as it did before. Each thread is named for its step and run
 (`<step> · <run id>`), is kept in memory for as long as the server runs and

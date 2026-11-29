@@ -4936,6 +4936,7 @@ pub async fn host_app_server(
         endpoint,
         instructions: Arc::new(NoHostInstructions),
         socket_dir: socket_dir_of(guard, codex_home),
+        windows_sockets_in: windows_sockets_in(guard, codex_home),
     })
     .await
     .map(drop)
@@ -4980,6 +4981,17 @@ fn attended_runs_on(os: &str) -> bool {
 fn socket_dir_of<'a>(guard: &'a StateGuard, codex_home: &'a Path) -> &'a Path {
     match guard {
         StateGuard::Deny(private) => &private.state_dir,
+        StateGuard::NoProjectState => codex_home,
+    }
+}
+
+/// Where, on Windows, the server of threads under `guard` keeps its socket,
+/// in a directory of its own that only the current user can open: the atomic
+/// home's private directory, which every project's commands are denied
+/// whole, or, with no project state, the Codex home.
+fn windows_sockets_in<'a>(guard: &'a StateGuard, codex_home: &'a Path) -> &'a Path {
+    match guard {
+        StateGuard::Deny(private) => &private.private,
         StateGuard::NoProjectState => codex_home,
     }
 }
@@ -5168,6 +5180,7 @@ where
         endpoint: &endpoint,
         instructions: user_instructions_provider,
         socket_dir: socket_dir_of(guard, codex_home),
+        windows_sockets_in: windows_sockets_in(guard, codex_home),
     })
     .await?;
     if endpoint.sign_in.is_some() && hosted.auth().auth().await.is_none() {
