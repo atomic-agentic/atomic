@@ -95,6 +95,10 @@ codex-process-hardening = { workspace = true }
 codex-tui = { workspace = true }
 codex-utils-cli = { workspace = true }
 codex-config = { workspace = true }
+# The `atomic` MCP server (src/codex/atomic_mcp.rs), on the versions Codex locks.
+rmcp = { workspace = true }
+axum = { version = "=0.8.8", default-features = false, features = ["tokio", "http1"] }
+tokio-util = "=0.7.18"
 clap = { workspace = true }
 url = { workspace = true }
 

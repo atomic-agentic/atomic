@@ -13,14 +13,17 @@
 //! What the server would otherwise decide for itself, atomic decides as its
 //! host ([`AtomHost`], through Codex's `AppServerHost`): each thread's whole
 //! configuration (built as [`super::converse_async`] builds it), the
-//! extension registry (no host skills, the atom's native tools and nothing
-//! else), the global instructions (none), the authentication and the
-//! environments commands run in. The thread's events reach the turn that
+//! extension registry (no host skills and no tools), the global
+//! instructions (none), the authentication and the environments commands
+//! run in. An atom's atomic tools reach its thread from atomic's `atomic`
+//! MCP server (see [`super::atomic_mcp`]), which the thread's configuration
+//! names with a token of the thread's own. The thread's events reach the turn that
 //! waits on them in-process, from the host's own observer, never from the
 //! server's notifications, which a busy server may drop or a slow client
 //! miss. Every fact atomic keeps comes from those events or from a request's
 //! reply.
 
+use super::atomic_mcp::{AtomicMcp, Binding};
 use super::*;
 use codex_app_server::{
     AppServerExit, AppServerHost, AppServerHostHandle, AppServerRuntimeOptions, AppServerTransport,
@@ -83,6 +86,9 @@ pub(super) struct Hosted {
     socket: PathBuf,
     host: Arc<AtomHost>,
     server: tokio::task::JoinHandle<std::io::Result<AppServerExit>>,
+    /// atomic's `atomic` MCP server for this server's threads, started for
+    /// the first thread given atomic tools.
+    atomic_mcp: tokio::sync::OnceCell<Arc<AtomicMcp>>,
 }
 
 /// Which server a turn uses: its Codex home, and the sign-in's own home
@@ -99,16 +105,9 @@ static STARTING: Mutex<Option<HashMap<ServerKey, Arc<tokio::sync::Mutex<()>>>>> 
 /// Servers started by this process, so each has a socket of its own.
 static STARTED: AtomicU64 = AtomicU64::new(0);
 
-/// What one thread's turns hear and may call, while it runs.
+/// What one thread's turns hear, while it runs.
 struct ThreadHooks {
     events: mpsc::UnboundedSender<Event>,
-    tools: Option<Arc<NativeToolContributor>>,
-}
-
-impl ThreadHooks {
-    fn tools(&self) -> Option<&Arc<NativeToolContributor>> {
-        self.tools.as_ref()
-    }
 }
 
 type Threads = Arc<Mutex<HashMap<ThreadId, ThreadHooks>>>;
@@ -147,13 +146,12 @@ impl AppServerHost for AtomHost {
         _config: &Config,
         event_sink: Arc<dyn ExtensionEventSink>,
     ) -> Option<Arc<ExtensionRegistry<Config>>> {
-        // No extension gives a thread tools or context: an atom's tools are
-        // the ones its file declares. The one other entry answers the
-        // question Codex asks before it searches the checkout for
-        // `.agents/skills` (see [`ATOMIC_NEEDS_HOST_SKILLS`]).
+        // No extension gives a thread tools or context: an atom's atomic
+        // tools come from the `atomic` MCP server its configuration names.
+        // The one entry answers the question Codex asks before it searches
+        // the checkout for `.agents/skills` (see [`ATOMIC_NEEDS_HOST_SKILLS`]).
         let mut extensions = ExtensionRegistryBuilder::<Config>::with_event_sink(event_sink);
         extensions.skill_invocation_contributor(Arc::new(NoSkillCatalog));
-        extensions.tool_contributor(Arc::new(ThreadTools(Arc::clone(&self.threads))));
         Some(Arc::new(extensions.build()))
     }
 
@@ -195,30 +193,6 @@ impl AppServerHost for AtomHost {
         if let Some(hooks) = threads.get(&thread_id) {
             // A turn that stopped listening has nothing left to hear.
             let _ = hooks.events.send(event.clone());
-        }
-    }
-}
-
-/// The native tools of whichever thread asks.
-struct ThreadTools(Threads);
-
-impl ToolContributor for ThreadTools {
-    fn tools(
-        &self,
-        session_store: &codex_extension_api::ExtensionData,
-        thread_store: &codex_extension_api::ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
-        let Ok(thread_id) = ThreadId::from_string(thread_store.level_id()) else {
-            return Vec::new();
-        };
-        let threads = self.0.lock().expect("hosted threads");
-        // Only the asking thread's own: another client's thread on this
-        // server, or another atom's, gets none of an atom's tools.
-        // `scripts/controls/hosted-thread-tools.row` switches this off.
-        let own = threads.get(&thread_id).and_then(ThreadHooks::tools);
-        match own {
-            Some(tools) => tools.tools(session_store, thread_store),
-            None => Vec::new(),
         }
     }
 }
@@ -398,6 +372,7 @@ impl Hosted {
             socket,
             host,
             server,
+            atomic_mcp: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -406,11 +381,25 @@ impl Hosted {
         &self.host.auth
     }
 
-    /// Start a thread with `config` and `tools`, named `name`.
+    /// Bind a thread to `tools` on this server's `atomic` MCP server,
+    /// started if it is not yet running.
+    pub(super) async fn atomic_tools(
+        &self,
+        tools: Arc<dyn NativeToolHost>,
+    ) -> anyhow::Result<Binding> {
+        self.atomic_mcp
+            .get_or_try_init(AtomicMcp::start)
+            .await?
+            .bind(tools)
+    }
+
+    /// Start a thread with `config`, named `name`. `tools` is the binding
+    /// its configuration's `atomic` MCP server names: it is kept for as
+    /// long as the thread runs, and forgotten when it stops.
     pub(super) async fn start_thread(
         self: &Arc<Self>,
         config: Config,
-        tools: Option<NativeToolContributor>,
+        tools: Option<Binding>,
         name: Option<&str>,
     ) -> anyhow::Result<HostedThread> {
         let key = thread_key()?;
@@ -439,13 +428,11 @@ impl Hosted {
             .and_then(|thread| thread.upgrade())
             .context("the app-server did not hand over the thread it started")?;
         let (events, received) = mpsc::unbounded_channel();
-        self.host.threads.lock().expect("hosted threads").insert(
-            thread_id,
-            ThreadHooks {
-                events,
-                tools: tools.map(Arc::new),
-            },
-        );
+        self.host
+            .threads
+            .lock()
+            .expect("hosted threads")
+            .insert(thread_id, ThreadHooks { events });
         // From here on, however this ends, the thread is stopped and its
         // hooks are removed.
         let mut thread = HostedThread {
@@ -456,6 +443,7 @@ impl Hosted {
             thread: codex_thread,
             events: received,
             stopped: false,
+            _tools: tools,
         };
         if let Some(name) = name {
             let named = thread
@@ -634,6 +622,9 @@ pub(super) struct HostedThread {
     thread: Arc<CodexThread>,
     events: mpsc::UnboundedReceiver<Event>,
     stopped: bool,
+    /// The thread's binding to the `atomic` MCP server, forgotten after
+    /// the thread is stopped (fields drop after [`Drop::drop`]).
+    _tools: Option<Binding>,
 }
 
 impl HostedThread {
@@ -922,7 +913,7 @@ mod tests {
     impl NativeToolHost for OneTool {
         fn specs(&self) -> Vec<NativeToolSpec> {
             vec![NativeToolSpec {
-                name: "graph_ping",
+                name: "graph_ready",
                 description: "Answer pong.",
                 parameters: json!({"type": "object", "properties": {}}),
                 external_context: false,
@@ -1028,38 +1019,6 @@ mod tests {
             let _ = std::fs::remove_file(&codex_file);
             let _ = std::fs::remove_dir_all(&dir);
         });
-    }
-
-    /// A thread gets the native tools registered for it and no other
-    /// thread's: a thread another client starts on the same server, or one
-    /// whose id cannot be read, gets none.
-    #[test]
-    fn a_thread_is_given_only_its_own_native_tools() {
-        let threads: Threads = Arc::new(Mutex::new(HashMap::new()));
-        let atom = ThreadId::new();
-        let other = ThreadId::new();
-        let (events, _received) = mpsc::unbounded_channel();
-        threads.lock().expect("threads").insert(
-            atom,
-            ThreadHooks {
-                events,
-                tools: Some(Arc::new(
-                    native_tool_contributor(Arc::new(OneTool)).expect("tools"),
-                )),
-            },
-        );
-        let tools = ThreadTools(Arc::clone(&threads));
-        let session = codex_extension_api::ExtensionData::new("session");
-        let names = |level: String| -> Vec<String> {
-            tools
-                .tools(&session, &codex_extension_api::ExtensionData::new(level))
-                .iter()
-                .map(|t| t.tool_name().name)
-                .collect()
-        };
-        assert_eq!(names(atom.to_string()), vec!["graph_ping".to_owned()]);
-        assert_eq!(names(other.to_string()), Vec::<String>::new());
-        assert_eq!(names("not a thread id".to_owned()), Vec::<String>::new());
     }
 
     /// A hosted server for a fresh Codex home, on `model`.
@@ -1539,11 +1498,11 @@ mod tests {
         });
     }
 
-    /// Two atoms' threads on one server, at once: the one with native tools
-    /// is offered them, the other, asking through the same registry by its
-    /// own thread, is not.
+    /// Two atoms' threads on one server, at once: the one given atomic tools
+    /// is offered them, through the `atomic` MCP server, and the other is
+    /// not.
     #[test]
-    fn only_the_thread_given_native_tools_is_offered_them() {
+    fn only_the_thread_given_atomic_tools_is_offered_them() {
         crate::testing::on_codex_runtime(async {
             let home = scratch("tools-per-thread");
             let gate = home.join("release");
@@ -1599,7 +1558,7 @@ mod tests {
                     .requests()
                     .iter()
                     .find(|r| r.to_string().contains(marker))
-                    .map(|r| r["tools"].to_string().contains("graph_ping"))
+                    .map(|r| r["tools"].to_string().contains("graph_ready"))
                     .expect("a request")
             };
             assert!(
@@ -1607,6 +1566,92 @@ mod tests {
                 "the thread with tools was not offered them"
             );
             assert!(!offered("PLAIN"), "the other thread was offered them");
+        });
+    }
+
+    /// A thread whose `atomic` MCP server will not serve it, here because
+    /// its token was forgotten, does not start: it never runs without the
+    /// tools its atom was given, and no model is called.
+    #[test]
+    fn a_thread_its_atomic_server_refuses_does_not_start() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-refused");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let mut config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("config");
+            let forgotten = hosted
+                .atomic_tools(Arc::new(OneTool))
+                .await
+                .expect("a binding");
+            config.mcp_servers = Constrained::allow_any(HashMap::from([(
+                crate::codex::atomic_mcp::SERVER_NAME.to_owned(),
+                forgotten.server_config(),
+            )]));
+            drop(forgotten);
+            let refused = hosted.start_thread(config, None, None).await;
+            let error = refused.err().expect("a thread its atomic server refuses");
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("required MCP servers failed to initialize: atomic:")
+                    && error.contains("HTTP 401"),
+                "{error}"
+            );
+            assert_eq!(model.calls(), 0);
+            assert!(hosted.host.threads.lock().expect("threads").is_empty());
+        });
+    }
+
+    /// A client of the socket calls an atom thread's atomic tools directly,
+    /// with `mcpServer/tool/call` and no model, and is served as that
+    /// thread; the thread has no other server of atomic's to call.
+    #[test]
+    fn a_client_calls_an_atom_threads_atomic_tools_directly() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-direct");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let mut config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("config");
+            let binding = hosted
+                .atomic_tools(Arc::new(OneTool))
+                .await
+                .expect("a binding");
+            config.mcp_servers = Constrained::allow_any(HashMap::from([(
+                crate::codex::atomic_mcp::SERVER_NAME.to_owned(),
+                binding.server_config(),
+            )]));
+            let mut thread = hosted
+                .start_thread(config, Some(binding), None)
+                .await
+                .expect("a thread");
+            let client = Client::connect(&hosted.socket).await.expect("a client");
+            let call = |server: &'static str| {
+                client.request(
+                    "mcpServer/tool/call",
+                    json!({ "threadId": thread.id, "server": server,
+                            "tool": "graph_ready", "arguments": {} }),
+                )
+            };
+            let served = call("atomic").await.expect("a direct call");
+            assert_eq!(served["content"][0]["text"], json!("\"pong\""), "{served}");
+            let admin = call("atomic-admin").await.expect_err("no admin server");
+            let admin = format!("{admin:#}");
+            assert!(admin.contains("atomic-admin"), "{admin}");
+            assert_eq!(model.calls(), 0);
+            thread.stop(STOP_PATIENCE).await.expect("stop the thread");
         });
     }
 

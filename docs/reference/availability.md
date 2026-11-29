@@ -229,6 +229,24 @@ turns on atom threads. The commands of a Codex atom's turn, which run in
 Codex's sandbox, cannot reach it, nor on Linux can an exec atom's commands,
 which run under the same sandbox helper; on macOS an exec atom's commands run
 unconfined and can.
+A Codex atom given atomic's graph tools (a step that claims a graph item and
+runs in a worktree) reaches them through atomic's `atomic` MCP server, not as
+tools of its own thread: one server for each hosted app-server, on a loopback
+port, speaking MCP's Streamable HTTP with rmcp at Codex's pinned revision. The
+thread's configuration names the server with a bearer token
+drawn for that thread and forgotten when it stops; a request without a token
+the server knows is refused, and each call is served with the tools of the
+thread its own token was drawn for. The server lists only model-safe tools:
+`graph_ready` and `graph_show`, and the proposals `graph_create`,
+`graph_close`, `graph_dep_add` and `graph_remember`, which land in the
+attempt's private candidate batch and commit nothing. A thread offered any
+other name does not start. Every call's arguments are checked against the
+tool's full JSON Schema before the tool runs. The model sees the tools in the
+`mcp__atomic` namespace, and a client of the socket can call them on an atom's
+thread, as that atom, with `mcpServer/tool/call`; a thread another client
+starts has no `atomic` server. Message tools, workflow status and
+`workflow_start` are not on it yet, and `atomic-admin`, the server for gate
+decisions and the other human-only actions, is not built.
 On a ChatGPT sign-in the server also looks up, at the ChatGPT backend and only
 over HTTPS, the workspace the sign-in routes to, as Codex's own clients do.
 Attaching another

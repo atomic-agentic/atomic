@@ -67,10 +67,6 @@ use codex_core_api::built_in_model_providers;
 use codex_core_api::load_config_toml_with_layer_stack;
 use codex_core_api::resolve_bootstrap_respect_system_proxy;
 use codex_extension_api::SkillInvocationContributor;
-use codex_extension_api::{
-    FunctionCallError, JsonToolOutput, ResponsesApiTool, ToolCall, ToolContributor, ToolExecutor,
-    ToolExecutorFuture, ToolName, ToolOutput, ToolSpec, parse_tool_input_schema,
-};
 use codex_protocol::config_types::TrustLevel;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -79,6 +75,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod app_server;
+mod atomic_mcp;
 
 /// The provider id atomic registers for its model endpoint.
 const ENDPOINT_PROVIDER_ID: &str = "atomic-endpoint";
@@ -126,8 +123,10 @@ pub struct TurnSpec {
     /// directory, which it may not write, is out of its reach too: it cannot
     /// even list it.
     pub denied: Vec<PathBuf>,
-    /// Host-owned tools for this attempt. The host supplies a fixed, bounded
-    /// list; model calls cannot add tools or grant themselves authority.
+    /// Host-owned atomic tools for this attempt, which the thread reaches
+    /// through atomic's `atomic` MCP server. The host supplies a fixed,
+    /// bounded list of model-safe tools; model calls cannot add tools or
+    /// grant themselves authority.
     pub native_tools: Option<Arc<dyn NativeToolHost>>,
     /// The name the thread is listed under, such as `implement · item-42`
     /// for a step and its run. Only a first turn's is used.
@@ -159,95 +158,6 @@ pub trait NativeToolHost: Send + Sync + std::fmt::Debug {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
     >;
-}
-
-struct NativeToolContributor {
-    tools: Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>>,
-}
-
-impl ToolContributor for NativeToolContributor {
-    fn tools(
-        &self,
-        _session_store: &codex_extension_api::ExtensionData,
-        _thread_store: &codex_extension_api::ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
-        self.tools.clone()
-    }
-}
-
-struct NativeToolExecutor {
-    host: Arc<dyn NativeToolHost>,
-    name: &'static str,
-    spec: ToolSpec,
-    external_context: bool,
-}
-
-impl<'call> ToolExecutor<ToolCall<'call>> for NativeToolExecutor {
-    fn tool_name(&self) -> ToolName {
-        ToolName::new(None, self.name)
-    }
-    fn spec(&self) -> ToolSpec {
-        self.spec.clone()
-    }
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> ToolExecutorFuture<'a>
-    where
-        ToolCall<'call>: 'a,
-    {
-        Box::pin(async move {
-            let raw = call.function_arguments()?;
-            if raw.len() > 16 * 1024 {
-                return Err(FunctionCallError::RespondToModel(
-                    "tool argument exceeds 16 KiB".into(),
-                ));
-            }
-            let arguments = serde_json::from_str(raw).map_err(|e| {
-                FunctionCallError::RespondToModel(format!("invalid tool argument: {e}"))
-            })?;
-            let value = self
-                .host
-                .call(self.name, arguments)
-                .await
-                .map_err(FunctionCallError::RespondToModel)?;
-            let output = JsonToolOutput::new(value);
-            let output = if self.external_context {
-                output.with_external_context()
-            } else {
-                output
-            };
-            Ok(Box::new(output) as Box<dyn ToolOutput>)
-        })
-    }
-}
-
-fn native_tool_contributor(host: Arc<dyn NativeToolHost>) -> anyhow::Result<NativeToolContributor> {
-    let mut tools: Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> = Vec::new();
-    let specs = host.specs();
-    anyhow::ensure!(specs.len() <= 16, "too many native tools");
-    let mut names = std::collections::HashSet::new();
-    for spec in specs {
-        anyhow::ensure!(names.insert(spec.name), "duplicate native tool name");
-        anyhow::ensure!(
-            spec.name.starts_with("graph_"),
-            "unsupported native tool name"
-        );
-        let parameters = parse_tool_input_schema(&spec.parameters)
-            .with_context(|| format!("parse {} tool schema", spec.name))?;
-        let tool = ToolSpec::Function(ResponsesApiTool {
-            name: spec.name.to_owned(),
-            description: spec.description.to_owned(),
-            strict: false,
-            defer_loading: None,
-            parameters,
-            output_schema: None,
-        });
-        tools.push(Arc::new(NativeToolExecutor {
-            host: Arc::clone(&host),
-            name: spec.name,
-            spec: tool,
-            external_context: spec.external_context,
-        }));
-    }
-    Ok(NativeToolContributor { tools })
 }
 
 /// What a thread's commands are kept out of. It has no default: every
@@ -5141,8 +5051,17 @@ where
              model endpoint"
         );
     }
+    // The thread's atomic tools, on the server's `atomic` MCP server under a
+    // token of the thread's own, which its configuration alone holds.
     let tools = match &spec.native_tools {
-        Some(host) => Some(native_tool_contributor(Arc::clone(host))?),
+        Some(host) => {
+            let binding = hosted.atomic_tools(Arc::clone(host)).await?;
+            config.mcp_servers = Constrained::allow_any(HashMap::from([(
+                atomic_mcp::SERVER_NAME.to_owned(),
+                binding.server_config(),
+            )]));
+            Some(binding)
+        }
         None => None,
     };
     // Kept, under a name for its step and run, so another client of the

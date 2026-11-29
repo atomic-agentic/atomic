@@ -83,6 +83,8 @@ tokio = { version = "1", default-features = false }
 # The embedded V8 the Astro compiler worker and captured helpers run on:
 # deno_core alone, without deno_runtime's I/O extensions (deps/README.md,
 # "One V8"). The patch block carries it onto Codex's V8.
+# MCP, from the same commit Codex pins (its workspace Cargo.toml).
+rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "98a54789b80110ad210495c4ad845c89e1980471", version = "=3.5.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
 deno_core = { version = "=0.413.0", features = ["v8", "v8_use_custom_libcxx"] }
 # Lets a test binary serve as the Astro compiler's child before libtest's
 # main; only in tests (atomic-core's compiler-in-tests feature). The version

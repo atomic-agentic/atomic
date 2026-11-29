@@ -30,6 +30,17 @@ pub enum Reply {
         /// Its arguments.
         arguments: Value,
     },
+    /// A function call to a tool of the named MCP server, as Codex lists
+    /// it to the model: by its own name, in the server's namespace,
+    /// `mcp__<server>`.
+    McpTool {
+        /// The MCP server's name, such as `atomic`.
+        server: String,
+        /// The tool's name.
+        name: String,
+        /// Its arguments.
+        arguments: Value,
+    },
     /// An HTTP error with this status and body.
     Http {
         /// The status code.
@@ -478,6 +489,15 @@ fn output_item(reply: &Reply) -> Value {
             "type": "function_call", "id": "fc_synthetic", "call_id": "call_synthetic",
             "name": name, "arguments": arguments.to_string(), "status": "completed"
         }),
+        Reply::McpTool {
+            server,
+            name,
+            arguments,
+        } => json!({
+            "type": "function_call", "id": "fc_synthetic", "call_id": "call_synthetic",
+            "namespace": format!("mcp__{server}"), "name": name,
+            "arguments": arguments.to_string(), "status": "completed"
+        }),
         Reply::Http { .. } | Reply::Delayed { .. } | Reply::Gated { .. } | Reply::Json(_) => {
             Value::Null
         }
@@ -501,7 +521,10 @@ fn completed(request: &Value, reply: &Reply) -> Value {
 /// A Chat Completions response for one reply.
 fn chat_completion(request: &Value, reply: &Reply) -> Value {
     let message = match reply {
-        Reply::Tool { name, arguments } => json!({
+        Reply::Tool { name, arguments }
+        | Reply::McpTool {
+            name, arguments, ..
+        } => json!({
             "role": "assistant", "content": null,
             "tool_calls": [{"id": "call_synthetic", "type": "function",
                             "function": {"name": name, "arguments": arguments.to_string()}}]
