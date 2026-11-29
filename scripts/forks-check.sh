@@ -11,11 +11,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FORKS="${ROOT}/deps/forks.toml"
 LOCK="${ROOT}/Cargo.lock"
 
-# The source each package resolves from, as "name source" lines.
+# The source each package resolves from, as "name source" lines. Only
+# [[package]] entries are built: a patch Cargo.lock records under
+# [[patch.unused]] is not, so a fork crate listed only there is not in the
+# build.
 sources="$(awk '
-    /^\[\[package\]\]/ { name = ""; source = "" }
-    /^name = / { gsub(/"/, "", $3); name = $3 }
-    /^source = / { gsub(/"/, "", $3); source = $3; if (name != "") print name, source }
+    /^\[\[/ { in_package = ($0 == "[[package]]"); name = ""; source = "" }
+    in_package && /^name = / { gsub(/"/, "", $3); name = $3 }
+    in_package && /^source = / { gsub(/"/, "", $3); source = $3; if (name != "") print name, source }
 ' "${LOCK}")"
 
 status=0

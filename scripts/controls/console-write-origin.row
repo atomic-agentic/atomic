@@ -1,0 +1,1 @@
+console-write-origin|crates/atomic/src/console.rs|        let own_origin = origin_is_ours(headers, served.bound);|        let own_origin = true; // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_write_needs_its_session_its_own_origin_and_its_csrf_token

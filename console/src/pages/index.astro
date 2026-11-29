@@ -1,0 +1,30 @@
+---
+import Console from '../layouts/Console.astro';
+import PageHeader from '../components/PageHeader.astro';
+import RunList from '../components/RunList.astro';
+import { queue } from '../data/decisions';
+---
+<Console active="overview" title="Overview · Atomic">
+  <PageHeader title="Overview" />
+  <div class="overview-workspace">
+    <section class="console-panel attention-panel" aria-labelledby="attention-title">
+      <div class="panel-bar">
+        <h2 id="attention-title">Needs attention</h2>
+        <span class="panel-count" data-pending-count={queue.length}>{queue.length}</span>
+      </div>
+      {queue.map((item) => (
+        <a class="attention-row record-link" href={`/decisions/${item.panel}/`} data-pending-decision={item.panel}>
+          <span class="attention-icon" data-kind={item.panel} aria-hidden="true">{item.panel === 'approval' ? '✓' : item.panel === 'question' ? '?' : 'Ⅱ'}</span>
+          <span class="record-stack">
+            <strong>{item.title}</strong>
+            <small>{item.kind}{item.due && ` · ${item.panel === 'park' ? item.due : `${item.due} left`}`}</small>
+          </span>
+          <span class="record-arrow" aria-hidden="true">›</span>
+        </a>
+      ))}
+      <p class="empty-state" data-pending-empty hidden>All caught up.</p>
+      <div class="panel-footer"><a class="quiet-link" href="/decisions/">Open decision queue <span aria-hidden="true">↗</span></a></div>
+    </section>
+    <RunList title="Recent runs" overview />
+  </div>
+</Console>

@@ -38,6 +38,7 @@ test bd_memory_interop
 test change_request
 test change_request_example
 test change_review_helpers
+test codex_client
 test catalog_checker
 test coding_tasks
 test command_environment
@@ -80,9 +81,12 @@ test render_cli
 test remote_exec_broker_spike
 test sandboxed_commit
 test self_approval
+test app_server_socket
 test setup_cli
 test shell_env
 test state_cli
+test console_cli
+test console_shell
 test turn_workspace
 test sandbox_registry
 test worktree_step

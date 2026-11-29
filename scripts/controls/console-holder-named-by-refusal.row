@@ -1,0 +1,1 @@
+console-holder-named-by-refusal|crates/atomic/src/runs.rs|        (Some(pid), Some(holder)) if holder.pid == pid => Some(holder),|        (_, Some(holder)) => Some(holder), // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_dead_holders_words_and_record_are_not_believed

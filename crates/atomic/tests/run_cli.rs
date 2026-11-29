@@ -2053,7 +2053,7 @@ fn run_resume_and_serve_use_the_selected_project_profile_before_work() {
     for args in [
         vec!["--json", "run", "count-only", "--data", NOTE],
         vec!["--json", "runs", "resume", "missing-run"],
-        vec!["--json", "serve"],
+        vec!["--json", "serve", "--no-console"],
     ] {
         let out = atomic(&dir, &project, &args, &[("ATOMIC_PROFILE", "nightly")], "");
         assert!(!out.status.success(), "{args:?}: {}", text(&out));
@@ -2940,7 +2940,7 @@ fn a_gate_decided_while_its_run_was_down_wakes_it_on_resume() {
         let mut serve = Reaped(spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[]),
             &dir.join("serve.log"),
         ));
@@ -3261,7 +3261,7 @@ fn a_gate_recovered_by_serve_keeps_its_first_deadline_and_is_approved_from_anoth
         let mut serve = Reaped(spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[]),
             &dir.join("serve.log"),
         ));
@@ -3475,6 +3475,82 @@ fn a_broken_manifest_refuses_the_gate_and_run_commands_and_strands_nothing() {
     });
 }
 
+/// Bare `atomic`, asked for nothing but the console, says before it
+/// resumes anything that it is the project's runtime too, and how many
+/// unfinished runs it finds.
+// needs_sandbox
+#[cfg(any(not(target_os = "linux"), feature = "sandbox-tests"))]
+#[test]
+fn bare_atomic_says_it_resumes_unfinished_runs_before_it_does() {
+    #[cfg(target_os = "linux")]
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let model = FakeModel::start(vec![Reply::Text(RANK.into()), Reply::Text(SUMMARY.into())])
+            .await
+            .expect("fake model");
+        let dir = scratch("bare-resume");
+        let project = project(&dir);
+        let state = state_dir(&dir, &project);
+        let env = model_env(&model.base_url());
+        let (d, p, e) = (dir.clone(), project.clone(), env.clone());
+        let out = tokio::task::spawn_blocking(move || {
+            atomic(
+                &d,
+                &p,
+                &["run", "triage", "--run-id", "bare-1", "--data", NOTE],
+                &with(&e, &[("ATOMIC_FAILPOINT", "pipeline:after:rank")]),
+                "",
+            )
+        })
+        .await
+        .expect("child");
+        assert!(
+            !out.status.success(),
+            "killed at the failpoint: {}",
+            text(&out)
+        );
+
+        // The console on a free port of its own, never the default one.
+        let log = dir.join("bare.log");
+        let mut bare = Reaped(spawn(
+            &dir,
+            &project,
+            &[],
+            &with(&env, &[("ATOMIC_TEST_CONSOLE_DEFAULT_ADDR", "127.0.0.1:0")]),
+            &log,
+        ));
+        let rt = project_store(&state).await;
+        let started = Instant::now();
+        while rt.status("bare-1").await.expect("status") != Some(RunStatus::Succeeded) {
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "bare atomic never finished the run: {}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let said = std::fs::read_to_string(&log).expect("log");
+        let resuming = "atomic: this project has 1 unfinished run(s); atomic resumes those it can \
+                        now, as `atomic serve` does, and keeps executing the project's runs until \
+                        stopped (Ctrl-C stops it)";
+        let (Some(told), Some(recovered)) = (
+            said.find(resuming),
+            said.find("recovered 1 unfinished run(s)"),
+        ) else {
+            panic!("bare atomic did not say both lines: {said}");
+        };
+        assert!(told < recovered, "{said}");
+        terminate(&bare);
+        let status = tokio::task::spawn_blocking(move || wait_child(&mut bare, "bare atomic"))
+            .await
+            .expect("child");
+        assert!(
+            status.success(),
+            "bare atomic stops cleanly on SIGTERM: {status}"
+        );
+    });
+}
+
 // needs_sandbox
 #[cfg(any(not(target_os = "linux"), feature = "sandbox-tests"))]
 #[test]
@@ -3513,7 +3589,7 @@ fn serve_started_after_a_kill_recovers_the_run_and_finishes_it() {
         let mut killed = spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[("ATOMIC_FAILPOINT", "pipeline:after:summarize")]),
             &dir.join("serve-killed.log"),
         );
@@ -3533,7 +3609,7 @@ fn serve_started_after_a_kill_recovers_the_run_and_finishes_it() {
         let mut serve = Reaped(spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[]),
             &dir.join("serve.log"),
         ));
@@ -3825,7 +3901,7 @@ fn a_run_started_by_one_build_resumes_and_recovers_under_another() {
             &other,
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[("ATOMIC_FAILPOINT", "pipeline:after:summarize")]),
             &dir.join("serve-killed.log"),
             None,
@@ -3844,7 +3920,7 @@ fn a_run_started_by_one_build_resumes_and_recovers_under_another() {
             &other,
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[]),
             &dir.join("serve.log"),
             None,
@@ -3924,7 +4000,7 @@ fn a_run_of_another_durable_layout_is_reported_not_resumed() {
         let mut serve = spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[]),
             &dir.join("serve.log"),
         );
@@ -4032,7 +4108,7 @@ fn a_resumed_run_left_queued_is_taken_by_no_other_command() {
         let mut killed = spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[("ATOMIC_FAILPOINT", "pipeline:after:summarize")]),
             &dir.join("serve-killed.log"),
         );
@@ -4049,7 +4125,7 @@ fn a_resumed_run_left_queued_is_taken_by_no_other_command() {
         let mut serve = spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[]),
             &dir.join("serve.log"),
         );
@@ -4998,7 +5074,7 @@ fn serve_keeps_trying_a_step_that_found_no_room_in_time() {
     std::fs::write(&full, "").expect("the disk fills");
     let env = with_unused(&[("PATH", path.as_str()), ("ATOMIC_BACKEND_WAIT", "1")]);
     let log = dir.join("serve.log");
-    let mut serve = spawn(&dir, &project, &["serve"], &env, &log);
+    let mut serve = spawn(&dir, &project, &["serve", "--no-console"], &env, &log);
     wait_until("serve to set the step aside", || {
         std::fs::read_to_string(&log).is_ok_and(|l| l.contains("is set aside"))
     });
@@ -5022,7 +5098,7 @@ fn serve_keeps_trying_a_step_that_found_no_room_in_time() {
     // runs it, once, when there is room: the run's output carries the log
     // its caches kept, which go with it.
     let log = dir.join("serve-again.log");
-    let mut serve = spawn(&dir, &project, &["serve"], &env, &log);
+    let mut serve = spawn(&dir, &project, &["serve", "--no-console"], &env, &log);
     wait_until("serve to try again", || {
         std::fs::read_to_string(&log)
             .is_ok_and(|l| l.contains("is set aside") && l.contains("still no room"))
@@ -5214,7 +5290,7 @@ fn serve_sets_aside_a_run_whose_commands_cannot_be_confined_and_serves_the_rest(
             text(&out)
         );
         let log = dir.join("serve.log");
-        let mut serve = spawn(&dir, &project, &["serve"], &with_path, &log);
+        let mut serve = spawn(&dir, &project, &["serve", "--no-console"], &with_path, &log);
         wait_until("serve to set the run aside", || {
             std::fs::read_to_string(&log).is_ok_and(|l| l.contains("until the sandbox can start"))
         });
@@ -5255,7 +5331,7 @@ fn serve_sets_aside_a_run_whose_commands_cannot_be_confined_and_serves_the_rest(
         // aside again, and once the machine is fixed it finishes the run
         // itself, its second step once.
         let log = dir.join("serve-2.log");
-        let mut serve = spawn(&dir, &project, &["serve"], &with_path, &log);
+        let mut serve = spawn(&dir, &project, &["serve", "--no-console"], &with_path, &log);
         wait_until("serve to set the run aside again", || {
             std::fs::read_to_string(&log).is_ok_and(|l| l.contains("until the sandbox can start"))
         });
@@ -5709,7 +5785,7 @@ fn serve_stopped_mid_command_holds_the_lock_until_it_exits_and_runs_nothing_twic
     let mut serve = spawn(
         &dir,
         &project,
-        &["serve"],
+        &["serve", "--no-console"],
         &UNUSED_MODEL,
         &dir.join("serve.log"),
     );
@@ -5813,7 +5889,7 @@ fn serve_holds_the_lock_until_every_process_of_a_stopped_command_has_ended() {
         let mut serve = spawn(
             &dir,
             &project,
-            &["serve", "--runner", runner],
+            &["serve", "--no-console", "--runner", runner],
             &UNUSED_MODEL,
             &log,
         );
@@ -5895,7 +5971,7 @@ fn a_second_signal_stops_serve_at_once_with_everything_its_command_started() {
         let mut serve = spawn(
             &dir,
             &project,
-            &["serve", "--runner", runner],
+            &["serve", "--no-console", "--runner", runner],
             &UNUSED_MODEL,
             &log,
         );
@@ -6201,7 +6277,13 @@ fn serve_restarts_do_not_park_a_healthy_run() {
         // More restarts than one process may recover a run.
         for n in 0..(atomic_app::pipeline::RECOVERY_LIMIT + 2) {
             let log = dir.join(format!("serve-{n}.log"));
-            let mut serve = spawn(&dir, &project, &["serve"], &with(&env, &[]), &log);
+            let mut serve = spawn(
+                &dir,
+                &project,
+                &["serve", "--no-console"],
+                &with(&env, &[]),
+                &log,
+            );
             wait_until("serve to recover", || {
                 std::fs::read_to_string(&log).is_ok_and(|l| l.contains("serving until stopped"))
             });
@@ -6224,7 +6306,7 @@ fn serve_restarts_do_not_park_a_healthy_run() {
         let mut serve = spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[]),
             &dir.join("serve-last.log"),
         );
@@ -6369,7 +6451,7 @@ fn serve_started_on_many_queued_runs_runs_each_once() {
         let mut serve = spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &UNUSED_MODEL,
             &dir.join("serve.log"),
         );
@@ -7828,7 +7910,13 @@ fn the_executor_identity_is_atomics_own_and_required_for_a_shared_store() {
     ];
     let mut env = model.to_vec();
     env.push(("ATOMIC_DATABASE_URL", "postgres://atomic@127.0.0.1:9/none"));
-    let out = atomic(&dir, &project, &["--json", "serve"], &env, "");
+    let out = atomic(
+        &dir,
+        &project,
+        &["--json", "serve", "--no-console"],
+        &env,
+        "",
+    );
     assert!(!out.status.success());
     let error = &stdout_json(&out)["error"];
     assert_eq!(error["kind"], "config.executor_id", "{error}");
@@ -7842,7 +7930,13 @@ fn the_executor_identity_is_atomics_own_and_required_for_a_shared_store() {
     // The engine's own variable is refused, with the setting to use instead.
     let mut env = model.to_vec();
     env.push(("DBOS__VMID", "worker-7"));
-    let out = atomic(&dir, &project, &["--json", "serve"], &env, "");
+    let out = atomic(
+        &dir,
+        &project,
+        &["--json", "serve", "--no-console"],
+        &env,
+        "",
+    );
     let error = &stdout_json(&out)["error"];
     assert_eq!(error["kind"], "config.executor_id", "{error}");
     assert!(
@@ -7854,7 +7948,13 @@ fn the_executor_identity_is_atomics_own_and_required_for_a_shared_store() {
     // So is its version variable: atomic stamps runs with its own layout.
     let mut env = model.to_vec();
     env.push(("DBOS__APPVERSION", "v9"));
-    let out = atomic(&dir, &project, &["--json", "serve"], &env, "");
+    let out = atomic(
+        &dir,
+        &project,
+        &["--json", "serve", "--no-console"],
+        &env,
+        "",
+    );
     let error = &stdout_json(&out)["error"];
     assert_eq!(error["kind"], "config.engine_version", "{error}");
     assert!(
@@ -7929,7 +8029,7 @@ fn a_restarted_server_recovers_only_its_own_runs_on_postgres() {
         let mut serve = Reaped(spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&model_env, &env_a),
             &dir.join("serve.log"),
         ));
@@ -8432,7 +8532,7 @@ fn serves_lines_name_a_run_called_for_a_secret_as_it_is() {
         "{resumed}"
     );
     let log = dir.join("serve.log");
-    let mut serve = spawn(&dir, &project, &["serve"], &panic, &log);
+    let mut serve = spawn(&dir, &project, &["serve", "--no-console"], &panic, &log);
     wait_until("serve to name the run", || {
         std::fs::read_to_string(&log).is_ok_and(|l| l.contains("serving until stopped"))
     });
@@ -8530,7 +8630,7 @@ async fn a_run_whose_workflow_code_panics() {
 
     // A server started later names it, from what was kept.
     let log = dir.join("serve.log");
-    let mut serve = spawn(&dir, &project, &["serve"], &panic, &log);
+    let mut serve = spawn(&dir, &project, &["serve", "--no-console"], &panic, &log);
     wait_until("serve to name the panicked run", || {
         std::fs::read_to_string(&log).is_ok_and(|l| {
             l.contains("serving until stopped")
@@ -8569,7 +8669,7 @@ async fn a_run_whose_workflow_code_panics() {
     );
     assert!(!out.status.success(), "{}", text(&out));
     let log = dir.join("serve-2.log");
-    let mut serve = spawn(&dir, &project, &["serve"], &panic, &log);
+    let mut serve = spawn(&dir, &project, &["serve", "--no-console"], &panic, &log);
     wait_until(
         "serve to name the run that panicked while it served",
         || {
@@ -8768,7 +8868,7 @@ fn every_place_that_redelivers_gate_decisions_redelivers_park_releases() {
         let mut serve = spawn(
             &dir,
             &project,
-            &["serve"],
+            &["serve", "--no-console"],
             &with(&env, &[("ATOMIC_FAILPOINT_LOG", &served_at)]),
             &dir.join("serve.log"),
         );

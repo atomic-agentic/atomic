@@ -1,0 +1,1 @@
+codex-client-codex-home|crates/atomic-core/src/codex_client.rs|        if codex_home.as_deref() != Some(self.codex_home.as_os_str()) {|        if false { // CONTROL_OFF|-p atomic-agentic --test codex_client -- terminal_client_refuses_another_codex_home

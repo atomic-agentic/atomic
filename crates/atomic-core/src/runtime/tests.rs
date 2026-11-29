@@ -2637,8 +2637,21 @@ fn chrono_like(secs: u64) -> String {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key() {
+    // Codex's app-server looks up the workspace a sign-in routes to, and
+    // reaches a ChatGPT backend only over HTTPS: the stand-in is served so,
+    // with a certificate Codex is told to trust, in a process of its own.
+    crate::testing::run_trusting_test_ca(
+        "runtime::tests::a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key_trusting_the_test_ca",
+        &[("CODEX_API_KEY", "sk-from-the-environment")],
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run by a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key in a child process"]
+fn a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key_trusting_the_test_ca() {
     on_codex_runtime(async {
-        let model = FakeModel::start(vec![Reply::Text(
+        let model = FakeModel::start_tls(vec![Reply::Text(
             r#"{"category": "bug", "summary": "Export crashes.", "line": null}"#.into(),
         )])
         .await
@@ -2652,13 +2665,9 @@ fn a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key() {
             api_key_env: None,
             sign_in: Some(signed_in(&auth, &backend)),
         };
-        // A key in the environment does not replace the sign-in. Only this
-        // test reads or writes CODEX_API_KEY.
-        // SAFETY: as above; nothing else in this binary touches it.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::set_var("CODEX_API_KEY", "sk-from-the-environment");
-        }
+        // A key in the environment, which this test's own process is given,
+        // does not replace the sign-in.
+        assert!(std::env::var_os("CODEX_API_KEY").is_some());
         let (out, _) = run_codex_atom(
             &Classify,
             &Note {
@@ -2687,12 +2696,24 @@ fn a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key() {
         // Everything the thread asked of the backend: the model, and nothing
         // that reaches the account's apps, connectors or plugins.
         eprintln!("every request: {:?}", model.every_request());
-        assert_eq!(model.every_request(), expected_backend_requests());
-        // SAFETY: as above.
-        #[allow(unsafe_code)]
-        unsafe {
-            std::env::remove_var("CODEX_API_KEY");
-        }
+        // Codex's app-server, which the thread runs on, asks for the model
+        // catalog itself as well, so how often it is asked for is the
+        // server's; each kind of request, and the one turn, are fixed.
+        let every = model.every_request();
+        let kinds: std::collections::BTreeSet<_> = every.iter().cloned().collect();
+        assert_eq!(
+            kinds,
+            expected_backend_requests().into_iter().collect(),
+            "{every:?}"
+        );
+        assert_eq!(
+            every
+                .iter()
+                .filter(|(m, p)| m == "POST" && p.ends_with("/responses"))
+                .count(),
+            1,
+            "{every:?}"
+        );
     });
 }
 
@@ -2769,8 +2790,10 @@ fn codex_login_restrictions_refuse_a_sign_in_they_do_not_allow() {
 /// The requests a signed-in thread makes of the Codex backend, in order.
 #[cfg(target_os = "linux")]
 fn expected_backend_requests() -> Vec<(String, String)> {
-    // The model catalog, then the turn.
+    // The workspace the sign-in routes to, which Codex's app-server looks
+    // up, the model catalog, and the turn.
     [
+        ("GET", "/backend-api/wham/accounts/check"),
         ("GET", "/backend-api/codex/models"),
         ("POST", "/backend-api/codex/responses"),
     ]

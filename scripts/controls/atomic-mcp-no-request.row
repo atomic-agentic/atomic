@@ -1,0 +1,1 @@
+atomic-mcp-no-request|crates/atomic-core/src/codex/atomic_mcp.rs|            None => None,|            None => self.0.lock().expect("atomic MCP callers").bound.values().next().cloned(), // CONTROL_OFF: a request from no HTTP request is served|-p atomic-agentic-core --lib --features fake-model -- codex::atomic_mcp::tests::a_request_with_no_http_request_is_refused

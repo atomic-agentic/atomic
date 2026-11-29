@@ -1,0 +1,47 @@
+---
+interface Props {
+  label: string;
+  tabs: { id: string; label: string }[];
+}
+const { label, tabs } = Astro.props;
+---
+<console-tabs>
+  <nav class="view-tabs" aria-label={label}>
+    {tabs.map(({ id, label }, index) => (
+      <a href={`#${id}`} data-tab={id} aria-current={index === 0 ? 'location' : undefined}>
+        {label}
+      </a>
+    ))}
+  </nav>
+  <slot />
+</console-tabs>
+
+<script>
+  class ConsoleTabs extends HTMLElement {
+    connectedCallback() {
+      const links = [...this.querySelectorAll<HTMLAnchorElement>('a[data-tab]')];
+      const panels = [...this.querySelectorAll<HTMLElement>('[data-tab-panel]')];
+      const select = () => {
+        const id = location.hash.slice(1);
+        const active = links.find((link) => link.dataset.tab === id) ?? links[0];
+        for (const link of links) {
+          if (link === active) link.setAttribute('aria-current', 'location');
+          else link.removeAttribute('aria-current');
+        }
+        for (const panel of panels) panel.hidden = panel.dataset.tabPanel !== active?.dataset.tab;
+      };
+      for (const link of links) {
+        link.addEventListener('click', (event) => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          if (location.hash !== link.hash) history.pushState(null, '', link.hash);
+          select();
+        });
+      }
+      window.addEventListener('hashchange', select);
+      window.addEventListener('popstate', select);
+      select();
+    }
+  }
+  customElements.define('console-tabs', ConsoleTabs);
+</script>

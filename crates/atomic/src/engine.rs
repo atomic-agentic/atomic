@@ -389,6 +389,28 @@ pub fn store_of(state: &ProjectState, settings: &settings::Settings) -> Database
     }
 }
 
+/// Whether the settings `args` select put the project at `state` on a
+/// shared store (PostgreSQL), read without probing for a model.
+pub fn shared_store(state: &ProjectState, args: &EngineArgs) -> anyhow::Result<bool> {
+    let resolved = settings::resolve(
+        &settings::config_dir(state.root()),
+        args,
+        &settings::Surroundings::without_probe(),
+    )
+    .map_err(|e| {
+        anyhow::Error::from(Failure::new(
+            "config.invalid",
+            format!("the configuration cannot be read: {e}"),
+            "fix the setting it names; `atomic config --explain` lists every setting and \
+             where it comes from",
+        ))
+    })?;
+    Ok(matches!(
+        store_of(state, &resolved.settings),
+        Database::Postgres { .. }
+    ))
+}
+
 /// The store atomic is configured to use for the project at `state`.
 pub fn database(state: &ProjectState) -> anyhow::Result<Database> {
     // The store needs no model, so no Ollama is looked for.
@@ -610,7 +632,11 @@ pub async fn open(
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("operator offline Cargo toolchain is not UTF-8"))?,
             )
-            .map_err(anyhow::Error::msg)?,
+            .map_err(anyhow::Error::msg)?
+            .with_v8(
+                atomic_app::pipeline::V8Mirror::from_operator(&|name| std::env::var(name).ok())
+                    .map_err(anyhow::Error::msg)?,
+            ),
         ),
         None => None,
     };

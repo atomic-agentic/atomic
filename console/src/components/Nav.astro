@@ -1,0 +1,68 @@
+---
+import { groups, type Screen } from '../data/navigation';
+import { queue } from '../data/decisions';
+interface Props {
+  active: Screen;
+}
+const { active } = Astro.props;
+---
+
+<nav aria-label="Console" class="console-nav" data-console-nav>
+  <div class="nav-top">
+    <a href="/" aria-label="Atomic console home" class="brand">
+    <svg width="17" height="15" aria-hidden="true" viewBox="2.7 5.2 23.9 21.6"
+      ><circle cx="13.5" cy="16" r="8.5" fill="none" stroke="currentColor" stroke-width="4.6"></circle><rect
+        x="22"
+        y="5.2"
+        width="4.6"
+        height="21.6"
+        rx="1.2"
+        class="brand-stem"></rect></svg
+    >
+    <span class="wordmark">atomic</span>
+    </a>
+    <span class="sample-indicator" title="Example records and local decision actions">Sample data</span>
+    <button type="button" class="nav-toggle" aria-expanded="true" aria-controls="console-menu" hidden>Menu</button>
+  </div>
+  <div id="console-menu" class="nav-menu">
+    <a class="project-summary" href="/config/" aria-label="change-review project configuration">
+      <span class="project-icon" aria-hidden="true">C</span>
+      <span class="semibold">change-review</span>
+      <span class="project-profile">dev · SQLite</span>
+    </a>
+    {
+      groups.map((group) => (
+        <div class="nav-group">
+          <div class="nav-group-title">{group.label}</div>
+          {group.items.map((item) => (
+            <a href={item.href} aria-current={item.id === active ? 'page' : undefined} class="nav-link">
+              <span aria-hidden="true" class="nav-dot" />
+              <span class="grow">{item.label}</span>
+              {item.id === 'decisions' && <span class="nav-count" data-pending-count={queue.length}>{queue.length}</span>}
+            </a>
+          ))}
+        </div>
+      ))
+    }
+    <div class="nav-footer">
+      <span class="operator-avatar" aria-hidden="true">O</span>
+      <span><strong>operator</strong><small>Local operator</small></span>
+    </div>
+  </div>
+</nav>
+
+<script>
+  // Collapse the menu on load and let the button open it. The CSS only hides
+  // a collapsed menu at phone width, so this changes nothing on a wide screen.
+  const nav = document.querySelector<HTMLElement>('[data-console-nav]');
+  const toggle = nav?.querySelector<HTMLButtonElement>('.nav-toggle');
+  if (nav && toggle) {
+    const collapse = (collapsed: boolean) => {
+      nav.toggleAttribute('data-collapsed', collapsed);
+      toggle.setAttribute('aria-expanded', String(!collapsed));
+    };
+    toggle.addEventListener('click', () => collapse(!nav.hasAttribute('data-collapsed')));
+    collapse(true);
+    toggle.hidden = false;
+  }
+</script>

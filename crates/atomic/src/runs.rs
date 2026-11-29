@@ -13,6 +13,7 @@
 //! process may recover and keeps running, so gates decided from another
 //! terminal let their runs go on, until it is stopped.
 
+use crate::console;
 use crate::delivery;
 use crate::engine::{self, EngineArgs};
 use crate::failure::{Failure, Said};
@@ -331,6 +332,36 @@ pub struct ResumeArgs {
 pub struct ServeArgs {
     #[command(flatten)]
     pub engine: EngineArgs,
+    /// Run the project's runs without serving the local web console.
+    #[arg(long)]
+    pub no_console: bool,
+    /// Where the console listens: a loopback address and a port (0 picks a
+    /// free one). Without it, 127.0.0.1:7357 if it is free; on a shared
+    /// store, no console.
+    #[arg(long, value_name = "127.0.0.1:PORT", conflicts_with = "no_console")]
+    pub console_addr: Option<std::net::SocketAddr>,
+    /// Started as bare `atomic`: the console's address is taken after the
+    /// execution lock, a free port when the default is busy; when another
+    /// process holds the lock, name the console it serves and exit, or else
+    /// serve the console alone instead of refusing.
+    #[arg(skip)]
+    pub bare: bool,
+}
+
+impl ServeArgs {
+    /// What bare `atomic` in a project serves with: the console at its
+    /// default address, or a free port when that is busy, and the settings'
+    /// defaults. When another process holds the execution lock it executes
+    /// nothing: it names the console that process serves and exits, or else
+    /// serves the console alone.
+    pub fn bare() -> Self {
+        Self {
+            engine: EngineArgs::default(),
+            no_console: false,
+            console_addr: None,
+            bare: true,
+        }
+    }
 }
 
 /// The most characters a run id given with `--run-id` may have.
@@ -1138,7 +1169,40 @@ pub async fn serve(
     // trying, rather than stopping serve or waiting for a restart.
     atomic_core::runtime::keep_trying_past_the_limit();
     let state = state(project)?;
-    let engine = engine::open(
+    let default = console::default_addr()?;
+    let plan = if args.no_console {
+        Plan::Off
+    } else if let Some(addr) = args.console_addr {
+        // An address given is taken first: one that cannot be taken stops
+        // serve before the execution lock is taken or any run recovered.
+        Plan::Bound(bind_given(addr)?)
+    } else if args.bare {
+        // Bare `atomic` takes the lock first: a process that holds it may
+        // already serve this project's console. It is the operator's own
+        // command on this machine, so it serves the console on a shared
+        // store too.
+        if engine::shared_store(&state, &args.engine)? {
+            atomic_core::log_line!(
+                "atomic: the store is shared (PostgreSQL); bare atomic serves its console on \
+                 this machine's loopback address only, as on a local store"
+            );
+        }
+        Plan::AfterLock(default)
+    } else if engine::shared_store(&state, &args.engine)? {
+        atomic_core::log_line!(
+            "atomic serve: the store is shared (PostgreSQL), so no console is served unless \
+             --console-addr names its address"
+        );
+        Plan::Off
+    } else {
+        match console::Console::bind(default) {
+            Ok(console) => Plan::Bound(console),
+            // Said once the lock is taken: refused it, serve says only that.
+            Err(console::BindError::InUse(addr)) => Plan::Busy(addr),
+            Err(e) => return Err(e.failure().into()),
+        }
+    };
+    let engine = match engine::open(
         &state,
         paths,
         &args.engine,
@@ -1146,17 +1210,82 @@ pub async fn serve(
         true,
         engine::Takes::Waiting,
     )
-    .await?;
+    .await
+    {
+        Ok(engine) => engine,
+        Err(e) if args.bare && lock_is_held(&e) => {
+            return console_only(&state, default, &e, &mut signals).await;
+        }
+        Err(e) => return Err(e),
+    };
+    let mut console = match plan {
+        Plan::Off => None,
+        Plan::Busy(addr) => {
+            atomic_core::log_line!(
+                "atomic serve: warning: the console's default address {addr} is in use by \
+                 another program, so atomic serve runs without the console; give \
+                 --console-addr 127.0.0.1:<port> to serve it elsewhere"
+            );
+            None
+        }
+        Plan::Bound(console) => Some(console),
+        Plan::AfterLock(addr) => Some(bind_or_free(addr)?),
+    };
+    // Said, with this taking of the lock's token, for a bare `atomic` that
+    // finds this process holding it. Taking the lock removed any record a
+    // previous holder left.
+    let own = state
+        .lock_holder()
+        .filter(|holder| holder.pid == std::process::id());
+    // A bare `atomic` that finds this record leaves the links it prints
+    // for this console, which takes them for this taking of the lock only.
+    if let (Some(console), Some(holder)) = (&mut console, &own) {
+        console.admit_links(&state, holder);
+    }
+    let recorded = match (&console, &own) {
+        (Some(console), Some(holder)) => match console::record(&state, holder, console) {
+            Ok(()) => true,
+            Err(e) => {
+                atomic_core::log_line!(
+                    "atomic serve: warning: cannot record where the console is: {e}"
+                );
+                false
+            }
+        },
+        _ => false,
+    };
+    // However serve ends from here, by an error returned included, the
+    // record goes with it; `stop` exits the process, so it is removed
+    // before that by hand.
+    let mut record_guard = Recorded(recorded.then_some(&state));
+    let console = console.map(|console| {
+        atomic_core::log_line!("atomic serve: console at {}", console.url());
+        console.announce_link("atomic serve");
+        let api = console::Api::new(state.clone(), args.engine.clone());
+        console.spawn(api, recorded.then(|| state.clone()))
+    });
     // Recovery queues unfinished runs before the engine dispatches them. A
     // recorded parallel run from an earlier binary must not bypass the new
     // CLI admission guard through this batch recovery path.
-    for record in engine.rt.own_unfinished().await? {
+    let unfinished = engine.rt.own_unfinished().await?;
+    let unfinished_count = unfinished.len();
+    for record in unfinished {
         if record.version == engine.rt.version()
             && let Err(refused) = admit_recorded_command_pool(&record)
         {
             let _ = engine.rt.shutdown(SHUTDOWN).await;
             return Err(refused.into());
         }
+    }
+    // Bare `atomic` was asked for nothing but the console: say that it is
+    // also the project's runtime, before it resumes anything.
+    if args.bare {
+        atomic_core::log_line!(
+            "atomic: this project has {} unfinished run(s); atomic resumes those it can now, as \
+             `atomic serve` does, and keeps executing the project's runs until stopped \
+             (Ctrl-C stops it)",
+            unfinished_count
+        );
     }
     atomic_core::log_line!(
         "atomic serve: project {}, store {}, executor {}",
@@ -1260,8 +1389,153 @@ pub async fn serve(
         queue_poller.abort();
         let _ = queue_poller.await;
     }
+    if let Some(console) = console {
+        console.abort();
+    }
+    record_guard.remove();
     atomic_core::log_line!("atomic serve: {signal}");
     stop(&mut signals, "atomic serve", Exit::Served).await
+}
+
+/// Whether `e` is the refusal of a project's execution lock that another
+/// process holds; any other failure to take it is not.
+fn lock_is_held(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<atomic_core::state::LockError>(),
+        Some(atomic_core::state::LockError::Held { .. })
+    )
+}
+
+/// A console record this process wrote, removed when it is dropped or
+/// [`Recorded::remove`]d.
+struct Recorded<'a>(Option<&'a ProjectState>);
+
+impl Recorded<'_> {
+    /// Remove the record now.
+    fn remove(&mut self) {
+        if let Some(state) = self.0.take() {
+            console::unrecord(state);
+        }
+    }
+}
+
+impl Drop for Recorded<'_> {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// How `atomic serve` takes the console's address.
+enum Plan {
+    /// No console.
+    Off,
+    /// Taken before the execution lock.
+    Bound(console::Console),
+    /// The default address, which another program holds: said once the
+    /// lock is taken.
+    Busy(std::net::SocketAddr),
+    /// Bare `atomic`: taken once the lock is.
+    AfterLock(std::net::SocketAddr),
+}
+
+/// The console at `addr`, an address given with `--console-addr`: one that
+/// cannot be taken is a failure.
+fn bind_given(addr: std::net::SocketAddr) -> anyhow::Result<console::Console> {
+    console::Console::bind(addr).map_err(|e| e.failure().into())
+}
+
+/// The console at `addr`, the default address, or, when another program
+/// listens there, at a free loopback port.
+fn bind_or_free(addr: std::net::SocketAddr) -> anyhow::Result<console::Console> {
+    match console::Console::bind(addr) {
+        Ok(console) => Ok(console),
+        Err(console::BindError::InUse(busy)) => {
+            atomic_core::log_line!(
+                "atomic: the console's default address {busy} is in use by another program, so \
+                 the console takes a free port"
+            );
+            let free = std::net::SocketAddr::new(busy.ip(), 0);
+            console::Console::bind(free).map_err(|e| e.failure().into())
+        }
+        Err(e) => Err(e.failure().into()),
+    }
+}
+
+/// The process id in the words a held execution lock was refused with, if
+/// they name one.
+fn holder_pid(held: &anyhow::Error) -> Option<u32> {
+    let Some(atomic_core::state::LockError::Held { owner, .. }) =
+        held.downcast_ref::<atomic_core::state::LockError>()
+    else {
+        return None;
+    };
+    owner
+        .strip_prefix("pid ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Bare `atomic` where another process holds the execution lock: if that
+/// process serves the console, say where and exit; else serve the console,
+/// and execute nothing, until a signal stops it.
+async fn console_only(
+    state: &ProjectState,
+    default: std::net::SocketAddr,
+    held: &anyhow::Error,
+    signals: &mut Signals,
+) -> anyhow::Result<()> {
+    // The holder as it wrote beside the lock, only if it is the process the
+    // lock was refused by: a refusal that names no holder may be a dead
+    // holder's words, the new one not yet having written.
+    let named = holder_pid(held);
+    let holder = match (named, state.lock_holder()) {
+        (Some(pid), Some(holder)) if holder.pid == pid => Some(holder),
+        _ => None,
+    };
+    let served = match &holder {
+        Some(holder) => console::served_by(state, holder),
+        None => None,
+    };
+    // And only if the lock was not taken again while the record was read.
+    let served = served.filter(|_| state.lock_holder() == holder);
+    if let (Some(url), Some(holder)) = (served, &holder) {
+        atomic_core::redact::Line::new()
+            .plain("atomic: ")
+            .shown(&held.to_string())
+            .plain("; it serves this project's console at ")
+            .shown(&url)
+            .log();
+        // A link to that console, which only this terminal sees: the holder
+        // accepts it once, for this taking of the lock.
+        if !console::may_print_link() {
+            console::say_no_link("atomic");
+        } else {
+            match console::leave_link(state, holder) {
+                Ok(token) => console::print_link("atomic", &url, &token),
+                Err(e) => atomic_core::log_line!(
+                    "atomic: warning: cannot leave a link to that console: {e}"
+                ),
+            }
+        }
+        return Ok(());
+    }
+    let console = bind_or_free(default)?;
+    atomic_core::redact::Line::new()
+        .plain("atomic: ")
+        .shown(&held.to_string())
+        .plain("; serving the console only, without executing runs, at ")
+        .shown(&console.url())
+        .log();
+    console.announce_link("atomic");
+    // Bare `atomic` takes no flags: the settings' defaults.
+    let api = console::Api::new(state.clone(), crate::engine::EngineArgs::default());
+    let task = console.spawn(api, None);
+    let signal = signals.next().await;
+    task.abort();
+    atomic_core::log_line!("atomic: {signal}");
+    stop(signals, "atomic", Exit::Served).await
 }
 
 #[cfg(test)]
