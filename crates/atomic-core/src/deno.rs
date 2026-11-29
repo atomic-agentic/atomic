@@ -17,8 +17,8 @@
 //!   reserved space ([`GUARDED_RANGES`]) unless the declaration names that
 //!   exact address and port, and the refusal names the address it resolved
 //!   to (except through `fetch`, whose error says only "fetch failed").
-//!   `Deno.resolveDns` asks the system resolver, which is usually such an
-//!   address, so it is refused unless the atom declares the resolver;
+//!   `Deno.resolveDns` needs net access to the system resolver, which is
+//!   usually such an address and undeclared, so it is refused;
 //! - may read the project, its inputs, scratch and the package cache, write
 //!   only scratch, and read or change machine facts only as `sys` names
 //!   them (`setPriority` changes one); Deno's permissions refuse atomic's
