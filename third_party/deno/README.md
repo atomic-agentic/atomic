@@ -66,7 +66,10 @@ patch file shows how it moved:
   build-machine path and reads no extension source from disk.
 - [`patches/deno_node.diff`](patches/deno_node.diff): the same pull
   request's `ext/node` hunk (`handle_wrap.rs`, `vm.rs`), and `rand` and
-  `zstd` taken by caret rather than exact pins.
+  `zstd` taken by caret rather than exact pins. `node:wasi` is left out
+  (its ops and `WasiContext`): its path operations reached the file system
+  through its own preopens rather than Deno's permission checks, so a
+  script could make a link to anything; constructing a `WASI` throws.
 - [`patches/deno_runtime.diff`](patches/deno_runtime.diff): the trim, below.
 - [`patches/deno_node_sqlite.diff`](patches/deno_node_sqlite.diff):
   `rusqlite` 0.41.1, which takes the `libsqlite3-sys` 0.39 Codex pins,
@@ -121,6 +124,9 @@ and globals of the left-out extensions, and the QUIC and WebTransport
 members `deno_net` no longer has; `Deno.serve` throws "atomic: Deno.serve is
 not available in this runtime". `99_main.js`'s path is recorded only in a
 snapshot build, as `deno_core.diff` does for the extension sources.
+
+Creating a worker (`new Worker`, `node:worker_threads`) is refused in
+`op_create_worker`, since atomic builds no second runtime for one.
 
 Kept code still names pieces of the dropped extensions, so `ops/trimmed.rs`
 stands in for them:

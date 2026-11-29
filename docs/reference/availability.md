@@ -504,13 +504,16 @@ the HTTP API in v0.5. [Code on the Deno runtime](../guides/scripts-and-cloud-sdk
 for v0.7: separate SDK scripts, `.atom.ts` code atoms and
 `exec.script`, with `env` and `runtime.deno`, the manifest's `runtime.deno`
 settings, named credentials and `atomic test`. The runtime they run on is
-built, on Linux and macOS: Deno's runtime crates, embedded in the atomic
-binary, run a script in a child process of atomic with Deno's permissions
-built from a declaration (the hosts it may reach, the variables it may read,
-the project and inputs it may read and the scratch directory it may write;
-never atomic's state directory), under a frozen lockfile, with no import from
-a URL and nothing downloaded at run time. No atom can name a script yet, and
-no Deno executable is downloaded or called. A plain
+built for Unix and tested on Linux: Deno's runtime crates, embedded in the
+atomic binary, run a script in a child process of atomic with Deno's
+permissions built from a declaration (the hosts it may reach, the variables
+it may read, the project, inputs and package cache it may read and the
+scratch directory it may write; Deno's permissions refuse atomic's state
+directory), under a frozen lockfile, with no import from a URL and nothing
+downloaded at run time. Those checks run inside the child and are not a
+boundary against links made by other processes; the OS sandbox around the
+child is, and no atom can name a script until it lands. No Deno executable
+is downloaded or called. A plain
 `exec.command` is v0.1.
 TypeScript workflows follow in v1.0.
 

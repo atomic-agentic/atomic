@@ -9,22 +9,42 @@
 //!
 //! - gets a cleared environment holding only the variables the atom declares
 //!   that are set, and `HOME`, pointed at scratch; in Deno's permissions
-//!   every other variable reads as unset;
-//! - may connect to exactly the hosts in `network`, read the project, its
-//!   inputs, scratch and the package cache, write only scratch, and read
-//!   machine facts only as `sys` names them; it may never read or write
-//!   atomic's state directory, start a process, load native code or prompt;
-//! - loads modules only from the project and npm packages only from the
-//!   package cache, as the project's `deno.lock` pins them, which is frozen:
-//!   an import the lockfile lacks fails, nothing is downloaded, and a module
-//!   from a URL (`https:`, `jsr:`, `data:` or any other scheme) is refused;
-//! - runs under limits on its memory, its V8 heap and its CPU time, with no
-//!   core files, in a session of its own, and is killed at its time limit.
+//!   every other variable reads as unset; a variable that changes the
+//!   runtime itself (the loader's, TLS trust, proxies, Rust's, Deno's,
+//!   Node's) cannot be declared;
+//! - may connect to exactly the hosts in `network`, and a declared name may
+//!   not resolve into loopback, link-local or private IPv4 space or IPv6
+//!   loopback unless the declaration names such an address itself;
+//! - may read the project, its inputs, scratch and the package cache, write
+//!   only scratch, and read or change machine facts only as `sys` names
+//!   them (`setPriority` changes one); Deno's permissions refuse atomic's
+//!   state directory, and each path is checked where its links lead;
+//! - may not start a process, load native code, start a worker, make a
+//!   symbolic link (Deno asks for read and write permission everywhere),
+//!   use `node:wasi` or prompt; a hard link needs read permission on its
+//!   target and write permission where it goes, as a copy would;
+//! - loads modules (`import` and `require()`) only from the project, and
+//!   npm packages only from inside the package cache, as the project's
+//!   `deno.lock` pins them, which is frozen: an import the lockfile lacks
+//!   fails, nothing is downloaded, and a module from a URL (`https:`,
+//!   `jsr:`, `data:` or any other scheme) is refused. Cached packages are
+//!   not checked again against the lockfile's integrity hashes when they
+//!   load: whoever can write the package cache decides what they hold;
+//! - runs under limits on its memory, its V8 heap, its CPU time and its
+//!   open files, with no core files, in a session of its own, and is killed
+//!   at its time limit. The parent names a limit only from what it saw
+//!   itself: its own kill, its memory readings, the CPU time the kernel
+//!   counted.
 //!
 //! A refusal names what was refused: the host, variable or path.
 //!
-//! The OS sandbox around the child is the caller's: an exec step runs this
-//! command through its execution backend as it runs any other.
+//! These checks run in the child's own process, between a path's check and
+//! its use. They are not a boundary against a link another process makes
+//! while the script runs, or against a hard link to a state file placed in
+//! the project beforehand: the OS sandbox around the child is, and it is
+//! the caller's. An exec step runs this command through its execution
+//! backend as it runs any other, and no atom runs a script before that
+//! sandbox confines the child.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -257,9 +277,24 @@ impl Declaration {
                         self.lockfile.display()
                     ));
                 }
+                check_lockfile(&resolved)?;
                 resolved
             }
         };
+        // Scratch is writable, so it may not hold, or be held by, anything
+        // read as code or data the script did not write.
+        for (what, path) in [("project", &project), ("package cache", &packages)]
+            .into_iter()
+            .chain(inputs.iter().map(|input| ("input", input)))
+        {
+            if overlaps(&scratch, path) {
+                return Err(format!(
+                    "the script's scratch directory {} overlaps its {what} {}",
+                    scratch.display(),
+                    path.display()
+                ));
+            }
+        }
         for host in &self.network {
             check_host(host)?;
         }
@@ -292,9 +327,71 @@ impl Declaration {
     }
 }
 
+/// The npm packages a lockfile names must be ones whose cache folder stays
+/// inside the package cache: the folder is built from the name, so a name
+/// with a `..` or a separator in it would lead the resolver outside. A
+/// lockfile that cannot be read or parsed refuses.
+fn check_lockfile(path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read the script's lockfile {}: {e}", path.display()))?;
+    let lock: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("the script's lockfile {} is not JSON: {e}", path.display()))?;
+    let Some(npm) = lock.get("npm") else {
+        return Ok(());
+    };
+    let npm = npm.as_object().ok_or_else(|| {
+        format!(
+            "the script's lockfile {} has an npm section that is not an object",
+            path.display()
+        )
+    })?;
+    for id in npm.keys() {
+        if !npm_package_id(id) {
+            return Err(format!(
+                "the script's lockfile {} names the npm package {id:?}, which is not a package's name and version",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `name@version`, with an optional `@scope/` and peer suffix: each part of
+/// the name made only of the characters npm allows and never `.` or `..`,
+/// and a version with no separator.
+fn npm_package_id(id: &str) -> bool {
+    let part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-'))
+    };
+    // A scoped name starts with `@`, so its version follows the second one.
+    let (name, version) = match id.strip_prefix('@') {
+        Some(scoped) => match scoped.split_once('@') {
+            Some((name, version)) => (Some(name), version),
+            None => (None, ""),
+        },
+        None => match id.split_once('@') {
+            Some((name, version)) => (Some(name), version),
+            None => (None, ""),
+        },
+    };
+    let name_ok = match (id.starts_with('@'), name) {
+        (true, Some(name)) => name
+            .split_once('/')
+            .is_some_and(|(scope, bare)| part(scope) && part(bare)),
+        (false, Some(name)) => part(name),
+        (_, None) => false,
+    };
+    name_ok && !version.is_empty() && !version.contains(['/', '\\', '\0'])
+}
+
 /// A host Deno takes literally: a name or address with an optional port.
 /// An empty entry, a wildcard or anything with a scheme, path or list
-/// separator is refused, since Deno reads some of them as "any host".
+/// separator is refused, since Deno reads some of them as "any host", and
+/// so is the unspecified address (`0.0.0.0`, `::`).
 fn check_host(host: &str) -> Result<(), String> {
     let refused = |why: &str| {
         Err(format!(
@@ -313,7 +410,71 @@ fn check_host(host: &str) -> Result<(), String> {
     {
         return refused("is not a host name or address with an optional port");
     }
+    if literal_ip(host).is_some_and(|ip| ip.is_unspecified()) {
+        return refused("is the unspecified address, which means every address");
+    }
     Ok(())
+}
+
+/// The address a host entry names literally, without its port: `1.2.3.4`,
+/// `1.2.3.4:80`, `::1` or `[::1]:80`.
+pub(crate) fn literal_ip(host: &str) -> Option<std::net::IpAddr> {
+    if let Ok(ip) = host.parse() {
+        return Some(ip);
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').and_then(|(ip, _)| ip.parse().ok());
+    }
+    host.rsplit_once(':').and_then(|(ip, _)| ip.parse().ok())
+}
+
+/// The address ranges a name may never resolve into, unless the declaration
+/// names an address in the range literally: IPv4 loopback, link-local (cloud
+/// metadata at 169.254.169.254 among them), private and this-network
+/// space, and IPv6 loopback and the unspecified address. Deno checks a
+/// resolved address against its deny list only, so a declared name such as
+/// `localhost`, or one whose DNS answer an attacker controls, would
+/// otherwise reach them. Deno's lists take no IPv6 ranges, so IPv6
+/// link-local (`fe80::/10`) and unique-local (`fc00::/7`) answers are not
+/// denied here; IPv4-mapped IPv6 answers are compared as IPv4.
+pub(crate) const PRIVATE_RANGES: [(&str, &str, u32); 8] = [
+    ("127.0.0.0/8", "127.0.0.0", 8),
+    ("169.254.0.0/16", "169.254.0.0", 16),
+    ("10.0.0.0/8", "10.0.0.0", 8),
+    ("172.16.0.0/12", "172.16.0.0", 12),
+    ("192.168.0.0/16", "192.168.0.0", 16),
+    ("0.0.0.0/8", "0.0.0.0", 8),
+    ("[::1]", "::1", 128),
+    ("[::]", "::", 128),
+];
+
+/// [`PRIVATE_RANGES`], in Deno's form, less those holding an address the
+/// declaration names.
+pub(crate) fn denied_ranges(network: &[String]) -> Vec<String> {
+    let declared: Vec<std::net::IpAddr> = network.iter().filter_map(|h| literal_ip(h)).collect();
+    PRIVATE_RANGES
+        .iter()
+        .filter(|(_, base, bits)| {
+            base.parse::<std::net::IpAddr>()
+                .is_ok_and(|base| !declared.iter().any(|ip| in_range(*ip, base, *bits)))
+        })
+        .map(|(deno, _, _)| (*deno).to_owned())
+        .collect()
+}
+
+fn in_range(ip: std::net::IpAddr, base: std::net::IpAddr, bits: u32) -> bool {
+    use std::net::IpAddr;
+    match (ip, base) {
+        (IpAddr::V4(ip), IpAddr::V4(base)) => {
+            let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+            u32::from(ip) & mask == u32::from(base) & mask
+        }
+        (IpAddr::V6(ip), IpAddr::V6(base)) => {
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            u128::from(ip) & mask == u128::from(base) & mask
+        }
+        _ => false,
+    }
 }
 
 /// A variable's name, literally: no wildcard, `=` or NUL, and not empty.
@@ -329,8 +490,39 @@ fn check_env_name(name: &str) -> Result<(), String> {
     if name.contains(['=', '\0', '*']) {
         return refused();
     }
+    let upper = name.to_ascii_uppercase();
+    if RUNTIME_ENV_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+        || RUNTIME_ENV_NAMES.contains(&upper.as_str())
+        || upper.ends_with("_PROXY")
+    {
+        return Err(format!(
+            "the script declares the environment variable {name}, which changes how the runtime itself loads, connects or trusts certificates"
+        ));
+    }
     Ok(())
 }
+
+/// Variables that reach the runtime itself, not just the script: the
+/// dynamic loader, the allocator, Rust and Deno settings, TLS trust and
+/// proxies. The child process holds every declared variable, so none of
+/// these may be declared.
+const RUNTIME_ENV_PREFIXES: [&str; 10] = [
+    "LD_",
+    "DYLD_",
+    "MALLOC_",
+    "GLIBC_",
+    "RUST_",
+    "DENO_",
+    "NODE_",
+    "NPM_CONFIG_",
+    "SSL_",
+    "ATOMIC_WORKER_",
+];
+
+/// Single variables of the same kind ([`RUNTIME_ENV_PREFIXES`]).
+const RUNTIME_ENV_NAMES: [&str; 3] = ["NO_PROXY", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"];
 
 /// How the parent starts a script's child: the atomic binary, its
 /// arguments, and its whole environment.
@@ -342,6 +534,9 @@ pub struct ScriptCommand {
     pub args: Vec<String>,
     /// `HOME` at scratch, and each declared variable this process has.
     pub env: Vec<(String, String)>,
+    /// The CPU seconds the request gives the child, which the parent
+    /// checks against the child's own CPU use when it ends.
+    pub cpu_seconds: u64,
 }
 
 /// The command that runs `declaration`'s script on the embedded runtime for
@@ -379,6 +574,7 @@ pub fn command(declaration: &Declaration, time_limit: Duration) -> Result<Script
         program,
         args: vec![CHILD_ARG.to_owned(), request],
         env,
+        cpu_seconds: cpu_seconds(time_limit),
     })
 }
 
@@ -514,8 +710,8 @@ pub fn run_command(
                 Err(_) => {}
             }
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
+        match reap(&child) {
+            Ok(Some(ended)) => break ended,
             Ok(None) => {}
             Err(e) => {
                 kill(&mut child);
@@ -553,20 +749,27 @@ pub fn run_command(
     let stderr = stderr
         .join()
         .map_err(|_| "the script's stderr reader panicked".to_owned())?;
+    let (status, cpu) = status;
+    // The parent's own reading decides: a script can choose its exit code
+    // and catch SIGXCPU, but not the CPU time the kernel counted for it.
+    if cpu >= Duration::from_secs(script.cpu_seconds) {
+        return Err(with_stderr(
+            "the script exceeded its CPU time limit",
+            &stderr,
+        ));
+    }
     let code = match status.code() {
-        Some(crate::child_exit::HEAP | crate::child_exit::BUFFERS) => {
-            return Err(with_stderr("the script exceeded its memory limit", &stderr));
+        Some(code @ (crate::child_exit::HEAP | crate::child_exit::BUFFERS)) => {
+            return Err(with_stderr(
+                &format!(
+                    "the script ended with exit status {code}, the status its runtime gives when the script reaches its memory limit"
+                ),
+                &stderr,
+            ));
         }
         Some(code) => code,
         None => {
-            return Err(with_stderr(
-                if stopped_by_cpu_limit(&status) {
-                    "the script exceeded its CPU time limit"
-                } else {
-                    "the script was stopped by a signal"
-                },
-                &stderr,
-            ));
+            return Err(with_stderr("the script was stopped by a signal", &stderr));
         }
     };
     Ok(Finished {
@@ -585,7 +788,32 @@ fn with_stderr(message: &str, stderr: &[u8]) -> String {
     }
 }
 
-fn stopped_by_cpu_limit(status: &std::process::ExitStatus) -> bool {
+/// The child's exit status and the CPU time it used, once it has ended;
+/// `None` while it runs. It is reaped here, with its resource use, so the
+/// `Child` is not waited on again.
+#[allow(unsafe_code)]
+fn reap(
+    child: &std::process::Child,
+) -> std::io::Result<Option<(std::process::ExitStatus, Duration)>> {
     use std::os::unix::process::ExitStatusExt;
-    status.signal() == Some(libc::SIGXCPU)
+    let pid = libc::pid_t::try_from(child.id()).map_err(std::io::Error::other)?;
+    let mut status: libc::c_int = 0;
+    // SAFETY: `usage` is zeroed plain data; wait4 writes it and `status`.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: valid pointers to locals that outlive the call.
+    let reaped = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG, &mut usage) };
+    match reaped {
+        0 => Ok(None),
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => {
+            let time = |t: libc::timeval| {
+                Duration::from_secs(u64::try_from(t.tv_sec).unwrap_or(u64::MAX))
+                    + Duration::from_micros(u64::try_from(t.tv_usec).unwrap_or(0))
+            };
+            Ok(Some((
+                std::process::ExitStatus::from_raw(status),
+                time(usage.ru_utime) + time(usage.ru_stime),
+            )))
+        }
+    }
 }

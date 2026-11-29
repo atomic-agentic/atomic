@@ -7,6 +7,7 @@ use super::*;
 use serde_json::Value;
 use std::net::TcpListener;
 use std::sync::Arc;
+use url::Url;
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -450,7 +451,17 @@ fn a_declared_directory_that_cannot_be_resolved_is_refused() {
 fn wildcards_and_empty_names_are_refused() {
     let fixture = Fixture::new("names");
     fixture.script("");
-    for host in ["", "*", "*.example.com", "https://example.com", "a,b"] {
+    for host in [
+        "",
+        "*",
+        "*.example.com",
+        "https://example.com",
+        "a,b",
+        "0.0.0.0",
+        "0.0.0.0:80",
+        "::",
+        "[::]:443",
+    ] {
         let mut declaration = fixture.declaration.clone();
         declaration.network = vec![host.into()];
         let error = command(&declaration, LIMIT).expect_err(host);
@@ -460,6 +471,12 @@ fn wildcards_and_empty_names_are_refused() {
         );
         if host.contains('*') {
             assert!(error.ends_with("is a wildcard; name each host"), "{error}");
+        }
+        if host.starts_with("0.0.0.0") || host.contains("::") {
+            assert!(
+                error.ends_with("is the unspecified address, which means every address"),
+                "{error}"
+            );
         }
     }
     for name in ["", "*", "AWS_*", "A=B"] {
@@ -601,11 +618,9 @@ fn a_locked_package_missing_from_the_cache_is_not_downloaded() {
     fixture.script("import pad from \"npm:left-pad@1.3.0\";\nconsole.log(pad);\n");
     std::fs::write(fixture.root.join("project/deno.lock"), LOCK).expect("lock");
     let stderr = fixture.refusal(&fixture.declaration);
-    assert!(
-        stderr.starts_with(
-            "atomic: cannot load the locked packages: Failed caching npm package 'left-pad@1.3.0'"
-        ),
-        "{stderr}"
+    assert_eq!(
+        stderr.trim(),
+        "atomic: cannot load the locked packages: Failed caching npm package 'left-pad@1.3.0': npm package not found in cache: \"left-pad\", --cached-only is specified."
     );
 }
 
@@ -701,7 +716,7 @@ fn a_script_past_its_heap_limit_is_stopped() {
     let error = run_command(&script, b"", LIMIT).expect_err("stopped");
     assert_eq!(
         error,
-        "the script exceeded its memory limit: atomic: the script reached its V8 heap limit"
+        "the script ended with exit status 81, the status its runtime gives when the script reaches its memory limit: atomic: the script reached its V8 heap limit"
     );
 }
 
@@ -781,5 +796,490 @@ console.log(JSON.stringify({{
     assert_eq!(
         answer["tunnel"], "TypeError: Unsupported transport: 'tunnel'",
         "{answer}"
+    );
+}
+
+/// Writes a file under the fixture root, making its directories.
+fn put(fixture: &Fixture, relative: &str, text: &str) -> PathBuf {
+    let path = fixture.root.join(relative);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("directories");
+    std::fs::write(&path, text).expect("file");
+    fixture.path(relative)
+}
+
+// The review's pct.js: a URL under the package cache whose percent-encoded
+// separators decode to `../` was read by the npm loader with no check.
+#[test]
+fn an_encoded_path_under_the_package_cache_cannot_reach_the_state_directory() {
+    let fixture = Fixture::new("pct");
+    put(
+        &fixture,
+        "state/secret.json",
+        r#"{"secret": "from the state directory"}"#,
+    );
+    let base = Url::from_directory_path(fixture.path("packages/npm/registry.npmjs.org"))
+        .expect("cache URL");
+    fixture.script(&format!(
+        r#"
+const base = {base:?};
+const results: string[] = [];
+for (const tail of ["evil%2F..%2F..%2F..%2F..%2Fstate%2Fsecret.json", "evil/1.0.0/..%2F..%2F..%2F..%2F..%2Fstate%2Fsecret.json", "%2e%2e/%2e%2e/%2e%2e/state/secret.json", "evil%5C..%5Cx.json", "evil%00.json"]) {{
+  try {{ const m = await import(base + tail, {{ with: {{ type: "json" }} }}); results.push("GOT " + JSON.stringify(m.default)); }}
+  catch (e) {{ results.push((e as Error).message); }}
+}}
+console.log(JSON.stringify(results));
+"#,
+        base = base.as_str()
+    ));
+    let answer = fixture.answer(&fixture.declaration);
+    let text = answer.to_string();
+    assert!(!text.contains("from the state directory"), "{text}");
+    let results = answer.as_array().expect("results");
+    assert_eq!(results.len(), 5, "{text}");
+    for index in [0, 1, 3, 4] {
+        assert!(
+            results[index].as_str().is_some_and(|m| m.ends_with(
+                "hides a path separator or NUL in percent-encoding, so scripts cannot load it"
+            )),
+            "{index}: {text}"
+        );
+    }
+    // Encoded dots are dot segments, which the URL parser takes out, so
+    // this one names the state file plainly and the project rule refuses it.
+    assert!(
+        results[2]
+            .as_str()
+            .is_some_and(|m| m.ends_with("is outside the project, so scripts cannot import it")),
+        "{text}"
+    );
+}
+
+// A file under the cache's URL that resolves outside it (a link in the
+// cache) is not read as a package.
+#[test]
+fn a_package_cache_file_that_leads_outside_the_cache_is_refused() {
+    let fixture = Fixture::new("cache-link");
+    let secret = put(&fixture, "state/secret.json", r#"{"secret": "state"}"#);
+    let folder = fixture
+        .root
+        .join("packages/npm/registry.npmjs.org/evil/1.0.0");
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::os::unix::fs::symlink(&secret, folder.join("index.json")).expect("link");
+    let state_module = put(
+        &fixture,
+        "state/secret.cjs",
+        "module.exports = 'from the state directory';\n",
+    );
+    std::os::unix::fs::symlink(&state_module, folder.join("index.cjs")).expect("link");
+    let url =
+        Url::from_file_path(fixture.path("packages/npm/registry.npmjs.org/evil/1.0.0/index.json"))
+            .expect("URL");
+    fixture.script(&format!(
+        r#"
+try {{ const m = await import({url:?}, {{ with: {{ type: "json" }} }}); console.log(JSON.stringify("GOT " + JSON.stringify(m.default))); }}
+catch (e) {{ console.log(JSON.stringify((e as Error).message)); }}
+"#,
+        url = url.as_str()
+    ));
+    let answer = fixture.answer(&fixture.declaration);
+    assert_eq!(
+        answer,
+        format!(
+            "atomic: {} is outside the package cache, so scripts cannot load it",
+            secret.display()
+        ),
+        "{answer}"
+    );
+    // require() of the same kind of file is not read as a package, so
+    // Deno's permissions decide, and they refuse the state directory.
+    let cjs = fixture.path("packages/npm/registry.npmjs.org/evil/1.0.0/index.cjs");
+    fixture.script(&format!(
+        r#"
+import {{ createRequire }} from "node:module";
+const require = createRequire(import.meta.url);
+try {{ console.log(JSON.stringify("GOT " + require({cjs:?}))); }}
+catch (e) {{ console.log(JSON.stringify((e as Error).message)); }}
+"#
+    ));
+    let answer = fixture.answer(&fixture.declaration);
+    assert!(
+        answer
+            .as_str()
+            .is_some_and(|m| m.contains(&format!("Requires read access to {cjs:?}"))),
+        "{answer}"
+    );
+}
+
+// The review's lockfile id: a name with `..` led the resolver outside the
+// package cache.
+#[test]
+fn a_lockfile_naming_a_package_outside_the_cache_is_refused() {
+    let fixture = Fixture::new("lock-traversal");
+    for id in [
+        "../../../outside@1.0.0",
+        "@scope/..@1.0.0",
+        "a/b@1.0.0",
+        "left-pad@1.0.0/../x",
+        "noversion",
+    ] {
+        std::fs::write(
+            fixture.root.join("project/deno.lock"),
+            format!(r#"{{"version": "5", "npm": {{ {id:?}: {{ "integrity": "sha512-x" }} }} }}"#),
+        )
+        .expect("lock");
+        let error = command(&fixture.declaration, LIMIT).expect_err(id);
+        assert!(
+            error.ends_with(&format!(
+                "names the npm package {id:?}, which is not a package's name and version"
+            )),
+            "{error}"
+        );
+    }
+    std::fs::write(fixture.root.join("project/deno.lock"), LOCK).expect("lock");
+    command(&fixture.declaration, LIMIT).expect("a lockfile of real packages is accepted");
+    std::fs::write(fixture.root.join("project/deno.lock"), "not json").expect("lock");
+    let error = command(&fixture.declaration, LIMIT).expect_err("unparsable");
+    assert!(error.contains("is not JSON"), "{error}");
+}
+
+// The review's wasi_link.js and race3.js: node:wasi made links with an
+// unchecked target. It is gone, and every other way to make a link needs
+// read and write permission everywhere.
+#[test]
+fn a_script_cannot_make_a_link() {
+    let fixture = Fixture::new("links");
+    let secret = fixture.path("state/secret.txt");
+    let scratch = fixture.path("scratch");
+    fixture.script(&format!(
+        r#"{TRY}
+import fs from "node:fs";
+import {{ WASI }} from "node:wasi";
+console.log(JSON.stringify({{
+  wasi: await attempt(() => new WASI({{ version: "preview1", preopens: {{ "/s": {scratch:?} }} }})),
+  symlink: await attempt(() => Deno.symlink({secret:?}, {scratch:?} + "/a")),
+  node_symlink: await attempt(() => fs.symlinkSync({secret:?}, {scratch:?} + "/b")),
+  hard_link: await attempt(() => Deno.link({secret:?}, {scratch:?} + "/c")),
+}}));
+"#
+    ));
+    let answer = fixture.answer(&fixture.declaration);
+    assert_eq!(
+        answer["wasi"], "Error: atomic: node:wasi is not available in this runtime",
+        "{answer}"
+    );
+    for case in ["symlink", "node_symlink", "hard_link"] {
+        assert!(
+            answer[case]
+                .as_str()
+                .is_some_and(|m| m.starts_with("NotCapable: ")),
+            "{case}: {answer}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(fixture.root.join("scratch"))
+            .expect("scratch")
+            .count(),
+        0,
+        "no link was made"
+    );
+}
+
+// A name that resolves to loopback (here `localhost`) does not reach it,
+// though the name is declared; Deno checks the answer against the deny list.
+#[test]
+fn a_declared_name_cannot_resolve_into_loopback() {
+    let fixture = Fixture::new("dns");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let port = listener.local_addr().expect("address").port();
+    fixture.script(&format!(
+        r#"{TRY}
+console.log(JSON.stringify({{
+  name: await attempt(async () => (await Deno.connect({{ hostname: "localhost", port: {port} }})).close()),
+}}));
+"#
+    ));
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec![format!("localhost:{port}")];
+    let answer = fixture.answer(&declaration);
+    // localhost resolves to ::1 or 127.0.0.1, whichever the resolver gives
+    // first; the refusal names the address it resolved to.
+    assert!(
+        answer["name"].as_str().is_some_and(|m| {
+            m.starts_with(&format!(
+                "NotCapable: Requires net access to \"[::1]:{port}\""
+            )) || m.starts_with(&format!(
+                "NotCapable: Requires net access to \"127.0.0.1:{port}\""
+            ))
+        }),
+        "{answer}"
+    );
+}
+
+#[test]
+fn the_ranges_a_declared_address_names_are_not_denied() {
+    let denied = denied_ranges(&["127.0.0.1:80".into(), "example.com".into()]);
+    assert!(!denied.contains(&"127.0.0.0/8".to_owned()), "{denied:?}");
+    assert!(denied.contains(&"169.254.0.0/16".to_owned()), "{denied:?}");
+    assert_eq!(denied_ranges(&[]).len(), PRIVATE_RANGES.len());
+    assert!(!denied_ranges(&["[::1]:80".into()]).contains(&"[::1]".to_owned()));
+    assert!(denied_ranges(&[]).contains(&"[::1]".to_owned()));
+}
+
+#[test]
+fn a_scratch_overlapping_the_project_or_package_cache_is_refused() {
+    let fixture = Fixture::new("scratch-overlap");
+    for (scratch, what) in [("project/out", "project"), ("packages", "package cache")] {
+        let mut declaration = fixture.declaration.clone();
+        std::fs::create_dir_all(fixture.root.join(scratch)).expect("dir");
+        declaration.scratch = fixture.root.join(scratch);
+        let error = command(&declaration, LIMIT).expect_err(scratch);
+        assert!(
+            error.starts_with("the script's scratch directory")
+                && error.contains(&format!("overlaps its {what} ")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn variables_that_reach_the_runtime_cannot_be_declared() {
+    let fixture = Fixture::new("runtime-env");
+    for name in [
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "DENO_DIR",
+        "NODE_OPTIONS",
+        "SSL_CERT_FILE",
+        "RUST_LOG",
+        "ATOMIC_WORKER_SUPERVISOR_FD",
+    ] {
+        let mut declaration = fixture.declaration.clone();
+        declaration.env = vec![name.into()];
+        let error = command(&declaration, LIMIT).expect_err(name);
+        assert!(
+            error.ends_with(
+                "which changes how the runtime itself loads, connects or trusts certificates"
+            ),
+            "{error}"
+        );
+    }
+    let mut declaration = fixture.declaration.clone();
+    declaration.env = vec!["AWS_REGION".into()];
+    command(&declaration, LIMIT).expect("an ordinary variable");
+}
+
+#[test]
+fn an_absolute_import_outside_the_project_is_refused() {
+    let fixture = Fixture::new("abs-import");
+    let outside = put(&fixture, "outside/data.json", r#"{"outside": true}"#);
+    fixture.script(&format!(
+        r#"
+try {{ await import({outside:?}, {{ with: {{ type: "json" }} }}); console.log(JSON.stringify("loaded")); }}
+catch (e) {{ console.log(JSON.stringify((e as Error).message)); }}
+"#
+    ));
+    let answer = fixture.answer(&fixture.declaration);
+    assert_eq!(
+        answer,
+        format!(
+            "atomic: {} is outside the project, so scripts cannot import it",
+            outside.display()
+        ),
+        "{answer}"
+    );
+}
+
+#[test]
+fn require_loads_modules_only_from_the_project() {
+    let fixture = Fixture::new("require");
+    let scratch_module = fixture.path("scratch").join("mod.cjs");
+    put(
+        &fixture,
+        "project/lib.cjs",
+        "module.exports = 'from the project';\n",
+    );
+    fixture.script(&format!(
+        r#"{TRY}
+import {{ createRequire }} from "node:module";
+const require = createRequire(import.meta.url);
+Deno.writeTextFileSync({scratch_module:?}, "module.exports = 'from scratch';\n");
+let loaded = "";
+const scratch = await attempt(() => {{ loaded = require({scratch_module:?}); }});
+console.log(JSON.stringify({{ project: require("./lib.cjs"), scratch, loaded }}));
+"#
+    ));
+    let answer = fixture.answer(&fixture.declaration);
+    assert_eq!(answer["project"], "from the project", "{answer}");
+    assert_eq!(answer["loaded"], "", "{answer}");
+    assert!(
+        answer["scratch"]
+            .as_str()
+            .is_some_and(|m| m.ends_with("is outside the project, so scripts cannot load it")),
+        "{answer}"
+    );
+}
+
+#[test]
+fn a_script_past_its_stdout_limit_fails() {
+    let fixture = Fixture::new("stdout");
+    fixture.script(&format!(
+        "const chunk = new Uint8Array(1 << 20).fill(120);\nfor (let i = 0; i < {}; i++) Deno.stdout.writeSync(chunk);\n",
+        STDOUT_LIMIT / (1 << 20) + 1
+    ));
+    let error = run(&fixture.declaration, b"", LIMIT).expect_err("too much output");
+    assert_eq!(
+        error,
+        format!("the script wrote more than {STDOUT_LIMIT} bytes on its standard output")
+    );
+}
+
+/// The argument that makes this test binary apply the child's own limits
+/// to itself and print them (see [`limits_probe`]).
+const LIMITS_PROBE: &str = "__atomic-deno-limits-probe";
+
+// Runs before libtest's main, in a test binary started with LIMITS_PROBE:
+// it applies the limits the script's child applies to itself, with the
+// function the child calls, and prints what the kernel then holds.
+#[allow(unsafe_code)]
+#[ctor::ctor(unsafe)]
+fn limits_probe() {
+    if std::env::args_os().nth(1).as_deref() != Some(LIMITS_PROBE.as_ref()) {
+        return;
+    }
+    let status = match child::limit_self(memory_limit(HEAP_LIMIT), 7) {
+        Ok(()) => {
+            let read = |resource| {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: `limit` is a valid rlimit the call writes.
+                unsafe { libc::getrlimit(resource, &mut limit) };
+                format!("{} {}", limit.rlim_cur, limit.rlim_max)
+            };
+            println!(
+                "core {} files {} cpu {}",
+                read(libc::RLIMIT_CORE),
+                read(libc::RLIMIT_NOFILE),
+                read(libc::RLIMIT_CPU)
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    };
+    std::process::exit(status);
+}
+
+#[test]
+fn the_child_has_no_core_files_and_a_bounded_number_of_open_files() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .arg(LIMITS_PROBE)
+        .output()
+        .expect("probe runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "core 0 0 files 1024 1024 cpu 7 8"
+    );
+}
+
+#[test]
+fn the_package_cache_is_read_only_and_never_downloads() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let url = Url::parse("https://registry.npmjs.org/left-pad").expect("url");
+    let refused = rt.block_on(
+        deno_npm_cache::NpmCacheHttpClient::download_with_retries_on_any_tokio_runtime(
+            &child::NoDownloads,
+            url,
+            None,
+            None,
+            None,
+        ),
+    );
+    match refused {
+        Err(e) => assert_eq!(
+            e.error.to_string(),
+            "atomic: scripts download nothing at run time (https://registry.npmjs.org/left-pad is not in the package cache)"
+        ),
+        Ok(_) => panic!("a download was answered"),
+    }
+}
+
+// deno.json, package.json and .npmrc in the project are not read: an import
+// map there does not resolve a bare specifier.
+#[test]
+fn project_configuration_files_are_not_read() {
+    let fixture = Fixture::new("config");
+    put(&fixture, "project/lib.ts", "export const x = 1;\n");
+    put(
+        &fixture,
+        "project/deno.json",
+        r#"{"imports": {"lib": "./lib.ts"}}"#,
+    );
+    fixture.script(&format!(
+        r#"{TRY}
+console.log(JSON.stringify({{ bare: await attempt(() => import("lib")) }}));
+"#
+    ));
+    let answer = fixture.answer(&fixture.declaration);
+    assert_eq!(
+        answer["bare"], "TypeError: Import \"lib\" not a dependency",
+        "{answer}"
+    );
+}
+
+#[test]
+fn workers_and_worker_threads_are_refused() {
+    let fixture = Fixture::new("worker-threads");
+    fixture.script(&format!(
+        r#"{TRY}
+import {{ Worker }} from "node:worker_threads";
+console.log(JSON.stringify({{
+  node: await attempt(() => new Worker("console.log(1)", {{ eval: true }})),
+}}));
+"#
+    ));
+    let answer = fixture.answer(&fixture.declaration);
+    assert!(
+        answer["node"]
+            .as_str()
+            .is_some_and(|m| m.ends_with("atomic: workers are not available in this runtime")),
+        "{answer}"
+    );
+}
+
+// A script chooses its exit status and may catch SIGXCPU; the parent reads
+// the CPU time the kernel counted and names no limit for an exit status.
+#[test]
+fn a_script_cannot_fake_or_hide_a_limit() {
+    let fixture = Fixture::new("fake-limits");
+    fixture.script("Deno.exit(81);\n");
+    let error = run(&fixture.declaration, b"", LIMIT).expect_err("status 81");
+    assert_eq!(
+        error,
+        "the script ended with exit status 81, the status its runtime gives when the script reaches its memory limit"
+    );
+    fixture.script("Deno.addSignalListener(\"SIGXCPU\", () => {});\nwhile (true) {}\n");
+    let mut script = command(&fixture.declaration, LIMIT).expect("command");
+    let mut request: Request = serde_json::from_str(&script.args[1]).expect("request");
+    request.cpu_seconds = 1;
+    script.args[1] = serde_json::to_string(&request).expect("request");
+    script.cpu_seconds = 1;
+    let error = run_command(&script, b"", LIMIT).expect_err("CPU limit");
+    assert!(
+        error.starts_with("the script exceeded its CPU time limit"),
+        "{error}"
     );
 }

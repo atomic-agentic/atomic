@@ -278,6 +278,10 @@ pub enum CreateWorkerError {
   #[class("DOMExceptionNotSupportedError")]
   #[error("Classic workers are not supported.")]
   ClassicWorkers,
+  /// atomic: the runtime builds no second worker.
+  #[class(generic)]
+  #[error("atomic: workers are not available in this runtime")]
+  NotAvailable,
   #[class(inherit)]
   #[error(transparent)]
   Permission(deno_permissions::ChildPermissionError),
@@ -292,6 +296,10 @@ pub enum CreateWorkerError {
   Io(#[from] std::io::Error),
 }
 
+/// atomic: put in the op state by an embedder that supplies a working
+/// `create_web_worker_cb`; without it no worker is created.
+pub struct AllowWorkers;
+
 /// Create worker as the host
 #[op2(stack_trace)]
 fn op_create_worker(
@@ -299,6 +307,12 @@ fn op_create_worker(
   #[scoped] args: CreateWorkerArgs,
   #[serde] maybe_worker_metadata: Option<JsMessageData>,
 ) -> Result<WorkerId, CreateWorkerError> {
+  // atomic: web workers and node:worker_threads would need a second runtime
+  // that atomic does not build (the embedder's create_web_worker_cb is
+  // deno_runtime's unimplemented!), so creating one is refused here.
+  if !state.has::<AllowWorkers>() {
+    return Err(CreateWorkerError::NotAvailable);
+  }
   let specifier = args.specifier.clone();
   let maybe_source_code = if args.has_source_code {
     Some(args.source_code.clone())

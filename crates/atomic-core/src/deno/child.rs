@@ -156,7 +156,7 @@ pub(crate) fn undeclared<'a>(
 
 /// Limits this process's writable memory (except on macOS, where the parent
 /// holds it), its CPU time, its open files and its core files.
-fn limit_self(memory: u64, cpu_seconds: u64) -> Result<(), String> {
+pub(crate) fn limit_self(memory: u64, cpu_seconds: u64) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let _ = memory;
     for (name, resource, value, hard) in [
@@ -202,6 +202,9 @@ pub(crate) fn permission_options(checked: &Checked) -> PermissionsOptions {
         // above reads as unset rather than being refused.
         ignore_env: Some(Vec::new()),
         allow_net: list(checked.network.clone()),
+        // A declared name must not resolve into loopback, link-local or
+        // private space; Deno checks a resolved address against this list.
+        deny_net: list(super::denied_ranges(&checked.network)),
         allow_read: list(read),
         deny_read: Some(vec![text(&checked.state)]),
         allow_write: list(vec![text(&checked.scratch)]),
@@ -394,7 +397,7 @@ fn workspace_factory(checked: &Checked) -> Arc<WorkspaceFactory<Sys>> {
 /// The registry client the npm cache would download with. At run time
 /// nothing is downloaded: every request is refused.
 #[derive(Debug)]
-struct NoDownloads;
+pub(crate) struct NoDownloads;
 
 #[async_trait::async_trait(?Send)]
 impl deno_npm_cache::NpmCacheHttpClient for NoDownloads {
@@ -405,12 +408,13 @@ impl deno_npm_cache::NpmCacheHttpClient for NoDownloads {
         _maybe_etag: Option<String>,
         _maybe_registry_config: Option<&deno_npmrc::RegistryConfig>,
     ) -> Result<deno_npm_cache::NpmCacheHttpClientResponse, deno_npm_cache::DownloadError> {
-        Err(deno_npm_cache::DownloadError {
+        let refused = deno_npm_cache::DownloadError {
             status_code: None,
             error: JsErrorBox::generic(format!(
                 "atomic: scripts download nothing at run time ({url} is not in the package cache)"
             )),
-        })
+        };
+        Err(refused)
     }
 }
 
@@ -460,7 +464,46 @@ struct Loader {
     npm_loader: deno_resolver::loader::DenoNpmModuleLoaderRc<Sys>,
     in_npm: deno_resolver::npm::DenoInNpmPackageChecker,
     project: std::path::PathBuf,
+    /// The package cache, resolved: npm files load only from inside it.
+    packages: std::path::PathBuf,
     project_url: Url,
+}
+
+/// The path a `file:` URL names. A percent-encoded separator or NUL is
+/// refused rather than decoded, since decoding `%2F..%2F` makes `../` that
+/// no prefix check on the URL saw.
+pub(crate) fn url_path(specifier: &Url) -> Result<std::path::PathBuf, JsErrorBox> {
+    let raw = specifier.path().to_ascii_lowercase();
+    if ["%2f", "%5c", "%00"]
+        .iter()
+        .any(|hidden| raw.contains(hidden))
+    {
+        return Err(JsErrorBox::generic(format!(
+            "atomic: {specifier} hides a path separator or NUL in percent-encoding, so scripts cannot load it"
+        )));
+    }
+    specifier
+        .to_file_path()
+        .map_err(|()| JsErrorBox::generic(format!("atomic: not a file path: {specifier}")))
+}
+
+/// `path` resolved through its links, refused unless it is inside `root`
+/// (already resolved). Any failure to resolve refuses.
+pub(crate) fn inside(
+    path: &Path,
+    root: &Path,
+    what: &str,
+) -> Result<std::path::PathBuf, JsErrorBox> {
+    let resolved = path
+        .canonicalize()
+        .map_err(|e| JsErrorBox::generic(format!("atomic: cannot load {}: {e}", path.display())))?;
+    if !resolved.starts_with(root) {
+        return Err(JsErrorBox::generic(format!(
+            "atomic: {} is outside {what}, so scripts cannot load it",
+            resolved.display()
+        )));
+    }
+    Ok(resolved)
 }
 
 /// Refuses a specifier whose scheme is not one of [`SCHEMES`].
@@ -531,6 +574,19 @@ impl ModuleLoader for Loader {
         // fails `to_file_path` below.
         let specifier = specifier.clone();
         if self.in_npm.in_npm_package(&specifier) {
+            // The checker matches the URL's text against the cache's; the
+            // file it names must really be in the cache, since the npm
+            // loader reads it with no permission check.
+            let specifier = match url_path(&specifier)
+                .and_then(|path| inside(&path, &self.packages, "the package cache"))
+                .and_then(|path| {
+                    Url::from_file_path(&path).map_err(|()| {
+                        JsErrorBox::generic(format!("atomic: not a file path: {}", path.display()))
+                    })
+                }) {
+                Ok(specifier) => specifier,
+                Err(error) => return ModuleLoadResponse::Sync(Err(error)),
+            };
             let npm_loader = self.npm_loader.clone();
             let referrer = maybe_referrer.map(|r| r.specifier.clone());
             let is_json = matches!(options.requested_module_type, RequestedModuleType::Json);
@@ -579,9 +635,7 @@ impl Loader {
     /// A module of the project's own: its real path must be inside the
     /// project, whatever links lead to it.
     fn load_project_module(&self, specifier: &Url) -> Result<ModuleSource, JsErrorBox> {
-        let path = specifier
-            .to_file_path()
-            .map_err(|_| JsErrorBox::generic(format!("atomic: not a file path: {specifier}")))?;
+        let path = url_path(specifier)?;
         let path = path.canonicalize().map_err(|e| {
             JsErrorBox::generic(format!("atomic: cannot load {}: {e}", path.display()))
         })?;
@@ -638,11 +692,14 @@ impl Loader {
     }
 }
 
-/// `require()` for deno_node: files in the package cache are read as
-/// packages; any other file needs Deno's read permission.
+/// `require()` for deno_node: a file really inside the package cache is read
+/// as a package; any other file needs Deno's read permission and must be in
+/// the project, as an imported module must.
 struct RequireLoader {
     cjs_tracker: deno_resolver::cjs::CjsTrackerRc<deno_resolver::npm::DenoInNpmPackageChecker, Sys>,
     in_npm: deno_resolver::npm::DenoInNpmPackageChecker,
+    project: std::path::PathBuf,
+    packages: std::path::PathBuf,
 }
 
 impl NodeRequireLoader for RequireLoader {
@@ -653,13 +710,17 @@ impl NodeRequireLoader for RequireLoader {
     ) -> Result<Cow<'a, Path>, JsErrorBox> {
         if let Ok(url) = Url::from_file_path(&path)
             && self.in_npm.in_npm_package(&url)
+            && let Ok(resolved) = path.canonicalize()
+            && resolved.starts_with(&self.packages)
         {
-            return Ok(path);
+            return Ok(Cow::Owned(resolved));
         }
         let checked = permissions
             .check_open(path, OpenAccessKind::Read, Some("require"))
             .map_err(JsErrorBox::from_err)?;
-        Ok(checked.into_path_with_requested().path)
+        let path = checked.into_path_with_requested().path;
+        let resolved = inside(&path, &self.project, "the project")?;
+        Ok(Cow::Owned(resolved))
     }
 
     fn load_text_file_lossy(&self, path: &Path) -> Result<FastString, JsErrorBox> {
@@ -693,6 +754,21 @@ const PRELUDE: &str = r#"(() => {
   };
   Object.defineProperty(globalThis, "Worker", { value: refuse, writable: true, configurable: true, enumerable: false });
 })();"#;
+
+/// An error and each error it was caused by, joined with ": ".
+fn chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let next = cause.to_string();
+        if !text.ends_with(&next) {
+            text.push_str(": ");
+            text.push_str(&next);
+        }
+        source = cause.source();
+    }
+    text
+}
 
 /// Deno's own advice after a refusal names a command-line flag no one passes
 /// to atomic; the declaration is what grants it.
@@ -735,7 +811,12 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
         .map_err(|e| failed("cannot read the package cache", &e))?
         .cache_packages(deno_npm_installer::PackageCaching::All)
         .await
-        .map_err(|e| failed("cannot load the locked packages", &e))?;
+        .map_err(|e| {
+            Stop::Failed(explain_refusal(&format!(
+                "atomic: cannot load the locked packages: {}",
+                chain(&e)
+            )))
+        })?;
     let in_npm = rf
         .in_npm_package_checker()
         .map_err(|e| failed("cannot read the package cache", &e))?
@@ -753,6 +834,7 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
             .clone(),
         in_npm: in_npm.clone(),
         project: checked.project.clone(),
+        packages: checked.packages.clone(),
         project_url: Url::from_directory_path(&checked.project).map_err(|()| {
             Stop::Failed(format!(
                 "atomic: the project {} is not a file URL",
@@ -771,6 +853,8 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
                 .map_err(|e| failed("cannot load npm packages", &e))?
                 .clone(),
             in_npm,
+            project: checked.project.clone(),
+            packages: checked.packages.clone(),
         }),
         node_resolver: rf
             .node_resolver()

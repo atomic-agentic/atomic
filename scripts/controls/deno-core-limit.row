@@ -1,0 +1,1 @@
+deno-core-limit|crates/atomic-core/src/deno/child.rs|        ("core files", libc::RLIMIT_CORE, 0, 0),|        ("core files", libc::RLIMIT_CORE, 4096, 0), // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::the_child_has_no_core_files_and_a_bounded_number_of_open_files
