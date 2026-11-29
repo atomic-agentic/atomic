@@ -1,0 +1,1 @@
+console-write-fetch-site|crates/atomic/src/console.rs|        let from_its_page = fetched_from(headers, &["same-origin"]);|        let from_its_page = true; // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_write_needs_its_session_its_own_origin_and_its_csrf_token

@@ -24,7 +24,9 @@ It does not keep executing while no runtime process is running. For unattended
 progress or long waits, keep `atomic serve` running under your usual supervisor.
 It serves the local console at `http://127.0.0.1:7357/` unless that address is
 taken, when it says so and runs without it; on a shared PostgreSQL store it
-serves no console unless `--console-addr` names one. See
+serves no console unless `--console-addr` names one. A supervisor's log never
+gets the link that opens it, which atomic prints on a terminal only: run bare
+`atomic` in the project from a terminal for a link to that console. See
 [the local console](../reference/cli.md#the-local-console).
 
 ## Inspect local work before adding a backend

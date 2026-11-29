@@ -1,0 +1,1 @@
+console-links-cleared-at-start|crates/atomic/src/console/session.rs|        clear_links(state);|        let _ = state; // CONTROL_OFF|-p atomic-agentic --test console_cli -- bare_atomic_on_a_terminal_gives_a_link_to_the_console_a_running_serve_serves
