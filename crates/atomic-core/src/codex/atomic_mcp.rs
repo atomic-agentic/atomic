@@ -604,8 +604,10 @@ mod tests {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// What the `atomic-admin` server will hold: human-only actions.
+    /// Human-only actions: what the `atomic-admin` server holds (see
+    /// [`crate::admin::TOOLS`]), and what it will.
     const ADMIN_ACTIONS: &[&str] = &[
+        "gates_list",
         "gate_approve",
         "gate_reject",
         "gate_decide",
@@ -831,9 +833,23 @@ mod tests {
         for admin in ADMIN_ACTIONS {
             assert!(!MODEL_SAFE_TOOLS.contains(admin), "{admin} is listed");
         }
+        #[cfg(target_os = "linux")]
+        for tool in crate::admin::TOOLS {
+            assert!(
+                ADMIN_ACTIONS.contains(&tool.name),
+                "atomic-admin's {} is not checked here",
+                tool.name
+            );
+        }
         crate::testing::on_codex_runtime(async {
             let server = AtomicMcp::start().await.expect("server");
-            for name in ["gate_approve", "graph_claim", "graph_ping"] {
+            for name in [
+                "gate_approve",
+                "gate_reject",
+                "gates_list",
+                "graph_claim",
+                "graph_ping",
+            ] {
                 let refused = server.bind(Counted::named(name)).err().expect("a refusal");
                 assert_eq!(
                     refused.to_string(),

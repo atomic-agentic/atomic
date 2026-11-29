@@ -1,0 +1,1 @@
+admin-refusal-uniform|crates/atomic/src/admin.rs|                return Ok(Reply::refused(refused_credential(presented.user())));|                return Ok(Reply::refused(format!("{:?}", gate::authenticate(&self.rt, &credential).await))); // CONTROL_OFF|-p atomic-agentic --test gate_prompt --features sandbox-tests -- a_gate_approved_through_atomic_admin_resumes_the_workflow

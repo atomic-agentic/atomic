@@ -1,0 +1,1 @@
+attended-needs-denials|crates/atomic-core/src/codex.rs|        bail!(ATTENDED_UNCONFINED);|        // CONTROL_OFF: an attended turn with nothing denied runs|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::an_attended_turn_whose_sandbox_denies_nothing_is_refused

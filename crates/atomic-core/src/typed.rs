@@ -29,13 +29,19 @@ pub enum AtomKind {
 /// with on the execution backend.
 pub use atomic_exec::Sandbox;
 
-/// What happens to an approval the model asks for in the middle of a turn.
+/// Whether a Codex atom's turn asks a person before it runs a command or
+/// changes a file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Approvals {
-    /// Declined: nobody is watching this turn.
+    /// It never asks: its commands run in its sandbox, and nobody approves
+    /// them.
     #[default]
     Unattended,
-    /// Forwarded to a person.
+    /// Each command Codex's own rules do not allow waits for a person on a
+    /// Codex client attached to the project's app-server, who may approve it
+    /// once, refuse it or cancel it; an approved one still runs in the
+    /// atom's sandbox. A file change made with Codex's patch tool is refused
+    /// before anyone is asked. On Linux only.
     Attended,
 }
 

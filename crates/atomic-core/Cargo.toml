@@ -23,7 +23,7 @@ workspace = true
 # do nothing.
 failpoints = []
 # The scripted fake model (atomic_core::testing), for other crates' tests.
-fake-model = ["dep:tokio-rustls"]
+fake-model = ["dep:tokio-rustls", "dep:codex-app-server-client"]
 # ExecSandbox::reaching_loopback_for_tests, which lets a confined command
 # reach this machine's loopback interface on any port, for the sandbox suites
 # that serve on it. Never in a build that runs atoms.
@@ -77,6 +77,9 @@ tokio = { workspace = true, features = ["net", "io-util", "macros", "rt", "rt-mu
 atomic-schema = { workspace = true }
 atomic-exec = { workspace = true }
 codex-app-server = { workspace = true }
+# Codex's own remote client, which atomic_core::testing::stock attaches to a
+# hosted server as a stock `codex --remote` does; only with fake-model.
+codex-app-server-client = { workspace = true, optional = true }
 codex-app-server-protocol = { workspace = true }
 codex-uds = { workspace = true }
 codex-websocket-auth = { workspace = true }
@@ -126,6 +129,7 @@ ctor = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util", "rt-multi-thread", "macros", "sync"] }
 codex-exec-server = { workspace = true }
 codex-http-client = { workspace = true }
+codex-app-server-client = { workspace = true }
 tempfile = "=3.27.0"
 # Reads the licences of the syntaxes and themes Codex's terminal client
 # embeds through two-face, to check the copy release archives ship.

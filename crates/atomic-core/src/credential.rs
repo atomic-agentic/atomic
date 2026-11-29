@@ -17,9 +17,9 @@
 //!   [`crate::codex::StateGuard`]).
 //! - The keyring is the Secret Service, over the D-Bus session bus, with a
 //!   cache in the kernel keyrings. The sandbox refuses every socket
-//!   `connect` (a future admin socket must therefore be a stream socket:
-//!   Codex's filter does not stop a datagram `sendmsg`), and atomic's
-//!   sandbox helper denies the command `keyctl`, `add_key` and
+//!   `connect` (so `atomic-admin`'s socket is a stream socket: Codex's
+//!   filter does not stop a datagram `sendmsg`; see `crate::admin`), and
+//!   atomic's sandbox helper denies the command `keyctl`, `add_key` and
 //!   `request_key`, after leaving the session keyring (see
 //!   [`crate::codex::dispatch`]).
 //!
