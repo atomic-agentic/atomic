@@ -198,6 +198,59 @@ fn a_trust_other_than_the_three_origins_fails_where_it_is_written() {
     }
 }
 
+/// `approvals` is `attended` or `unattended`, and only a Codex atom, whose
+/// turns run commands, may be attended: any other value, or an attended
+/// atom of another kind, is refused where it is written.
+#[test]
+fn approvals_are_attended_or_unattended_and_attended_only_for_codex_atoms() {
+    for (config, said) in [
+        (
+            "{approvals:'always'}",
+            "`approvals` is attended or unattended, not",
+        ),
+        (
+            "{approvals:''}",
+            "`approvals` is attended or unattended, not",
+        ),
+        (
+            "{approvals:true}",
+            "`approvals` is attended or unattended, not",
+        ),
+        (
+            "{approvals:'Attended'}",
+            "`approvals` is attended or unattended, not",
+        ),
+        (
+            "{approvals:'attended'}",
+            "`approvals: attended` is for codex atoms",
+        ),
+        (
+            "{kind:'exec',approvals:'attended',exec:{command:['true']}}",
+            "`approvals: attended` is for codex atoms",
+        ),
+    ] {
+        let root = untyped(config);
+        let error = load(&root.join("test.atom.astro"), &mut Registry::new())
+            .expect_err(config)
+            .to_string();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            error.contains("/approvals") && error.contains(said),
+            "{config}: {error}"
+        );
+    }
+    for config in [
+        "{approvals:'unattended'}",
+        "{kind:'codex',approvals:'attended'}",
+        "{kind:'codex',approvals:'unattended'}",
+        "{}",
+    ] {
+        let root = untyped(config);
+        load(&root.join("test.atom.astro"), &mut Registry::new()).expect(config);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[test]
 fn unknown_fields_and_unavailable_permissions_fail_closed() {
     for config in [
