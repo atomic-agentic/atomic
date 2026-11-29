@@ -902,9 +902,19 @@ fn child_command(
         .env_remove("ATOMIC_TEST_HELPER_RUNTIME")
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENAI_BASE_URL")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null());
+    // What the worker prints, a panic or an error above all, goes to a log
+    // beside its fixture, which a wait on the worker shows when it fails.
+    let log = worker_log(root);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .expect("the worker's log");
+    use std::io::Write;
+    writeln!(file, "== worker {role}").expect("the worker's log");
+    let stdout = file.try_clone().expect("the worker's log");
+    cmd.stdout(stdout).stderr(file);
     match failpoint {
         Some(name) => {
             cmd.env("ATOMIC_FAILPOINT", name);
@@ -1461,7 +1471,10 @@ async fn editorial_panel(
     .env("HOME", root.join("home"))
     .spawn()
     .expect("start panel");
-    wait_for("author model call", || model.calls() == 1).await;
+    wait_for_worker("author model call", &mut worker, root, || {
+        model.calls() == 1
+    })
+    .await;
     let lane_run = if matches!(history, Some(PanelHistory::Parallel)) {
         let rt = durable(root).await;
         let steps = rt.steps(RUN).await.expect("parallel parent steps");
@@ -2864,7 +2877,10 @@ fn dated_agent_followup_reaches_review_before_publication() {
         let mut run = child_command(&root, &url, &base, "start", None)
             .spawn()
             .expect("reviewed graph run");
-        wait_for("dated proposal at reviewer", || model.calls() == 4).await;
+        wait_for_worker("dated proposal at reviewer", &mut run, &root, || {
+            model.calls() == 4
+        })
+        .await;
         let request = model.requests()[3].to_string();
         assert!(
             request.contains(title),
@@ -3863,7 +3879,10 @@ fn process_killed_during_graph_model_turn_reuses_its_claim_on_recovery() {
         let mut running = child_command(&root, &url, &base, "start", None)
             .spawn()
             .expect("start graph process");
-        wait_for("the first graph model turn", || model.calls() == 1).await;
+        wait_for_worker("the first graph model turn", &mut running, &root, || {
+            model.calls() == 1
+        })
+        .await;
         let before = graph_claim_and_close_evidence(&root).await;
         assert_eq!(before[0].1, 1, "model turn began without a durable claim");
         assert_eq!(before[0].2.len(), 1, "first item was claimed twice");
@@ -6637,6 +6656,44 @@ async fn wait_for(what: &str, holds: impl Fn() -> bool) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("timed out waiting for {what}");
+}
+
+/// Where the workers of the fixture at `root` write what they print.
+fn worker_log(root: &Path) -> PathBuf {
+    root.join("worker.log")
+}
+
+/// The end of the log of the fixture at `root`'s workers.
+fn worker_log_tail(root: &Path) -> String {
+    let log = std::fs::read_to_string(worker_log(root)).unwrap_or_else(|e| format!("({e})"));
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(60)..].join("\n")
+}
+
+/// Poll until `holds`, as [`wait_for`] does, but fail as soon as `worker`
+/// exits first, and show the end of its log either way it fails.
+async fn wait_for_worker(
+    what: &str,
+    worker: &mut std::process::Child,
+    root: &Path,
+    holds: impl Fn() -> bool,
+) {
+    for _ in 0..1_200 {
+        if holds() {
+            return;
+        }
+        if let Some(status) = worker.try_wait().expect("poll the worker") {
+            panic!(
+                "the worker exited ({status}) before {what}; its log ends:\n{}",
+                worker_log_tail(root)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "timed out waiting for {what}; the worker's log ends:\n{}",
+        worker_log_tail(root)
+    );
 }
 
 /// A worktree atomic made for the author's turn, under the project's private

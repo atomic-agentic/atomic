@@ -497,7 +497,35 @@ your real home directory where credentials are kept: `.ssh`, `.aws`, `.netrc`, `
 `.azure`, `.kube`, `.docker/config.json`, `.gnupg`, `.npmrc`, `.pypirc`,
 `.git-credentials`, `.config/gh`, cargo's `credentials` files,
 `.password-store`, `.local/share/keyrings`, and the shell startup, logout
-and history files of bash, zsh and fish, among others. They are denied
+and history files of bash, zsh and fish, among others; nor read or write
+your browsers' profiles and caches, which hold every site's cookies (the
+local console's session among them) and the pages they cached:
+
+- Firefox's and LibreWolf's `.mozilla`, `.librewolf`, `.cache/mozilla` and
+  `.cache/librewolf`;
+- under `.config/` and `.cache/`, the `google-chrome`,
+  `google-chrome-beta`, `google-chrome-unstable`, `chromium`,
+  `BraveSoftware`, `microsoft-edge`, `microsoft-edge-beta`,
+  `microsoft-edge-dev`, `vivaldi` and `opera` directories;
+- those browsers installed as a Flatpak, each app's whole directory under
+  `.var/app` (`org.mozilla.firefox`, `io.gitlab.librewolf-community`,
+  `com.google.Chrome`, `org.chromium.Chromium`, `com.brave.Browser`,
+  `com.microsoft.Edge`, `com.vivaldi.Vivaldi` and `com.opera.Opera`), and
+  as a snap, `snap/firefox`, `snap/chromium` and `snap/brave`;
+- where they keep them on macOS, under `Library/Application Support/` and
+  `Library/Caches/` (`Google/Chrome`, `Chromium`, `Firefox`, `BraveSoftware`,
+  `Microsoft Edge` and `Vivaldi`), with Safari's `Library/Safari`,
+  `Library/Containers/com.apple.Safari`, `Library/Caches/com.apple.Safari`
+  and `Library/Cookies`;
+- and on Windows, `AppData/Local/Google/Chrome/User Data`,
+  `AppData/Local/Chromium/User Data`, `AppData/Local/BraveSoftware`,
+  `AppData/Local/Microsoft/Edge/User Data`, `AppData/Local/Mozilla` and
+  `AppData/Roaming/Mozilla`.
+
+The macOS and Windows places are denied under the home on Linux too, and
+listed for when commands are confined on those systems, which they are not
+yet. A browser not listed here, or a profile kept somewhere else, is not
+denied. These places are denied
 under `$HOME` and under the home directory the system records for your user,
 wherever the variables that move them (`XDG_CONFIG_HOME`, `ZDOTDIR`,
 `HISTFILE`, `GNUPGHOME`, `CARGO_HOME`, `DOCKER_CONFIG`, the AWS file

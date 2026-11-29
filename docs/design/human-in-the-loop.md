@@ -8,11 +8,33 @@ channels fit together. For the user's guide, see
 
 ## The CLI and app-server
 
-From v0.5, atomic hosts Codex's app-server inside its own process, and each
-Codex atom is an ordinary app-server thread. v0.1 is leaner: it drives atoms
-through Codex's thread manager directly and offers recovery through
+atomic hosts Codex's app-server inside its own process, and each Codex atom is
+an ordinary app-server thread (built from v0.3). v0.1 was leaner: it drove
+atoms through Codex's thread manager directly and offered recovery through
 `atomic runs resume` and a local `atomic serve`, with no interactive stack at
 all.
+
+The server listens on a Unix socket in Codex's own directory,
+`/tmp/codex-daemon-<uid>/` whatever `TMPDIR` says, advertised by a link in the project's state directory.
+atomic's own client reaches it over that socket, as every other client does,
+and so can any client of the same user: it can read, resume, fork and start
+turns on atom threads. Gate decisions do not go through it; they need
+atomic-admin's human credential. The commands of a Codex atom's turn cannot
+reach the socket, which Codex's sandbox hides, nor on Linux can an exec atom's
+commands, which run under the same sandbox helper; on macOS an exec atom's
+commands run unconfined and can. Codex's
+app-server cannot share one instance between an in-process client and a
+listener, so atomic does not use its in-process entry point. atomic is the
+server's host, through a small hook in atomic's Codex fork: it hands the server
+the configuration it builds for each thread, an extension registry with the
+atom's own tools and no host skills, no global instructions, its own
+authentication, and the environments commands run in, and it hears each
+thread's events in-process, as the server's own listener does. It is handed
+each thread it starts, and shuts down any thread whose turn it stops waiting
+for, so no turn runs on unseen. The server writes no log of its own, and keeps
+its threads in memory, never on disk. Atom threads carry the session source of
+Codex's terminal client, so its resume list shows them; Codex's memories and
+the skills bundled with Codex are off for them.
 
 Hosting the app-server gives atomic what Codex's terminal client already relies
 on:
@@ -281,8 +303,8 @@ needs that session; a write also needs the console's own `Origin` and the
 session's CSRF token. A program on the same machine that reaches the port
 without the session reads nothing. That leaves three gaps, named in the CLI
 reference: the cookie also reaches other servers on `127.0.0.1`, the browser
-keeps it on disk where atoms' commands can read it today, and on macOS an exec
-atom's commands run unconfined. A second `atomic`
+keeps it on disk, which on Linux atoms' commands are denied only for the
+browsers atomic lists, and on macOS an exec atom's commands run unconfined. A second `atomic`
 gives its terminal a link to the running holder's console by leaving only the
 SHA-256 of a fresh token in the project's private state, which the holder takes
 once. See [the local console](../reference/cli.md#opening-the-console). Its

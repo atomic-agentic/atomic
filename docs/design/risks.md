@@ -34,7 +34,7 @@ stable.
 
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
-| One app-server instance might be unable to handle its in-process client and a socket listener at the same time | Clients cannot attach to atom threads | M9 tests this first; the fallback is for atomic to talk to its own server over the socket, as any client would |
+| One app-server instance might be unable to handle its in-process client and a socket listener at the same time | Clients cannot attach to atom threads | It cannot, at the pinned Codex revision; atomic takes the fallback and talks to its own server over the socket, as any client would |
 | A TUI fork would have to track a large, fast-moving crate | Rebasing eats time | The first CLI release uses the stock TUI and needs no fork; the extended TUI keeps atomic's panes in their own modules, reached through two hook points |
 | Experimental app-server methods change | Live updates or approval routing break after a bump | Clients can fall back to polling the admin tools, and the tests cover both paths |
 | An in-turn approval lives only in memory | After a restart, someone answers a prompt that is gone | Any decision that must outlast a restart is a durable gate between steps; in-turn prompts are kept for sandbox escalations |
