@@ -369,8 +369,10 @@ whatever sandbox or approvals the request asks for:
   runs themselves with `!` in the client runs outside the sandbox;
 - a later request cannot change what atomic gave it: `turn/start`,
   `thread/settings/update` and `turn/settings/update` asking for another
-  approval policy, full access, the network, another writable root or another
-  working directory or workspace root are refused, for an atom's thread too;
+  approval policy, another reviewer of its approvals (Codex's automatic
+  reviewer, `approvalsReviewer: "auto_review"`), full access, the network,
+  another writable root or another working directory or workspace root are
+  refused, for an atom's thread too;
 - its commands get atomic's command environment: `HOME` at a path that does
   not exist, no login shell and no shell snapshot;
 - from the request atomic takes the model (the project's when it names
@@ -626,8 +628,26 @@ directory, on the project's model; Codex asks once whether to trust the
 folder. The session is configured by atomic, not by the client (see [attach a
 Codex client](#attach-a-codex-client)): what it can read and write, and what it
 cannot, is what that section lists. The atoms' threads are in the client's
-session list (`/resume`), but none is opened for you: typing into an atom's
-thread would steer that atom, and one that has finished is not loaded again.
+session list (`/resume`), but none is opened for you, and the client does not
+steer one: it sends its own working directory, approval policy and sandbox
+with every turn, and atomic refuses a turn whose settings are not the ones it
+gave the thread, so a turn typed into an atom's thread is refused unless the
+client's settings happen to be that atom's own. One that has finished is not
+loaded again.
+
+The same holds for the session itself, whose approval policy atomic sets to
+`on-request`. Answering "no" when Codex asks whether to trust the folder, or
+picking another policy with `/approvals`, makes the client ask for another
+policy with every turn, and every turn is then refused with
+
+```text
+invalid thread settings override: invalid value for `approval_policy`: `UnlessTrusted` is not in the allowed set [OnRequest], which atomic gives this thread (set by <unspecified>)
+```
+
+(naming the policy asked for) until you choose the default preset in
+`/approvals`, which asks for `on-request`. A trusted project whose
+`.codex/config.toml` sets `approvals_reviewer = "auto_review"` has every turn
+refused the same way, naming `approvals_reviewer` and `AutoReview`.
 When the client closes it prints the session's token usage, and no hint to
 `codex resume`, which does not reach atomic's server.
 

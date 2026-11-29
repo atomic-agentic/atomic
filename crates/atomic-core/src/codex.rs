@@ -2359,6 +2359,39 @@ pub(crate) fn permission_profile_with(
     ))
 }
 
+/// Who reviews a thread's approvals, as a requirement every thread's
+/// configuration carries: the user, which for atomic's app-server means
+/// atomic's host, never Codex's automatic reviewer. Codex checks a turn's
+/// or a settings update's `approvalsReviewer` against it and refuses any
+/// other.
+fn locked_reviewer() -> anyhow::Result<codex_config::ConstrainedWithSource<ApprovalsReviewer>> {
+    // `scripts/controls/locked-reviewer.row` switches this off.
+    let reviewer = only("approvals_reviewer", ApprovalsReviewer::User)?;
+    Ok(codex_config::ConstrainedWithSource::new(reviewer, None))
+}
+
+/// `value`, which a later request may set to nothing else. The refusal
+/// names the setting, the value asked for and the one atomic gave, as
+/// "invalid value for `approval_policy`: `UnlessTrusted` is not in the
+/// allowed set [OnRequest], which atomic gives this thread".
+fn only<T>(field_name: &'static str, value: T) -> anyhow::Result<Constrained<T>>
+where
+    T: Clone + std::fmt::Debug + PartialEq + Send + Sync + 'static,
+{
+    let allowed = value.clone();
+    Ok(Constrained::new(value, move |candidate| {
+        if *candidate == allowed {
+            return Ok(());
+        }
+        Err(codex_config::ConstraintError::InvalidValue {
+            field_name,
+            candidate: format!("{candidate:?}"),
+            allowed: format!("[{allowed:?}], which atomic gives this thread"),
+            requirement_source: codex_config::RequirementSource::Unknown,
+        })
+    })?)
+}
+
 /// A thread's permissions, kept as atomic gave them: a later turn or
 /// settings update (`turn/start`, `thread/settings/update`), which Codex
 /// applies to the thread's configuration through these constraints, may
@@ -2373,7 +2406,7 @@ pub(crate) fn locked_permissions(
     let kept = profile.clone();
     let profile = Constrained::new(profile, move |candidate| keeps(&kept, candidate))?;
     // `scripts/controls/locked-approval.row` switches this off.
-    let approval = Constrained::allow_only(approval);
+    let approval = only("approval_policy", approval)?;
     Ok(Permissions::from_approval_and_profile(approval, profile)?)
 }
 
@@ -5571,6 +5604,11 @@ async fn new_config_reading(
         ConfigRequirements {
             allowed_login_methods: requirements.allowed_login_methods.clone(),
             allowed_chatgpt_workspaces: requirements.allowed_chatgpt_workspaces.clone(),
+            // Every approval a thread asks for comes to atomic: a later
+            // request (`approvalsReviewer` on a turn or a settings update)
+            // may not hand them to Codex's automatic reviewer, whose
+            // approval would run a command outside the sandbox unasked.
+            approvals_reviewer: locked_reviewer()?,
             ..Default::default()
         },
         ConfigRequirementsToml {
@@ -9552,6 +9590,29 @@ mod tests {
                 .approval_policy
                 .can_set(&AskForApproval::Never)
                 .is_err()
+        );
+        let refused = permissions
+            .approval_policy
+            .can_set(&AskForApproval::UnlessTrusted)
+            .expect_err("another policy")
+            .to_string();
+        assert!(
+            refused.contains(
+                "invalid value for `approval_policy`: `UnlessTrusted` is not in the allowed set [OnRequest], which atomic gives this thread"
+            ),
+            "{refused}"
+        );
+        let reviewer = locked_reviewer().expect("reviewer");
+        assert!(reviewer.can_set(&ApprovalsReviewer::User).is_ok());
+        let refused = reviewer
+            .can_set(&ApprovalsReviewer::AutoReview)
+            .expect_err("the automatic reviewer")
+            .to_string();
+        assert!(
+            refused.contains(
+                "invalid value for `approvals_reviewer`: `AutoReview` is not in the allowed set [User], which atomic gives this thread"
+            ),
+            "{refused}"
         );
         assert!(keeps(&given, &given).is_ok(), "what it was given");
         let (files, network) = given.to_runtime_permissions();

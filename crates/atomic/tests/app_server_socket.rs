@@ -683,6 +683,7 @@ fn overrides(
     let writes = "`a sandbox that writes where atomic's does not` is not in the allowed set the sandbox atomic gave this thread";
     let moved = "atomic keeps every thread on its app-server where it started: it started in ";
     let roots = "atomic keeps every thread on its app-server where it started: its environment local started where it is";
+    let reviewer = "invalid value for `approvals_reviewer`: `AutoReview` is not in the allowed set [User], which atomic gives this thread";
     vec![
         (
             "thread/settings/update",
@@ -706,7 +707,7 @@ fn overrides(
         (
             "thread/settings/update",
             settings(json!({ "approvalPolicy": "never" })),
-            "is not in the allowed set [",
+            "invalid value for `approval_policy`: `Never` is not in the allowed set [OnRequest], which atomic gives this thread",
         ),
         (
             "thread/settings/update",
@@ -729,6 +730,19 @@ fn overrides(
                 "sandboxPolicy": { "type": "dangerFullAccess" },
             })),
             full,
+        ),
+        (
+            "thread/settings/update",
+            settings(json!({ "approvalsReviewer": "auto_review" })),
+            reviewer,
+        ),
+        (
+            "turn/start",
+            settings(json!({
+                "input": [{ "type": "text", "text": "Anything." }],
+                "approvalsReviewer": "auto_review",
+            })),
+            reviewer,
         ),
     ]
 }
@@ -761,8 +775,8 @@ async fn all_refused(client: &stock::StockClient, thread: &str, cwd: &Path, outs
 
 /// A session a stock client starts keeps the sandbox, the approvals and
 /// the directory atomic gave it: a later request for full access, the
-/// network, another writable root, no approvals or another directory is
-/// refused; and its commands' approvals are atomic's to decide as an
+/// network, another writable root, no approvals, Codex's automatic
+/// reviewer or another directory is refused; and its commands' approvals are atomic's to decide as an
 /// attended atom's are, so one that asks to run outside the sandbox is
 /// refused before anyone is asked.
 #[test]

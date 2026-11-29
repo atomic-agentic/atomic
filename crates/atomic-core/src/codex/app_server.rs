@@ -857,24 +857,12 @@ impl AppServerHost for AtomHost {
         // Where it works now is where it stays. Read before the thread is
         // handed to any client: the server answers `thread/start` only once
         // this returns, so no request can move it first.
-        // (A thread of its own waits on the snapshot, since this hook is not
-        // async and runs on a worker of the runtime.)
-        let snapshot = std::thread::scope(|scope| {
-            let handle = tokio::runtime::Handle::current();
-            scope
-                .spawn(move || handle.block_on(thread.config_snapshot()))
-                .join()
-                .ok()
-        });
         // With none, nothing is placed, and every move is refused.
-        if let Some(snapshot) = snapshot {
-            self.placed.lock().expect("placed threads").insert(
-                thread_id,
-                Placed {
-                    cwd: snapshot.cwd().clone(),
-                    environments: snapshot.environment_selections().to_vec(),
-                },
-            );
+        if let Some(placed) = placed_now(thread) {
+            self.placed
+                .lock()
+                .expect("placed threads")
+                .insert(thread_id, placed);
         }
         // A session atomic configured has its approvals decided as an
         // attended atom's are: a person answers a command, never one that
@@ -1620,6 +1608,32 @@ impl Drop for HostedThread {
             stop_on_drop(Arc::clone(&self.thread));
         }
     }
+}
+
+/// Where `thread` works as it is, read from a hook that is not async
+/// and runs on a worker of the runtime: on a multi-thread runtime, by
+/// handing the worker's other tasks to another worker
+/// (`block_in_place`) while this one waits, so that none queued behind
+/// this hook, such as one holding the thread's state, waits on it; on any
+/// other runtime, only if it can be read without waiting. `None` when it
+/// cannot be read, which leaves the thread placed nowhere, so every move
+/// of it is refused.
+fn placed_now(thread: &Arc<CodexThread>) -> Option<Placed> {
+    let placed = async {
+        let snapshot = thread.config_snapshot().await;
+        Placed {
+            cwd: snapshot.cwd().clone(),
+            environments: snapshot.environment_selections().to_vec(),
+        }
+    };
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return placed.now_or_never();
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::task::block_in_place(|| handle.block_on(placed))
+    }))
+    .ok()
 }
 
 /// Shut down `thread`, whose step was abandoned before it stopped it, and
