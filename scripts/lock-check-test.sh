@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Tests for the V8 rule in scripts/lock-check.sh, against small lockfiles.
+# Tests for the V8 rule and the git-source rule in scripts/lock-check.sh,
+# against small lockfiles.
 #
 #   scripts/lock-check-test.sh
 set -euo pipefail
@@ -48,5 +49,31 @@ expect pass "a second version listed as unbuilt" "$(package v8 150.4.0)$(package
 expect fail "an unbuilt entry the lockfile no longer holds" "$(package v8 150.4.0)" "$(unbuilt v8x 149.4.0-rc.4)"
 expect pass "the repository's own Cargo.lock and deps/v8.toml" "$(cat "${ROOT}/Cargo.lock")" "$(cat "${ROOT}/deps/v8.toml")"
 
-[ "${failures}" -eq 0 ] && echo "lock-check V8 rule: all cases pass"
+# expect_git pass|fail NAME CODEX-LOCKFILE-CONTENT LOCKFILE-CONTENT
+expect_git() {
+    local want="$1" name="$2"
+    printf '%s' "$3" >"${WORK}/codex.lock"
+    printf '%s' "$4" >"${WORK}/Cargo.lock"
+    local got=pass
+    "${ROOT}/scripts/lock-check.sh" git "${WORK}/codex.lock" "${WORK}/Cargo.lock" >"${WORK}/out" 2>&1 || got=fail
+    if [ "${got}" = "${want}" ]; then
+        echo "ok   ${name}"
+    else
+        echo "FAIL ${name}: expected ${want}, got ${got}"
+        sed 's/^/    /' "${WORK}/out"
+        failures=$((failures + 1))
+    fi
+}
+
+fork="git+https://example.invalid/crossterm?rev=aaaa#aaaa"
+codex_lock="$(package crossterm 0.29.0 "${fork}")$(package serde 1.0.0)"
+expect_git pass "a crate at Codex's git source" "${codex_lock}" "$(package crossterm 0.29.0 "${fork}")$(package serde 1.0.1)"
+expect_git pass "a crate Codex takes from git, not built here" "${codex_lock}" "$(package serde 1.0.0)"
+expect_git pass "a crate Codex takes from git, only an unused patch here" "${codex_lock}" "$(package serde 1.0.0)$(unused crossterm 0.29.0)"
+expect_git fail "a crate Codex takes from git, from crates.io here" "${codex_lock}" "$(package crossterm 0.29.0)"
+expect_git fail "a crate Codex takes from git, at another revision here" "${codex_lock}" "$(package crossterm 0.29.0 "git+https://example.invalid/crossterm?rev=bbbb#bbbb")"
+expect_git fail "a crate Codex takes from git, from another repository here" "${codex_lock}" "$(package crossterm 0.29.0 "git+https://example.invalid/other?rev=aaaa#aaaa")"
+expect_git fail "a crate Codex takes from git, with a second version from crates.io here" "${codex_lock}" "$(package crossterm 0.29.0 "${fork}")$(package crossterm 0.28.1)"
+
+[ "${failures}" -eq 0 ] && echo "lock-check V8 and git-source rules: all cases pass"
 exit "$([ "${failures}" -eq 0 ] && echo 0 || echo 1)"

@@ -3,10 +3,16 @@
 #
 # Check that every registry crate atomic shares with Codex resolves to a
 # version Codex's own Cargo.lock has at the pinned revision, unless
-# deps/lock-exceptions.toml lists the difference with a reason, and that
-# Cargo.lock holds at most one built V8 version (deps/v8.toml).
+# deps/lock-exceptions.toml lists the difference with a reason; that every
+# crate Codex's lockfile resolves from git, such as the forks Codex's patch
+# block pins, resolves here only to a version and source Codex's lockfile
+# has for it; and that Cargo.lock holds at most one built V8 version
+# (deps/v8.toml).
 #
-#   scripts/lock-check.sh                 # both checks
+#   scripts/lock-check.sh                 # all three checks
+#   scripts/lock-check.sh git CODEX_LOCK LOCKFILE
+#                                         # only the git-source check, of
+#                                         # LOCKFILE against CODEX_LOCK
 #   scripts/lock-check.sh v8 [LOCKFILE]   # only the V8 check, of LOCKFILE
 #   scripts/lock-check.sh v8-built        # each V8 version deps/v8.toml lists
 #                                         # as unbuilt stays out of the build
@@ -65,6 +71,45 @@ v8_check() {
     return "${status}"
 }
 
+# "name version source" for each [[package]] in a lockfile; "-" for a package
+# with no source (a path dependency). Entries under [[patch.unused]] are not
+# in the graph.
+packages() {
+    awk '
+        function flush() { if (name != "") print name, version, (source == "" ? "-" : source) }
+        /^\[\[/ { if (in_package) flush(); in_package = ($0 == "[[package]]"); name = version = source = "" }
+        in_package && /^name = / { gsub(/"/, "", $3); name = $3 }
+        in_package && /^version = / { gsub(/"/, "", $3); version = $3 }
+        in_package && /^source = / { gsub(/"/, "", $3); source = $3 }
+        END { if (in_package) flush() }
+    ' "$1" | sort -u
+}
+
+# Fails when LOCKFILE resolves a crate that CODEX_LOCK resolves from git to
+# anything CODEX_LOCK does not have for that crate: another revision or
+# repository, crates.io, a path, or another version. A crate CODEX_LOCK
+# resolves from git is one Codex takes from a fork or a pinned commit, and
+# its lockfile is what Codex tested; one LOCKFILE does not hold at all is
+# not built, and is no difference.
+git_check() {
+    local codex_lock="$1" lockfile="$2" codex status=0 checked=0
+    codex="$(packages "${codex_lock}")"
+    while read -r name; do
+        [ -n "${name}" ] || continue
+        while read -r _ version source; do
+            [ -n "${version}" ] || continue
+            if ! awk -v n="${name}" -v v="${version}" -v s="${source}" '$1 == n && $2 == v && $3 == s { found = 1 } END { exit !found }' <<<"${codex}"; then
+                echo "scripts/lock-check.sh: ${lockfile} resolves ${name} ${version} from ${source}, but Codex's lockfile resolves ${name} only from git, as:" >&2
+                awk -v n="${name}" '$1 == n { print "    " $2, $3 }' <<<"${codex}" >&2
+                status=1
+            fi
+            checked=$((checked + 1))
+        done < <(packages "${lockfile}" | awk -v n="${name}" '$1 == n')
+    done < <(awk '$3 ~ /^git\+/ { print $1 }' <<<"${codex}" | sort -u)
+    [ "${status}" -eq 0 ] && echo "git sources: ${checked} package(s) of crates Codex resolves from git, each at Codex's version and source"
+    return "${status}"
+}
+
 # Proves each version deps/v8.toml lists as unbuilt is outside the graph cargo
 # builds, for every workspace feature and target.
 v8_built() {
@@ -92,9 +137,10 @@ v8_built() {
 
 case "${1:-}" in
     v8) v8_check "${2:-${ROOT}/Cargo.lock}"; exit ;;
+    git) git_check "${2:?usage: scripts/lock-check.sh git CODEX_LOCK LOCKFILE}" "${3:?usage: scripts/lock-check.sh git CODEX_LOCK LOCKFILE}"; exit ;;
     v8-built) v8_built; exit ;;
     '') ;;
-    *) echo "usage: scripts/lock-check.sh [v8 [LOCKFILE] | v8-built]" >&2; exit 2 ;;
+    *) echo "usage: scripts/lock-check.sh [git CODEX_LOCK LOCKFILE | v8 [LOCKFILE] | v8-built]" >&2; exit 2 ;;
 esac
 REV="$(sed -n 's/^rev = "\(.*\)"$/\1/p' "${ROOT}/deps/codex.toml" | head -n1)"
 REPOSITORY="$(sed -n 's/^repository = "\(.*\)"$/\1/p' "${ROOT}/deps/codex.toml" | head -n1)"
@@ -143,5 +189,6 @@ while read -r name version; do
 done <"${WORK}/allowed.txt"
 
 [ "${status}" -eq 0 ] && echo "lockfile: $(wc -l <"${WORK}/differs.txt") listed differences from Codex ${REV}, none unlisted"
+git_check "${WORK}/codex.lock" "${ROOT}/Cargo.lock" || status=1
 v8_check "${ROOT}/Cargo.lock" || status=1
 exit "${status}"
