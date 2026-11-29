@@ -209,8 +209,9 @@ Codex records, `app-server-<pid>-<n>.sock`, a link to the socket Codex keeps
 under the system's temporary directory. atomic's own client drives the thread over that
 socket, and builds the thread's configuration, extensions and instructions
 itself, as it did before. Each thread is named for its step and run
-(`<step> · <run id>`), is kept with the project's private Codex records, and
-carries the session source of Codex's terminal client. On a ChatGPT sign-in
+(`<step> · <run id>`), is kept in memory for as long as the server runs and
+never written to disk, and carries the session source of Codex's terminal
+client. On a ChatGPT sign-in
 the server also looks up, at the ChatGPT backend and only over HTTPS, the
 workspace the sign-in routes to, as Codex's own clients do. Attaching another
 client to the socket is not supported yet: its name changes with each process,

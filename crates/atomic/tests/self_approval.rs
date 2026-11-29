@@ -1126,7 +1126,17 @@ fn a_signed_in_threads_command_cannot_read_the_sign_in() {
             dir.join("credentials").display(),
             seen.display()
         );
-        let model = FakeModel::start(vec![
+        // Codex's app-server, which the thread runs on, looks up the
+        // workspace a sign-in routes to, and reaches a ChatGPT backend only
+        // over HTTPS: the stand-in is served so, with a certificate Codex is
+        // told to trust. Only this test reads or writes CODEX_CA_CERTIFICATE.
+        let ca = atomic_core::testing::test_ca_file().unwrap();
+        // SAFETY: nothing else in this binary touches it.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("CODEX_CA_CERTIFICATE", &ca);
+        }
+        let model = FakeModel::start_tls(vec![
             Reply::Tool {
                 name: "exec_command".into(),
                 arguments: json!({"cmd": command, "workdir": project, "yield_time_ms": 20000}),

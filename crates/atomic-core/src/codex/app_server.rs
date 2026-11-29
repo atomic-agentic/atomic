@@ -81,6 +81,12 @@ struct ThreadHooks {
     tools: Option<Arc<NativeToolContributor>>,
 }
 
+impl ThreadHooks {
+    fn tools(&self) -> Option<&Arc<NativeToolContributor>> {
+        self.tools.as_ref()
+    }
+}
+
 type Threads = Arc<Mutex<HashMap<ThreadId, ThreadHooks>>>;
 
 /// atomic as the app-server's host.
@@ -172,7 +178,7 @@ impl ToolContributor for ThreadTools {
         // Only the asking thread's own: another client's thread on this
         // server, or another atom's, gets none of an atom's tools.
         // `scripts/controls/hosted-thread-tools.row` switches this off.
-        let own = threads.get(&thread_id).and_then(|h| h.tools.as_ref());
+        let own = threads.get(&thread_id).and_then(ThreadHooks::tools);
         match own {
             Some(tools) => tools.tools(session_store, thread_store),
             None => Vec::new(),
@@ -254,6 +260,12 @@ impl Hosted {
         );
         config.log_dir = config.codex_home.join("log").to_path_buf();
         config.cwd = config.codex_home.clone();
+        // Threads are kept, named and listed for as long as the server runs,
+        // and never written down: what a turn sends and what a provider
+        // echoes back stays off the disk, as it did before atoms ran here.
+        config.experimental_thread_store = ThreadStoreConfig::InMemory {
+            id: format!("atomic-{}-{n}", std::process::id()),
+        };
         let auth = server_auth(plan.endpoint, plan.config).await?;
         let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
             plan.config.codex_self_exe.clone(),
@@ -298,7 +310,9 @@ impl Hosted {
         ));
         let until = std::time::Instant::now() + START_PATIENCE;
         loop {
-            if codex_uds::UnixStream::connect(&socket).await.is_ok() {
+            // A whole client, so the server sees a handshake finish rather
+            // than a connection dropped halfway through one.
+            if Client::connect(&socket).await.is_ok() {
                 break;
             }
             if server.is_finished() {
