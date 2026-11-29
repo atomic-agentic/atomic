@@ -55,6 +55,25 @@ impl AdminHost for GateAdmin {
     }
 }
 
+/// Why a call whose credential is not the one `user` enrolled, or whose
+/// `user` enrolled none, is refused: one answer for both.
+pub(crate) fn refused_credential(user: &str) -> String {
+    format!("atomic-admin refuses the credential presented for local:{user}")
+}
+
+/// The server this process serves, until [`stop`].
+static SERVED: std::sync::Mutex<Option<AdminServer>> = std::sync::Mutex::new(None);
+
+/// Stop the server this process serves, removing its socket: as the process
+/// exits, however it exits.
+pub(crate) fn stop() {
+    let served = SERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    drop(served);
+}
+
 impl GateAdmin {
     async fn act(
         &self,
@@ -65,9 +84,20 @@ impl GateAdmin {
         let credential =
             HumanCredential::new(Principal::local(presented.user()), presented.secret());
         // Before anything is read: a caller without the credential learns
-        // nothing, not even whether a gate exists.
-        if let Err(refused) = gate::authenticate(&self.rt, &credential).await {
-            return Ok(Reply::refused(refused.to_string()));
+        // nothing, not even whether a gate exists, nor whether the account
+        // it names has a credential at all.
+        match gate::authenticate(&self.rt, &credential).await {
+            Ok(()) => {}
+            // `scripts/controls/admin-refusal-uniform.row` switches this off.
+            Err(DecideError::NotEnrolled(_) | DecideError::BadCredential(_)) => {
+                return Ok(Reply::refused(refused_credential(presented.user())));
+            }
+            Err(e) => {
+                return Ok(Reply::refused(format!(
+                    "atomic-admin could not check the credential: {}",
+                    atomic_core::redact::text(&e.to_string())
+                )));
+            }
         }
         let verdict = match tool {
             "gates_list" => {
@@ -128,15 +158,10 @@ impl GateAdmin {
 }
 
 /// Serve `atomic-admin` for the project whose store is `database`, on a
-/// socket in its private directory, until the process ends. A server that
-/// cannot start is said and left off: gates are still decided with
-/// `atomic gates` from a terminal, and nothing is allowed that would not
-/// be.
-pub(crate) async fn start(
-    state: &ProjectState,
-    database: &Database,
-    project: &str,
-) -> Option<AdminServer> {
+/// socket in its private directory, until [`stop`]. A server that cannot
+/// start is said and left off: gates are still decided with `atomic gates`
+/// from a terminal, and nothing is allowed that would not be.
+pub(crate) async fn start(state: &ProjectState, database: &Database, project: &str) {
     let started = async {
         let rt = Durare::open(
             database,
@@ -154,14 +179,17 @@ pub(crate) async fn start(
         anyhow::Ok(atomic_core::admin::serve(&private, host)?)
     };
     match started.await {
-        Ok(server) => Some(server),
+        Ok(server) => {
+            *SERVED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(server);
+        }
         Err(e) => {
             atomic_core::redact::Line::new()
                 .plain("atomic: warning: atomic-admin is not served: ")
                 .redacted(&format!("{e:#}"))
                 .plain("; decide gates with `atomic gates` from a terminal")
                 .log();
-            None
         }
     }
 }

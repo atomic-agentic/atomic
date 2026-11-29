@@ -77,6 +77,9 @@ use std::sync::Arc;
 mod app_server;
 mod atomic_mcp;
 
+#[cfg(any(test, feature = "fake-model"))]
+pub(crate) use app_server::person_shell_command;
+
 /// The provider id atomic registers for its model endpoint.
 const ENDPOINT_PROVIDER_ID: &str = "atomic-endpoint";
 

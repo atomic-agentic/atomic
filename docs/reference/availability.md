@@ -295,19 +295,27 @@ a Unix stream socket, `admin.sock` in the project's private state directory
 tools are `gates_list`, `gate_approve` (with a question gate's `answer`) and
 `gate_reject`; a decision names a `command_id`, so a call sent again returns
 the first result and acts once, and another decision on a decided gate gets
-the decision that won. Every `tools/call` carries the operator's credential in
-its `_meta`, under `atomic/credential` (`{"user", "secret"}`), and is refused
-unless it is the one the operator enrolled, before anything is read. No atom
-thread is offered its tools, and Codex's app-server does not reach it. While
+the decision that won. Every `tools/call` carries the operator's credential,
+and is refused unless it is the one the operator enrolled, before anything is
+read; an account with no credential is refused in the same words as a wrong
+one. It is driven only by a person's own command, `atomic gates`: no atom
+thread is offered its tools, Codex's app-server does not reach it, and it is
+never to be configured into an agent or any MCP client a model drives. While
 it answers, `atomic gates approve`, `reject` and `answer` send their decision
-there, with the credential from the configured store; otherwise they decide
-in their own process, as before. So in Codex's terminal client, a person
-decides with `!atomic gates approve <gate-id>`, which runs as the person,
-outside every sandbox. Run control (cancel, retry, fork, pause), taking an
-atom over and settling an unknown outcome are not on it yet, nor is a durable
-journal of its commands beyond the gate store's own. A server that cannot
-start is reported and the process goes on without it. It is not served on
-macOS or Windows, where no credential is kept.
+there, with the credential from the configured store, and only to the process
+that holds the project's execution lock; when nothing answers, or the
+connection fails before the decision is sent, or another process answers,
+they decide in their own process instead, as before. A connection has ten
+seconds to open its session and is closed after two minutes of silence, and
+the server holds 16 at most. So in Codex's terminal client, in the session
+opened in the project, a person decides with `!atomic gates approve
+<gate-id>` (`!atomic --project <root> gates approve <gate-id>` from a session
+whose directory is elsewhere); a `!` command runs as the person, outside
+every sandbox. Run control (cancel, retry, fork, pause), taking an atom over
+and settling an unknown outcome are not on it yet, nor is a durable journal of
+its commands beyond the gate store's own. A server that cannot start is
+reported and the process goes on without it. It is not served on macOS or
+Windows until they keep an operator credential.
 
 Codex atoms can run on a ChatGPT sign-in (`atomic model login`, `model status`,
 `model logout`), kept in the OS keyring or the opt-in credential file store, on Linux

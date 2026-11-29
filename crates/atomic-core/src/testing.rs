@@ -763,3 +763,19 @@ pub fn fake_id_token(email: &str, account: &str) -> String {
         )
     )
 }
+
+/// Run `command` as Codex's terminal client runs a person's `!` command
+/// (`thread/shellCommand`, outside every sandbox), on a thread of a fresh
+/// hosted app-server for the Codex home `home` whose working directory is
+/// `cwd` and whose commands get this process's environment with `env` set,
+/// as a person's session in a project does. Returns once `done` exists.
+pub async fn person_shell_command(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    env: &[(&str, &str)],
+    command: &str,
+    done: &std::path::Path,
+    patience: std::time::Duration,
+) -> anyhow::Result<()> {
+    crate::codex::person_shell_command(home, cwd, env, command, done, patience).await
+}

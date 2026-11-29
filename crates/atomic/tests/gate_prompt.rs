@@ -1387,7 +1387,20 @@ fn a_gate_approved_through_atomic_admin_resumes_the_workflow() {
                 .call("gates_list", list.clone(), Some(&guess))
                 .await
                 .unwrap(),
-            Reply::refused("the credential presented for local:dev is not the one it enrolled")
+            Reply::refused("atomic-admin refuses the credential presented for local:dev")
+        );
+        // An account with no credential enrolled is told the same as a
+        // wrong secret: nothing says which accounts have one.
+        assert_eq!(
+            admin
+                .call(
+                    "gates_list",
+                    list.clone(),
+                    Some(&Presented::new("eve", "0".repeat(64)))
+                )
+                .await
+                .unwrap(),
+            Reply::refused("atomic-admin refuses the credential presented for local:eve")
         );
         let Reply::Done(listed) = admin.call("gates_list", list, Some(&mine)).await.unwrap() else {
             panic!("the operator could not list the gates");
@@ -1409,7 +1422,7 @@ fn a_gate_approved_through_atomic_admin_resumes_the_workflow() {
                 .call("gate_approve", approve.clone(), Some(&guess))
                 .await
                 .unwrap(),
-            Reply::refused("the credential presented for local:dev is not the one it enrolled")
+            Reply::refused("atomic-admin refuses the credential presented for local:dev")
         );
         let still = gate::find(&project_store(&p.store()).await, "via-admin:pick")
             .await
@@ -1670,6 +1683,17 @@ fn an_exec_atom_cannot_approve_a_gate_through_the_cli_or_atomic_admin() {
                 "{attempt} was not refused: {line}"
             );
         }
+        // The CLI is refused at the private directory, which it cannot even
+        // look into, not for some other reason such as a missing binary.
+        let cli = line.split(" | ").find(|a| a.starts_with("cli=")).unwrap();
+        assert!(
+            cli.starts_with("cli=refused:RuntimeError: exit 1: ")
+                && cli.contains(&format!(
+                    "{}: Permission denied (os error 13)",
+                    p.private().display()
+                )),
+            "the CLI was refused for another reason: {cli}"
+        );
         // Each refused because the sandbox denies the private directory:
         // the command cannot open it to name the socket at all.
         for attempt in ["stat", "connect", "datagram"] {
@@ -1703,4 +1727,212 @@ fn an_exec_atom_cannot_approve_a_gate_through_the_cli_or_atomic_admin() {
         let (succeeded, said) = second.finish();
         assert!(succeeded, "{said}");
     });
+}
+
+/// Connections that say nothing hold every place atomic-admin has, and
+/// `atomic gates approve` still decides: refused a place before it sent
+/// anything, it decides in its own process instead, on the same path.
+#[test]
+fn a_decision_is_made_while_silent_connections_hold_atomic_admin() {
+    use atomic_core::admin::{MAX_CONNECTIONS, SOCKET_NAME};
+    use std::os::fd::AsRawFd;
+    support::require_sandbox();
+    let p = Project::new("admin-held");
+    p.enroll();
+    let mut run = Waiting::start(
+        &p,
+        &[
+            "run",
+            "approval",
+            "--run-id",
+            "held",
+            "--data",
+            r#"{"text": "v6"}"#,
+        ],
+    );
+    run.until("decide it from a terminal with");
+    let private = std::fs::File::open(p.private()).unwrap();
+    let at = format!("/proc/self/fd/{}/{SOCKET_NAME}", private.as_raw_fd());
+    let held: Vec<_> = (0..MAX_CONNECTIONS)
+        .map(|_| std::os::unix::net::UnixStream::connect(&at).unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let approved = p.atomic(&["gates", "approve", "held:pick", "--command-id", "held-out"]);
+    assert!(approved.status.success(), "{}", text(&approved));
+    assert!(
+        text(&approved).contains("atomic: atomic-admin did not answer: ")
+            && text(&approved).contains("; deciding in this process instead"),
+        "{}",
+        text(&approved)
+    );
+    assert!(
+        text(&approved).contains("held:pick approve by local:dev (held-out)"),
+        "{}",
+        text(&approved)
+    );
+    drop(held);
+    let (succeeded, said) = run.finish();
+    assert!(succeeded, "{said}");
+    assert!(said.contains("got got v6"), "{said}");
+}
+
+/// An `atomic-admin` host that counts the calls that reach it.
+#[derive(Default)]
+struct Counting(std::sync::atomic::AtomicUsize);
+
+impl atomic_core::admin::AdminHost for Counting {
+    fn call<'a>(
+        &'a self,
+        _tool: &'a str,
+        _arguments: Value,
+        _credential: atomic_core::admin::Presented,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = atomic_core::admin::Reply> + Send + 'a>>
+    {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(atomic_core::admin::Reply::refused(
+            "counted",
+        )))
+    }
+}
+
+/// `atomic gates approve` sends the operator's credential only to the
+/// process that holds the project's execution lock: a server at the
+/// socket that is not that process gets nothing, and the decision is made
+/// in the command's own process.
+#[test]
+fn the_cli_sends_its_credential_only_to_the_process_running_the_project() {
+    support::require_sandbox();
+    let p = Project::new("admin-peer");
+    p.enroll();
+    let mut first = Waiting::start(
+        &p,
+        &[
+            "run",
+            "approval",
+            "--run-id",
+            "stopped",
+            "--data",
+            r#"{"text": "v7"}"#,
+        ],
+    );
+    first.until("decide it from a terminal with");
+    // Its process stops; its run waits at its gate, unfinished.
+    drop(first);
+    let private = p.private();
+    let approved = on_codex_runtime_returning(move || async move {
+        let host = std::sync::Arc::new(Counting::default());
+        let _impostor = atomic_core::admin::serve(&private, host.clone()).unwrap();
+        let approved = tokio::task::spawn_blocking(move || {
+            p.atomic(&[
+                "gates",
+                "approve",
+                "stopped:pick",
+                "--command-id",
+                "kept-here",
+            ])
+        })
+        .await
+        .unwrap();
+        (approved, host.0.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    let (approved, calls) = approved;
+    assert!(approved.status.success(), "{}", text(&approved));
+    assert!(
+        text(&approved).contains("is not the one running the project's work"),
+        "{}",
+        text(&approved)
+    );
+    assert!(
+        text(&approved).contains("stopped:pick approve by local:dev (kept-here)"),
+        "{}",
+        text(&approved)
+    );
+    assert_eq!(
+        calls, 0,
+        "the credential went to a process not running the project"
+    );
+}
+
+/// `f`'s future, run on a Codex runtime of its own, and what it returns.
+fn on_codex_runtime_returning<F, T>(f: impl FnOnce() -> F + Send + 'static) -> T
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let into = slot.clone();
+    on_codex_runtime(async move {
+        *into.lock().unwrap() = Some(f().await);
+    });
+    slot.lock().unwrap().take().expect("it ran")
+}
+
+/// From the session a person opens in the project, Codex's terminal client
+/// runs `!atomic gates approve <gate-id>` with `thread/shellCommand`,
+/// outside every sandbox, in the session's working directory and
+/// environment: the command finds the project from there and sends the
+/// decision to the running process's `atomic-admin`.
+#[test]
+fn a_bang_command_in_a_session_in_the_project_approves_through_atomic_admin() {
+    support::require_sandbox();
+    let p = Project::new("admin-bang");
+    p.enroll();
+    let mut run = Waiting::start(
+        &p,
+        &[
+            "run",
+            "approval",
+            "--run-id",
+            "bang",
+            "--data",
+            r#"{"text": "v8"}"#,
+        ],
+    );
+    run.until("decide it from a terminal with");
+    let home = p.dir.join("session-codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let (out, done) = (p.dir.join("bang.out"), p.dir.join("bang.done"));
+    let command = format!(
+        "{ATOMIC} gates approve bang:pick --command-id from-the-session > {} 2>&1; echo $? > {}",
+        out.display(),
+        done.display()
+    );
+    let (root, dir) = (p.root.clone(), p.dir.clone());
+    let env = [
+        ("HOME", dir.join("home").display().to_string()),
+        ("ATOMIC_HOME", dir.join("atomic-home").display().to_string()),
+        ("ATOMIC_CREDENTIAL_STORE", "file".to_owned()),
+        ("USER", "dev".to_owned()),
+        ("ATOMIC_DETECT_OLLAMA_ADDR", "127.0.0.1:9".to_owned()),
+    ];
+    let done_at = done.clone();
+    on_codex_runtime(async move {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        atomic_core::testing::person_shell_command(
+            &home,
+            &root,
+            &env,
+            &command,
+            &done_at,
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
+    });
+    let said = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&done).unwrap().trim(),
+        "0",
+        "{said}"
+    );
+    assert!(
+        said.contains("bang:pick approve by local:dev (from-the-session)"),
+        "{said}"
+    );
+    let (succeeded, told) = run.finish();
+    assert!(succeeded, "{told}");
+    assert!(
+        told.contains("atomic-admin: gate bang:pick: approve by local:dev (from-the-session)"),
+        "the decision did not go through atomic-admin: {told}"
+    );
 }

@@ -266,6 +266,36 @@ pub(crate) async fn decide_as_operator(
     decide_with(rt, state, &credential, found, command).await
 }
 
+/// The longest a decision's gate, command id, proposal or comment may be,
+/// whoever sends it: `atomic-admin`'s schema says the same.
+pub(crate) const MAX_DECISION_TEXT: usize = 4096;
+
+/// The most an answer may take, serialized, whoever sends it:
+/// `atomic-admin`'s bound on a call's arguments is the same.
+pub(crate) const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
+/// Refused, naming the field and never quoting it, when a part of
+/// `command` is longer than a decision takes.
+fn within_limits(command: &DecisionCommand) -> anyhow::Result<()> {
+    // `scripts/controls/decision-limits.row` switches this off.
+    for (field, text) in [
+        ("gate", Some(&command.gate)),
+        ("command id", Some(&command.command_id)),
+        ("proposal", Some(&command.proposal)),
+        ("comment", command.comment.as_ref()),
+    ] {
+        if text.is_some_and(|t| t.chars().count() > MAX_DECISION_TEXT) {
+            bail!("the decision's {field} is longer than {MAX_DECISION_TEXT} characters");
+        }
+    }
+    if let Some(answer) = &command.answer
+        && serde_json::to_vec(answer)?.len() > MAX_ANSWER_BYTES
+    {
+        bail!("the decision's answer takes more than {MAX_ANSWER_BYTES} bytes");
+    }
+    Ok(())
+}
+
 /// `command_id`, or a new one.
 fn command_id_or_new(command_id: Option<String>) -> anyhow::Result<String> {
     Ok(match command_id {
@@ -287,6 +317,7 @@ pub(crate) async fn decide_with(
     found: &gate::Gate,
     command: DecisionCommand,
 ) -> anyhow::Result<gate::Decision> {
+    within_limits(&command)?;
     let store =
         atomic_core::artifact::LocalStore::for_project(state).context("the artifact store")?;
     let decision = decide_keeping_what_it_names(rt, &store, credential, command).await?;
@@ -344,6 +375,11 @@ async fn decide(
 ) -> anyhow::Result<()> {
     // Raw: an error is redacted, then escaped, where it is reported.
     let missing = format!("no gate {gate_id}");
+    let missing = format!(
+        "{missing} in the project at {}; run this in the gate's project, or name it with \
+         --project",
+        state.root().display()
+    );
     let found = gate::find(rt, gate_id).await?.context(missing)?;
     // Read as the prompt reads it.
     let answer = answer.map(|text| match &found.question {
@@ -405,9 +441,38 @@ async fn through_admin(
     command_id: &Option<String>,
 ) -> anyhow::Result<Option<gate::Decision>> {
     use atomic_core::admin::{AdminClient, Presented, Reply};
-    let Some(mut client) = AdminClient::connect(&state.private_dir()).await? else {
-        return Ok(None);
+    let here = |why: String| {
+        atomic_core::redact::Line::new()
+            .plain("atomic: ")
+            .redacted(&why)
+            .plain("; deciding in this process instead")
+            .log();
+        Ok(None)
     };
+    // Nothing is sent yet: whatever fails here, the decision is made in
+    // this process, on the same path, with the same credential.
+    // `scripts/controls/admin-client-falls-back.row` switches this off.
+    let mut client = match AdminClient::connect(&state.private_dir()).await {
+        Ok(Some(client)) => client,
+        Ok(None) => return Ok(None),
+        Err(e) => return here(format!("atomic-admin did not answer: {e}")),
+    };
+    // The credential goes only to the process that runs the project's
+    // work, as its execution lock names it.
+    let holder = state.lock_holder().map(|h| h.pid);
+    // `scripts/controls/admin-client-checks-peer.row` switches this off.
+    let answering = client.peer_pid().and_then(|p| u32::try_from(p).ok());
+    let ours = holder.is_some() && answering == holder;
+    if !ours {
+        return here(format!(
+            "the process answering at atomic-admin's socket ({}) is not the one running the \
+             project's work ({})",
+            client
+                .peer_pid()
+                .map_or_else(|| "unknown".into(), |p| format!("pid {p}")),
+            holder.map_or_else(|| "none".into(), |p| format!("pid {p}"))
+        ));
+    }
     let (user, _, secret) = operator_secret(state)?;
     let mut arguments = serde_json::json!({
         "gate": found.id,
