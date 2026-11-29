@@ -671,6 +671,11 @@ fn exec_refuses_a_path_a_command_could_plant_a_program_on() {
     let s = Scratch::new("path");
     let system = std::env::var("PATH").unwrap();
     let inside = s.work().join("bin");
+    // A directory that does not exist yet, under a link into the working
+    // directory.
+    let link = s.dir.join("link");
+    std::os::unix::fs::symlink(s.work(), &link).unwrap();
+    let linked = link.join("bin");
     for (path, said) in [
         (
             format!("bin:{system}"),
@@ -688,6 +693,16 @@ fn exec_refuses_a_path_a_command_could_plant_a_program_on() {
                 s.work().display()
             ),
         ),
+        (
+            format!("{}:{system}", linked.display()),
+            format!(
+                "error: PATH holds {}, inside {}, the session's working or temporary directory: \
+                 Codex runs git from PATH outside the sandbox, so a program put there would run \
+                 unconfined",
+                linked.display(),
+                s.work().display()
+            ),
+        ),
     ] {
         let mut command = s.atomic(&model.base_url(), &["exec", "p"]);
         command.env("PATH", &path);
@@ -696,6 +711,30 @@ fn exec_refuses_a_path_a_command_could_plant_a_program_on() {
         assert_eq!(out.status.code(), Some(1), "{path}: {stderr}");
         assert!(stderr.contains(&said), "{path}: {stderr}");
     }
+    assert_eq!(model.calls(), 0, "nothing reached the model");
+}
+
+/// An endpoint whose key is kept in a variable the session's commands are
+/// given is refused: the key would reach them.
+#[test]
+fn exec_refuses_a_key_kept_in_a_variable_commands_get() {
+    let rt = runtime();
+    let model = rt.block_on(FakeModel::start(Vec::new())).unwrap();
+    let s = Scratch::new("key-variable");
+    let mut command = s.atomic(&model.base_url(), &["exec", "p"]);
+    command
+        .env("ATOMIC_MODEL_API_KEY_ENV", "LC_TIME")
+        .env("LC_TIME", "canary-key");
+    let out = s.run(command);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(
+            "error: the endpoint's key is in LC_TIME, which every command's environment \
+             carries: keep it in a variable of its own"
+        ),
+        "{stderr}"
+    );
     assert_eq!(model.calls(), 0, "nothing reached the model");
 }
 
@@ -821,6 +860,8 @@ fn exec_commands_get_a_narrow_environment_and_no_network() {
         ("LC_LLM_CREDENTIAL", "canary-endpoint-key"),
         ("FOO_TOKEN", "canary-token"),
         ("MYSQL_PWD", "canary-mysql"),
+        // ssh forwards any LC_* a client sends.
+        ("LC_DEPLOY_PASS", "canary-deploy"),
         ("REDIS_URL", "redis://user:canary-redis@db"),
         ("TZ", "UTC"),
         ("LANG", "C.UTF-8"),
@@ -842,6 +883,7 @@ fn exec_commands_get_a_narrow_environment_and_no_network() {
         "canary-token",
         "canary-mysql",
         "canary-redis",
+        "canary-deploy",
     ] {
         assert!(
             !seen.contains(canary),

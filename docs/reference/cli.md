@@ -324,13 +324,17 @@ under **session permissions**:
 - **No network** for commands, local sockets included, and **no approvals**:
   a command the sandbox refuses fails, and nothing escalates it.
 - **Environment**: `PATH`, `SHELL`, `HOME`, `USER`, `LOGNAME`, `LANG`,
-  `LC_*`, `TZ`, `TMPDIR`, `TEMP` and `TMP` from yours, the last three
-  replaced in a writable session by its temporary directory, and Codex's own
-  (`TERM=dumb`, `NO_COLOR`, its pagers and its `CODEX_*` session variables).
-  Never one whose name holds `KEY`, `SECRET` or `TOKEN`, matches `ATOMIC_*`,
-  `OPENAI_*`, `CODEX_*` (Codex's own aside), `AWS_*`, `*_API_KEY`, `PG*` or
-  `DATABASE_URL`, or is the variable the endpoint's key is in
-  (`ATOMIC_MODEL_API_KEY_ENV`), which may not be one of the core names above.
+  `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP` and `TMP` from yours, the last three
+  replaced in a writable session by its temporary directory; `TZ` and glibc's
+  other locale categories (`LC_COLLATE`, `LC_MESSAGES`, `LC_MONETARY`,
+  `LC_NUMERIC`, `LC_TIME`, `LC_ADDRESS`, `LC_IDENTIFICATION`,
+  `LC_MEASUREMENT`, `LC_NAME`, `LC_PAPER`, `LC_TELEPHONE`) and no other
+  `LC_*`; and Codex's own (`TERM=dumb`, `NO_COLOR`, its pagers and its
+  `CODEX_*` session variables). Never one whose name holds `KEY`, `SECRET` or
+  `TOKEN`, or matches `ATOMIC_*`, `OPENAI_*`, `CODEX_*` (Codex's own aside),
+  `AWS_*`, `*_API_KEY`, `PG*` or `DATABASE_URL`. A session whose endpoint key
+  is kept in one of the variables commands get (`ATOMIC_MODEL_API_KEY_ENV`)
+  is refused.
 
 The model is atomic's configured endpoint and model (`ATOMIC_MODEL_BASE_URL`,
 `ATOMIC_MODEL`, `ATOMIC_MODEL_API_KEY_ENV`, or what atomic detects), never a
@@ -367,7 +371,8 @@ an `environments.toml` in Codex's home), when Codex's home holds a sign-in of
 its own (`auth.json`), when `--cd` names a directory outside the project (or,
 outside a project, outside the directory atomic exec was run in), and when
 `PATH` holds a relative entry or one inside the working directory or the
-session's temporary directory, since Codex runs `git` from `PATH` outside the
+session's temporary directory, as written or as its longest existing part
+resolves, since Codex runs `git` from `PATH` outside the
 sandbox.
 
 ## Serve and attach

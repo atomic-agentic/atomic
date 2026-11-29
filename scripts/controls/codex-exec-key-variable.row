@@ -1,1 +1,1 @@
-codex-exec-key-variable|crates/atomic-core/src/codex_client/exec.rs|            excluded.push(key.clone());|            let _ = key; // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test codex_exec -- exec_commands_get_a_narrow_environment_and_no_network
+codex-exec-key-variable|crates/atomic-core/src/codex_client/exec.rs|            if carried {|            if false { // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_a_key_kept_in_a_variable_commands_get

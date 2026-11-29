@@ -32,11 +32,11 @@
 //! - **No approvals**: a command the sandbox refuses is refused, never
 //!   escalated, and no model reviewer approves one.
 //! - **Environment**: only [`CORE_VARIABLES`] and [`PASSED_VARIABLES`] of
-//!   the person's, with every other `LC_*` (a writable session's own
-//!   temporary directory as `TMPDIR`, `TEMP` and `TMP`), and none whose name holds `KEY`, `SECRET`
-//!   or `TOKEN`, matches atomic's own or Codex's settings, model or cloud
-//!   credentials and database connections, or is the one the endpoint's key
-//!   is kept in.
+//!   the person's (a writable session's own temporary directory as
+//!   `TMPDIR`, `TEMP` and `TMP`), and none whose name holds `KEY`, `SECRET`
+//!   or `TOKEN` or matches atomic's own or Codex's settings, model or cloud
+//!   credentials and database connections. A session whose endpoint key is
+//!   kept in one of those variables is refused.
 //!
 //! The model is atomic's configured endpoint, never a sign-in or provider
 //! from `~/.codex`. The session is not saved: Codex keeps no transcript of
@@ -81,12 +81,26 @@ const CORE_VARIABLES: &[&str] = &[
 ];
 
 /// Variables a session's commands are given from atomic's environment
-/// besides [`CORE_VARIABLES`], with every other `LC_*`: the time zone,
-/// which tools read to format their output. None whose name holds `KEY`,
-/// `SECRET` or `TOKEN`, or names the endpoint's key. (Codex sets the
-/// terminal's variables itself, `TERM=dumb` and `NO_COLOR` among them, with
-/// its pagers and its own `CODEX_*` session variables.)
-const PASSED_VARIABLES: &[&str] = &["TZ"];
+/// besides [`CORE_VARIABLES`]: the time zone and glibc's locale categories,
+/// which tools read to format their output. Only these `LC_*` names, never
+/// any other: ssh forwards every `LC_*` a client sends, so one can carry
+/// anything. (Codex sets the terminal's variables itself, `TERM=dumb` and
+/// `NO_COLOR` among them, with its pagers and its own `CODEX_*` session
+/// variables.)
+const PASSED_VARIABLES: &[&str] = &[
+    "TZ",
+    "LC_COLLATE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_ADDRESS",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_NAME",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+];
 
 /// The permission profile atomic names for the session in Codex's settings.
 const PROFILE: &str = "atomic-session";
@@ -427,8 +441,10 @@ fn admitted(parsed: &CommandLine) -> Result<crate::typed::Sandbox, String> {
 /// wherever a program runs, or with an entry inside `writable` (the working
 /// directory and the session's temporary directory), as written or as it
 /// resolves.
-/// An entry that does not exist is weighed as written; one that cannot be
-/// resolved for any other reason is refused.
+/// An entry that does not exist yet is weighed as written and as its longest
+/// existing part resolves, with the rest after it, since a link there could
+/// lead into one of `writable`; one that cannot be resolved for any reason
+/// but its absence is refused.
 fn refuse_writable_path<'a>(
     path: Option<&std::ffi::OsStr>,
     writable: impl IntoIterator<Item = &'a Path>,
@@ -453,14 +469,8 @@ fn refuse_writable_path<'a>(
             );
         }
         let mut spellings = vec![entry.clone()];
-        match std::fs::canonicalize(&entry) {
-            Ok(real) => spellings.push(real),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(anyhow::Error::new(e)
-                    .context(format!("resolve the PATH entry {}", entry.display())));
-            }
-        }
+        // `scripts/controls/codex-exec-path-resolved.row` switches this off.
+        spellings.push(resolved(&entry)?);
         let inside = roots
             .iter()
             .find(|r| spellings.iter().any(|s| s.starts_with(r)));
@@ -476,6 +486,32 @@ fn refuse_writable_path<'a>(
         }
     }
     Ok(())
+}
+
+/// `path` as it resolves: its longest part that exists, resolved, with the
+/// rest of it after. Only a part that is not there is passed over; any other
+/// error refuses.
+fn resolved(path: &Path) -> anyhow::Result<PathBuf> {
+    let mut rest = Vec::new();
+    let mut part = path;
+    loop {
+        match std::fs::canonicalize(part) {
+            Ok(real) => return Ok(rest.iter().rev().fold(real, |p, name| p.join(name))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("resolve the PATH entry {}", path.display())));
+            }
+        }
+        match (part.parent(), part.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                part = parent;
+            }
+            // Nothing of it exists, not even its root.
+            _ => return Ok(path.to_owned()),
+        }
+    }
 }
 
 /// Refuse when Codex would run the session's commands on another machine,
@@ -571,22 +607,25 @@ impl Session {
                 set.insert(name.to_owned(), temp.to_owned());
             }
         }
-        // Never the variable that holds the endpoint's key, whatever it is
-        // called.
-        let mut excluded: Vec<String> = crate::codex::ATOMIC_OWN
+        let excluded: Vec<String> = crate::codex::ATOMIC_OWN
             .iter()
             .chain(crate::codex::SHELL_EXCLUDES)
             .map(|p| (*p).to_owned())
             .collect();
+        // Never the variable that holds the endpoint's key: the session's
+        // commands get no variable but those, so one named there is refused.
         if let Some(key) = &endpoint.api_key_env {
-            if CORE_VARIABLES.iter().any(|c| c.eq_ignore_ascii_case(key)) {
+            let carried = CORE_VARIABLES
+                .iter()
+                .chain(PASSED_VARIABLES)
+                .any(|c| c.eq_ignore_ascii_case(key));
+            // `scripts/controls/codex-exec-key-variable.row` switches this off.
+            if carried {
                 bail!(
                     "the endpoint's key is in {key}, which every command's environment carries: \
                      keep it in a variable of its own"
                 );
             }
-            // `scripts/controls/codex-exec-key-variable.row` switches this off.
-            excluded.push(key.clone());
         }
         let pattern =
             codex_protocol::config_types::EnvironmentVariablePattern::new_case_insensitive;
@@ -601,7 +640,8 @@ impl Session {
             let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
                 continue;
             };
-            let passed = PASSED_VARIABLES.contains(&name) || name.starts_with("LC_");
+            // `scripts/controls/codex-exec-passed-variables.row` switches this off.
+            let passed = PASSED_VARIABLES.contains(&name);
             if passed && !set.contains_key(name) && !withheld.iter().any(|p| p.matches(name)) {
                 set.insert(name.to_owned(), value.to_owned());
             }
@@ -883,6 +923,20 @@ impl Session {
         // `scripts/controls/codex-exec-checked-records.row` switches this off.
         if config.sqlite != self.sqlite {
             return Err(differs("databases or logs outside the private records"));
+        }
+        // atomic's own process would call out: analytics, feedback uploads
+        // and the check of Codex's releases.
+        // `scripts/controls/codex-exec-checked-analytics.row` switches this off.
+        if config.analytics_enabled != Some(false) {
+            return Err(differs("analytics"));
+        }
+        // `scripts/controls/codex-exec-checked-feedback.row` switches this off.
+        if config.feedback_enabled {
+            return Err(differs("feedback uploads"));
+        }
+        // `scripts/controls/codex-exec-checked-update-check.row` switches this off.
+        if config.check_for_update_on_startup {
+            return Err(differs("a check for Codex's updates"));
         }
         // `scripts/controls/codex-exec-checked-saved.row` switches this off.
         if !config.ephemeral {
@@ -1416,6 +1470,17 @@ mod tests {
                 "sqlite",
                 "sqlite_home = \"/elsewhere\"\n",
                 "databases or logs outside the private records",
+            ),
+            ("analytics", "[analytics]\nenabled = true\n", "analytics"),
+            (
+                "feedback",
+                "[feedback]\nenabled = true\n",
+                "feedback uploads",
+            ),
+            (
+                "update-check",
+                "check_for_update_on_startup = true\n",
+                "a check for Codex's updates",
             ),
             (
                 "log-dir",

@@ -1,0 +1,1 @@
+codex-exec-path-resolved|crates/atomic-core/src/codex_client/exec.rs|        spellings.push(resolved(&entry)?);|        let _ = resolved(&entry)?; // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_a_path_a_command_could_plant_a_program_on
