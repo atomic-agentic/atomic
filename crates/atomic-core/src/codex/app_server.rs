@@ -1457,8 +1457,8 @@ pub async fn person_shell_command(
         include_only: Vec::new(),
         use_profile: false,
     };
-    let mut thread = hosted.start_thread(config, None, None).await?;
-    let client = Client::connect(&hosted.socket).await?;
+    let mut thread = hosted.start_thread(config, None, None, false, &[]).await?;
+    let client = Client::connect(&hosted.socket, Answers::Refuse).await?;
     client
         .request(
             "thread/shellCommand",
