@@ -37,7 +37,6 @@ use tokio::net::TcpStream;
 use tokio::net::UnixStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use tokio_socks::tcp::Socks5Stream;
 #[cfg(any(
   target_os = "android",
   target_os = "linux",
@@ -635,57 +634,12 @@ where
             }
           })
         }
-        Target::Socks {
-          dst: proxy_dst,
-          auth,
-        } => {
-          let tls = TlsConnector::from(self.tls.clone());
-          let mut permissions = self.permissions.clone();
-          Box::pin(async move {
-            let socks_addr = (
-              proxy_dst.host().unwrap(),
-              proxy_dst.port().map(|p| p.as_u16()).unwrap_or(1080),
-            );
-            if let Some(permissions) = permissions.as_mut() {
-              permissions.check_net(
-                &(socks_addr.0, Some(socks_addr.1)),
-                "fetch() proxy",
-              )?;
-            }
-            let host = orig_dst.host().ok_or("no host in url")?;
-            let host = host
-              .strip_prefix('[')
-              .and_then(|s| s.strip_suffix(']'))
-              .unwrap_or(host);
-            let port = match orig_dst.port() {
-              Some(p) => p.as_u16(),
-              None if is_https => 443,
-              _ => 80,
-            };
-            let io = if let Some((user, pass)) = auth {
-              Socks5Stream::connect_with_password(
-                socks_addr,
-                (host, port),
-                &user,
-                &pass,
-              )
-              .await?
-            } else {
-              Socks5Stream::connect(socks_addr, (host, port)).await?
-            };
-            let io = TokioIo::new(io.into_inner());
-
-            if is_https {
-              let tokio_io = TokioIo::new(io);
-              let io = tls
-                .connect(TryFrom::try_from(host.to_owned())?, tokio_io)
-                .await?;
-              Ok(Proxied::SocksTls(TokioIo::new(io)))
-            } else {
-              Ok(Proxied::Socks(io))
-            }
-          })
-        }
+        // atomic: a SOCKS proxy (from the environment, which atomic clears,
+        // or a client) resolves the proxy's name and the destination's
+        // itself, past check_net_resolved, so it is never used.
+        Target::Socks { .. } => Box::pin(async {
+          Err("atomic: SOCKS proxies are not available in this runtime".into())
+        }),
         Target::Tcp {
           hostname: host,
           port,

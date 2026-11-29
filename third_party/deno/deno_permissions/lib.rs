@@ -4165,12 +4165,36 @@ pub struct ResolvedNetPolicy {
 impl ResolvedNetPolicy {
   /// Whether `ip:port`, an address a name resolved to, may be reached.
   pub fn allows(&self, ip: IpAddr, port: u16) -> bool {
-    let ip = normalize_ip(ip);
+    let ip = embedded_ipv4(ip);
     !self.guarded.iter().any(|net| net.contains(&ip))
       || self.granted.iter().any(|(granted, granted_port)| {
-        normalize_ip(*granted) == ip
+        embedded_ipv4(*granted) == ip
           && granted_port.is_none_or(|granted_port| granted_port == port)
       })
+  }
+}
+
+/// atomic: the IPv4 address an IPv6 one carries, where it carries one:
+/// IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`, other than
+/// `::` and `::1`) and NAT64 (`64:ff9b::a.b.c.d`) addresses reach that IPv4
+/// address, so they are judged as it.
+pub fn embedded_ipv4(ip: IpAddr) -> IpAddr {
+  let IpAddr::V6(v6) = normalize_ip(ip) else {
+    return normalize_ip(ip);
+  };
+  let segments = v6.segments();
+  let low = std::net::Ipv4Addr::new(
+    (segments[6] >> 8) as u8,
+    segments[6] as u8,
+    (segments[7] >> 8) as u8,
+    segments[7] as u8,
+  );
+  let compatible = segments[..6].iter().all(|s| *s == 0) && u32::from(low) > 1;
+  let nat64 = segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+  if compatible || nat64 {
+    IpAddr::V4(low)
+  } else {
+    IpAddr::V6(v6)
   }
 }
 
@@ -4300,10 +4324,11 @@ impl PermissionsContainer {
       },
     )?;
 
-    Ok(PermissionsContainer::new(
-      self.descriptor_parser.clone(),
-      worker_perms,
-    ))
+    let mut child =
+      PermissionsContainer::new(self.descriptor_parser.clone(), worker_perms);
+    // atomic: a child holds resolved addresses to its parent's policy.
+    child.resolved_net = self.resolved_net.clone();
+    Ok(child)
   }
 
   #[inline(always)]
@@ -4854,7 +4879,7 @@ impl PermissionsContainer {
     if let Some(policy) = &self.resolved_net
       && !policy.allows(*resolved_ip, port)
     {
-      let address = std::net::SocketAddr::new(normalize_ip(*resolved_ip), port);
+      let address = std::net::SocketAddr::new(embedded_ipv4(*resolved_ip), port);
       return Err(PermissionCheckError::PermissionDenied(PermissionDeniedError {
         access: format!("net access to \"{address}\""),
         name: "net",

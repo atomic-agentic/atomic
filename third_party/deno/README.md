@@ -92,7 +92,10 @@ patch file shows how it moved:
   `rustls-native-certs` 0.8; any error loading the system's certificates
   still fails the load, as 0.7 did.
 - `deno_fetch`, `deno_websocket`, `deno_inspector_server`: `hyper-util`
-  0.1.20, Codex's.
+  0.1.20, Codex's. `deno_fetch` also refuses SOCKS proxies
+  (`Deno.createHttpClient` with `socks5:` or `socks5h:`, and the SOCKS
+  branch of its proxy connector): a SOCKS proxy resolves the proxy's and the
+  destination's names itself, past `check_net_resolved`.
 - `deno_tls`: `rustls` by caret (Codex locks 0.23.46, not the exact
   0.23.40). `deno_fs`, `deno_io`, `deno_process`,
   `deno_subprocess_windows`: `rand` and `os_pipe` by caret.
@@ -106,7 +109,9 @@ patch file shows how it moved:
   node:net paths call) to guarded ranges that pass only where the exact
   address, with its port, is granted. The deny list cannot say that: it
   refuses a listed address even where it is granted literally, and cannot
-  express IPv6 ranges.
+  express IPv6 ranges. The policy judges an IPv6 address that carries an
+  IPv4 one (mapped, compatible, NAT64) as that IPv4 address, and a child
+  container (`create_child_permissions`) keeps its parent's.
 - [`patches/libnghttp2.diff`](patches/libnghttp2.diff): `build.rs` no
   longer runs bindgen; `src/bindings.rs` is bindgen 0.71.1's output for
   nghttp2 1.68.0's `nghttp2/lib/includes/nghttp2/nghttp2.h` (SHA-256

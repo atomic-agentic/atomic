@@ -85,6 +85,15 @@ else
 fi
 rm -f "${ROOT}/third_party/deno/deno_io/untracked-probe.txt"
 
+# The checkout's own tree, where git cannot answer, fails rather than skips.
+if GIT_DIR="${WORK}/no-such-git-dir" "${ROOT}/scripts/deno-vendor-check.sh" >"${WORK}/out" 2>&1 || ! grep -qF "cannot ask git which files" "${WORK}/out"; then
+    echo "FAIL a checkout git cannot read did not fail"
+    sed 's/^/    /' "${WORK}/out"
+    failures=$((failures + 1))
+else
+    echo "ok   a checkout git cannot read fails"
+fi
+
 # Control: with the comparison removed, the edited source passes.
 copy
 printf '\n// tampered\n' >>"${WORK}/vendor/deno_core/runtime/setup.rs"

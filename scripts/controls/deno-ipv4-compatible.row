@@ -1,0 +1,1 @@
+deno-ipv4-compatible|third_party/deno/deno_permissions/lib.rs|u32::from(low) > 1;|u32::from(low) > u32::MAX; // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::ipv6_addresses_that_carry_ipv4_ones_are_judged_as_them

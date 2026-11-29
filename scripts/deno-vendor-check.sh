@@ -53,7 +53,11 @@ status=0
 # vendored crate's own .gitignore (deno_native_certs ignores its
 # Cargo.lock) would otherwise keep a file out of every other checkout while
 # this one still passes.
-if [ "${VENDOR}" = "${ROOT}/third_party/deno" ] && git -C "${ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if [ "${VENDOR}" = "${ROOT}/third_party/deno" ]; then
+    if ! git -C "${ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        echo "scripts/deno-vendor-check.sh: cannot ask git which files ${ROOT} tracks (in a linked worktree, mount the main checkout's .git as docs/development.md describes)" >&2
+        exit 1
+    fi
     (cd "${ROOT}" && find third_party/deno -type f | LC_ALL=C sort) >"${WORK}/on-disk.txt"
     (cd "${ROOT}" && git ls-files -- third_party/deno | LC_ALL=C sort) >"${WORK}/tracked.txt"
     if ! diff "${WORK}/tracked.txt" "${WORK}/on-disk.txt" >"${WORK}/untracked.diff"; then

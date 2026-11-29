@@ -468,6 +468,11 @@ fn wildcards_and_empty_names_are_refused() {
         "2130706433",
         "0x7f000001",
         "0177.0.0.1",
+        "::1",
+        "::127.0.0.1",
+        "[::127.0.0.1]:80",
+        "[::ffff:127.0.0.1]",
+        "[64:ff9b::7f00:1]:443",
     ] {
         let mut declaration = fixture.declaration.clone();
         declaration.network = vec![host.into()];
@@ -495,7 +500,27 @@ fn wildcards_and_empty_names_are_refused() {
                 "{error}"
             );
         }
-        if host.starts_with("0.0.0.0") || host.contains("::") {
+        if ["::1", "::127.0.0.1"].contains(&host) {
+            assert!(
+                error.ends_with(
+                    "is an IPv6 address without brackets; write it as [address] or [address]:port"
+                ),
+                "{error}"
+            );
+        }
+        if [
+            "[::127.0.0.1]:80",
+            "[::ffff:127.0.0.1]",
+            "[64:ff9b::7f00:1]:443",
+        ]
+        .contains(&host)
+        {
+            assert!(
+                error.ends_with("is an IPv6 address that carries an IPv4 address; declare the IPv4 address itself"),
+                "{error}"
+            );
+        }
+        if host == "0.0.0.0" || host == "0.0.0.0:80" || host == "::" || host == "[::]:443" {
             assert!(
                 error.ends_with("is the unspecified address, which means every address"),
                 "{error}"
@@ -1488,5 +1513,94 @@ console.log(JSON.stringify({{
     assert!(
         matches!(other.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "the server was reached: {answer}"
+    );
+}
+
+// The review's socks.js: a SOCKS proxy resolved its own name and the
+// destination's past the resolved-address checks. It cannot be configured.
+#[test]
+fn a_socks_proxy_cannot_be_configured() {
+    let fixture = Fixture::new("socks");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("address").port();
+    fixture.script(&format!(
+        r#"{TRY}
+console.log(JSON.stringify({{
+  socks5: await attempt(() => Deno.createHttpClient({{ proxy: {{ url: "socks5://localhost:{port}" }} }})),
+  socks5h: await attempt(() => Deno.createHttpClient({{ proxy: {{ url: "socks5h://localhost:{port}" }} }})),
+}}));
+"#
+    ));
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec![format!("localhost:{port}"), "example.invalid".into()];
+    let answer = fixture.answer(&declaration);
+    for scheme in ["socks5", "socks5h"] {
+        assert_eq!(
+            answer[scheme], "TypeError: atomic: SOCKS proxies are not available in this runtime",
+            "{answer}"
+        );
+    }
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the proxy's listener was reached"
+    );
+}
+
+/// The policy the child sets, built as the child builds it.
+fn policy(network: &[String]) -> deno_runtime::deno_permissions::ResolvedNetPolicy {
+    deno_runtime::deno_permissions::ResolvedNetPolicy {
+        guarded: GUARDED_RANGES
+            .iter()
+            .map(|range| range.parse().expect("range"))
+            .collect(),
+        granted: granted_addresses(network),
+    }
+}
+
+// IPv4-compatible and NAT64 addresses reach the IPv4 address they carry,
+// so they are judged as it.
+#[test]
+fn ipv6_addresses_that_carry_ipv4_ones_are_judged_as_them() {
+    let policy = policy(&["127.0.0.1:80".into()]);
+    let allows = |ip: &str, port| policy.allows(ip.parse().expect("ip"), port);
+    assert!(!allows("::127.0.0.1", 81));
+    assert!(!allows("::ffff:127.0.0.1", 81));
+    assert!(!allows("64:ff9b::127.0.0.1", 81));
+    assert!(!allows("64:ff9b::a9fe:a9fe", 80));
+    assert!(allows("::127.0.0.1", 80));
+    assert!(allows("64:ff9b::8.8.8.8", 443));
+    assert!(allows("8.8.8.8", 443));
+    assert!(!allows("fd00:ec2::254", 80));
+}
+
+// A worker's permissions, were one ever built, keep the parent's policy
+// (fe80::1: a guarded address Deno's deny list cannot hold, so only the
+// policy refuses it).
+#[test]
+fn child_permissions_keep_the_resolved_address_policy() {
+    let fixture = Fixture::new("child-permissions");
+    let checked = fixture.declaration.check().expect("checked");
+    let parser: Arc<dyn deno_runtime::deno_permissions::PermissionDescriptorParser> =
+        Arc::new(child::ResolvingParser::new());
+    let permissions = deno_runtime::deno_permissions::Permissions::from_options(
+        parser.as_ref(),
+        &child::permission_options(&checked),
+    )
+    .expect("permissions");
+    let mut container =
+        deno_runtime::deno_permissions::PermissionsContainer::new(parser, permissions);
+    container.set_resolved_net_policy(policy(&[]));
+    let mut worker = container
+        .create_child_permissions(deno_runtime::deno_permissions::ChildPermissionsArg::inherit())
+        .expect("child permissions");
+    let refused = worker
+        .check_net_resolved(&"fe80::1".parse().expect("ip"), 80, "test")
+        .expect_err("a guarded address");
+    assert!(
+        refused
+            .to_string()
+            .ends_with("the atom declares no such address (network.allow)"),
+        "{refused}"
     );
 }

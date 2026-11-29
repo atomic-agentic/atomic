@@ -16,7 +16,13 @@
 //!   resolve into loopback, link-local, private, shared, multicast or
 //!   reserved space ([`GUARDED_RANGES`]) unless the declaration names that
 //!   exact address and port, and the refusal names the address it resolved
-//!   to (except through `fetch`, whose error says only "fetch failed").
+//!   to (except through `fetch`, whose error says only "fetch failed"), so a
+//!   script learns where a declared name points. The grant is by address,
+//!   not by name: a literal declared without a port grants every port of
+//!   that address to every declared name that resolves to it. IPv6
+//!   addresses that carry an IPv4 one (mapped, compatible, NAT64) are
+//!   judged as it; SOCKS proxies, which resolve names past these checks,
+//!   cannot be configured.
 //!   `Deno.resolveDns` needs net access to the system resolver, which is
 //!   usually such an address and undeclared, so it is refused;
 //! - may read the project, its inputs, scratch and the package cache, write
@@ -434,16 +440,37 @@ fn check_host(host: &str) -> Result<(), String> {
     {
         return refused("is not a host name or address with an optional port");
     }
+    if literal_ip(host).is_some_and(|ip| ip.is_unspecified()) {
+        return refused("is the unspecified address, which means every address");
+    }
+    if !host.starts_with('[') && host.matches(':').count() > 1 {
+        return refused(
+            "is an IPv6 address without brackets; write it as [address] or [address]:port",
+        );
+    }
+    if let Some(std::net::IpAddr::V6(v6)) = literal_ip(host)
+        && (v6.to_ipv4_mapped().is_some() || embeds_ipv4(v6))
+    {
+        return refused(
+            "is an IPv6 address that carries an IPv4 address; declare the IPv4 address itself",
+        );
+    }
     let bare = host_part(host);
     if literal_ip(host).is_none() && numeric_shorthand(bare) {
         return refused(
             "is an address in a shorthand form (decimal, hex or octal parts); write it in full",
         );
     }
-    if literal_ip(host).is_some_and(|ip| ip.is_unspecified()) {
-        return refused("is the unspecified address, which means every address");
-    }
     Ok(())
+}
+
+/// Whether `v6` is an IPv4-compatible (`::a.b.c.d`, other than `::` and
+/// `::1`) or NAT64 (`64:ff9b::a.b.c.d`) address, which reaches an IPv4 one.
+fn embeds_ipv4(v6: std::net::Ipv6Addr) -> bool {
+    let segments = v6.segments();
+    let low = (u32::from(segments[6]) << 16) | u32::from(segments[7]);
+    (segments[..6].iter().all(|s| *s == 0) && low > 1)
+        || segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
 }
 
 /// A host entry without its port.

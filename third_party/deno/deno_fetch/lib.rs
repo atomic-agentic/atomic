@@ -878,7 +878,14 @@ pub fn op_fetch_custom_client(
     match proxy {
       Proxy::Http { url, .. } => {
         let url = Url::parse(url)?;
-        if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        // atomic: a SOCKS proxy resolves its own name and the
+        // destination's, so neither reaches check_net_resolved.
+        if matches!(url.scheme(), "socks5" | "socks5h") {
+          return Err(FetchError::ClientCreate(
+            HttpClientCreateError::SocksProxyNotAvailable,
+          ));
+        }
+        if !matches!(url.scheme(), "http" | "https") {
           return Err(FetchError::ClientCreate(
             HttpClientCreateError::InvalidProxyUrl,
           ));
@@ -1021,6 +1028,9 @@ pub enum HttpClientCreateError {
   InvalidAddress(String),
   #[error("invalid proxy url")]
   InvalidProxyUrl,
+  /// atomic: see `op_fetch_custom_client`.
+  #[error("atomic: SOCKS proxies are not available in this runtime")]
+  SocksProxyNotAvailable,
   #[error(
     "Cannot create Http Client: either `http1` or `http2` needs to be set to true"
   )]
