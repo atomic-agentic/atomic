@@ -87,7 +87,7 @@ fn start() -> Result<i32, Stop> {
     #[cfg(target_os = "macos")]
     let keep = crate::worker_lifetime::supervisor_fd();
     #[cfg(not(target_os = "macos"))]
-    let keep = None;
+    let keep: Option<std::os::fd::RawFd> = None;
     if let Err(e) = close_inherited(keep) {
         return Err(failed(format!(
             "atomic: cannot close the descriptors the script's process was started with: {e}"
