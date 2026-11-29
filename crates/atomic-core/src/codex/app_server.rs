@@ -563,6 +563,7 @@ async fn forget_dead_servers(dir: &Path) {
 /// only place a server's socket is. Anything else a link names, such as a
 /// file a crafted link points at, is left where it is, as is anything whose
 /// kind cannot be read.
+#[cfg(unix)]
 async fn is_dead_codex_socket(target: &Path) -> bool {
     let Ok(sockets) = codex_uds::shared_daemon_socket_directory() else {
         return false;
@@ -573,6 +574,13 @@ async fn is_dead_codex_socket(target: &Path) -> bool {
     // `scripts/controls/stale-socket-kind.row` switches this off.
     let a_socket = codex_uds::is_stale_socket_path(target).await;
     in_place && matches!(a_socket, Ok(true))
+}
+
+/// Off Unix Codex keeps no shared socket directory: a server's socket is the
+/// path it advertises, so nothing a link names is ever removed here.
+#[cfg(not(unix))]
+async fn is_dead_codex_socket(_target: &Path) -> bool {
+    false
 }
 
 /// What the server reads besides its host's configuration. It reloads its
