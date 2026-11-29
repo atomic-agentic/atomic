@@ -1,0 +1,1 @@
+hosted-socket-unseen|crates/atomic-core/src/codex/app_server.rs|            Err(e) => return Err(stale_socket_unseen(e, &socket)),|            Err(_) => {} // CONTROL_OFF: an error looking is taken for nothing there|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_codex_home_atomic_cannot_search_starts_no_server

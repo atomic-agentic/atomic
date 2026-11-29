@@ -1,0 +1,1 @@
+console-isolation-headers|crates/atomic/src/console.rs|        headers.insert(isolation, HeaderValue::from_static(value));|        let _ = (isolation, value); // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_serves_the_console_with_its_security_headers a_request_for_another_host_or_with_another_method_is_refused

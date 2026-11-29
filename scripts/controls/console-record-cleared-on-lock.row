@@ -1,0 +1,1 @@
+console-record-cleared-on-lock|crates/atomic-core/src/state.rs|        let removed = remove_if_there(&record);|        let removed = Ok::<(), std::io::Error>(()); // CONTROL_OFF|-p atomic-agentic-core --lib -- state::tests::taking_the_lock_removes_a_previous_holders_console_record

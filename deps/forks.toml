@@ -32,9 +32,9 @@ upstream = "https://github.com/openai/codex"
 # The upstream release commit the fork's pin branch starts from (deps/codex.toml's tag).
 upstream_base = "d32063f96c2dff1dc96af839b3952abb6acfeda4"
 branch = "atomic"
-rev = "f08195033e1e1585b9a7c6fd0b9d0e068c18a726"
+rev = "3ea8941ea85317e46c55db5330c0cb3c905b39dd"
 licence = "Apache-2.0"
-why = "makes parent-death signalling best effort where prctl is refused, rejects redirects for configured-key model requests, and bounds direct proxy dials"
+why = "makes parent-death signalling best effort where prctl is refused, rejects redirects for configured-key model requests, bounds direct proxy dials, and lets the program that hosts the app-server decide its threads' configuration, extensions, instructions and authentication, observe their events, hold their handles and keep its own logging"
 crates = ["codex-app-server", "codex-core-api", "codex-extension-api", "codex-model-provider", "codex-model-provider-info", "codex-network-proxy", "codex-utils-pty"]
 
 [[fork]]
@@ -45,3 +45,21 @@ rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d"
 licence = "MIT"
 why = "the Astro grammar pinned by compiler-rs v0.5.3"
 crates = ["oxc_allocator", "oxc_ast", "oxc_ast_macros", "oxc_ast_visit", "oxc_data_structures", "oxc_diagnostics", "oxc_ecmascript", "oxc_estree", "oxc_parser", "oxc_regular_expression", "oxc_span", "oxc_str", "oxc_syntax"]
+
+[[fork]]
+name = "rusty_v8"
+repository = "https://github.com/openai-oss-forks/rusty_v8.git"
+upstream = "https://github.com/denoland/rusty_v8"
+rev = "90a65f887a0c0f048f3784afbcb320b373c8a2e0"
+licence = "MIT"
+why = "the V8 Codex's patch block pins (v152.2.0 plus one Rust-only cppgc commit); atomic builds it as its one V8, reached by deno_core through third_party/deno"
+crates = ["v8"]
+
+[[fork]]
+name = "crossterm"
+repository = "https://github.com/openai-oss-forks/crossterm"
+upstream = "https://github.com/crossterm-rs/crossterm"
+rev = "ed1cdab335221515706178d68495bba2aed1924f"
+licence = "MIT"
+why = "the crossterm Codex's patch block pins (0.29.0 plus terminal colour queries, startup input kept, secondary device attribute replies discarded, Escape kept in Windows Terminal input); Codex's terminal client draws with it"
+crates = ["crossterm"]

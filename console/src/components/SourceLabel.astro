@@ -1,0 +1,15 @@
+---
+const variants = {
+  record: 'source-label',
+  planned: 'planned-label',
+  banner: 'fleet-source',
+  spans: 'trace-source',
+  'spans-inline': 'span-source',
+};
+interface Props {
+  variant: keyof typeof variants;
+}
+const { variant } = Astro.props;
+---
+
+<span class={variants[variant]}><slot /></span>

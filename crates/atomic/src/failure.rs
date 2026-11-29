@@ -332,7 +332,7 @@ pub fn report(failure: &Failure, json: bool) {
 
 /// `failure` as `--json` reports it: `{"error": {kind, description,
 /// action}}`, redacted.
-fn document(failure: &Failure) -> serde_json::Value {
+pub(crate) fn document(failure: &Failure) -> serde_json::Value {
     match &failure.said {
         // Redacted part by part already: redacting the whole again would take
         // a name for a secret.

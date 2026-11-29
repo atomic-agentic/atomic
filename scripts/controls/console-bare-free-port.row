@@ -1,0 +1,1 @@
+console-bare-free-port|crates/atomic/src/runs.rs|        Err(console::BindError::InUse(busy)) => {|        Err(console::BindError::InUse(busy)) if false => { // CONTROL_OFF|-p atomic-agentic --test console_cli -- bare_atomic_takes_a_free_port_when_the_default_is_busy

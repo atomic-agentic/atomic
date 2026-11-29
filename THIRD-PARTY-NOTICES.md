@@ -78,6 +78,91 @@ bill of materials.
   the fixtures in atomic's redaction tests come from rig-core's tests.
   atomic does not depend on rig-core.
 
+## deno_core and deno_v8
+
+- Upstream: <https://github.com/denoland/deno> (`libs/core` and
+  `libs/deno_v8`, published as the crates `deno_core` 0.413.0 and `deno_v8`
+  0.5.0)
+- Licence: MIT
+- Copyright 2018-2026 the Deno authors
+- Use: atomic embeds V8 through `deno_core`, linked into the `atomic` binary.
+  Both crates are vendored in [`third_party/deno`](third_party/deno/README.md)
+  with the `libs/core` and `libs/deno_v8` changes of denoland/deno pull
+  request 36665, which move them to the V8 Codex pins; that README lists the
+  crates.io checksums and the change. `serde_v8`, `deno_ops` and the other
+  Deno crates they use come unmodified from crates.io.
+
+## rusty_v8, and the fork Codex uses
+
+- Upstream: <https://github.com/denoland/rusty_v8> (crate `v8`, 152.2.0)
+- Fork: <https://github.com/openai-oss-forks/rusty_v8>, the source Codex
+  patches in (revision in [`deps/forks.toml`](deps/forks.toml))
+- Licence: MIT; V8 itself is BSD-3-Clause
+- Use: the V8 JavaScript engine, linked into the `atomic` binary as the
+  prebuilt static library [`deps/v8.toml`](deps/v8.toml) pins.
+
+## Codex's terminal client
+
+- Upstream: <https://github.com/openai/codex> (`codex-rs/tui`, the crate
+  `codex-tui`), from the same revision as the rest of Codex (see above)
+- Licence: Apache License 2.0
+- Use: atomic links Codex's terminal client into the `atomic` binary,
+  unmodified. It is Codex's own client and shows Codex's name. The projects
+  below come with it; the SBOM lists every crate it adds, with its licence.
+
+### crossterm, and the fork Codex uses
+
+- Upstream: <https://github.com/crossterm-rs/crossterm> (crate `crossterm`,
+  0.29.0)
+- Fork: <https://github.com/openai-oss-forks/crossterm>, the source Codex
+  patches in (revision in [`deps/forks.toml`](deps/forks.toml))
+- Licence: MIT
+- Copyright (c) 2019 Timon
+- Use: the terminal client's terminal input and output.
+
+### Ratatui
+
+- Upstream: <https://github.com/ratatui/ratatui>
+- Licence: MIT
+- Copyright (c) 2016-2022 Florian Dehau, Copyright (c) 2023-2025 The Ratatui
+  Developers
+- Use: the terminal client's widgets and layout.
+
+### syntect and two-face, with bat's syntaxes and themes
+
+- Upstream: <https://github.com/trishume/syntect> (MIT, Copyright (c) 2017
+  Tristan Hume, Keith Hall, Google Inc and other contributors) and
+  <https://github.com/CosmicHorrorDev/two-face> (MIT OR Apache-2.0)
+- Use: syntax highlighting in the terminal client. two-face embeds the
+  syntax definitions and themes curated by
+  [bat](https://github.com/sharkdp/bat), each under its own licence. Those
+  licences, as two-face lists them, are in
+  [`crates/atomic-core/assets/TWO-FACE-SYNTAXES-AND-THEMES-LICENSES.md`](crates/atomic-core/assets/TWO-FACE-SYNTAXES-AND-THEMES-LICENSES.md),
+  which release archives include under `licenses/`.
+- bat's NOTICE: Copyright (c) 2018-2021 bat-developers
+  (https://github.com/sharkdp/bat). bat is made available under the terms of
+  either the MIT License or the Apache License 2.0, at your option.
+
+### Oniguruma
+
+- Upstream: <https://github.com/kkos/oniguruma>, built from the copy the
+  crate `onig_sys` (69.9.1) carries; the Rust bindings `onig` and `onig_sys`
+  (<https://github.com/iwillspeak/rust-onig>) are MIT, Copyright (c) 2015
+  Will Speak, Ivan Ivashchenko
+- Licence: BSD-2-Clause
+- Copyright (c) 2002-2021 K.Kosako
+- Use: the regular-expression engine syntect runs, compiled into the
+  `atomic` binary. Its licence is in
+  [`crates/atomic-core/assets/ONIGURUMA-LICENSE.txt`](crates/atomic-core/assets/ONIGURUMA-LICENSE.txt),
+  which release archives include under `licenses/`.
+
+### Clipboard
+
+- arboard (<https://github.com/1Password/arboard>, MIT OR Apache-2.0), and on
+  Linux wl-clipboard-rs (MIT OR Apache-2.0), x11rb (MIT OR Apache-2.0) and
+  wayland-rs (MIT, Copyright (c) 2015 Elinor Berger)
+- Use: the terminal client's copy and paste.
+
 The MIT License, as it applies to the projects above that use it:
 
 > Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -111,7 +196,7 @@ The binary links the native Astro parser and TSX converter. The tsz checker chec
 Original licenses and generated bundle notices are retained under
 `crates/atomic-core/assets` and included in release archives under `licenses/`.
 Compiler dependency versions and payload hashes are included in the SBOM.
-The authoring worker and captured helper modules run on Boa 0.22.0 (MIT or Unlicense). The native semantic checker is tsz 0.1.75 (Apache-2.0). Contributor-only npm dependencies are pinned in the
+The authoring worker and captured helper modules run on V8 through `deno_core` (see above). The native semantic checker is tsz 0.1.75 (Apache-2.0). Contributor-only npm dependencies are pinned in the
 authoring package lockfile.
 
 ## Astro’s fork of Oxc
@@ -124,3 +209,27 @@ The native TSX converter comes from [withastro/compiler-rs](https://github.com/w
 at `c9bf179f77439e427a98751569d2af42ff85d78c` (MIT). Its HTML and JavaScript
 parsers come from [Biome](https://github.com/biomejs/biome) at
 `4eadd575d6890a785998279193ceeff9d3098850` (MIT or Apache-2.0).
+
+## Local console
+
+The binary embeds the local console's pages, built from `console/` with
+Astro. The built files hold code from these npm packages, and these fonts:
+
+| Package | Version | License | Upstream |
+| --- | --- | --- | --- |
+| astro (island runtime) | 7.4.13 | MIT | https://github.com/withastro/astro |
+| @astrojs/react | 7.1.9 | MIT | https://github.com/withastro/astro |
+| @astrojs/react-renderer | 0.1.3 | MIT | https://github.com/withastro/astro |
+| react | 19.3.1 | MIT | https://github.com/facebook/react |
+| react-dom | 19.3.1 | MIT | https://github.com/facebook/react |
+| scheduler | 0.28.0 | MIT | https://github.com/facebook/react |
+| rolldown (module helper) | 1.3.4 | MIT | https://github.com/rolldown/rolldown |
+| Funnel Display (@fontsource-variable/funnel-display) | 5.3.0 | OFL-1.1 | https://github.com/Dicotype/Funnel |
+| Funnel Sans (@fontsource-variable/funnel-sans) | 5.3.0 | OFL-1.1 | https://github.com/Dicotype/Funnel |
+| JetBrains Mono (@fontsource-variable/jetbrains-mono) | 5.3.0 | OFL-1.1 | https://github.com/JetBrains/JetBrainsMono |
+
+Their licence files are kept under `crates/atomic/assets/console-licenses` and
+included in release archives under `licenses/console/`; the SBOM lists each
+package at the version the build recorded. The build's other npm dependencies
+are contributor tooling, pinned in `console/package-lock.json`, and nothing of
+them is in the binary.

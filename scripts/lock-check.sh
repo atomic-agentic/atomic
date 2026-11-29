@@ -3,36 +3,144 @@
 #
 # Check that every registry crate atomic shares with Codex resolves to a
 # version Codex's own Cargo.lock has at the pinned revision, unless
-# deps/lock-exceptions.toml lists the difference with a reason, and that
-# Reject V8 packages in the lockfile and in the binary’s dependency graph.
-# Use the v8 subcommand to check a lockfile, or v8-built for the release tree.
+# deps/lock-exceptions.toml lists the difference with a reason; that every
+# crate Codex's lockfile resolves from git, such as the forks Codex's patch
+# block pins, resolves here only to a version and source Codex's lockfile
+# has for it; and that Cargo.lock holds at most one built V8 version
+# (deps/v8.toml).
+#
+#   scripts/lock-check.sh                 # all three checks
+#   scripts/lock-check.sh git CODEX_LOCK LOCKFILE
+#                                         # only the git-source check, of
+#                                         # LOCKFILE against CODEX_LOCK
+#   scripts/lock-check.sh v8 [LOCKFILE]   # only the V8 check, of LOCKFILE
+#   scripts/lock-check.sh v8-built        # each V8 version deps/v8.toml lists
+#                                         # as unbuilt stays out of the build
+#                                         # graph (needs cargo: scripts/dev.sh)
+#
+# Codex's lockfile is read from CODEX_SRC (a clone of the Codex repository deps/codex.toml names) when set,
+# otherwise downloaded at the pinned revision.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Codex carries an unused rusty_v8 patch. Cargo records that separately
-# from the packages in the dependency graph.
-v8_check() {
-    if awk '/^\[\[/ { pkg = ($0 == "[[package]]") } pkg && /^name = "(v8|v8x|deno_core|deno_v8)"$/ { found = 1 } END { exit !found }' "$1"; then
-        echo "embedded runtime dependency found in $1" >&2
-        return 1
-    fi
-    echo "lockfile contains no V8 runtime packages"
+# The tests (scripts/lock-check-test.sh) point this at their own list.
+V8_TOML="${LOCK_CHECK_V8_TOML:-${ROOT}/deps/v8.toml}"
+
+# "crate version" for each [[unbuilt]] entry in deps/v8.toml.
+v8_unbuilt() {
+    awk '
+        /^\[/ { unbuilt = ($0 == "[[unbuilt]]"); crate = "" }
+        unbuilt && /^crate = / { gsub(/"/, "", $3); crate = $3 }
+        unbuilt && /^version = / && crate != "" { gsub(/"/, "", $3); print crate, $3 }
+    ' "${V8_TOML}" | sort -u
 }
-v8_built() {
-    local graph
-    graph="$(cargo tree --manifest-path "${ROOT}/Cargo.toml" --locked -p atomic-agentic -e normal,build --prefix none)" || return 1
-    if grep -Eq '^(v8|v8x|deno_core|deno_v8) v' <<<"${graph}"; then
-        echo "atomic links a V8 runtime dependency" >&2
-        return 1
+
+# Fails when LOCKFILE holds two V8 builds that are not listed as unbuilt. A
+# build is a V8 binding crate (v8, or deno_v8's alternative v8x) at one
+# version from one source, so one version from two sources is two builds;
+# entries under [[patch.unused]] are not in the graph.
+v8_check() {
+    local lockfile="$1" builds unbuilt built status=0
+    # "name version source" for each V8 package; "-" for a package with no source.
+    builds="$(awk '
+        function flush() { if (name == "v8" || name == "v8x") print name, version, (source == "" ? "-" : source) }
+        /^\[\[/ { if (in_package) flush(); in_package = ($0 == "[[package]]"); name = version = source = "" }
+        in_package && /^name = / { gsub(/"/, "", $3); name = $3 }
+        in_package && /^version = / { gsub(/"/, "", $3); version = $3 }
+        in_package && /^source = / { gsub(/"/, "", $3); source = $3 }
+        END { if (in_package) flush() }
+    ' "${lockfile}" | sort -u)"
+    unbuilt="$(v8_unbuilt)"
+    built="$(printf '%s\n' "${builds}" | sed '/^$/d' | while read -r name version source; do
+        printf '%s\n' "${unbuilt}" | grep -qxF "${name} ${version}" || echo "${name} ${version} ${source}"
+    done | sort -u)"
+    if [ "$(printf '%s\n' "${built}" | sed '/^$/d' | wc -l)" -gt 1 ]; then
+        echo "scripts/lock-check.sh: ${lockfile} holds more than one V8 build, and two V8 builds cannot be linked into one binary:" >&2
+        printf '%s\n' "${builds}" | sed 's/^/    /' >&2
+        echo "  converge on one version, or list a locked-but-unbuilt version in deps/v8.toml (see deps/README.md)" >&2
+        status=1
     fi
-    echo "atomic's dependency graph is V8-free"
+    while read -r name version; do
+        [ -n "${name}" ] || continue
+        if ! printf '%s\n' "${builds}" | grep -qF "${name} ${version} "; then
+            echo "scripts/lock-check.sh: deps/v8.toml lists ${name} ${version}, which ${lockfile} no longer holds; remove it" >&2
+            status=1
+        fi
+    done <<<"${unbuilt}"
+    [ "${status}" -eq 0 ] && echo "V8: $(printf '%s\n' "${built}" | sed '/^$/d' | wc -l) built version(s) in ${lockfile}, $(printf '%s\n' "${unbuilt}" | sed '/^$/d' | wc -l) locked but unbuilt"
+    return "${status}"
+}
+
+# "name version source" for each [[package]] in a lockfile; "-" for a package
+# with no source (a path dependency). Entries under [[patch.unused]] are not
+# in the graph.
+packages() {
+    awk '
+        function flush() { if (name != "") print name, version, (source == "" ? "-" : source) }
+        /^\[\[/ { if (in_package) flush(); in_package = ($0 == "[[package]]"); name = version = source = "" }
+        in_package && /^name = / { gsub(/"/, "", $3); name = $3 }
+        in_package && /^version = / { gsub(/"/, "", $3); version = $3 }
+        in_package && /^source = / { gsub(/"/, "", $3); source = $3 }
+        END { if (in_package) flush() }
+    ' "$1" | sort -u
+}
+
+# Fails when LOCKFILE resolves a crate that CODEX_LOCK resolves from git to
+# anything CODEX_LOCK does not have for that crate: another revision or
+# repository, crates.io, a path, or another version. A crate CODEX_LOCK
+# resolves from git is one Codex takes from a fork or a pinned commit, and
+# its lockfile is what Codex tested; one LOCKFILE does not hold at all is
+# not built, and is no difference.
+git_check() {
+    local codex_lock="$1" lockfile="$2" codex status=0 checked=0
+    codex="$(packages "${codex_lock}")"
+    while read -r name; do
+        [ -n "${name}" ] || continue
+        while read -r _ version source; do
+            [ -n "${version}" ] || continue
+            if ! awk -v n="${name}" -v v="${version}" -v s="${source}" '$1 == n && $2 == v && $3 == s { found = 1 } END { exit !found }' <<<"${codex}"; then
+                echo "scripts/lock-check.sh: ${lockfile} resolves ${name} ${version} from ${source}, but Codex's lockfile resolves ${name} only from git, as:" >&2
+                awk -v n="${name}" '$1 == n { print "    " $2, $3 }' <<<"${codex}" >&2
+                status=1
+            fi
+            checked=$((checked + 1))
+        done < <(packages "${lockfile}" | awk -v n="${name}" '$1 == n')
+    done < <(awk '$3 ~ /^git\+/ { print $1 }' <<<"${codex}" | sort -u)
+    [ "${status}" -eq 0 ] && echo "git sources: ${checked} package(s) of crates Codex resolves from git, each at Codex's version and source"
+    return "${status}"
+}
+
+# Proves each version deps/v8.toml lists as unbuilt is outside the graph cargo
+# builds, for every workspace feature and target.
+v8_built() {
+    local status=0 output
+    while read -r name version; do
+        [ -n "${name}" ] || continue
+        # A locked package outside the graph prints nothing (or, on older
+        # cargo, matches no package); one in the graph prints its tree.
+        if output="$(cargo tree --manifest-path "${ROOT}/Cargo.toml" --locked --workspace --all-features --target all \
+            -e normal,build,dev -i "${name}@${version}" 2>&1)"; then
+            if ! grep -q "nothing to print" <<<"${output}"; then
+                echo "scripts/lock-check.sh: deps/v8.toml lists ${name} ${version} as unbuilt, but the build graph includes it:" >&2
+                grep -v '^warning: patch\|^help:\|^ \{6\}' <<<"${output}" | sed 's/^/    /' >&2
+                status=1
+            fi
+        elif ! grep -q "did not match any packages" <<<"${output}"; then
+            echo "scripts/lock-check.sh: cargo tree failed for ${name} ${version}:" >&2
+            printf '%s\n' "${output}" | sed 's/^/    /' >&2
+            status=1
+        fi
+    done <<<"$(v8_unbuilt)"
+    [ "${status}" -eq 0 ] && echo "V8: every version deps/v8.toml lists as unbuilt stays out of the build graph"
+    return "${status}"
 }
 
 case "${1:-}" in
     v8) v8_check "${2:-${ROOT}/Cargo.lock}"; exit ;;
+    git) git_check "${2:?usage: scripts/lock-check.sh git CODEX_LOCK LOCKFILE}" "${3:?usage: scripts/lock-check.sh git CODEX_LOCK LOCKFILE}"; exit ;;
     v8-built) v8_built; exit ;;
     '') ;;
-    *) echo "usage: scripts/lock-check.sh [v8 [LOCKFILE] | v8-built]" >&2; exit 2 ;;
+    *) echo "usage: scripts/lock-check.sh [git CODEX_LOCK LOCKFILE | v8 [LOCKFILE] | v8-built]" >&2; exit 2 ;;
 esac
 REV="$(sed -n 's/^rev = "\(.*\)"$/\1/p' "${ROOT}/deps/codex.toml" | head -n1)"
 REPOSITORY="$(sed -n 's/^repository = "\(.*\)"$/\1/p' "${ROOT}/deps/codex.toml" | head -n1)"
@@ -81,5 +189,6 @@ while read -r name version; do
 done <"${WORK}/allowed.txt"
 
 [ "${status}" -eq 0 ] && echo "lockfile: $(wc -l <"${WORK}/differs.txt") listed differences from Codex ${REV}, none unlisted"
+git_check "${WORK}/codex.lock" "${ROOT}/Cargo.lock" || status=1
 v8_check "${ROOT}/Cargo.lock" || status=1
 exit "${status}"

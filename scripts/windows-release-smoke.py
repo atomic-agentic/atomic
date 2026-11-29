@@ -236,6 +236,8 @@ def main():
                      ["render", "atoms/implement-step.atom.astro", "--input", "fixtures/implement-step/quantity.input.json"]]:
             subprocess.run([exe, *args], cwd=project, env=env, check=True, timeout=120)
         context_checkpoint(exe, env)
+        # The catalog checks and a captured helper renders with PATH empty.
+        subprocess.run([sys.executable, ROOT / "scripts/release-helper-smoke.py", exe], check=True, timeout=900)
         # Reuse the project to cover Codex's already-provisioned helper cache.
         for _ in range(2):
             coding_turn(exe, project, dest / "repository", state, env)
