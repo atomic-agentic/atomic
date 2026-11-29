@@ -4960,10 +4960,14 @@ where
     }
     let mut config = new_config(&endpoint, codex_home, cwd, paths.0.clone()).await?;
     // What Codex records of its threads goes with the project's private
-    // state, which every project's commands are denied by one entry.
-    if let Some(records) = codex_records(guard)? {
+    // state, which every project's commands are denied by one entry: the
+    // server the thread runs on keeps them there, in its home (see the
+    // server plan below), and the thread's configuration names the same.
+    // `scripts/controls/codex-records-private.row` switches this off.
+    let records = codex_records(guard)?;
+    if let Some(records) = &records {
         config.sqlite = SqliteConfig::from_sqlite_home_with_nfs_enforcement(
-            AbsolutePathBuf::from_absolute_path(&records)
+            AbsolutePathBuf::from_absolute_path(records)
                 .context("resolve the Codex records' directory")?,
             /*enforce_delete_on_nfs*/ false,
         );
@@ -5055,7 +5059,6 @@ where
     // the Codex home (see [`NoHostInstructions`]).
     let user_instructions_provider: Arc<dyn UserInstructionsProvider> =
         Arc::new(NoHostInstructions);
-    let records = codex_records(guard)?;
     let hosted = app_server::Hosted::for_plan(app_server::ServerPlan {
         paths,
         codex_home,
