@@ -480,7 +480,8 @@ fn get(addr: SocketAddr, path: &str) -> Response {
     request(addr, "GET", path, &[&addr.to_string()])
 }
 
-/// Every response of the console carries the security headers.
+/// Every response of the console carries the security headers; what the API
+/// or a link answers, `what` naming its path, the browser must not store.
 fn assert_secure(response: &Response, what: &str) {
     assert_eq!(response.header("content-security-policy"), CSP, "{what}");
     assert_eq!(
@@ -500,7 +501,12 @@ fn assert_secure(response: &Response, what: &str) {
         "same-origin",
         "{what}"
     );
-    assert_eq!(response.header("cache-control"), "no-cache", "{what}");
+    let kept = if what.starts_with("/api/v0") || what.starts_with("/open/") {
+        "no-store"
+    } else {
+        "no-cache"
+    };
+    assert_eq!(response.header("cache-control"), kept, "{what}");
 }
 
 /// A script the overview page loads, by its path.
@@ -569,6 +575,7 @@ fn serve_serves_the_console_with_its_security_headers() {
         "/api/v0/gates",
         "/api/v0/nothing",
         "/api/v0",
+        "/api/v0/",
     ] {
         let response = get(addr, path);
         assert_eq!(response.status, 401, "{path}");
@@ -1340,7 +1347,7 @@ impl Browser {
             String::from_utf8_lossy(&opened.body)
         );
         assert_eq!(opened.header("location"), "/");
-        assert_secure(&opened, "an opened link");
+        assert_secure(&opened, path);
         assert_no_cors(&opened, "an opened link");
         let set = opened.header("set-cookie").to_owned();
         let mut attributes = set.split("; ");
@@ -1465,6 +1472,11 @@ fn serve_on_a_terminal_prints_a_link_that_opens_one_session_once() {
             "{site}"
         );
     }
+    // Asked with HEAD, the link answers nothing and is not spent.
+    let asked = request(addr, "HEAD", &link, &[&addr.to_string()]);
+    assert_eq!(asked.status, 405, "HEAD spent or answered the link");
+    assert_eq!(asked.header("allow"), "GET");
+    assert_secure(&asked, &link);
     let browser = Browser::open(addr, &link);
 
     // A link opens once; a token atomic never made opens nothing.
@@ -1486,6 +1498,7 @@ fn serve_on_a_terminal_prints_a_link_that_opens_one_session_once() {
             "{refused}"
         );
         assert_no_cors(&response, &refused);
+        assert_secure(&response, &refused);
     }
 
     // The session reads the API; a cookie this console did not set, or two
@@ -1506,6 +1519,21 @@ fn serve_on_a_terminal_prints_a_link_that_opens_one_session_once() {
     let response = browser.get("/api/v0/session", &[("Sec-Fetch-Site", "same-origin")]);
     assert_eq!(response.status, 200);
     assert_no_cors(&response, "the session");
+    // Another app's cookie on the same host, of any bytes, does not stand in
+    // the way.
+    let beside = format!("other=caf\u{e9}; {}; more=\u{2603}", browser.cookie);
+    let response = request_with(
+        addr,
+        "GET",
+        "/api/v0/session",
+        &[("Host", &host), ("Cookie", &beside)],
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
     // Another site's page reads nothing, even with the session.
     let response = browser.get("/api/v0/session", &[("Sec-Fetch-Site", "cross-site")]);
     assert_eq!(response.status, 403);
@@ -1634,6 +1662,20 @@ fn serve_off_a_terminal_prints_no_link() {
     );
 }
 
+/// The time now, in milliseconds since the Unix epoch.
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock")
+        .as_millis()
+}
+
+/// What a link file left for the holder whose lock token is `holder` holds,
+/// made at `made`.
+fn link_file(holder: &str, made: u128) -> String {
+    format!("{holder}\n{made}\n")
+}
+
 /// The SHA-256 of `token`, as the name of the file a link is left in.
 fn link_file_name(token: &str) -> String {
     use sha2::Digest;
@@ -1648,10 +1690,17 @@ fn link_file_name(token: &str) -> String {
 fn bare_atomic_on_a_terminal_gives_a_link_to_the_console_a_running_serve_serves() {
     let dir = scratch("held-link");
     let project = dir.join("project");
+    // A link an earlier holder's console was left goes as this one starts.
+    let links = private_dir(&dir, &project).join("console-links");
+    std::fs::create_dir_all(&links).expect("the links");
+    std::fs::write(links.join("left-before"), "an earlier holder's link").expect("a link");
     let (mut holder, default) = start_on_default(|| command(&dir, &project, &["serve"]));
     holder.wait_for("serving until stopped");
+    assert!(
+        !links.join("left-before").exists(),
+        "an earlier holder's link outlived the start"
+    );
     let (_, holder_token) = lock_holder(&dir, &project);
-    let links = private_dir(&dir, &project).join("console-links");
 
     let mut bare = Running::on_a_terminal(with_default(command(&dir, &project, &[]), default));
     let (at, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
@@ -1662,10 +1711,16 @@ fn bare_atomic_on_a_terminal_gives_a_link_to_the_console_a_running_serve_serves(
     // Only the token's SHA-256 is on disk, with the holder's token for this
     // taking of the lock.
     let left = links.join(link_file_name(token));
-    assert_eq!(
-        std::fs::read_to_string(&left).expect("the link left"),
-        holder_token
-    );
+    let said = std::fs::read_to_string(&left).expect("the link left");
+    let mut lines = said.lines();
+    assert_eq!(lines.next(), Some(holder_token.as_str()), "{said:?}");
+    let made: u128 = lines
+        .next()
+        .and_then(|m| m.parse().ok())
+        .unwrap_or_else(|| panic!("no time of making in {said:?}"));
+    let now = now_millis();
+    assert!(made <= now && now - made < 60_000, "{said:?}");
+    assert_eq!(lines.next(), None, "{said:?}");
     assert_eq!(
         files_holding(&dir, token),
         Vec::<PathBuf>::new(),
@@ -1679,18 +1734,31 @@ fn bare_atomic_on_a_terminal_gives_a_link_to_the_console_a_running_serve_serves(
 
     // A link left for another taking of the lock opens nothing, and goes.
     use std::os::unix::fs::PermissionsExt;
+    let now = now_millis();
     let stale = "1".repeat(64);
     std::fs::write(
         links.join(link_file_name(&stale)),
-        "a previous holder's token",
+        link_file("a previous holder's token", now),
     )
     .expect("a stale link");
     assert_eq!(get(default, &open_path(&stale)).status, 403);
     assert!(!links.join(link_file_name(&stale)).exists());
+    // Nor does one made more than ten minutes ago, or not yet made.
+    for (token, made) in [
+        ("5".repeat(64), now - 11 * 60 * 1000),
+        ("6".repeat(64), now + 60 * 1000),
+    ] {
+        std::fs::write(
+            links.join(link_file_name(&token)),
+            link_file(&holder_token, made),
+        )
+        .expect("a link");
+        assert_eq!(get(default, &open_path(&token)).status, 403, "made {made}");
+    }
     // Nor does a link to the holder's words: only a file is a link.
     let linked = "2".repeat(64);
     let words = dir.join("words");
-    std::fs::write(&words, &holder_token).expect("the holder's token");
+    std::fs::write(&words, link_file(&holder_token, now)).expect("the holder's token");
     std::os::unix::fs::symlink(&words, links.join(link_file_name(&linked))).expect("a link");
     assert_eq!(get(default, &open_path(&linked)).status, 403);
     // One that cannot be read, in a directory that cannot be searched or
@@ -1698,7 +1766,7 @@ fn bare_atomic_on_a_terminal_gives_a_link_to_the_console_a_running_serve_serves(
     // opens once it can be read.
     let unread = "3".repeat(64);
     let file = links.join(link_file_name(&unread));
-    std::fs::write(&file, &holder_token).expect("a link");
+    std::fs::write(&file, link_file(&holder_token, now)).expect("a link");
     std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o000)).expect("mode 000");
     let refused = get(default, &open_path(&unread));
     std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o700)).expect("mode 700");
@@ -1716,12 +1784,13 @@ fn bare_atomic_on_a_terminal_gives_a_link_to_the_console_a_running_serve_serves(
     // One that cannot be removed opens nothing, since it could open again.
     let kept = "4".repeat(64);
     let file = links.join(link_file_name(&kept));
-    std::fs::write(&file, &holder_token).expect("a link");
+    std::fs::write(&file, link_file(&holder_token, now)).expect("a link");
     std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o500)).expect("mode 500");
     let refused = get(default, &open_path(&kept));
     std::fs::set_permissions(&links, std::fs::Permissions::from_mode(0o700)).expect("mode 700");
     assert_eq!(refused.status, 403, "a link that cannot be removed");
     assert!(file.exists(), "a link in a mode-500 directory went");
+    Browser::open(default, &open_path(&kept));
 
     holder.stop();
     assert!(!links.exists(), "the links outlive the console");
@@ -2020,6 +2089,7 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         let etag = etag.unwrap_or_else(|| panic!("{path} has no ETag"));
         let again = browser.get(path, &[("If-None-Match", &etag)]);
         assert_eq!(again.status, 304, "{path}");
+        assert_secure(&again, path);
         assert!(again.body.is_empty(), "{path}");
         assert_eq!(again.header("etag"), etag, "{path}");
     }
@@ -2045,6 +2115,8 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     assert_eq!(goals[0]["id"], "goal-review", "{goals}");
 
     // An error is the one its command prints, with a status of its own.
+    let long_phrase = "x".repeat(257);
+    let long_search = format!("/api/v0/graph/search?q={long_phrase}");
     for (path, args, status) in [
         ("/api/v0/runs/nothing", vec!["runs", "show", "nothing"], 404),
         (
@@ -2060,6 +2132,26 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         (
             "/api/v0/graph/ready?limit=0",
             vec!["graph", "ready", "--limit", "0"],
+            400,
+        ),
+        (
+            "/api/v0/graph/search?q=item&limit=0",
+            vec!["graph", "search", "item", "--limit", "0"],
+            400,
+        ),
+        (
+            "/api/v0/graph/search?q=item&limit=101",
+            vec!["graph", "search", "item", "--limit", "101"],
+            400,
+        ),
+        (
+            "/api/v0/graph/search?q=item&status=bogus",
+            vec!["graph", "search", "item", "--status", "bogus"],
+            400,
+        ),
+        (
+            long_search.as_str(),
+            vec!["graph", "search", long_phrase.as_str()],
             400,
         ),
     ] {
@@ -2082,6 +2174,12 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         ("/api/v0/graph/search", 400, "console.bad_request"),
         ("/api/v0/graph/ready?limit=x", 400, "console.bad_request"),
         ("/api/v0/runs/%ff", 400, "console.bad_request"),
+        ("/api/v0/graph/search?q=%FF", 400, "console.bad_request"),
+        ("/api/v0/graph/search?q=%", 400, "console.bad_request"),
+        ("/api/v0/graph/search?q%C3=x", 400, "console.bad_request"),
+        ("/api/v0/session?anything=1", 400, "console.bad_request"),
+        ("/api/v0/", 404, "console.no_endpoint"),
+        ("/api/v0", 404, "console.no_endpoint"),
         ("/api/v0/runs", 404, "console.no_endpoint"),
         ("/api/v0/runs/", 404, "console.no_endpoint"),
         ("/api/v0/definitions", 404, "console.no_endpoint"),
@@ -2122,4 +2220,124 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     }
     bare.stop();
     drop(lock);
+}
+
+/// `atomic serve` on a terminal with its console at a free port, and a
+/// browser holding the session its link opened.
+#[cfg(unix)]
+fn serving_with_a_session(command: Command) -> (Running, Browser) {
+    let mut serve = Running::on_a_terminal(command);
+    let (addr, link) = wait_for_link(&mut serve, "atomic serve: open the console with http://");
+    serve.wait_for("serving until stopped");
+    (serve, Browser::open(addr, &link))
+}
+
+/// The `setting`'s row in a configuration document.
+fn setting<'a>(config: &'a serde_json::Value, setting: &str) -> &'a serde_json::Value {
+    config["settings"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["setting"] == setting))
+        .unwrap_or_else(|| panic!("no {setting} in {config}"))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_and_an_idle_session_lapse() {
+    let dir = scratch("lapse");
+    let project = dir.join("project");
+    let mut serve_command = command(&dir, &project, &["serve", "--console-addr", "127.0.0.1:0"]);
+    serve_command
+        .env("ATOMIC_TEST_CONSOLE_LINK_SECS", "3")
+        .env("ATOMIC_TEST_CONSOLE_IDLE_SECS", "3");
+    let mut serve = Running::on_a_terminal(serve_command);
+    let (addr, printed) = wait_for_link(&mut serve, "atomic serve: open the console with http://");
+    serve.wait_for("serving until stopped");
+    // A link bare `atomic` leaves, opened at once, opens a session.
+    let mut bare = Running::on_a_terminal(command(&dir, &project, &[]));
+    let (_, left) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &left);
+    assert_eq!(browser.get("/api/v0/session", &[]).status, 200);
+    // Past their lifetime, the printed link and one left opens nothing.
+    let mut bare = Running::on_a_terminal(command(&dir, &project, &[]));
+    let (_, late) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    std::thread::sleep(Duration::from_secs(4));
+    for link in [&printed, &late] {
+        let refused = get(addr, link);
+        assert_eq!(refused.status, 403, "{link} opened after its lifetime");
+        assert!(
+            String::from_utf8_lossy(&refused.body)
+                .contains("opened before, or atomic did not make it"),
+            "{link}"
+        );
+    }
+    // And a session idle past its limit is gone.
+    let response = browser.get("/api/v0/session", &[]);
+    assert_eq!(response.status, 401, "an idle session lasted");
+    assert_eq!(error_kind(&response), "console.no_session");
+    serve.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_configurations_answer_shows_the_model_endpoint_masked() {
+    let dir = scratch("config-mask");
+    let project = dir.join("project");
+    let url = format!("http://user:{URL_PASSWORD}@127.0.0.1:9/v1");
+    let with = |mut command: Command| {
+        command
+            .env("ATOMIC_MODEL_BASE_URL", &url)
+            .env("ATOMIC_MODEL", "fixture-model");
+        command
+    };
+    let (serve, browser) = serving_with_a_session(with(command(
+        &dir,
+        &project,
+        &["serve", "--console-addr", "127.0.0.1:0"],
+    )));
+    let (status, _, answered) = api_get(&browser, "/api/v0/config");
+    assert_eq!(status, 200, "{answered}");
+    assert_eq!(
+        setting(&answered, "model.base_url")["value"],
+        "http://***@127.0.0.1:9/v1",
+        "{answered}"
+    );
+    let printed = finished(with(command(&dir, &project, &["--json", "config"])));
+    let printed: serde_json::Value = serde_json::from_slice(&printed.stdout).expect("JSON");
+    assert_eq!(answered, printed);
+    serve.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_configurations_answer_is_redacted() {
+    let dir = scratch("config-redact");
+    let project = dir.join("project");
+    // A value no masking touches, which only redaction hides.
+    let token = concat!("ghp_", "SAMPLE0123456789", "abcdefghijklmnopqrstuv");
+    let with = |mut command: Command| {
+        command.env("ATOMIC_MODEL", token);
+        command
+    };
+    let (serve, browser) = serving_with_a_session(with(command(
+        &dir,
+        &project,
+        &["serve", "--console-addr", "127.0.0.1:0"],
+    )));
+    let response = browser.get("/api/v0/config", &[]);
+    assert_eq!(response.status, 200);
+    let body = String::from_utf8_lossy(&response.body).into_owned();
+    assert!(
+        !body.contains("SAMPLE0123456789"),
+        "the token showed: {body}"
+    );
+    let answered: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+    let name = setting(&answered, "model.name")["value"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no model name in {answered}"))
+        .to_owned();
+    assert!(name.contains("[REDACTED]"), "{name}");
+    let printed = finished(with(command(&dir, &project, &["--json", "config"])));
+    let printed: serde_json::Value = serde_json::from_slice(&printed.stdout).expect("JSON");
+    assert_eq!(answered, printed);
+    serve.stop();
 }

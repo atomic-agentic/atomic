@@ -18,8 +18,8 @@
 //!
 //! An error the command would report is answered with the document its
 //! `--json` prints, `{"error": {kind, description, action}}`: status 404 for
-//! a run or a graph item that is not there, 400 for a `limit` the command
-//! refuses, 500 for any other. A request
+//! a run or a graph item that is not there, 400 for a `limit`, phrase or
+//! status the command refuses, 500 for any other. A request
 //! the API cannot read, an unknown or repeated parameter or a path segment
 //! that is not percent-encoded UTF-8, gets 400 (`console.bad_request`), and
 //! an unknown path 404 (`console.no_endpoint`). Each answer carries an
@@ -105,12 +105,25 @@ impl From<anyhow::Error> for Refused {
 /// `text` with its percent-escapes decoded: `None` for a malformed escape or
 /// a result that is not UTF-8.
 fn decoded(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
+    decoded_bytes(text.as_bytes())
+}
+
+/// A query's name or value decoded, `+` as a space: `None` for a malformed
+/// escape or a result that is not UTF-8.
+fn decoded_form(text: &str) -> Option<String> {
+    let spaced: Vec<u8> = text
+        .bytes()
+        .map(|b| if b == b'+' { b' ' } else { b })
+        .collect();
+    decoded_bytes(&spaced)
+}
+
+fn decoded_bytes(bytes: &[u8]) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at] == b'%' {
-            let hex = text.get(at + 1..at + 3)?;
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             at += 3;
         } else {
@@ -121,18 +134,26 @@ fn decoded(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The parameters of `query`, each named in `allowed` at most once.
-fn parameters(query: Option<&str>, allowed: &[&str]) -> Result<BTreeMap<String, String>, Refused> {
+/// The parameters of `query`, each named in `allowed` at most once, each
+/// name and value percent-encoded UTF-8.
+pub(crate) fn parameters(
+    query: Option<&str>,
+    allowed: &[&str],
+) -> Result<BTreeMap<String, String>, Refused> {
     let mut out = BTreeMap::new();
-    for (name, value) in url::form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
+    for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let (Some(name), Some(value)) = (decoded_form(name), decoded_form(value)) else {
+            return Err(Refused::bad(
+                "a query parameter is not percent-encoded UTF-8",
+            ));
+        };
         if !allowed.contains(&name.as_ref()) {
             return Err(Refused::bad(format!(
                 "this endpoint takes no parameter {name:?}"
             )));
         }
-        let repeated = out
-            .insert(name.clone().into_owned(), value.into_owned())
-            .is_some();
+        let repeated = out.insert(name.clone(), value).is_some();
         if repeated {
             return Err(Refused::bad(format!(
                 "the parameter {name:?} is given twice"
@@ -251,14 +272,16 @@ impl Api {
                     ));
                 };
                 let limit = number(&given, "limit", crate::graph::SEARCH_LIMIT)?;
+                let status = given.get("status").map(String::as_str);
+                // What the search refuses is the request's doing: answered
+                // with the command's error, as a bad request.
+                let refused = !crate::graph::search_is_valid(phrase, status, limit);
                 let store = crate::graph::inspection_store(&self.state).await?;
-                Ok(crate::graph::search_document(
-                    &store,
-                    phrase,
-                    given.get("status").map(String::as_str),
-                    limit,
-                )
-                .await?)
+                match crate::graph::search_document(&store, phrase, status, limit).await {
+                    Ok(found) => Ok(found),
+                    Err(e) if refused => Err(Refused::Command(StatusCode::BAD_REQUEST, e)),
+                    Err(e) => Err(e.into()),
+                }
             }
             ["goals"] => {
                 none(query)?;

@@ -9,8 +9,9 @@
 //! the address the console is bound to (or `localhost` at its port) is
 //! refused, so a page on another site whose name an attacker points at this
 //! machine (DNS rebinding) reads nothing. That check is not authentication:
-//! any program on this machine can still ask. Only `GET` and `HEAD` are
-//! served. A path names one embedded file, by plain segments only; a page's
+//! any program on this machine can still ask. Pages are served to `GET` and
+//! `HEAD`, the API to those and `POST`, a link to `GET` only; every other
+//! method gets 405. A path names one embedded file, by plain segments only; a page's
 //! directory asked for without its trailing slash is redirected to it, and
 //! anything else is 404: no directory is listed and nothing outside the
 //! embedded set is read.
@@ -20,7 +21,8 @@
 //! holding a session that a link atomic printed on its own terminal opened,
 //! and a request that changes anything must come from the console's own
 //! origin with the session's CSRF token besides (see [`session`]). No
-//! response carries a CORS header.
+//! response carries a CORS header, and no answer of the API or a link may be
+//! stored by the browser (`Cache-Control: no-store`).
 
 mod api;
 mod session;
@@ -255,8 +257,9 @@ pub fn served_by(state: &ProjectState, holder: &LockHolder) -> Option<String> {
 /// every response given the security headers.
 fn router(served: Served) -> Router {
     Router::new()
-        .route("/open/{token}", axum::routing::get(open))
+        .route("/open/{token}", axum::routing::any(open))
         .route("/api/v0", axum::routing::any(api))
+        .route("/api/v0/", axum::routing::any(api))
         .route("/api/v0/{*rest}", axum::routing::any(api))
         .fallback(page)
         .layer(middleware::from_fn_with_state(served.clone(), guard))
@@ -303,9 +306,20 @@ fn fetched_from(headers: &HeaderMap, allowed: &[&str]) -> bool {
 /// from another site's page is refused.
 async fn open(
     State(served): State<Served>,
+    method: Method,
     axum::extract::Path(token): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    // Only a browser opening the link spends it: not a `HEAD` that asks
+    // what is there.
+    if method != Method::GET {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET")],
+            "a link to the console is opened with GET only\n",
+        )
+            .into_response();
+    }
     if !fetched_from(&headers, &["none", "same-origin"]) {
         return (
             StatusCode::FORBIDDEN,
@@ -428,7 +442,13 @@ async fn api(
     }
     let path = uri.path().to_owned();
     match (write, path.as_str()) {
-        (false, "/api/v0/session") => api::polled(headers, &serde_json::json!({"csrf": csrf})),
+        (false, "/api/v0/session") => match api::parameters(uri.query(), &[]) {
+            Ok(_) => api::polled(headers, &serde_json::json!({"csrf": csrf})),
+            Err(refused) => {
+                let (status, document) = refused.answer();
+                json_response(status, &document)
+            }
+        },
         (true, "/api/v0/session/close") => match served.sessions.close(headers) {
             Some(cleared) => (
                 StatusCode::OK,
@@ -484,6 +504,7 @@ fn authority_is_ours(host: &str, bound: SocketAddr) -> bool {
 
 /// Give every response the console's security headers.
 async fn secure(request: Request, next: Next) -> Response {
+    let private = holds_records(request.uri().path());
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     for (name, value) in [
@@ -496,14 +517,29 @@ async fn secure(request: Request, next: Next) -> Response {
     }
     // Another site's page may neither load the console's files nor share a
     // browsing context with it, and nothing is served from a stale cache.
+    // What the API answers, and a link's answer, are not kept by the
+    // browser at all: its cache is on disk.
+    let cache = if private { "no-store" } else { "no-cache" };
     for (isolation, value) in [
         ("cross-origin-resource-policy", "same-origin"),
         ("cross-origin-opener-policy", "same-origin"),
-        ("cache-control", "no-cache"),
+        ("cache-control", cache),
     ] {
         headers.insert(isolation, HeaderValue::from_static(value));
     }
     response
+}
+
+/// Whether an answer to `path` is the API's or a link's, which no browser
+/// keeps.
+fn holds_records(path: &str) -> bool {
+    if path.starts_with("/open/") {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/v0") else {
+        return false;
+    };
+    rest.chars().next().unwrap_or('/') == '/'
 }
 
 /// One embedded page or file, or 404.

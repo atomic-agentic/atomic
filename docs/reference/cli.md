@@ -350,25 +350,31 @@ error is a terminal, `atomic serve` (and bare `atomic`) prints, after the
 console's URL:
 
 ```text
-atomic serve: open the console with http://127.0.0.1:7357/open/<token> (it opens once, in one browser)
+atomic serve: open the console with http://127.0.0.1:7357/open/<token> (it opens once, in one browser, within 10 minutes)
 ```
 
 The token is 64 random hex digits, new each time, and opens one browser
-session once: opening the link sets a session cookie (`HttpOnly`,
-`SameSite=Strict`, named `atomic-console-<port>`) and redirects to the
-console. Opening the same link again, or any token atomic did not make, gets
+session once, within 10 minutes of being printed: opening the link with `GET`
+sets a session cookie (`HttpOnly`, `SameSite=Strict`, named
+`atomic-console-<port>`) and redirects to the console. Opening the same link
+again, a link older than 10 minutes, or any token atomic did not make, gets
 403, and so does a link followed from another site's page (`Sec-Fetch-Site`
-`cross-site` or `same-site`). The token is never written to a file, the
-environment or the project: atomic keeps only its SHA-256, in memory, and
-prints the link only when standard error is a terminal. Anywhere else, such as
-under a supervisor that writes stderr to a log, it prints instead:
+`cross-site` or `same-site`), which leaves the link unspent. Any other method,
+`HEAD` included, gets 405 and leaves the link unspent too. A session ends after
+12 hours without a request, or when atomic stops. The token is never written to
+a file, the environment or the project by atomic: it keeps only its SHA-256, in
+memory, and prints the link only when standard error is a terminal, never to a
+pipe or a file. A terminal can still be recorded (`script`, tmux's
+`pipe-pane`, a container's log under `docker run -t`), which is why a link
+opens once and lapses. Where standard error is no terminal, such as under a
+supervisor that writes it to a log, atomic prints instead:
 
 ```text
 atomic serve: the console's link is printed on a terminal only; run `atomic` in this project from a terminal for one
 ```
 
 Running bare `atomic` in the project from a terminal then gives a link to that
-console (see below). A session lasts until the browser or atomic stops.
+console (see below).
 
 Every request under `/api/v0/` must carry the session cookie, or it gets 401
 with `{"error": {"kind": "console.no_session", …}}`, whatever the path. A
@@ -380,20 +386,25 @@ gets 403 (`console.cross_origin`); a missing or `null` `Origin` is refused. It
 must carry the session's CSRF token in `X-Atomic-Csrf` too, or it gets 403
 (`console.csrf`). The console's page reads the token from
 `GET /api/v0/session`, which answers `{"csrf": "<token>"}`, and
-`POST /api/v0/session/close` ends the session. So a program on this machine
-that reaches the console's port without the session reads nothing from the API
-and changes nothing. On Linux an atom's commands are kept out further: an exec
+`POST /api/v0/session/close` ends the session. Everything under `/api/v0/`,
+errors and 304s included, and every answer to `/open/`, carries
+`Cache-Control: no-store`, so the browser keeps none of it in its cache; the
+pages carry `no-cache`. So a program on this machine that reaches the
+console's port without the session reads nothing from the API and changes
+nothing. On Linux an atom's commands are kept out further: an exec
 atom's command reaches no loopback address at all (see
 [network access](atom-files.md#network-access)), and the files that name the
 console and its links are in the project's private state, which every atom's
 commands are denied.
 
-Two limits. On macOS an exec atom's commands run unconfined (Windows refuses
+Three limits. On macOS an exec atom's commands run unconfined (Windows refuses
 them; see [availability](availability.md)), so there they can read and write
 the project's private state, where a link file can be left, as they can its
-store. And a browser sends a cookie to every port of the
-host it was set for, so the session cookie also reaches another server you
-open in that browser at `127.0.0.1` on another port.
+store. A browser sends a cookie to every port of the host it was set for, so
+the session cookie also reaches another server you open in that browser at
+`127.0.0.1` on another port. And a browser keeps its cookies on disk, in its
+profile, which atoms' commands can read today: while a session is open, a
+command that reads the cookie there and reaches the port can use it.
 
 #### The read API
 
@@ -415,9 +426,10 @@ in the JSON the matching `--json` command prints, made by the same code:
 
 An error the command would report is answered with the document its `--json`
 prints, `{"error": {"kind", "description", "action"}}`: status 404 for a run or
-a graph item that is not there, 400 for a `limit` the command refuses, and 500
-for any other. A parameter the endpoint does not take, one given twice, a value
-it cannot read or a path segment that is not percent-encoded UTF-8 gets 400
+a graph item that is not there, 400 for a `limit`, search phrase or status the
+command refuses, and 500 for any other. A parameter the endpoint does not take
+(`/api/v0/session` takes none), one given twice, a value it cannot read, or a
+path segment or parameter that is not percent-encoded UTF-8 gets 400
 (`console.bad_request`); a path it does not serve, 404 (`console.no_endpoint`);
 and a `POST` to any of them that passes the checks above, 405. Every answer carries an `ETag` of its body,
 and a request whose `If-None-Match` names it gets 304 with no body, so a page
@@ -444,10 +456,11 @@ below. Outside a project, bare `atomic` prints help.
 
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,
-as a file in the project's private state (`console-links/`); the holder takes
+as a file in the project's private state (`console-links/`), with the time it
+was made; the holder takes
 that file as the link is opened, so it opens once, and refuses one left for an
-earlier taking of the lock, one that is not a regular file and one it cannot
-read or remove. The holder clears the directory when it starts serving and
+earlier taking of the lock, one made more than 10 minutes ago or later than
+now, one that is not a regular file and one it cannot read or remove. The holder clears the directory when it starts serving and
 when it stops. Where no file can be written there, bare `atomic` warns and
 prints no link.
 

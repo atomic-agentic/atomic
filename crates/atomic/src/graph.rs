@@ -496,6 +496,19 @@ pub(crate) async fn show_document(
     Ok(Some(value))
 }
 
+/// Whether `atomic graph search` takes this phrase, status and limit: a
+/// phrase of 1 to 256 bytes once trimmed, a status the graph knows, and 1
+/// to 100 results, as the store requires.
+pub(crate) fn search_is_valid(query: &str, status: Option<&str>, limit: usize) -> bool {
+    let query = query.trim();
+    let phrase = !query.is_empty() && query.len() <= 256;
+    let known = match status {
+        Some(status) => Status::parse(status).is_some(),
+        None => true,
+    };
+    phrase && known && (1..=100).contains(&limit)
+}
+
 /// The error of an item `id` that is not in the graph.
 pub(crate) fn not_found(id: &str) -> anyhow::Error {
     anyhow::anyhow!("graph item {id} not found")

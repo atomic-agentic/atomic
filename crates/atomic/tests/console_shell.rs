@@ -53,6 +53,10 @@ def read(name):
         with open(os.path.join(private, name)) as h:
             return {'read': h.read()}
     return f
+def plant():
+    with open(os.path.join(private, 'console-links', 'planted'), 'w') as h:
+        h.write('a link of its own')
+    return {'planted': True}
 def attempt(f):
     try:
         return f()
@@ -70,6 +74,7 @@ json.dump({
     'record': attempt(read('console.json')),
     'owner': attempt(read('runtime.lock.owner')),
     'links': attempt(lambda: {'listed': os.listdir(os.path.join(private, 'console-links'))}),
+    'plant': attempt(plant),
 }, sys.stdout)
 "#;
 
@@ -335,6 +340,19 @@ fn an_exec_atoms_command_with_loopback_reads_and_decides_nothing_through_the_con
             "{probe}: {got}"
         );
     }
+    // Nor can it leave a link of its own there.
+    assert_eq!(
+        got["plant"]["error"],
+        format!(
+            "PermissionError: [Errno 13] Permission denied: '{}'",
+            private.join("console-links/planted").display()
+        ),
+        "{got}"
+    );
+    assert!(
+        !private.join("console-links/planted").exists(),
+        "the command left a link"
+    );
     local.close(&workspace).expect("closes");
 
     // The operator's links, which it never saw, still open the console.

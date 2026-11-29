@@ -201,9 +201,9 @@ console from the binary on loopback (`atomic serve` not on a shared store unless
 `--console-addr` is given; bare `atomic` on any store), its pages on sample
 records for now
 ([CLI reference](cli.md#the-local-console)). A link printed on atomic's own
-terminal opens a browser session once; everything under `/api/v0/` needs that
-session, and a write also the console's own origin and the session's CSRF
-token. Its read API, `/api/v0`, answers runs (one at a time), gates, parks,
+terminal opens a browser session once, within 10 minutes, and the session
+lapses after 12 idle hours; everything under `/api/v0/` needs that session,
+and a write also the console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (one at a time), gates, parks,
 the work graph (ready, show, search), goals and the resolved configuration in
 the matching `--json` commands' shapes, with conditional GET; there is no
 endpoint yet for a list of runs, definitions or eval reports. Its decisions
