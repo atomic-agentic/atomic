@@ -21,12 +21,26 @@
 //! Codex's releases for an update and its plugins; a requirement the
 //! machine's managed Codex configuration sets still wins over them, as it
 //! wins over any setting.
+//!
+//! While the client runs, atomic keeps its own redacting panic hook as the
+//! process's: Codex's client replaces it with its own as it starts, which
+//! would write a panic's message unredacted, and atomic puts its own back
+//! (see [`keeping_the_panic_hook`]). It may also set this process's standard
+//! error aside while the client draws on the terminal
+//! ([`TerminalClient::stderr_log`]). When the client closes, it prints no
+//! hint to resume its session with `codex`: that command does not reach
+//! atomic's app-server, and the hint would quote the session's name, which
+//! a model wrote.
 
 use crate::codex::CodexPaths;
 use anyhow::{Context, bail};
 use clap::Parser;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[cfg(unix)]
+mod aside;
 
 /// The name the client's command line is parsed under, in its usage and
 /// errors.
@@ -48,7 +62,19 @@ pub struct TerminalClient {
     /// a private directory, made if missing, outside the Codex home (the
     /// caller's choice; nothing here checks that it is outside).
     pub records: PathBuf,
+    /// Where what this process writes to its standard error goes while the
+    /// client is open, so that nothing draws over it: a file made private
+    /// (`0600`, never through a link), each line redacted as atomic's own
+    /// log lines are, whoever wrote it. When the client closes, standard
+    /// error is put back and its last lines are said again there. `None`
+    /// leaves standard error as it is. Linux and macOS only; elsewhere it
+    /// is refused.
+    pub stderr_log: Option<PathBuf>,
 }
+
+/// How often, while the client runs, atomic looks whether its panic hook is
+/// still the process's.
+const HOOK_CHECK: Duration = Duration::from_millis(50);
 
 /// The client's command line, as Codex's own `codex-tui` binary parses it:
 /// root `-c` overrides, then the client's flags.
@@ -70,8 +96,9 @@ impl TerminalClient {
     /// Refused, before anything starts: a process that did not start through
     /// [`crate::codex::dispatch`], a `CODEX_HOME` that is not
     /// [`TerminalClient::codex_home`], a remote address Codex does not take,
-    /// and a records directory that is not an absolute path in plain text or
-    /// cannot be made private.
+    /// a records directory that is not an absolute path in plain text or
+    /// cannot be made private, and a [`TerminalClient::stderr_log`] that
+    /// cannot be opened privately.
     pub async fn run(self, paths: &CodexPaths) -> anyhow::Result<i32> {
         // `scripts/controls/codex-client-dispatched.row` switches this off.
         if !crate::codex::dispatched() {
@@ -120,14 +147,21 @@ impl TerminalClient {
         // `scripts/controls/codex-client-private-records.row` switches this off.
         crate::state::private_dir(&self.records)
             .with_context(|| format!("make {} private", self.records.display()))?;
-        let exit = codex_tui::run_main(
+        let aside = match &self.stderr_log {
+            None => None,
+            Some(log) => Some(set_aside(log)?),
+        };
+        let exit = keeping_the_panic_hook(Box::pin(codex_tui::run_main(
             cli,
             paths.arg0(),
             codex_config::LoaderOverrides::default(),
             endpoint,
-        )
-        .await
-        .context("Codex's terminal client")?;
+        )))
+        .await;
+        // Standard error back, and what was written to it said, before
+        // anything else is.
+        drop(aside);
+        let mut exit = exit.context("Codex's terminal client")?;
         let fatal = match &exit.exit_reason {
             codex_tui::ExitReason::Fatal(message) => {
                 crate::log_line!("ERROR: {message}");
@@ -135,10 +169,64 @@ impl TerminalClient {
             }
             codex_tui::ExitReason::UserRequested | codex_tui::ExitReason::TurnInterrupted => false,
         };
+        // `codex resume` reaches no session of atomic's app-server, and the
+        // hint would print the name a model gave the session as it is.
+        // `scripts/controls/codex-client-no-resume-hint.row` switches this off.
+        (exit.resume_hint, exit.disconnect_info) = (None, None);
         for line in exit.format_exit_messages(/*color_enabled*/ false) {
-            println!("{line}");
+            println!("{}", crate::terminal::block(&line));
         }
         Ok(if fatal { 1 } else { 0 })
+    }
+}
+
+/// Set this process's standard error aside in `log` (see
+/// [`TerminalClient::stderr_log`]) until what this returns is dropped.
+#[cfg(unix)]
+fn set_aside(log: &Path) -> anyhow::Result<aside::StderrAside> {
+    aside::StderrAside::start(log)
+        .with_context(|| format!("set standard error aside in {}", log.display()))
+}
+
+/// Elsewhere standard error is not set aside, and a client that asks is
+/// refused.
+#[cfg(not(unix))]
+fn set_aside(log: &Path) -> anyhow::Result<std::convert::Infallible> {
+    bail!(
+        "standard error is set aside in {} on Linux and macOS only",
+        log.display()
+    )
+}
+
+/// `client` run to its end with atomic's redacting panic hook kept as the
+/// process's. Codex's client replaces it as it starts (`color_eyre::install`
+/// sets a hook that writes a panic unredacted, and the client then wraps that
+/// in one that also restores the terminal). This looks whether atomic's hook
+/// is still the process's each [`HOOK_CHECK`], on the task that polls the
+/// client, so never between the client's two steps of that startup, which no
+/// await separates, and once more when the client has ended; each time it is
+/// not, it is installed again in place of whatever replaced it. A panic of
+/// the client's own task then restores the terminal as it unwinds through
+/// the client's guards, rather than in a hook.
+async fn keeping_the_panic_hook<F: std::future::Future>(client: F) -> F::Output {
+    let mut client = std::pin::pin!(client);
+    let mut check = tokio::time::interval(HOOK_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let out = loop {
+        tokio::select! {
+            out = &mut client => break out,
+            _ = check.tick() => keep_panic_hook(),
+        }
+    };
+    keep_panic_hook();
+    out
+}
+
+/// Put atomic's redacting panic hook back if something replaced it.
+fn keep_panic_hook() {
+    // `scripts/controls/codex-client-panic-hook.row` switches this off.
+    if !crate::redact::panic_hook_kept() {
+        crate::redact::install_panic_hook();
     }
 }
 
@@ -310,6 +398,7 @@ mod tests {
             remote: None,
             codex_home: PathBuf::from("/nonexistent/codex"),
             records: PathBuf::from("/nonexistent/records"),
+            stderr_log: None,
         };
         let err = client
             .run(&CodexPaths::without_helpers())

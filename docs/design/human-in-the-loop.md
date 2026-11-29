@@ -136,14 +136,14 @@ operations without a client, as `atomic workflows|graph|gates|atom … --json`.
 
 ## Running atomic
 
-From v0.5, running `atomic` with no subcommand is the all-in-one mode. If a
-control plane is already running and answers, it attaches to it; if not, it
-starts a control plane and a local runner in its own process and opens the
-terminal client.
+From v0.3, running `atomic` with no subcommand on a terminal is the
+all-in-one mode. If a control plane is already running and answers, it
+attaches to it; if not, it starts a control plane and a local runner in its
+own process and opens the terminal client.
 
 | Command | Control plane | Runner | Terminal client |
 | --- | --- | --- | --- |
-| `atomic` · v0.5 | Attaches, or starts one in-process | Local | Yes |
+| `atomic` · v0.3 local, v0.5 remote | Attaches, or starts one in-process | Local | Yes, on a terminal |
 | `atomic --remote <url>` · v0.5 | Remote | Wherever the remote places it | Yes |
 | `atomic run` / `atomic runs resume` · v0.1 | In the foreground; a new run, or the same unfinished one | Local | No |
 | `atomic serve` · v0.1 local, v0.5 team | In the foreground; an outside supervisor keeps it running in the background | Local, later the configured backends | No |
@@ -156,7 +156,11 @@ terminal client.
   against the same database. From v0.3 the local half is built: bare `atomic`
   probes the project's `app-server.sock`, which the lock's holder names its
   app-server by and starts as it starts, and the lock decides: refused it,
-  bare `atomic` attaches; given it, it runs the project.
+  bare `atomic` attaches; given it, it runs the project. Either way, on a
+  terminal, it then opens Codex's terminal client on the server at that
+  link, a new session in the person's directory rather than an atom's
+  thread, which the person reaches through the client's session list:
+  typing into an atom's thread would steer it.
 - **Closing a client.** Closing a client that is attached to a service running
   on its own leaves the service up. In all-in-one mode, closing the client stops
   the runtime inside it, and nothing hands the work to a background process.

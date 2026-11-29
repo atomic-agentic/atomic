@@ -1,0 +1,1 @@
+codex-client-stderr-aside|crates/atomic-core/src/codex_client/aside.rs|        dup2(write.as_raw_fd(), 2).context("point standard error at the pipe")?;|        let _ = &write; // CONTROL_OFF: standard error stays on the terminal|-p atomic-agentic --test codex_client -- standard_error_while_the_client_is_open_is_set_aside_redacted

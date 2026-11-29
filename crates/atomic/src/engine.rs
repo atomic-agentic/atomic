@@ -477,6 +477,11 @@ impl Engine {
         atomic_core::runtime::host_app_server(&self.codex).await
     }
 
+    /// The model its Codex atoms, and the app-server it hosts, use.
+    pub fn model(&self) -> &str {
+        &self.codex.endpoint.model
+    }
+
     /// Start running: dispatch the resumed runs it takes, so a run resumed
     /// before this is taken once, by this engine.
     pub async fn launch(&self) -> anyhow::Result<()> {

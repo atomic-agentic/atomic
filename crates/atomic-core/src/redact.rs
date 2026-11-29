@@ -4005,6 +4005,24 @@ fn hook_line(redacting: bool, message: impl FnOnce() -> String) -> Option<String
     (!redacting).then(message)
 }
 
+/// What the hook [`install_panic_hook`] installed last holds, for as long as
+/// that hook lives.
+static HOOK_ALIVE: std::sync::Mutex<Option<std::sync::Weak<()>>> = std::sync::Mutex::new(None);
+
+/// Whether the hook [`install_panic_hook`] installed last is still this
+/// process's, as its panic hook or inside a hook that wraps it and so calls
+/// it. False once code that is not atomic's has set a hook of its own in
+/// its place, as Codex's terminal client does (`color_eyre::install`), and
+/// before any was installed: then a panic's message is not redacted, and
+/// [`install_panic_hook`] puts atomic's back.
+pub fn panic_hook_kept() -> bool {
+    HOOK_ALIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|alive| alive.strong_count() > 0)
+}
+
 /// Where this thread's last panic happened (`file:line:column`), once, if
 /// the hook [`install_panic_hook`] installs saw it: for code that catches
 /// the panic and reports it.
@@ -4019,9 +4037,18 @@ pub fn take_panic_location() -> Option<String> {
 /// hook's unredacted text. Redaction runs on a thread of its own: if it
 /// panics, or does not finish, a fixed message is written once instead,
 /// and that panic is not redacted again. It also notes where the panic
-/// happened, for [`take_panic_location`]. Call it first thing in `main`.
+/// happened, for [`take_panic_location`]. Call it first thing in `main`,
+/// and again whenever [`panic_hook_kept`] says something replaced it.
 pub fn install_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
+    let alive = std::sync::Arc::new(());
+    *HOOK_ALIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(std::sync::Arc::downgrade(&alive));
+    std::panic::set_hook(Box::new(move |info| {
+        // Held for as long as this hook is, by the process or by a hook
+        // that wraps it: see [`panic_hook_kept`].
+        let _alive = &alive;
         if let Some(at) = info.location() {
             let _ = PANICKED_AT.try_with(|p| *p.borrow_mut() = Some(at.to_string()));
         }

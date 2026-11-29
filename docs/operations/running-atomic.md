@@ -10,7 +10,7 @@ See [availability](../reference/availability.md) for the implementation stages.
 
 | Entry point | Intended use |
 | --- | --- |
-| `atomic` · v0.3 console, v0.5 interactive | In a project, `atomic serve` with the local console; later, interactive coding and live supervision |
+| `atomic` · v0.3 | In a project, `atomic serve` with the local console; on a terminal, also Codex's terminal client on the project's app-server, and closing it stops the runtime |
 | `atomic run <name> --input <file.json>` | A named reusable task or workflow |
 | `atomic runs resume <run-id>` · v0.1 | Recover an existing unfinished local run in the foreground |
 | `atomic serve` · v0.1 local | Run the local runtime, with the local web console on loopback from v0.3 (`--no-console` for none); a supervisor keeps it independent of your terminal |
@@ -40,6 +40,14 @@ the atoms' threads and, on Linux, answer the approvals of atoms that declare
 `approvals: attended`. See
 [attach a Codex client](../reference/cli.md#attach-a-codex-client).
 
+On a terminal, on Linux and macOS, bare `atomic` opens Codex's terminal
+client itself, on that same server: its own, when it runs the project
+(all-in-one), or the running process's, when another holds the execution
+lock. In all-in-one mode, closing the client stops the runtime; closing a
+client attached to a supervised `atomic serve` leaves the serve running. See
+[the local console](../reference/cli.md#the-local-console) for what it opens
+and where it keeps what it writes.
+
 ## Inspect local work before adding a backend
 
 `atomic runs show <run-id>` is the planned built-in inspection path for steps,
@@ -60,9 +68,11 @@ processes. Closing their terminal can terminate execution. Saved work remains;
 recover it with `atomic runs resume <run-id>` or restart local `atomic serve`.
 Gate deadlines continue while offline. There is no automatic detach or daemon.
 
-In v0.5, a client attached to an existing service can close while that service
-continues. Background handoff for an all-in-one interactive session remains
-unspecified; use a separately supervised runtime for unattended work.
+From v0.3, Codex's terminal client that bare `atomic` opens on a terminal can
+close while a separately supervised `atomic serve` it attached to continues.
+Closing the client of an all-in-one bare `atomic` stops its runtime: there is
+no background handoff, so use a separately supervised runtime for unattended
+work.
 
 In a team environment, keep the runtime separate from individual terminal sessions.
 The durable run is the unit you recover and inspect; a live thread can be recreated.

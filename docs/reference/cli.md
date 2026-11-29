@@ -528,6 +528,49 @@ console alone, at the default address or a free port, saying so and naming the
 process, with a link of its own. `atomic serve` itself is refused then, as
 below. Outside a project, bare `atomic` prints help.
 
+On Linux and macOS, when its standard input and standard output are both a
+terminal, bare `atomic` also opens Codex's terminal client, linked into atomic
+from Codex unforked, attached to the app-server at the project's link as
+`codex --remote unix://<state>/app-server.sock` would be. Anywhere else (piped,
+under a supervisor, on Windows) it serves as above, with no client.
+
+- **All-in-one.** Holding the lock, it opens the client once the runtime runs,
+  on its own server, and says `atomic: opening Codex's terminal client on
+  this project's app-server; closing it stops this project's runtime`.
+  Closing the client stops the runtime as a signal does: no step starts,
+  running steps get up to 10 seconds to reach a checkpoint, the console's
+  record is removed, and the process exits, which releases the execution
+  lock; nothing hands the work to a background process, and unfinished runs
+  continue with the next `atomic serve` or `atomic runs resume`. A signal
+  stops it the same way, closing the client first. It exits 0 when the
+  person quit the client and the steps reached their checkpoints, and 1 when
+  the client stopped on an error or could not open (when the app-server did
+  not start, it warns and serves with no client). The client and the runtime
+  are one process, so suspending the client (Ctrl-Z) suspends the runtime
+  too, until it is resumed.
+- **Attached.** Refused the lock, it opens the client on the holder's server,
+  but only when that server answered at the link, after naming the holder's
+  console (or serving the console alone, which closing the client stops).
+  Closing the client then ends only this process: the holder, such as a
+  supervised `atomic serve`, goes on running its workflows.
+
+The client opens a new session in the directory atomic was started in, or the
+project's root when that is outside the project, as `codex` does in a
+directory, on the server's model settings, which are the ones the project's
+atoms use; Codex asks once whether to trust the folder. The atoms' threads are
+in the client's session list (`/resume`), but none is opened for you: typing
+into an atom's thread would steer that atom. When the client closes it prints
+the session's token usage, and no hint to `codex resume`, which does not reach
+atomic's server. What the client records, its state databases and log, is in
+the project's private state, `codex-client/`; its prompt history stays in the
+project's Codex home, as any Codex client's there would. While the client is
+open, whatever the process writes to standard error, atomic's own lines
+included, goes to `terminal-client.log` in the project's private state, each
+line redacted, instead of drawing over the client; when the client closes the
+count of those lines and the last 20 of them are printed. A panic is written
+through atomic's redaction while the client is open too, although Codex's
+client installs a panic hook of its own as it starts: atomic puts its own back.
+
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,
 as a file in the project's private state (`console-links/`), with the time it
