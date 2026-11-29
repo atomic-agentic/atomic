@@ -5190,6 +5190,14 @@ where
         env.entry("TMPDIR".into())
             .or_insert_with(|| temp.0.display().to_string());
     }
+    // The directories its sandbox lets the thread write, where an approved
+    // file change may write too: none for a read-only thread.
+    let write_roots: Vec<PathBuf> = match spec.sandbox {
+        crate::typed::Sandbox::WorkspaceWrite => std::iter::once(cwd.to_owned())
+            .chain(writable_roots.iter().cloned())
+            .collect(),
+        crate::typed::Sandbox::ReadOnly => Vec::new(),
+    };
     if !writable_roots.is_empty() {
         let mut roots = vec![config.cwd.clone()];
         for root in &writable_roots {
@@ -5265,7 +5273,13 @@ where
     config.ephemeral = false;
     config.thread_unload_delay = std::time::Duration::ZERO;
     let mut thread = hosted
-        .start_thread(config, tools, spec.thread_name.as_deref(), attended)
+        .start_thread(
+            config,
+            tools,
+            spec.thread_name.as_deref(),
+            attended,
+            &write_roots,
+        )
         .await?;
     let thread_id = thread.id.clone();
 

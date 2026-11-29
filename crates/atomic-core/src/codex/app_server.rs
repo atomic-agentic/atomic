@@ -15,7 +15,8 @@
 //! refuses one whose call asks to leave or widen the sandbox, and anything it
 //! cannot tell is within it, before any client is asked, and takes from a
 //! client only an approval of that one command or change, a refusal or a
-//! cancellation (see [`AtomHost`]). A thread is started
+//! cancellation (see [`AtomHost`]); the assumptions that rests on are listed
+//! at [`atom_decision`], to re-check on every Codex bump. A thread is started
 //! with `thread/start`, named for its step and run with `thread/name/set`,
 //! and each turn sent with `turn/start` and the atom's output schema.
 //!
@@ -216,10 +217,13 @@ struct ThreadHooks {
     tools: Option<Arc<NativeToolContributor>>,
     /// Whether a person on a client may answer the thread's approvals.
     attended: bool,
-    /// Each tool call the model has made in the thread, by its call id, and
-    /// whether it asks for more than the thread's sandbox (see
-    /// [`asks_past_the_sandbox`]).
+    /// Each tool call the model has made in the thread's current turn, by
+    /// its call id, and whether it asks for more than the thread's sandbox
+    /// (see [`record_call`]).
     calls: HashMap<String, bool>,
+    /// The directories the thread's sandbox lets it write, resolved: an
+    /// approved file change may touch nothing outside them.
+    roots: Vec<PathBuf>,
 }
 
 impl ThreadHooks {
@@ -248,8 +252,16 @@ const ONLY_THIS_ONCE: &str = "atomic accepts only an approval of this one comman
 /// attended and the approval is of a command or file change atomic saw the
 /// model ask for and saw ask for nothing past the sandbox, which is put to a
 /// person (`None`). Network access, extra permissions, a writable root, a
-/// kind of approval other than a command's, and a call atomic never saw,
-/// are refused.
+/// file change outside the thread's writable directories, a kind of
+/// approval other than a command's, a call atomic never saw, and a call id
+/// the model used twice, are refused.
+///
+/// This trusts that every approval Codex asks names the call the model made
+/// by its call id, and that each call reaches the host as a raw response
+/// item before its approval does. Calls nested under a parent's id (Codex's
+/// zsh-fork subcommands, code mode) are off for atom threads at the pinned
+/// revision; re-check both, and the list of override arguments in
+/// [`asks_past_the_sandbox`], on every Codex bump.
 fn atom_decision(hooks: &ThreadHooks, approval: ThreadApproval<'_>) -> Option<ReviewDecision> {
     // `scripts/controls/unattended-approvals-refused.row` switches this off.
     if !hooks.attended {
@@ -268,9 +280,14 @@ fn atom_decision(hooks: &ThreadHooks, approval: ThreadApproval<'_>) -> Option<Re
                 event.additional_permissions.is_some(),
             ],
         ),
-        ThreadApproval::FileChange(event) => {
-            (&event.call_id, [event.grant_root.is_some(), false, false])
-        }
+        ThreadApproval::FileChange(event) => (
+            &event.call_id,
+            [
+                event.grant_root.is_some(),
+                changes_outside(&event.changes, &hooks.roots),
+                false,
+            ],
+        ),
     };
     let beyond = refused.contains(&true);
     // `scripts/controls/attended-past-sandbox-refused.row` switches this off.
@@ -280,6 +297,76 @@ fn atom_decision(hooks: &ThreadHooks, approval: ThreadApproval<'_>) -> Option<Re
     } else {
         Some(ReviewDecision::denied(PAST_THE_SANDBOX))
     }
+}
+
+/// Record that the model made the call `call_id`, asking past the sandbox
+/// or not: a call id seen twice is past it, whatever either call asked, and
+/// one marked past stays past, so no second call under the same id gets an
+/// approval its first could not.
+fn record_call(calls: &mut HashMap<String, bool>, call_id: String, past: bool) {
+    match calls.entry(call_id) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(past);
+        }
+        // `scripts/controls/call-id-seen-twice.row` switches this off.
+        std::collections::hash_map::Entry::Occupied(entry) => *entry.into_mut() = true,
+    }
+}
+
+/// Whether any path a file change touches, a moved file's destination
+/// included, lies outside every one of `roots`, the thread's writable
+/// directories, resolved. A path that cannot be resolved is outside.
+fn changes_outside(
+    changes: &HashMap<PathBuf, codex_protocol::protocol::FileChange>,
+    roots: &[PathBuf],
+) -> bool {
+    use codex_protocol::protocol::FileChange;
+    let within = |path: &Path| {
+        resolved(path).is_some_and(|path| roots.iter().any(|root| path.starts_with(root)))
+    };
+    changes.iter().any(|(path, change)| {
+        // `scripts/controls/file-change-move-roots.row` switches this off.
+        let moved = match change {
+            FileChange::Update {
+                move_path: Some(to),
+                ..
+            } => !within(to),
+            _ => false,
+        };
+        // `scripts/controls/file-change-roots.row` switches this off.
+        let outside = !within(path);
+        moved || outside
+    })
+}
+
+/// `path` as the sandbox resolves it: its nearest existing ancestor with
+/// every link followed, and the rest of it appended. `None` for a relative
+/// path, a rest that names `.` or `..`, or an ancestor that cannot be read
+/// or resolved for any reason but that it is not there.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                rest.push(existing.file_name()?.to_owned());
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut real = std::fs::canonicalize(existing).ok()?;
+    for part in rest.into_iter().rev() {
+        if part == "." || part == ".." {
+            return None;
+        }
+        real.push(part);
+    }
+    Some(real)
 }
 
 /// Whether the arguments of a tool call ask for more than its thread's
@@ -418,10 +505,16 @@ impl AppServerHost for AtomHost {
         if let Some(hooks) = threads.get_mut(&thread_id) {
             // What each call asks for, before any approval it needs is
             // asked: the server hears a call's item before it runs the call.
-            if let EventMsg::RawResponseItem(raw) = &event.msg
-                && let Some((call_id, past)) = tool_call(&raw.item)
-            {
-                hooks.calls.insert(call_id, past);
+            match &event.msg {
+                // A new turn's calls are its own: those of the last turn
+                // need no approval any more.
+                EventMsg::TurnStarted(_) => hooks.calls.clear(),
+                EventMsg::RawResponseItem(raw) => {
+                    if let Some((call_id, past)) = tool_call(&raw.item) {
+                        record_call(&mut hooks.calls, call_id, past);
+                    }
+                }
+                _ => {}
             }
             // A turn that stopped listening has nothing left to hear.
             let _ = hooks.events.send(event.clone());
@@ -696,6 +789,7 @@ impl Hosted {
         tools: Option<NativeToolContributor>,
         name: Option<&str>,
         attended: bool,
+        roots: &[PathBuf],
     ) -> anyhow::Result<HostedThread> {
         let key = thread_key()?;
         // Taken by the server, or, however this ends, never to be.
@@ -740,6 +834,11 @@ impl Hosted {
                 tools: tools.map(Arc::new),
                 attended,
                 calls: HashMap::new(),
+                // A root that cannot be resolved lets nothing be written.
+                roots: roots
+                    .iter()
+                    .filter_map(|root| std::fs::canonicalize(root).ok())
+                    .collect(),
             },
         );
         // From here on, however this ends, the thread is stopped and its
@@ -1421,6 +1520,7 @@ mod tests {
                 )),
                 attended: false,
                 calls: HashMap::new(),
+                roots: Vec::new(),
             },
         );
         let tools = ThreadTools(Arc::clone(&threads));
@@ -1536,7 +1636,7 @@ mod tests {
                 .await
                 .expect("a thread's configuration");
             let thread = hosted
-                .start_thread(config, None, None, false)
+                .start_thread(config, None, None, false, &[])
                 .await
                 .expect("a thread on atomic's own server");
             assert!(!thread.id.is_empty());
@@ -1894,7 +1994,8 @@ mod tests {
             let config = || new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0);
             // Abandoned: polled once, as far as its first wait, then dropped.
             {
-                let start = hosted.start_thread(config().await.expect("config"), None, None, false);
+                let start =
+                    hosted.start_thread(config().await.expect("config"), None, None, false, &[]);
                 tokio::pin!(start);
                 let polled = futures_util::poll!(start.as_mut());
                 assert!(polled.is_pending(), "the start finished at once");
@@ -1908,7 +2009,13 @@ mod tests {
             assert!(hosted.host.threads.lock().expect("threads").is_empty());
             // Refused after it started: a name the server will not set.
             let refused = hosted
-                .start_thread(config().await.expect("config"), None, Some("   "), false)
+                .start_thread(
+                    config().await.expect("config"),
+                    None,
+                    Some("   "),
+                    false,
+                    &[],
+                )
                 .await;
             let error = refused.err().expect("a thread named with nothing");
             assert!(
@@ -2102,11 +2209,13 @@ mod tests {
         model: &FakeModel,
         name: &str,
     ) -> tokio::task::JoinHandle<anyhow::Result<(String, ThreadReport)>> {
-        let (home, cwd, endpoint) = (state.join("codex"), state.to_owned(), endpoint_of(model));
+        let (home, cwd, endpoint) = (state.join("codex"), state.join("work"), endpoint_of(model));
+        std::fs::create_dir_all(&cwd).expect("the workspace");
         let spec = TurnSpec {
             prompt: "Run it.".into(),
             thread_name: Some(name.into()),
             approvals: crate::typed::Approvals::Attended,
+            sandbox: crate::typed::Sandbox::WorkspaceWrite,
             ..TurnSpec::default()
         };
         tokio::spawn(async move {
@@ -2195,7 +2304,7 @@ mod tests {
             let outcome = call_outcome(&model);
             assert!(outcome.contains("rejected by user"), "{outcome}");
             assert!(
-                !state.join("approved.txt").exists(),
+                !state.join("work/approved.txt").exists(),
                 "a declined command ran"
             );
         });
@@ -2226,7 +2335,7 @@ mod tests {
             let outcome = call_outcome(&model);
             assert!(outcome.contains("rejected by user"), "{outcome}");
             assert!(
-                !state.join("approved.txt").exists(),
+                !state.join("work/approved.txt").exists(),
                 "a declined change was made"
             );
         });
@@ -2258,7 +2367,7 @@ mod tests {
                 client.next_approval(Duration::ZERO).await.is_none(),
                 "a client was asked"
             );
-            assert!(!state.join("approved.txt").exists(), "the command ran");
+            assert!(!state.join("work/approved.txt").exists(), "the command ran");
         });
     }
 
@@ -2309,7 +2418,10 @@ mod tests {
                 assert_eq!(answer, "Done.");
                 let outcome = call_outcome(&model);
                 assert!(outcome.contains(ONLY_THIS_ONCE), "{decision}: {outcome}");
-                assert!(!state.join("approved.txt").exists(), "{decision}: it ran");
+                assert!(
+                    !state.join("work/approved.txt").exists(),
+                    "{decision}: it ran"
+                );
                 let rules = state.join("codex/rules");
                 assert!(
                     rules.symlink_metadata().is_err(),
@@ -2348,6 +2460,7 @@ mod tests {
             tools: None,
             attended,
             calls: calls.iter().map(|(c, p)| ((*c).to_owned(), *p)).collect(),
+            roots: vec![PathBuf::from("/")],
         };
         fn asked(hooks: &ThreadHooks, approval: ThreadApproval<'_>) -> bool {
             atom_decision(hooks, approval).is_none()
@@ -2383,6 +2496,161 @@ mod tests {
         }
         let rooted = change(json!({"grant_root": "/"}));
         assert!(!asked(&attended, ThreadApproval::FileChange(&rooted)));
+    }
+
+    /// A call id the model uses twice is past the sandbox, whichever of
+    /// its calls asked for what, and a call marked past stays past; calls
+    /// under distinct ids are each their own.
+    #[test]
+    fn a_call_id_seen_twice_is_past_the_sandbox() {
+        for (first, second) in [(true, false), (false, true), (false, false)] {
+            let mut calls = HashMap::new();
+            record_call(&mut calls, "x".into(), first);
+            record_call(&mut calls, "x".into(), second);
+            assert_eq!(calls.get("x"), Some(&true), "{first} then {second}");
+        }
+        let mut calls = HashMap::new();
+        record_call(&mut calls, "a".into(), false);
+        record_call(&mut calls, "b".into(), true);
+        assert_eq!(calls.get("a"), Some(&false));
+        assert_eq!(calls.get("b"), Some(&true));
+    }
+
+    /// A file change is within the thread's writable directories only when
+    /// every path it touches, a moved file's destination included, resolves
+    /// inside one: not through `..`, a link out, a relative path, or a
+    /// directory atomic may not search.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_change_outside_the_writable_directories_is_outside() {
+        use codex_protocol::protocol::FileChange;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::fs::canonicalize(scratch("change-roots")).expect("scratch");
+        let (root, elsewhere) = (dir.join("root"), dir.join("elsewhere"));
+        for d in [&root, &elsewhere] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        std::os::unix::fs::symlink(&elsewhere, root.join("out")).expect("a link out");
+        let locked = root.join("locked");
+        std::fs::create_dir_all(locked.join("inner")).expect("dir");
+        let roots = vec![root.clone()];
+        let add = || FileChange::Add {
+            content: String::new(),
+        };
+        let one = |path: PathBuf, change: FileChange| HashMap::from([(path, change)]);
+        assert!(!changes_outside(&one(root.join("a/b.txt"), add()), &roots));
+        assert!(!changes_outside(
+            &one(
+                root.join("c.txt"),
+                FileChange::Update {
+                    unified_diff: String::new(),
+                    move_path: Some(root.join("d.txt")),
+                },
+            ),
+            &roots
+        ));
+        for outside in [
+            dir.join("x.txt"),
+            root.join("../x.txt"),
+            root.join("new/../../x.txt"),
+            root.join("out/x.txt"),
+            PathBuf::from("relative.txt"),
+        ] {
+            assert!(
+                changes_outside(&one(outside.clone(), add()), &roots),
+                "{}",
+                outside.display()
+            );
+        }
+        assert!(changes_outside(
+            &one(
+                root.join("c.txt"),
+                FileChange::Update {
+                    unified_diff: String::new(),
+                    move_path: Some(elsewhere.join("d.txt")),
+                },
+            ),
+            &roots
+        ));
+        // Behind a directory atomic may not search: permission denied, not
+        // "not there", so outside.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("lock");
+        let behind = changes_outside(&one(locked.join("inner/x.txt"), add()), &roots);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("unlock");
+        assert!(
+            behind,
+            "a path behind an unsearchable directory was taken as inside"
+        );
+        // With no writable directory, nothing is inside.
+        assert!(changes_outside(&one(root.join("a.txt"), add()), &[]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two calls under one call id in one response are both refused before
+    /// anyone is asked, whichever asks past the sandbox, in either order;
+    /// under distinct ids only the one past it is.
+    #[cfg(unix)]
+    #[test]
+    fn calls_sharing_an_id_are_refused_before_anyone_is_asked() {
+        crate::testing::on_codex_runtime(async {
+            let escalated = json!({
+                "cmd": TOUCH, "yield_time_ms": 20000,
+                "sandbox_permissions": "require_escalated", "justification": "Allow it?",
+            });
+            let plain = json!({"cmd": TOUCH, "yield_time_ms": 20000});
+            for (n, ids, asked) in [
+                (0, [("x", &escalated), ("x", &plain)], 0),
+                (1, [("x", &plain), ("x", &escalated)], 0),
+                (2, [("a", &plain), ("b", &escalated)], 1),
+            ] {
+                let calls: Vec<(String, String, Value)> = ids
+                    .iter()
+                    .map(|(id, args)| {
+                        ((*id).to_owned(), "exec_command".to_owned(), (*args).clone())
+                    })
+                    .collect();
+                let model = FakeModel::respond(move |request| {
+                    if request.to_string().contains("function_call_output") {
+                        Reply::Text("Done.".into())
+                    } else {
+                        Reply::Calls(calls.clone())
+                    }
+                })
+                .await
+                .expect("fake model");
+                let (state, guard) = project_state(&format!("attended-ids-{n}"));
+                advertise_app_server(&state);
+                let name = format!("check · ids-{n}");
+                let turn = attended_turn(&state, guard, &model, &name);
+                let (mut client, _) = follower(&state, &name).await;
+                let mut turn = turn;
+                let mut approvals = 0;
+                let ended = loop {
+                    tokio::select! {
+                        approval = client.next_approval(Duration::from_secs(60)) => {
+                            let approval = approval.expect("the turn neither asked nor ended");
+                            approvals += 1;
+                            client.answer(&approval, json!({ "decision": "decline" })).await;
+                        }
+                        ended = &mut turn => break ended,
+                    }
+                };
+                let (answer, _) = ended.expect("the turn's task").expect("the turn");
+                assert_eq!(answer, "Done.", "case {n}");
+                let outcome = model
+                    .requests()
+                    .iter()
+                    .map(Value::to_string)
+                    .find(|r| r.contains("function_call_output"))
+                    .expect("the calls' outcomes reached the model");
+                assert!(outcome.contains(PAST_THE_SANDBOX), "case {n}: {outcome}");
+                assert!(
+                    !state.join("work/approved.txt").exists(),
+                    "case {n}: a command ran"
+                );
+                assert_eq!(approvals, asked, "case {n}");
+            }
+        });
     }
 
     /// A call's arguments ask past the sandbox unless they are plain: any

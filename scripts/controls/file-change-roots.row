@@ -1,0 +1,1 @@
+file-change-roots|crates/atomic-core/src/codex/app_server.rs|        let outside = !within(path);|        let outside = false; // CONTROL_OFF: a changed path outside the writable directories is put to a person|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_file_change_outside_the_writable_directories_is_outside

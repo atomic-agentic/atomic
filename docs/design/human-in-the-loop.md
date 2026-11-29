@@ -35,8 +35,10 @@ sandbox, when the model asks for that, and would keep the rules or session
 approvals a client sends whether or not they were offered. So atomic, as the
 server's host (a second hook in its Codex fork), decides each approval of an
 atom's thread before any client sees it: it refuses every call that asks to
-leave or widen the sandbox, network access, writable roots, terminal input and
-any call it did not see the model make, and it takes from a client only an
+leave or widen the sandbox, network access, writable roots, a file change
+outside the directories the atom may write, terminal input, any call it did
+not see the model make and any call id the model used twice, and it takes
+from a client only an
 approval of that one command or change, a refusal or a cancellation. An
 approved command then runs in the atom's sandbox, which always denies
 atomic's private state, so Codex offers no unconfined retry; an attended turn

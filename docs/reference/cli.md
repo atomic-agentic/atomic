@@ -338,8 +338,11 @@ An approval never takes a command out of the atom's sandbox, or gives it more:
 - atomic refuses, before anyone is asked, every approval whose call asks to
   run outside the sandbox (`sandbox_permissions` other than `use_default`),
   for extra permissions or for a rule to keep, network access, a writable root
-  for a file change, input to a running command, and any call it did not see
-  the model make;
+  for a file change, a file change to any path outside the directories the
+  atom's sandbox lets it write (a moved file's destination included, with
+  links and `..` resolved, and any path atomic cannot resolve counted as
+  outside), input to a running command, any call it did not see the model
+  make, and every call whose id the model used twice;
 - a client may approve the one command or change it is shown, refuse it or
   cancel the turn; an approval for the rest of the session, a command rule to
   keep or a network rule is taken as a refusal, and nothing is written;
