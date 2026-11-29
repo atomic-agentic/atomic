@@ -59,7 +59,7 @@ ignore = { workspace = true }
 jsonschema = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
-hyper-util = { workspace = true }
+hyper-util = { workspace = true, features = ["tokio", "service", "server", "http1"] }
 http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -99,6 +99,7 @@ codex-config = { workspace = true }
 rmcp = { workspace = true }
 axum = { version = "=0.8.8", default-features = false, features = ["tokio", "http1"] }
 tokio-util = "=0.7.18"
+hyper = { version = "=1.11.1", default-features = false, features = ["http1", "server"] }
 clap = { workspace = true }
 url = { workspace = true }
 

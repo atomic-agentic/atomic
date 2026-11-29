@@ -699,6 +699,7 @@ dependencies = [
  "globset",
  "hmac 0.12.1",
  "http 1.4.0",
+ "hyper",
  "hyper-util",
  "ignore",
  "jsonschema",

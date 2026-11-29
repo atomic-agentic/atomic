@@ -1,0 +1,1 @@
+atomic-mcp-session-owner|crates/atomic-core/src/codex/atomic_mcp.rs|        if callers.sessions.get(id) != Some(&digest) {|        if !callers.sessions.contains_key(id) { // CONTROL_OFF: any token may use any session|-p atomic-agentic-core --lib --features fake-model -- codex::atomic_mcp::tests::a_token_reaches_only_its_own_threads_tools

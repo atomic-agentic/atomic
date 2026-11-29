@@ -86,9 +86,9 @@ pub(super) struct Hosted {
     socket: PathBuf,
     host: Arc<AtomHost>,
     server: tokio::task::JoinHandle<std::io::Result<AppServerExit>>,
-    /// atomic's `atomic` MCP server for this server's threads, started for
-    /// the first thread given atomic tools.
-    atomic_mcp: tokio::sync::OnceCell<Arc<AtomicMcp>>,
+    /// atomic's `atomic` MCP server for this server's threads, started with
+    /// it, on the same runtime.
+    atomic_mcp: Arc<AtomicMcp>,
 }
 
 /// Which server a turn uses: its Codex home, and the sign-in's own home
@@ -238,7 +238,7 @@ impl Hosted {
             .expect("hosted servers")
             .get_or_insert_with(HashMap::new)
             .get(&key)
-            .filter(|s| !s.server.is_finished())
+            .filter(|s| s.running())
         {
             return Ok(Arc::clone(running));
         }
@@ -296,6 +296,9 @@ impl Hosted {
             config.codex_linux_sandbox_exe.clone(),
         )?;
         let environments = Arc::new(local_environment(local_runtime_paths).await?);
+        // Its MCP server, on this runtime, which the server runs on too: the
+        // two stop together.
+        let atomic_mcp = AtomicMcp::start().await?;
         let host = Arc::new(AtomHost {
             config,
             auth,
@@ -372,8 +375,15 @@ impl Hosted {
             socket,
             host,
             server,
-            atomic_mcp: tokio::sync::OnceCell::new(),
+            atomic_mcp,
         })
+    }
+
+    /// Whether the server, and its `atomic` MCP server, still run: one
+    /// whose runtime has gone has neither.
+    fn running(&self) -> bool {
+        // `scripts/controls/hosted-mcp-gone.row` switches this off.
+        !self.server.is_finished() && !self.atomic_mcp.is_finished()
     }
 
     /// The authentication every thread of this server uses.
@@ -381,16 +391,9 @@ impl Hosted {
         &self.host.auth
     }
 
-    /// Bind a thread to `tools` on this server's `atomic` MCP server,
-    /// started if it is not yet running.
-    pub(super) async fn atomic_tools(
-        &self,
-        tools: Arc<dyn NativeToolHost>,
-    ) -> anyhow::Result<Binding> {
-        self.atomic_mcp
-            .get_or_try_init(AtomicMcp::start)
-            .await?
-            .bind(tools)
+    /// Bind a thread to `tools` on this server's `atomic` MCP server.
+    pub(super) fn atomic_tools(&self, tools: Arc<dyn NativeToolHost>) -> anyhow::Result<Binding> {
+        self.atomic_mcp.bind(tools)
     }
 
     /// Start a thread with `config`, named `name`. `tools` is the binding
@@ -916,7 +919,6 @@ mod tests {
                 name: "graph_ready",
                 description: "Answer pong.",
                 parameters: json!({"type": "object", "properties": {}}),
-                external_context: false,
             }]
         }
 
@@ -1586,10 +1588,7 @@ mod tests {
             )
             .await
             .expect("config");
-            let forgotten = hosted
-                .atomic_tools(Arc::new(OneTool))
-                .await
-                .expect("a binding");
+            let forgotten = hosted.atomic_tools(Arc::new(OneTool)).expect("a binding");
             config.mcp_servers = Constrained::allow_any(HashMap::from([(
                 crate::codex::atomic_mcp::SERVER_NAME.to_owned(),
                 forgotten.server_config(),
@@ -1625,10 +1624,7 @@ mod tests {
             )
             .await
             .expect("config");
-            let binding = hosted
-                .atomic_tools(Arc::new(OneTool))
-                .await
-                .expect("a binding");
+            let binding = hosted.atomic_tools(Arc::new(OneTool)).expect("a binding");
             config.mcp_servers = Constrained::allow_any(HashMap::from([(
                 crate::codex::atomic_mcp::SERVER_NAME.to_owned(),
                 binding.server_config(),
@@ -1652,6 +1648,141 @@ mod tests {
             assert!(admin.contains("atomic-admin"), "{admin}");
             assert_eq!(model.calls(), 0);
             thread.stop(STOP_PATIENCE).await.expect("stop the thread");
+        });
+    }
+
+    /// A server whose `atomic` MCP server has stopped is not used again:
+    /// the next turn for its home starts a new one.
+    #[test]
+    fn a_server_whose_atomic_server_stopped_is_replaced() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-mcp-gone");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let first = hosted(&home, &model).await;
+            assert!(Arc::ptr_eq(&first, &hosted(&home, &model).await));
+            first.atomic_mcp.stop();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while !first.atomic_mcp.is_finished() {
+                assert!(std::time::Instant::now() < until, "the MCP server ran on");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let second = hosted(&home, &model).await;
+            assert!(
+                !Arc::ptr_eq(&first, &second),
+                "a server with no MCP server was used again"
+            );
+            first.server.abort();
+        });
+    }
+
+    /// A thread another client starts on the server, configured by the
+    /// server itself, has no `atomic` server, even while an atom's thread
+    /// is bound to it.
+    #[test]
+    fn a_thread_another_client_starts_has_no_atomic_server() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-other-client");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let _atom = hosted
+                .atomic_tools(Arc::new(OneTool))
+                .expect("an atom's binding");
+            let client = Client::connect(&hosted.socket).await.expect("a client");
+            let started = client
+                .request("thread/start", json!({ "ephemeral": true }))
+                .await
+                .expect("another client's thread");
+            let id = started["thread"]["id"].as_str().expect("a thread id");
+            let refused = client
+                .request(
+                    "mcpServer/tool/call",
+                    json!({ "threadId": id, "server": "atomic",
+                            "tool": "graph_ready", "arguments": {} }),
+                )
+                .await
+                .expect_err("no atomic server");
+            let refused = format!("{refused:#}");
+            assert!(refused.contains("atomic"), "{refused}");
+            assert_eq!(model.calls(), 0);
+        });
+    }
+
+    /// A thread's requests to the `atomic` server carry its token, so a
+    /// turn whose requests there a proxy variable would send by a proxy is
+    /// refused before its thread starts, and the proxy hears nothing; with
+    /// `NO_PROXY` naming the server's host, the turn runs, and the proxy
+    /// still hears nothing. Each case runs in a process of its own, whose
+    /// environment names the proxy.
+    #[test]
+    fn the_atomic_servers_token_never_goes_to_a_proxy() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").expect("a proxy");
+        proxy
+            .set_nonblocking(true)
+            .expect("a listener that does not wait");
+        let url = format!("http://{}", proxy.local_addr().expect("its address"));
+        let heard = || match proxy.accept() {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(e) => panic!("the proxy's listener: {e}"),
+        };
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            crate::testing::run_test_in_own_process(
+                "codex::app_server::tests::a_turn_a_proxy_would_carry_is_refused_alone",
+                &[(name, url.as_str())],
+            );
+            assert!(!heard(), "with {name} set, the proxy was sent a request");
+        }
+        crate::testing::run_test_in_own_process(
+            "codex::app_server::tests::a_turn_no_proxy_exempts_runs_alone",
+            &[("HTTP_PROXY", url.as_str()), ("NO_PROXY", "127.0.0.1")],
+        );
+        assert!(!heard(), "with NO_PROXY set, the proxy was sent a request");
+    }
+
+    #[test]
+    #[ignore = "run by the_atomic_servers_token_never_goes_to_a_proxy in a child process"]
+    fn a_turn_a_proxy_would_carry_is_refused_alone() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-proxied");
+            let model = FakeModel::start(vec![Reply::Text("pong".into())])
+                .await
+                .expect("fake model");
+            let refused = one_hosted_turn(
+                &home,
+                &model,
+                &Metering::none(),
+                "ping",
+                Some(Arc::new(OneTool)),
+            )
+            .await
+            .expect_err("a refusal");
+            let refused = format!("{refused:#}");
+            assert!(
+                refused.contains("would carry the thread's MCP token there in cleartext; set NO_PROXY to include 127.0.0.1"),
+                "{refused}"
+            );
+            assert_eq!(model.calls(), 0);
+        });
+    }
+
+    #[test]
+    #[ignore = "run by the_atomic_servers_token_never_goes_to_a_proxy in a child process"]
+    fn a_turn_no_proxy_exempts_runs_alone() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-not-proxied");
+            let model = FakeModel::start(vec![Reply::Text("pong".into())])
+                .await
+                .expect("fake model");
+            let (answer, _) = one_hosted_turn(
+                &home,
+                &model,
+                &Metering::none(),
+                "ping",
+                Some(Arc::new(OneTool)),
+            )
+            .await
+            .expect("the turn");
+            assert_eq!(answer, "pong");
         });
     }
 

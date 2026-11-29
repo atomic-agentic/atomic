@@ -521,13 +521,22 @@ fn completed(request: &Value, reply: &Reply) -> Value {
 /// A Chat Completions response for one reply.
 fn chat_completion(request: &Value, reply: &Reply) -> Value {
     let message = match reply {
-        Reply::Tool { name, arguments }
-        | Reply::McpTool {
-            name, arguments, ..
-        } => json!({
+        Reply::Tool { name, arguments } => json!({
             "role": "assistant", "content": null,
             "tool_calls": [{"id": "call_synthetic", "type": "function",
                             "function": {"name": name, "arguments": arguments.to_string()}}]
+        }),
+        // Chat Completions has no namespaces: the call names the tool in
+        // Codex's flat form for MCP tools, `mcp__<server>__<tool>`.
+        Reply::McpTool {
+            server,
+            name,
+            arguments,
+        } => json!({
+            "role": "assistant", "content": null,
+            "tool_calls": [{"id": "call_synthetic", "type": "function",
+                            "function": {"name": format!("mcp__{server}__{name}"),
+                                         "arguments": arguments.to_string()}}]
         }),
         Reply::Text(text) | Reply::WithoutUsage(text) | Reply::Broken(text) => {
             json!({"role": "assistant", "content": text})

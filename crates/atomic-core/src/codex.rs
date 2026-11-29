@@ -142,8 +142,6 @@ pub struct NativeToolSpec {
     pub description: &'static str,
     /// Advertised JSON argument shape; the host validates again at execution.
     pub parameters: serde_json::Value,
-    /// Read responses contain graph text and are treated as external context.
-    pub external_context: bool,
 }
 
 /// A capability attached by the host to one turn, never by an atom's input.
@@ -5052,10 +5050,21 @@ where
         );
     }
     // The thread's atomic tools, on the server's `atomic` MCP server under a
-    // token of the thread's own, which its configuration alone holds.
+    // token of the thread's own, which only its configuration and its
+    // binding hold. The token never goes to a proxy: a turn whose requests
+    // to the server one would or may carry is refused.
+    // A thread given no tools has no `atomic` server.
+    // `scripts/controls/atomic-mcp-only-given.row` switches this off.
     let tools = match &spec.native_tools {
         Some(host) => {
-            let binding = hosted.atomic_tools(Arc::clone(host)).await?;
+            let binding = hosted.atomic_tools(Arc::clone(host))?;
+            let var = |name: &str| {
+                std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+            };
+            // `scripts/controls/atomic-mcp-proxy.row` switches this off.
+            if let Some(why) = atomic_mcp::proxied(binding.url(), &var) {
+                bail!(why);
+            }
             config.mcp_servers = Constrained::allow_any(HashMap::from([(
                 atomic_mcp::SERVER_NAME.to_owned(),
                 binding.server_config(),

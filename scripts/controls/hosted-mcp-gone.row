@@ -1,0 +1,1 @@
+hosted-mcp-gone|crates/atomic-core/src/codex/app_server.rs|        !self.server.is_finished() && !self.atomic_mcp.is_finished()|        !self.server.is_finished() // CONTROL_OFF: a server whose MCP server stopped is used again|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_server_whose_atomic_server_stopped_is_replaced

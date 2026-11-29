@@ -234,9 +234,17 @@ runs in a worktree) reaches them through atomic's `atomic` MCP server, not as
 tools of its own thread: one server for each hosted app-server, on a loopback
 port, speaking MCP's Streamable HTTP with rmcp at Codex's pinned revision. The
 thread's configuration names the server with a bearer token
-drawn for that thread and forgotten when it stops; a request without a token
-the server knows is refused, and each call is served with the tools of the
-thread its own token was drawn for. The server lists only model-safe tools:
+drawn for that thread and forgotten when it stops, with the MCP sessions it
+opened; a request without a token the server knows is refused, a session
+serves only the token that opened it, and each call is served with the tools
+of the thread its own token was drawn for. Codex's MCP client cannot be told
+to skip proxies, so a turn whose requests to the server a proxy variable
+(`HTTP_PROXY` or `ALL_PROXY`, in either case) would send by a proxy is refused
+before its thread starts, as is any such turn on macOS or Windows, whose
+proxy settings atomic cannot read, unless `NO_PROXY` names `127.0.0.1`. The
+server holds at most 128 connections and closes one that sends no request
+headers within 10 seconds, and a call its caller cancels is dropped where it
+stands. The server lists only model-safe tools:
 `graph_ready` and `graph_show`, and the proposals `graph_create`,
 `graph_close`, `graph_dep_add` and `graph_remember`, which land in the
 attempt's private candidate batch and commit nothing. A thread offered any

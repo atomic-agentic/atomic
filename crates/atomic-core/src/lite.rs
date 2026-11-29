@@ -132,19 +132,60 @@ pub fn proxied_key(
     var: &dyn Fn(&str) -> Option<String>,
     rules: ProxyRules,
 ) -> Option<String> {
+    proxied_secret(
+        base_url,
+        Carried {
+            what: "the model endpoint",
+            secret: "its API key",
+            https: true,
+        },
+        var,
+        rules,
+    )
+}
+
+/// What a request a proxy might carry holds, as [`proxied_secret`] names
+/// it.
+#[derive(Clone, Copy, Debug)]
+pub struct Carried<'a> {
+    /// What the request goes to, such as `the model endpoint`.
+    pub what: &'a str,
+    /// The secret it carries, such as `its API key`.
+    pub secret: &'a str,
+    /// Whether an https endpoint is a way out to name.
+    pub https: bool,
+}
+
+/// [`proxied_key`] for any request that carries a secret to `base_url`:
+/// why a proxy would or may carry `carried.secret` there in cleartext.
+pub fn proxied_secret(
+    base_url: &str,
+    carried: Carried<'_>,
+    var: &dyn Fn(&str) -> Option<String>,
+    rules: ProxyRules,
+) -> Option<String> {
     use hyper_util::client::proxy::matcher::Matcher;
+    let Carried {
+        what,
+        secret,
+        https,
+    } = carried;
     let host = http_loopback_host(base_url)?;
     // The URI as the client sends it: parsed, so normalized, first. One that
     // does not parse is never sent, so there is nothing to refuse.
     let uri: http::Uri = reqwest::Url::parse(base_url).ok()?.as_str().parse().ok()?;
-    let plain = format!("the model endpoint {base_url} is plain http on this machine");
-    let fix = format!("set NO_PROXY to include {host}, or use an https endpoint");
+    let plain = format!("{what} {base_url} is plain http on this machine");
+    let or_https = if https {
+        ", or use an https endpoint"
+    } else {
+        ""
+    };
+    let fix = format!("set NO_PROXY to include {host}{or_https}");
     if rules == ProxyRules::Platform {
         return Some(format!(
             "{plain}, and Codex's respect_system_proxy feature has the system's proxy settings, \
              which atomic cannot read and NO_PROXY does not change, decide whether a proxy \
-             carries its API key in cleartext; turn respect_system_proxy off, or use an https \
-             endpoint"
+             carries {secret} in cleartext; turn respect_system_proxy off{or_https}"
         ));
     }
     // The first variable of each pair that is set, even empty, is the one
@@ -167,7 +208,7 @@ pub fn proxied_key(
         .is_none();
     let named = |from: &str| {
         Some(format!(
-            "{plain}, and {from} names a proxy that would carry its API key there in cleartext; \
+            "{plain}, and {from} names a proxy that would carry {secret} there in cleartext; \
              {fix}"
         ))
     };
@@ -211,8 +252,8 @@ pub fn proxied_key(
     }
     if rules == ProxyRules::VariablesOrPlatform && !exempt {
         return Some(format!(
-            "{plain}, and the system's proxy settings, which atomic cannot read, may carry its \
-             API key to a proxy in cleartext; {fix}"
+            "{plain}, and the system's proxy settings, which atomic cannot read, may carry \
+             {secret} to a proxy in cleartext; {fix}"
         ));
     }
     None
