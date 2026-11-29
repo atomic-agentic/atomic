@@ -11,10 +11,14 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 failures=0
 
+# check pass|fail NAME SCRIPT [TEXT]: a failure must also print TEXT.
 check() {
-    local want="$1" name="$2" script="$3"
+    local want="$1" name="$2" script="$3" text="${4:-}"
     local got=pass
     "${script}" --vendor "${WORK}/vendor" >"${WORK}/out" 2>&1 || got=fail
+    if [ "${got}" = fail ] && [ -n "${text}" ] && ! grep -qF -- "${text}" "${WORK}/out"; then
+        got="fail without \"${text}\""
+    fi
     if [ "${got}" = "${want}" ]; then
         echo "ok   ${name}"
     else
@@ -47,6 +51,26 @@ check fail "a vendored file removed fails" "${ROOT}/scripts/deno-vendor-check.sh
 copy
 sed -i.bak 's/`7ad7d5294f640fd99db08c455e2453c9860b1fa728b76fbdacf0eed3e308d48a`/`0000000000000000000000000000000000000000000000000000000000000000`/' "${WORK}/vendor/README.md"
 check fail "a .crate file that is not the pinned one fails" "${ROOT}/scripts/deno-vendor-check.sh"
+
+copy
+printf '\n// tampered\n' >>"${WORK}/vendor/deno_runtime/ops/trimmed.rs"
+check fail "an edit to the trimmed deno_runtime that its patch lacks fails" "${ROOT}/scripts/deno-vendor-check.sh" "deno_runtime differs from the crates.io release"
+
+copy
+cp -R "${WORK}/vendor/deno_io" "${WORK}/vendor/deno_extra"
+check fail "a crate directory the README does not pin fails" "${ROOT}/scripts/deno-vendor-check.sh" "deno_extra is not pinned in README.md"
+
+copy
+printf '' >"${WORK}/vendor/patches/deno_extra.diff"
+check fail "a patch for a crate the README does not pin fails" "${ROOT}/scripts/deno-vendor-check.sh" "is for deno_extra, which README.md does not pin"
+
+copy
+sed -i.bak '/^nghttp2\/AUTHORS$/d' "${WORK}/vendor/libnghttp2.keep"
+check fail "a vendored file the keep list does not name fails" "${ROOT}/scripts/deno-vendor-check.sh" "libnghttp2 differs from the crates.io release"
+
+copy
+sed -i.bak 's/^-version = "=0.4.46"$/-version = "=0.4.47"/' "${WORK}/vendor/patches/deno_npm_cache.diff"
+check fail "a patch that does not apply to the pinned release fails" "${ROOT}/scripts/deno-vendor-check.sh" "deno_npm_cache.diff does not apply to the pinned release"
 
 # Control: with the comparison removed, the edited source passes.
 copy

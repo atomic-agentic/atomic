@@ -1,0 +1,14 @@
+diff --git a/deno_fetch/Cargo.toml b/deno_fetch/Cargo.toml
+index a95d152..5679dd1 100644
+--- a/deno_fetch/Cargo.toml
++++ b/deno_fetch/Cargo.toml
+@@ -117,7 +117,8 @@ features = [
+ default-features = false
+ 
+ [dependencies.hyper-util]
+-version = "0.1.21"
++# atomic: relaxed to Codex's 0.1.20.
++version = "0.1.20"
+ features = [
+     "tokio",
+     "client",

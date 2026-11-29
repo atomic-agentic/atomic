@@ -1,0 +1,14 @@
+diff --git a/deno_net/Cargo.toml b/deno_net/Cargo.toml
+index a5ca440..ff7c481 100644
+--- a/deno_net/Cargo.toml
++++ b/deno_net/Cargo.toml
+@@ -117,7 +117,8 @@ features = [
+ version = "0.2.7"
+ 
+ [dependencies.x509-parser]
+-version = "0.15.0"
++# atomic: 0.15 moved to 0.18, the version atomic and Codex lock.
++version = "0.18.1"
+ 
+ [dev-dependencies.sys_traits]
+ version = "0.1.28"
