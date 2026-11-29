@@ -541,7 +541,7 @@ async fn forget_dead_servers(dir: &Path) {
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) =>
+                ) || names_no_socket(&e) =>
             {
                 let _ = std::fs::remove_file(&link);
                 // A refused connection also comes from a file that is no
@@ -556,6 +556,22 @@ async fn forget_dead_servers(dir: &Path) {
             }
             Err(_) => continue,
         }
+    }
+}
+
+/// Whether connecting failed with `ENOTSOCK`, which is how macOS says the
+/// path names something that is not a socket; Linux refuses the connection
+/// instead. No server is there, so the link is forgotten, but what it names
+/// is left, since it is not a socket.
+fn names_no_socket(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        e.raw_os_error() == Some(libc::ENOTSOCK)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
     }
 }
 
