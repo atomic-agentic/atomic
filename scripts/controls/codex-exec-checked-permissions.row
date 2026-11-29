@@ -1,0 +1,1 @@
+codex-exec-checked-permissions|crates/atomic-core/src/codex_client/exec.rs|        if !self.policy.is_semantically_equivalent_to(&filesystem, &cwd) {|        if false { // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_a_configuration_that_widens_its_permissions
