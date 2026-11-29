@@ -1,0 +1,1 @@
+bare-attaches-first|crates/atomic/src/runs.rs|            if let Some(link) = &answering {|            if let Some(link) = None::<&PathBuf> { // CONTROL_OFF: bare atomic never says it attached|-p atomic-agentic --test console_cli -- a_second_atomic_attaches_to_the_running_control_plane_by_its_app_server

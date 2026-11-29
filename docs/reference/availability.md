@@ -213,7 +213,10 @@ For v0.3, every Codex atom runs as a thread on Codex's app-server, which
 atomic hosts in its own process: one server for each Codex home and sign-in a
 process uses, listening on a Unix socket advertised in the project's state
 directory, `app-server-<pid>-<n>.sock`, a link to the socket Codex keeps in
-`/tmp/codex-daemon-<uid>/`, whatever `TMPDIR` says. atomic's own client drives the thread over
+`/tmp/codex-daemon-<uid>/`, whatever `TMPDIR` says (on Windows the socket
+itself, `<pid>-<n>.sock` in `private\app-server\` under the atomic home, a
+directory atomic makes with an access list that admits the current user alone).
+atomic's own client drives the thread over
 that socket, and builds the thread's configuration, extensions and instructions
 itself, as it did before. Each thread is named for its step and run
 (`<step> · <run id>`), is kept in memory for as long as the server runs and
@@ -259,13 +262,39 @@ tool's full JSON Schema before the tool runs. The model sees the tools in the
 `mcp__atomic` namespace, and a client of the socket can call them on an atom's
 thread, as that atom, with `mcpServer/tool/call`; a thread another client
 starts has no `atomic` server. Message tools, workflow status and
-`workflow_start` are not on it yet, and `atomic-admin`, the server for gate
-decisions and the other human-only actions, is not built.
+`workflow_start` are not on it yet. `atomic-admin`, the server for the
+human-only actions, is built for gates on Linux; see below.
 On a ChatGPT sign-in the server also looks up, at the ChatGPT backend and only
 over HTTPS, the workspace the sign-in routes to, as Codex's own clients do.
-Attaching another
-client to the socket is not supported yet: its name changes with each process,
-and the server stops when the process does.
+The process that holds the project's execution lock also names its server
+`app-server.sock` in the state directory, on Linux and macOS, so a stock
+`codex --remote unix://<state>/app-server.sock` attaches to whichever process
+that is, lists and follows the atoms' threads and answers their approvals
+(see [attach a Codex client](cli.md#attach-a-codex-client)); whoever takes the
+lock removes the link the last holder left. `atomic serve` and bare `atomic`
+start that server when they start, before any atom runs. A second bare
+`atomic` in the project looks for that server first, and the execution lock
+decides: refused it, bare `atomic` starts no control plane of its own, says
+where the running one's server answers, names its console and exits (or
+serves the console alone when that process serves none); given it, it runs the
+project, whatever answered at the link. Attaching to a remote control plane,
+and opening Codex's terminal client from bare `atomic`, are not built yet. The
+server stops when its process does. On Linux, an atom that declares
+`approvals: attended` asks before each command its turn runs that Codex's own
+rules do not allow, and waits, an hour at most when its budget sets no time
+limit, for a client to answer; atomic's own connection answers none. Attended
+covers commands only: every file change made with Codex's patch tool, which
+asks under `untrusted`, is refused before anyone is asked and never written,
+since Codex would apply an approved one outside the sandbox. atomic also
+refuses, before anyone is asked, every approval that would take a command out
+of its sandbox or give it more, and takes from a client only an approval of
+that one command, a refusal or a cancellation, so an
+approved command still runs in the atom's sandbox and no rule is kept. An
+attended turn is refused on other systems, on a server the project's link
+does not name and with a sandbox that denies nothing. Any process of the same
+user that reaches the socket can answer; on Linux no atom's command can.
+Approvals are not recorded in the step's human actions yet. Windows has no
+such link: a client there needs the server's own socket.
 `--profile` on `config`, `check`, `run`, `eval`, `serve` and `runs resume`
 selects a project or workspace member's `atomic.<profile>.yaml`, with
 `ATOMIC_PROFILE` as the fallback; invalid names and missing selected files
@@ -287,6 +316,35 @@ decision counts only with the credential its person enrolled. `atomic run` and
 `atomic runs resume` prompt at the terminal for each gate their run reaches, and
 question gates (`ask` with a typed `answer`, `remember`, and a default when time
 runs out) are built; `atomic gates answer` answers one from another terminal.
+
+On Linux, the process that runs a project's work (`atomic run`, `atomic runs
+resume`, `atomic serve` and bare `atomic`) also serves `atomic-admin`, MCP on
+a Unix stream socket, `admin.sock` in the project's private state directory
+(`$ATOMIC_HOME/private/<project>/`), which every atom's sandbox denies. Its
+tools are `gates_list`, `gate_approve` (with a question gate's `answer`) and
+`gate_reject`; a decision names a `command_id`, so a call sent again returns
+the first result and acts once, and another decision on a decided gate gets
+the decision that won. Every `tools/call` carries the operator's credential,
+and is refused unless it is the one the operator enrolled, before anything is
+read; an account with no credential is refused in the same words as a wrong
+one. It is driven only by a person's own command, `atomic gates`: no atom
+thread is offered its tools, Codex's app-server does not reach it, and it is
+never to be configured into an agent or any MCP client a model drives. While
+it answers, `atomic gates approve`, `reject` and `answer` send their decision
+there, with the credential from the configured store, and only to the process
+that holds the project's execution lock; when nothing answers, or the
+connection fails before the decision is sent, or another process answers,
+they decide in their own process instead, as before. A connection has ten
+seconds to open its session and is closed after two minutes of silence, and
+the server holds 16 at most. So in Codex's terminal client, in the session
+opened in the project, a person decides with `!atomic gates approve
+<gate-id>` (`!atomic --project <root> gates approve <gate-id>` from a session
+whose directory is elsewhere); a `!` command runs as the person, outside
+every sandbox. Run control (cancel, retry, fork, pause), taking an atom over
+and settling an unknown outcome are not on it yet, nor is a durable journal of
+its commands beyond the gate store's own. A server that cannot start is
+reported and the process goes on without it. It is not served on macOS or
+Windows until they keep an operator credential.
 
 Codex atoms can run on a ChatGPT sign-in (`atomic model login`, `model status`,
 `model logout`), kept in the OS keyring or the opt-in credential file store, on Linux

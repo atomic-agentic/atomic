@@ -1,0 +1,1 @@
+admin-authenticate-enrolled|crates/atomic-durable/src/gate/credential.rs|        Verified::NotEnrolled => Err(super::DecideError::NotEnrolled(by)),|        Verified::NotEnrolled => Ok(()), // CONTROL_OFF: no enrollment needed|-p atomic-agentic-durable --lib -- gate::tests::sqlite::only_the_enrolled_credential_authenticates
