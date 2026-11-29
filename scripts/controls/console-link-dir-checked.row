@@ -1,0 +1,1 @@
+console-link-dir-checked|crates/atomic/src/console/session.rs|            if std::fs::symlink_metadata(dir)?.is_dir() {|            if std::fs::symlink_metadata(dir).is_ok() { // CONTROL_OFF|-p atomic-agentic --test console_cli -- bare_atomic_that_cannot_leave_a_link_prints_none

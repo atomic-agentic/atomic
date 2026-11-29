@@ -304,9 +304,11 @@ the local web console, described next.
 ### The local console
 
 `atomic serve` serves the local web console, embedded in the binary, at
-`http://127.0.0.1:7357/`, and names that URL once it has started. In **v0.3** its
-pages still show sample records, marked "Sample data", while the read API and
-the decisions in the browser are built.
+`http://127.0.0.1:7357/`, and names that URL once it has started. On a terminal
+it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see
+[opening the console](#opening-the-console)). In **v0.3** its pages still show
+sample records, marked "Sample data", while the decisions in the browser and
+the screens on the project's own records are built.
 
 | Flag | Effect |
 | --- | --- |
@@ -322,11 +324,14 @@ Without `--console-addr`:
   names it), `atomic serve` serves no console, and says so: give
   `--console-addr` for one.
 
-The console answers only `GET` and `HEAD` requests addressed to its own
-address (`127.0.0.1:<port>` or `localhost:<port>` in the `Host` header), so a
-page on another site, even under a name that resolves to this machine, reads
-nothing; other requests get 403 or 405. That check is not authentication: any
-program on this machine can still read the pages. Every response carries a
+The console answers only requests addressed to its own address
+(`127.0.0.1:<port>` or `localhost:<port>` in the `Host` header), so a page on
+another site, even under a name that resolves to this machine, reads nothing;
+a request to another address gets 403. It serves `GET` and `HEAD`, and `POST`
+under `/api/v0/` only; any other method gets 405. That check is not
+authentication: any program on this machine can read the pages, which are the
+same in every copy of atomic and hold no record of the project. Everything
+that does, under `/api/v0/`, needs a session (below). Every response carries a
 Content-Security-Policy that allows the console's own files only (no inline
 script or style, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`,
 `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, same-origin
@@ -334,8 +339,60 @@ script or style, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`,
 `Cache-Control: no-cache`. A path names one embedded file, by plain segments
 only; a page's directory named without its trailing slash (`/runs`) is
 redirected to it (`/runs/`), and anything else gives 404: no directory is listed
-and nothing outside the embedded pages is read. `/api/v0/` is reserved for the
-read API and answers 404 until it is built.
+and nothing outside the embedded pages is read. No response carries a CORS
+header (`Access-Control-Allow-*`), so another site's page can read none.
+
+#### Opening the console
+
+Opening the console is not a sign-in, and you type nothing. When its standard
+error is a terminal, `atomic serve` (and bare `atomic`) prints, after the
+console's URL:
+
+```text
+atomic serve: open the console with http://127.0.0.1:7357/open/<token> (it opens once, in one browser)
+```
+
+The token is 64 random hex digits, new each time, and opens one browser
+session once: opening the link sets a session cookie (`HttpOnly`,
+`SameSite=Strict`, named `atomic-console-<port>`) and redirects to the
+console. Opening the same link again, or any token atomic did not make, gets
+403, and so does a link followed from another site's page (`Sec-Fetch-Site`
+`cross-site` or `same-site`). The token is never written to a file, the
+environment or the project: atomic keeps only its SHA-256, in memory, and
+prints the link only when standard error is a terminal. Anywhere else, such as
+under a supervisor that writes stderr to a log, it prints instead:
+
+```text
+atomic serve: the console's link is printed on a terminal only; run `atomic` in this project from a terminal for one
+```
+
+Running bare `atomic` in the project from a terminal then gives a link to that
+console (see below). A session lasts until the browser or atomic stops.
+
+Every request under `/api/v0/` must carry the session cookie, or it gets 401
+with `{"error": {"kind": "console.no_session", …}}`, whatever the path. A
+request the browser marks as coming from another site (`Sec-Fetch-Site` other
+than `same-origin` or `none`) gets 403 (`console.cross_origin`). A `POST`, which
+changes something, must also carry `Origin: http://127.0.0.1:<port>` (or
+`http://localhost:<port>`) and no `Sec-Fetch-Site` but `same-origin`, or it
+gets 403 (`console.cross_origin`); a missing or `null` `Origin` is refused. It
+must carry the session's CSRF token in `X-Atomic-Csrf` too, or it gets 403
+(`console.csrf`). The console's page reads the token from
+`GET /api/v0/session`, which answers `{"csrf": "<token>"}`, and
+`POST /api/v0/session/close` ends the session. So a program on this machine
+that reaches the console's port without the session reads nothing from the API
+and changes nothing. On Linux an atom's commands are kept out further: an exec
+atom's command reaches no loopback address at all (see
+[network access](atom-files.md#network-access)), and the files that name the
+console and its links are in the project's private state, which every atom's
+commands are denied.
+
+Two limits. On macOS an exec atom's commands run unconfined (Windows refuses
+them; see [availability](availability.md)), so there they can read and write
+the project's private state, where a link file can be left, as they can its
+store. And a browser sends a cookie to every port of the
+host it was set for, so the session cookie also reaches another server you
+open in that browser at `127.0.0.1` on another port.
 
 Bare `atomic`, with no command, in a project is `atomic serve` with the console,
 on a shared store too, since it is the operator's own command on this machine
@@ -345,10 +402,20 @@ that it resumes them, as `atomic serve` does, until Ctrl-C stops it; when
 another program holds `127.0.0.1:7357`, it serves the console at a free
 loopback port and prints that URL. When another process holds the project's
 execution lock, bare `atomic` executes no runs: if that process serves the
-project's console, bare `atomic` names it and its URL and exits; otherwise it
-serves the console alone, at the default address or a free port, saying so and
-naming the process. `atomic serve` itself is refused then, as below. Outside a
-project, bare `atomic` prints help.
+project's console, bare `atomic` names it and its URL, and, on a terminal,
+prints a link that opens that console once, and exits; otherwise it serves the
+console alone, at the default address or a free port, saying so and naming the
+process, with a link of its own. `atomic serve` itself is refused then, as
+below. Outside a project, bare `atomic` prints help.
+
+For a link to another process's console, bare `atomic` makes the token and
+writes only its SHA-256, with the holder's token for this taking of the lock,
+as a file in the project's private state (`console-links/`); the holder takes
+that file as the link is opened, so it opens once, and refuses one left for an
+earlier taking of the lock, one that is not a regular file and one it cannot
+read or remove. The holder clears the directory when it starts serving and
+when it stops. Where no file can be written there, bare `atomic` warns and
+prints no link.
 
 Whoever holds the execution lock writes beside it, in the project's private
 state, its process and a token new each time the lock is taken; the lock's

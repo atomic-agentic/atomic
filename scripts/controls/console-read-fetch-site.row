@@ -1,0 +1,1 @@
+console-read-fetch-site|crates/atomic/src/console.rs|    } else if !fetched_from(headers, &["same-origin", "none"]) {|    } else if false { // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_on_a_terminal_prints_a_link_that_opens_one_session_once

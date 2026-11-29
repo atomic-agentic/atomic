@@ -1,0 +1,1 @@
+console-link-terminal-only|crates/atomic/src/console/session.rs|    std::io::stderr().is_terminal()|    { let _ = std::io::stderr().is_terminal(); true } // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_off_a_terminal_prints_no_link bare_atomic_names_the_console_a_running_serve_already_serves
