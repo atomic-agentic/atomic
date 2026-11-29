@@ -5203,11 +5203,25 @@ where
         }
     };
     // However the conversation ended, the thread is shut down and waited
-    // for before the workspace it ran in is closed.
-    let stopped = thread.stop().await;
-    let outcome = outcome?;
-    stopped?;
-    Ok(outcome)
+    // for before the workspace it ran in is closed. A thread whose turn
+    // answered is given longer: its work is done.
+    let patience = if outcome.is_ok() {
+        app_server::STOP_PATIENCE_ANSWERED
+    } else {
+        app_server::STOP_PATIENCE
+    };
+    let stopped = thread.stop(patience).await;
+    match (outcome, stopped) {
+        (Ok(outcome), Ok(())) => Ok(outcome),
+        (Ok(_), Err(stop)) => Err(stop),
+        (Err(e), Ok(())) => Err(e),
+        // The turn's own error is the step's; the failed stop is still
+        // said, through the redacting log.
+        (Err(e), Err(stop)) => {
+            crate::log_line!("{stop:#}, after the turn failed");
+            Err(e)
+        }
+    }
 }
 
 /// Codex finds repository instructions on its own: it walks up from a

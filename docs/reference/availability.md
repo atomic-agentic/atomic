@@ -212,18 +212,23 @@ yet.
 For v0.3, every Codex atom runs as a thread on Codex's app-server, which
 atomic hosts in its own process: one server for each Codex home and sign-in a
 process uses, listening on a Unix socket advertised in the project's state
-directory, `app-server-<pid>-<n>.sock`, a link to the socket Codex keeps under
-the system's temporary directory. atomic's own client drives the thread over
+directory, `app-server-<pid>-<n>.sock`, a link to the socket Codex keeps in
+`/tmp/codex-daemon-<uid>/`, whatever `TMPDIR` says. atomic's own client drives the thread over
 that socket, and builds the thread's configuration, extensions and instructions
 itself, as it did before. Each thread is named for its step and run
 (`<step> · <run id>`), is kept in memory for as long as the server runs and
 never written to disk, and carries the session source of Codex's terminal
-client. A turn atomic stops waiting for, because it was cut off, failed or
-its step was abandoned, is shut down with its thread. The server writes no
-log of its own and installs none of the skills bundled with Codex; its state
-databases (goals, memories, queue) are created, empty of atom threads, in the
-private records. Any client of the same user that reaches the socket can read,
-resume and start turns on atom threads; an atom's commands cannot reach it.
+client. When its conversation ends the thread is shut down and waited for, 60
+seconds after a turn that answered and 10 after one that failed or was cut
+off, or the step fails; a thread whose step was abandoned is shut down too. The server installs no logger of
+its own and none of the skills bundled with Codex. It creates its state
+databases in the private records, `state_5`, `logs_2`, `goals_1`, `memories_1`
+and `queue_1` (each a `.sqlite` file), and none holds anything a turn sent.
+Any client of the same user that reaches the socket can read, resume and start
+turns on atom threads. The commands of a Codex atom's turn, which run in
+Codex's sandbox, cannot reach it, nor on Linux can an exec atom's commands,
+which run under the same sandbox helper; on macOS an exec atom's commands run
+unconfined and can.
 On a ChatGPT sign-in the server also looks up, at the ChatGPT backend and only
 over HTTPS, the workspace the sign-in routes to, as Codex's own clients do.
 Attaching another

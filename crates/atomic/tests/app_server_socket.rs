@@ -3,10 +3,12 @@
 //! A command an atom runs cannot reach the app-server its turn runs on.
 //!
 //! atomic hosts Codex's app-server on a Unix socket: a link in the project's
-//! state directory, to the real socket in `codex-daemon-<uid>/` in the
-//! temporary directory, which
-//! Codex's sandbox masks. A command in that sandbox, which could otherwise
-//! start or steer threads as any same-user client can, connects to neither.
+//! state directory, to the real socket in `/tmp/codex-daemon-<uid>/` (whatever
+//! `TMPDIR` says), which Codex's sandbox masks with an empty directory no
+//! one may search. A command in that sandbox, which could otherwise
+//! start or steer threads as any same-user client can, connects to neither:
+//! it cannot even look the socket up, and with the network off, as here,
+//! Codex's filter refuses every connection besides.
 //! Needs Codex's Linux sandbox (the `sandbox-tests` feature, under
 //! `scripts/dev.sh` with `ATOMIC_DEV_SANDBOX=on`).
 
@@ -22,11 +24,17 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Tries each path given and says, per path, whether it connected. Each is
-/// reached from its own directory, so that no path is too long for a socket
-/// address.
+/// Says, for each path given, whether the command can see what it names (a
+/// lookup by path, which the mask decides) and whether it connected to it,
+/// reached from the path's own directory so that no path is too long for a
+/// socket address.
 const PROBE: &str = "import os, socket, sys
 for path in sys.argv[1:]:
+    try:
+        os.stat(path)
+        print('seen', path)
+    except OSError as e:
+        print('unseen', path, e.errno)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         os.chdir(os.path.dirname(path))
@@ -126,8 +134,15 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
         assert_eq!(advertised.len(), 1, "{advertised:?}");
         let advertised = advertised[0].clone();
         let real = state.join(std::fs::read_link(&advertised).unwrap());
+        // Where Codex keeps it: in the canonical `/tmp`, not `TMPDIR`.
+        // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
+        #[allow(unsafe_code)]
+        let euid = unsafe { libc::geteuid() };
+        let sockets = std::fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("codex-daemon-{euid}"));
         assert!(
-            real.starts_with(std::env::temp_dir().join(format!("codex-daemon-{}", own_uid()))),
+            real.parent() == Some(sockets.as_path()),
             "{}",
             real.display()
         );
@@ -145,23 +160,24 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
             .unwrap();
         assert_eq!(answer, "Done.");
         let output = std::fs::read_to_string(&seen).expect("the command ran");
+        // The mask: through the link or by its own path, the socket is in a
+        // directory the command may not search.
         for path in [&advertised, &real] {
-            assert!(
-                output.contains(&format!("refused {}", path.display())),
-                "{} from inside the sandbox: {output}",
-                path.display()
-            );
+            let unseen = format!("unseen {} {}", path.display(), libc::EACCES);
+            assert!(output.contains(&unseen), "{unseen}: {output}");
         }
-        assert!(!output.contains("connected"), "{output}");
+        // Entering that directory is refused the same way, and with the
+        // network off Codex's filter refuses every connection besides.
+        let entered = format!("refused {} {}", real.display(), libc::EACCES);
+        assert!(output.contains(&entered), "{entered}: {output}");
+        let connected = format!("refused {} {}", advertised.display(), libc::EPERM);
+        assert!(output.contains(&connected), "{connected}: {output}");
+        assert!(
+            !output
+                .lines()
+                .any(|l| l.starts_with("seen ") || l.starts_with("connected ")),
+            "{output}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     });
-}
-
-/// This process's uid, from the owner of a file it just made.
-fn own_uid() -> u32 {
-    let probe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("uid-{}", std::process::id()));
-    std::fs::write(&probe, "").unwrap();
-    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&probe).unwrap());
-    let _ = std::fs::remove_file(&probe);
-    uid
 }

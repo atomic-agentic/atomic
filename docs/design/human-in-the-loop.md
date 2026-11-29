@@ -14,13 +14,15 @@ atoms through Codex's thread manager directly and offered recovery through
 `atomic runs resume` and a local `atomic serve`, with no interactive stack at
 all.
 
-The server listens on a Unix socket in Codex's own directory under the system's
-temporary directory, advertised by a link in the project's state directory.
+The server listens on a Unix socket in Codex's own directory,
+`/tmp/codex-daemon-<uid>/` whatever `TMPDIR` says, advertised by a link in the project's state directory.
 atomic's own client reaches it over that socket, as every other client does,
 and so can any client of the same user: it can read, resume, fork and start
 turns on atom threads. Gate decisions do not go through it; they need
-atomic-admin's human credential. Commands an atom runs cannot reach the
-socket, which Codex's sandbox hides. Codex's
+atomic-admin's human credential. The commands of a Codex atom's turn cannot
+reach the socket, which Codex's sandbox hides, nor on Linux can an exec atom's
+commands, which run under the same sandbox helper; on macOS an exec atom's
+commands run unconfined and can. Codex's
 app-server cannot share one instance between an in-process client and a
 listener, so atomic does not use its in-process entry point. atomic is the
 server's host, through a small hook in atomic's Codex fork: it hands the server

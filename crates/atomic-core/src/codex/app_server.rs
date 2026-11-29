@@ -54,8 +54,14 @@ const START_PATIENCE: Duration = Duration::from_secs(60);
 /// How long a request waits for its reply.
 const REQUEST_PATIENCE: Duration = Duration::from_secs(120);
 
-/// How long a thread atomic stops has to shut down.
-const STOP_PATIENCE: Duration = Duration::from_secs(10);
+/// How long a thread atomic stops after a failed or cut-off turn has to shut
+/// down: it may still be at work, and must make no further model call.
+pub(super) const STOP_PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long a thread whose turn answered has to shut down. Its work is done
+/// and its answer good, so a slow machine is given longer before the step
+/// fails, and a correct answer is not spent again.
+pub(super) const STOP_PATIENCE_ANSWERED: Duration = Duration::from_secs(60);
 
 /// Whether the hosted server writes logs of its own: its standard-error
 /// printer, its log database and its feedback buffer. It does not: what it
@@ -461,7 +467,7 @@ impl Hosted {
                 .await
                 .context("name the Codex thread");
             if let Err(e) = named {
-                let _ = thread.stop().await;
+                let _ = thread.stop(STOP_PATIENCE).await;
                 return Err(e);
             }
         }
@@ -534,13 +540,35 @@ async fn forget_dead_servers(dir: &Path) {
                 ) =>
             {
                 let _ = std::fs::remove_file(&link);
-                if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                // A refused connection also comes from a file that is no
+                // socket: what a link names is removed only when it is a
+                // socket in Codex's own socket directory.
+                // `scripts/controls/stale-socket-target.row` switches this off.
+                if e.kind() == std::io::ErrorKind::ConnectionRefused
+                    && is_dead_codex_socket(&target).await
+                {
                     let _ = std::fs::remove_file(&target);
                 }
             }
             Err(_) => continue,
         }
     }
+}
+
+/// Whether `target` is a socket directly in Codex's socket directory, the
+/// only place a server's socket is. Anything else a link names, such as a
+/// file a crafted link points at, is left where it is, as is anything whose
+/// kind cannot be read.
+async fn is_dead_codex_socket(target: &Path) -> bool {
+    let Ok(sockets) = codex_uds::shared_daemon_socket_directory() else {
+        return false;
+    };
+    // Compared as written: `..` or a link on the way is never the directory.
+    // `scripts/controls/stale-socket-place.row` switches this off.
+    let in_place = target.parent() == Some(sockets.as_path());
+    // `scripts/controls/stale-socket-kind.row` switches this off.
+    let a_socket = codex_uds::is_stale_socket_path(target).await;
+    in_place && matches!(a_socket, Ok(true))
 }
 
 /// What the server reads besides its host's configuration. It reloads its
@@ -631,13 +659,14 @@ impl HostedThread {
     }
 
     /// Shut the thread down and wait for it, a bounded time: whatever turn it
-    /// runs ends, and it makes no further model call. Fails if it does not.
-    pub(super) async fn stop(&mut self) -> anyhow::Result<()> {
+    /// runs ends, and it makes no further model call. Fails if it does not
+    /// within `patience`.
+    pub(super) async fn stop(&mut self, patience: Duration) -> anyhow::Result<()> {
         self.stopped = true;
-        match tokio::time::timeout(STOP_PATIENCE, self.thread.shutdown_and_wait()).await {
+        match tokio::time::timeout(patience, self.thread.shutdown_and_wait()).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(anyhow::Error::new(e).context("shut down the Codex thread")),
-            Err(_) => bail!("the Codex thread did not stop within {STOP_PATIENCE:?}"),
+            Err(_) => bail!("the Codex thread did not stop within {patience:?}"),
         }
     }
 
@@ -920,6 +949,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch directory");
         dir
+    }
+
+    /// Another process's links are forgotten when what they name is gone
+    /// or refuses connections, but only a dead socket in Codex's socket
+    /// directory is removed with its link: a file, a socket elsewhere and
+    /// a file in that directory survive a crafted link, and a link whose
+    /// target cannot be reached for another reason is kept.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_dead_codex_socket_is_removed_with_its_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::UnixListener;
+        crate::testing::on_codex_runtime(async {
+            let dir = scratch("forget");
+            let sockets =
+                codex_uds::prepare_shared_daemon_socket_directory().expect("Codex's socket dir");
+            let pid = std::process::id();
+            let link = |n: u32, target: &Path| {
+                let link = dir.join(format!("app-server-0-{n}.sock"));
+                symlink(target, &link).expect("link");
+                link
+            };
+            // A dead socket: bound, then its listener dropped.
+            let dead_socket = |path: &Path| {
+                drop(UnixListener::bind(path).expect("bind"));
+                assert!(path.exists(), "{} stays behind", path.display());
+            };
+            let file = dir.join("precious.txt");
+            std::fs::write(&file, "keep me").expect("file");
+            let to_file = link(1, &file);
+            let elsewhere = dir.join("elsewhere.sock");
+            dead_socket(&elsewhere);
+            let to_elsewhere = link(2, &elsewhere);
+            let codex_file = sockets.join(format!("atomic-test-file-{pid}"));
+            std::fs::write(&codex_file, "keep me too").expect("file in Codex's dir");
+            let to_codex_file = link(3, &codex_file);
+            let codex_dead = sockets.join(format!("atomic-test-dead-{pid}.sock"));
+            dead_socket(&codex_dead);
+            let to_codex_dead = link(4, &codex_dead);
+            // Behind a directory atomic may not search: permission denied.
+            let locked = dir.join("locked");
+            std::fs::create_dir(&locked).expect("locked dir");
+            let to_locked = link(5, &locked.join("s.sock"));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("lock");
+            // A link to itself: a loop.
+            let looped = dir.join("app-server-0-6.sock");
+            symlink(&looped, &looped).expect("loop");
+
+            forget_dead_servers(&dir).await;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
+                .expect("unlock");
+
+            assert_eq!(std::fs::read_to_string(&file).expect("the file"), "keep me");
+            assert!(
+                elsewhere.exists(),
+                "a socket outside Codex's directory was removed"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&codex_file).expect("the file in Codex's dir"),
+                "keep me too"
+            );
+            assert!(
+                !codex_dead.exists(),
+                "the dead socket in Codex's directory stays"
+            );
+            for gone in [&to_file, &to_elsewhere, &to_codex_file, &to_codex_dead] {
+                assert!(gone.symlink_metadata().is_err(), "{} stays", gone.display());
+            }
+            for kept in [&to_locked, &looped] {
+                assert!(
+                    kept.symlink_metadata().is_ok(),
+                    "{} was removed",
+                    kept.display()
+                );
+            }
+            let _ = std::fs::remove_file(&codex_file);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     /// A thread gets the native tools registered for it and no other
@@ -1359,6 +1467,22 @@ mod tests {
                 "bundled skills were installed"
             );
             assert!(!home.join("sessions").exists(), "a rollout was written");
+            // The state databases the server creates, as the availability
+            // notes list them: change both together.
+            let mut databases: Vec<String> = files_under(&home)
+                .iter()
+                .filter_map(|f| {
+                    f.file_name()?
+                        .to_str()?
+                        .strip_suffix(".sqlite")
+                        .map(str::to_owned)
+                })
+                .collect();
+            databases.sort();
+            assert_eq!(
+                databases,
+                ["goals_1", "logs_2", "memories_1", "queue_1", "state_5"]
+            );
             for file in files_under(&home) {
                 let bytes = std::fs::read(&file).unwrap_or_default();
                 assert!(

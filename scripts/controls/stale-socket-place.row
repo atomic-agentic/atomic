@@ -1,0 +1,1 @@
+stale-socket-place|crates/atomic-core/src/codex/app_server.rs|    let in_place = target.parent() == Some(sockets.as_path());|    let in_place = true; // CONTROL_OFF: a socket anywhere is removed|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::only_a_dead_codex_socket_is_removed_with_its_link
