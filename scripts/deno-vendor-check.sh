@@ -49,6 +49,19 @@ if [ -n "$(printf '%s\n' "${names}" | uniq -d)" ]; then
 fi
 
 status=0
+# In the checkout, the files here must be exactly the files git tracks: a
+# vendored crate's own .gitignore (deno_native_certs ignores its
+# Cargo.lock) would otherwise keep a file out of every other checkout while
+# this one still passes.
+if [ "${VENDOR}" = "${ROOT}/third_party/deno" ] && git -C "${ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    (cd "${ROOT}" && find third_party/deno -type f | LC_ALL=C sort) >"${WORK}/on-disk.txt"
+    (cd "${ROOT}" && git ls-files -- third_party/deno | LC_ALL=C sort) >"${WORK}/tracked.txt"
+    if ! diff "${WORK}/tracked.txt" "${WORK}/on-disk.txt" >"${WORK}/untracked.diff"; then
+        echo "scripts/deno-vendor-check.sh: the files in third_party/deno are not the files git tracks there (< tracked only, > on disk only):" >&2
+        grep '^[<>]' "${WORK}/untracked.diff" | head -n 40 | sed 's/^/    /' >&2
+        status=1
+    fi
+fi
 # Every directory here is a pinned crate, and every patch is for one.
 for dir in "${VENDOR}"/*/; do
     name="$(basename "${dir}")"

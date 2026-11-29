@@ -770,34 +770,9 @@ fn chain(error: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
-/// Deno's own advice after a refusal names a command-line flag no one passes
-/// to atomic; the declaration is what grants it.
-pub(crate) fn explain_refusal(message: &str) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut rest = message;
-    while let Some(at) = rest.find(", run again with the --allow-") {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + ", run again with the --allow-".len()..];
-        let (flag, tail) = after.split_once(" flag").unwrap_or((after, ""));
-        let declared = match flag {
-            "net" => "network.allow",
-            "env" => "env",
-            "sys" => "runtime.deno.sys",
-            "read" => "the project and the step's inputs",
-            "write" => "the step's scratch directory",
-            _ => "nothing an atom can declare",
-        };
-        out.push_str(&format!(", which the atom does not declare ({declared})"));
-        rest = tail;
-    }
-    out.push_str(rest);
-    out
-}
-
 async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
-    let failed = |what: &str, e: &dyn std::fmt::Display| {
-        Stop::Failed(explain_refusal(&format!("atomic: {what}: {e:#}")))
-    };
+    let failed =
+        |what: &str, e: &dyn std::fmt::Display| Stop::Failed(format!("atomic: {what}: {e:#}"));
     let wf = workspace_factory(checked);
     let rf = Arc::new(ResolverFactory::new(wf, ResolverFactoryOptions::default()));
     let inf = installer_factory(rf.clone(), &checked.project);
@@ -812,10 +787,10 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
         .cache_packages(deno_npm_installer::PackageCaching::All)
         .await
         .map_err(|e| {
-            Stop::Failed(explain_refusal(&format!(
+            Stop::Failed(format!(
                 "atomic: cannot load the locked packages: {}",
                 chain(&e)
-            )))
+            ))
         })?;
     let in_npm = rf
         .in_npm_package_checker()
@@ -845,7 +820,18 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
     let parser: Arc<dyn PermissionDescriptorParser> = Arc::new(ResolvingParser::new());
     let permissions = Permissions::from_options(parser.as_ref(), &permission_options(checked))
         .map_err(|e| failed("the script's declaration is refused", &e))?;
-    let permissions = PermissionsContainer::new(parser, permissions);
+    let mut permissions = PermissionsContainer::new(parser, permissions);
+    // Every address a name resolves to: inside a guarded range only where
+    // the declaration names that address (and port).
+    let guarded = super::GUARDED_RANGES
+        .iter()
+        .map(|range| range.parse::<ipnet::IpNet>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| failed("cannot read the guarded address ranges", &e))?;
+    permissions.set_resolved_net_policy(deno_runtime::deno_permissions::ResolvedNetPolicy {
+        guarded,
+        granted: super::granted_addresses(&checked.network),
+    });
     let node_services = NodeExtInitServices {
         node_require_loader: Rc::new(RequireLoader {
             cjs_tracker: rf
@@ -918,7 +904,7 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
         } else if budget.refused() {
             Stop::Buffers
         } else {
-            Stop::Failed(explain_refusal(&format!("{error}")))
+            Stop::Failed(format!("{error}"))
         }
     };
     worker

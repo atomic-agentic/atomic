@@ -100,7 +100,7 @@ fn the_atomic_binary_runs_a_script_under_its_declaration() {
     assert_eq!(
         answer["undeclared"],
         format!(
-            "NotCapable: Requires net access to \"{undeclared}\", run again with the --allow-net flag"
+            "NotCapable: Requires net access to \"{undeclared}\", which the atom does not declare (network.allow)"
         ),
         "{answer}"
     );

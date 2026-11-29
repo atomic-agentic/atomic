@@ -148,7 +148,7 @@ console.log(JSON.stringify({{
     assert_eq!(
         answer["undeclared"],
         format!(
-            "NotCapable: Requires net access to \"{undeclared}\", run again with the --allow-net flag"
+            "NotCapable: Requires net access to \"{undeclared}\", which the atom does not declare (network.allow)"
         ),
         "{answer}"
     );
@@ -173,7 +173,7 @@ console.log(JSON.stringify({{
     assert_eq!(
         answer["connect"],
         format!(
-            "NotCapable: Requires net access to \"{address}\", run again with the --allow-net flag"
+            "NotCapable: Requires net access to \"{address}\", which the atom does not declare (network.allow)"
         ),
         "{answer}"
     );
@@ -278,14 +278,14 @@ console.log(JSON.stringify({{
     assert_eq!(
         answer["read_outside"],
         format!(
-            "NotCapable: Requires read access to {outside:?}, run again with the --allow-read flag"
+            "NotCapable: Requires read access to {outside:?}, which the atom does not declare (the project, its inputs, scratch and the package cache)"
         ),
         "{answer}"
     );
     assert_eq!(
         answer["write_project"],
         format!(
-            "NotCapable: Requires write access to {in_project:?}, run again with the --allow-write flag"
+            "NotCapable: Requires write access to {in_project:?}, which the atom does not declare (the step's scratch directory)"
         ),
         "{answer}"
     );
@@ -314,7 +314,7 @@ console.log(JSON.stringify({{
     assert_eq!(
         answer["direct"],
         format!(
-            "NotCapable: Requires read access to {secret:?}, run again with the --allow-read flag"
+            "NotCapable: Requires read access to {secret:?}, which the atom does not declare (the project, its inputs, scratch and the package cache)"
         ),
         "{answer}"
     );
@@ -326,7 +326,7 @@ console.log(JSON.stringify({{
         assert_eq!(
             answer[case],
             format!(
-                "NotCapable: Requires read access to {named:?}, run again with the --allow-read flag"
+                "NotCapable: Requires read access to {named:?}, which the atom does not declare (the project, its inputs, scratch and the package cache)"
             ),
             "{case}: {answer}"
         );
@@ -461,6 +461,13 @@ fn wildcards_and_empty_names_are_refused() {
         "0.0.0.0:80",
         "::",
         "[::]:443",
+        "0",
+        "0:80",
+        "0x0",
+        "127.1",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
     ] {
         let mut declaration = fixture.declaration.clone();
         declaration.network = vec![host.into()];
@@ -472,6 +479,22 @@ fn wildcards_and_empty_names_are_refused() {
         if host.contains('*') {
             assert!(error.ends_with("is a wildcard; name each host"), "{error}");
         }
+        if [
+            "0",
+            "0:80",
+            "0x0",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+        ]
+        .contains(&host)
+        {
+            assert!(
+                error.ends_with("is an address in a shorthand form (decimal, hex or octal parts); write it in full"),
+                "{error}"
+            );
+        }
         if host.starts_with("0.0.0.0") || host.contains("::") {
             assert!(
                 error.ends_with("is the unspecified address, which means every address"),
@@ -479,6 +502,13 @@ fn wildcards_and_empty_names_are_refused() {
             );
         }
     }
+    let mut names = fixture.declaration.clone();
+    names.network = vec![
+        "cafe.example:443".into(),
+        "deadbeef".into(),
+        "10.0.0.1:8080".into(),
+    ];
+    command(&names, LIMIT).expect("host names and full addresses are accepted");
     for name in ["", "*", "AWS_*", "A=B"] {
         let mut declaration = fixture.declaration.clone();
         declaration.env = vec![name.into()];
@@ -668,12 +698,12 @@ console.log(JSON.stringify({{
     assert_eq!(answer["release"], "ok", "{answer}");
     assert_eq!(
         answer["hostname"],
-        "NotCapable: Requires sys access to \"hostname\", run again with the --allow-sys flag",
+        "NotCapable: Requires sys access to \"hostname\", which the atom does not declare (runtime.deno.sys)",
         "{answer}"
     );
     assert_eq!(
         answer["command"],
-        "NotCapable: Requires run access to \"/bin/true\", run again with the --allow-run flag",
+        "NotCapable: Requires run access to \"/bin/true\", which the atom does not declare (nothing an atom can declare)",
         "{answer}"
     );
     assert_eq!(
@@ -688,7 +718,7 @@ fn an_uncaught_refusal_names_the_declaration_not_a_flag() {
     fixture.script("Deno.readTextFileSync(\"/etc/hostname\");\n");
     let stderr = fixture.refusal(&fixture.declaration);
     assert!(
-        stderr.contains("Requires read access to \"/etc/hostname\", which the atom does not declare (the project and the step's inputs)"),
+        stderr.contains("Requires read access to \"/etc/hostname\", which the atom does not declare (the project, its inputs, scratch and the package cache)"),
         "{stderr}"
     );
     assert!(!stderr.contains("--allow-read"), "{stderr}");
@@ -733,16 +763,6 @@ fn deno_exit_sets_the_exit_code() {
     let fixture = Fixture::new("exit");
     fixture.script("Deno.exit(7);\n");
     assert_eq!(fixture.run(&fixture.declaration).code, 7);
-}
-
-#[test]
-fn deno_advice_is_rewritten_to_name_the_declaration() {
-    assert_eq!(
-        child::explain_refusal(
-            "NotCapable: Requires net access to \"a:1\", run again with the --allow-net flag\n    at x"
-        ),
-        "NotCapable: Requires net access to \"a:1\", which the atom does not declare (network.allow)\n    at x"
-    );
 }
 
 // A path whose links cannot be followed is refused, not read as absent: a
@@ -935,6 +955,41 @@ fn a_lockfile_naming_a_package_outside_the_cache_is_refused() {
             "{error}"
         );
     }
+    // Older lockfiles keep their packages elsewhere; Deno upgrades them as it
+    // reads them, so each shape is checked too.
+    for (version, shape) in [
+        (
+            "2",
+            r#"{"version": "2", "npm": {"specifiers": {}, "packages": {"../../../outside@1.0.0": {"integrity": "sha512-x", "dependencies": {}}}}}"#,
+        ),
+        (
+            "3",
+            r#"{"version": "3", "packages": {"specifiers": {}, "npm": {"../../../outside@1.0.0": {"integrity": "sha512-x", "dependencies": {}}}}}"#,
+        ),
+        (
+            "4",
+            r#"{"version": "4", "specifiers": {}, "npm": {"../../../outside@1.0.0": {"integrity": "sha512-x"}}}"#,
+        ),
+    ] {
+        std::fs::write(fixture.root.join("project/deno.lock"), shape).expect("lock");
+        let error = command(&fixture.declaration, LIMIT).expect_err(version);
+        assert!(
+            error.ends_with("names the npm package \"../../../outside@1.0.0\", which is not a package's name and version"),
+            "version {version}: {error}"
+        );
+    }
+    for version in [
+        r#"{"version": "1"}"#,
+        r#"{"remote": {}}"#,
+        r#"{"version": 5}"#,
+    ] {
+        std::fs::write(fixture.root.join("project/deno.lock"), version).expect("lock");
+        let error = command(&fixture.declaration, LIMIT).expect_err(version);
+        assert!(
+            error.ends_with("and the runtime reads versions 2 to 5"),
+            "{error}"
+        );
+    }
     std::fs::write(fixture.root.join("project/deno.lock"), LOCK).expect("lock");
     command(&fixture.declaration, LIMIT).expect("a lockfile of real packages is accepted");
     std::fs::write(fixture.root.join("project/deno.lock"), "not json").expect("lock");
@@ -1002,16 +1057,90 @@ console.log(JSON.stringify({{
     declaration.network = vec![format!("localhost:{port}")];
     let answer = fixture.answer(&declaration);
     // localhost resolves to ::1 or 127.0.0.1, whichever the resolver gives
-    // first; the refusal names the address it resolved to.
+    // first; the deny list refuses it, naming the address it resolved to.
     assert!(
         answer["name"].as_str().is_some_and(|m| {
-            m.starts_with(&format!(
-                "NotCapable: Requires net access to \"[::1]:{port}\""
-            )) || m.starts_with(&format!(
-                "NotCapable: Requires net access to \"127.0.0.1:{port}\""
-            ))
+            [format!("[::1]:{port}"), format!("127.0.0.1:{port}")]
+                .iter()
+                .any(|address| {
+                    m == format!(
+                        "NotCapable: Requires net access to \"{address}\", which the atom does not declare (network.allow)"
+                    )
+                })
         }),
         "{answer}"
+    );
+}
+
+// The review's net2.js: declaring 127.0.0.1 on one port let a declared name
+// reach 127.0.0.1 on another. A resolved address in a guarded range passes
+// only where that exact address and port are declared.
+#[test]
+fn a_declared_address_grants_only_its_own_port_to_a_name() {
+    let fixture = Fixture::new("dns-port");
+    let declared = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let other = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let (declared, other) = (
+        declared.local_addr().expect("address").port(),
+        other.local_addr().expect("address").port(),
+    );
+    fixture.script(&format!(
+        r#"{TRY}
+console.log(JSON.stringify({{
+  literal: await attempt(async () => (await Deno.connect({{ hostname: "127.0.0.1", port: {declared} }})).close()),
+  name: await attempt(async () => (await Deno.connect({{ hostname: "localhost", port: {other} }})).close()),
+}}));
+"#
+    ));
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec![
+        format!("127.0.0.1:{declared}"),
+        // Both loopbacks declared literally, so the deny list leaves both out
+        // and only the resolved-address policy stands between the name and
+        // them.
+        format!("[::1]:{declared}"),
+        format!("localhost:{other}"),
+    ];
+    let answer = fixture.answer(&declaration);
+    assert_eq!(answer["literal"], "ok", "{answer}");
+    assert!(
+        answer["name"].as_str().is_some_and(|m| {
+            [format!("[::1]:{other}"), format!("127.0.0.1:{other}")]
+                .iter()
+                .any(|address| m == format!(
+                    "NotCapable: Requires net access to \"{address}\", a loopback, link-local or private address a declared name resolved to; the atom declares no such address (network.allow)"
+                ))
+        }),
+        "{answer}"
+    );
+}
+
+#[test]
+fn the_guarded_ranges_cover_shared_reserved_and_ipv6_private_space() {
+    for range in [
+        "100.64.0.0/10",
+        "198.18.0.0/15",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "255.255.255.255/32",
+        "fe80::/10",
+        "fc00::/7",
+    ] {
+        assert!(GUARDED_RANGES.contains(&range), "{range}");
+    }
+    let granted = granted_addresses(&[
+        "127.0.0.1:80".into(),
+        "[::1]:443".into(),
+        "10.0.0.1".into(),
+        "example.com:80".into(),
+    ]);
+    assert_eq!(
+        granted,
+        [
+            ("127.0.0.1".parse().expect("ip"), Some(80)),
+            ("::1".parse().expect("ip"), Some(443)),
+            ("10.0.0.1".parse().expect("ip"), None),
+        ]
     );
 }
 
@@ -1020,7 +1149,9 @@ fn the_ranges_a_declared_address_names_are_not_denied() {
     let denied = denied_ranges(&["127.0.0.1:80".into(), "example.com".into()]);
     assert!(!denied.contains(&"127.0.0.0/8".to_owned()), "{denied:?}");
     assert!(denied.contains(&"169.254.0.0/16".to_owned()), "{denied:?}");
-    assert_eq!(denied_ranges(&[]).len(), PRIVATE_RANGES.len());
+    // Deno's deny list takes IPv4 ranges and single IPv6 addresses only.
+    assert!(denied_ranges(&[]).contains(&"100.64.0.0/10".to_owned()));
+    assert!(!denied_ranges(&[]).iter().any(|r| r.contains("fe80")));
     assert!(!denied_ranges(&["[::1]:80".into()]).contains(&"[::1]".to_owned()));
     assert!(denied_ranges(&[]).contains(&"[::1]".to_owned()));
 }
@@ -1055,6 +1186,14 @@ fn variables_that_reach_the_runtime_cannot_be_declared() {
         "SSL_CERT_FILE",
         "RUST_LOG",
         "ATOMIC_WORKER_SUPERVISOR_FD",
+        "OPENSSL_CONF",
+        "OPENSSL_MODULES",
+        "GCONV_PATH",
+        "HOSTALIASES",
+        "RES_OPTIONS",
+        "LOCALDOMAIN",
+        "LOCPATH",
+        "TZDIR",
     ] {
         let mut declaration = fixture.declaration.clone();
         declaration.env = vec![name.into()];
@@ -1298,7 +1437,56 @@ console.log(JSON.stringify({{ release: await attempt(() => Deno.osRelease()) }})
     let answer = fixture.answer(&fixture.declaration);
     assert_eq!(
         answer["release"],
-        "NotCapable: Requires sys access to \"osRelease\", run again with the --allow-sys flag",
+        "NotCapable: Requires sys access to \"osRelease\", which the atom does not declare (runtime.deno.sys)",
         "{answer}"
+    );
+}
+
+// The review's net.js: every way to open a connection holds a declared
+// name's resolved address to the policy, and the server sees nothing.
+#[test]
+fn every_connect_path_holds_a_name_to_its_resolved_address() {
+    let fixture = Fixture::new("connect-paths");
+    let other = TcpListener::bind("127.0.0.1:0").expect("listener");
+    other.set_nonblocking(true).expect("nonblocking");
+    let port = other.local_addr().expect("address").port();
+    fixture.script(&format!(
+        r#"{TRY}
+import net from "node:net";
+import http from "node:http";
+const H = "localhost", P = {port};
+console.log(JSON.stringify({{
+  fetch: await attempt(async () => (await fetch(`http://${{H}}:${{P}}/`)).status),
+  websocket: await attempt(() => new Promise((res, rej) => {{ const w = new WebSocket(`ws://${{H}}:${{P}}/`); w.onerror = () => rej(new Error("websocket error")); w.onopen = () => res("open"); }})),
+  connect: await attempt(async () => (await Deno.connect({{ hostname: H, port: P }})).close()),
+  connect_tls: await attempt(async () => (await Deno.connectTls({{ hostname: H, port: P }})).close()),
+  node_net: await attempt(() => new Promise((res, rej) => {{ const s = net.connect(P, H, () => {{ s.destroy(); res("connected"); }}); s.on("error", rej); }})),
+  node_http: await attempt(() => new Promise((res, rej) => {{ http.get(`http://${{H}}:${{P}}/`, (r) => res(r.statusCode)).on("error", rej); }})),
+}}));
+"#
+    ));
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec![
+        "127.0.0.1:9".into(),
+        "[::1]:9".into(),
+        format!("localhost:{port}"),
+    ];
+    let answer = fixture.answer(&declaration);
+    for path in [
+        "fetch",
+        "websocket",
+        "connect",
+        "connect_tls",
+        "node_net",
+        "node_http",
+    ] {
+        assert!(
+            answer[path].as_str().is_some_and(|m| m != "ok"),
+            "{path} reached the server: {answer}"
+        );
+    }
+    assert!(
+        matches!(other.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the server was reached: {answer}"
     );
 }

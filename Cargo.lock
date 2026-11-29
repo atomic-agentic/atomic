@@ -801,6 +801,7 @@ dependencies = [
  "http 1.4.0",
  "hyper-util",
  "ignore",
+ "ipnet",
  "jsonschema",
  "libc",
  "napi-derive",
@@ -7361,8 +7362,6 @@ dependencies = [
 [[package]]
 name = "deno_permissions"
 version = "0.119.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c90594920e898c112a21f2908e7cb57233c663980f96c27837c0548eb330e065"
 dependencies = [
  "capacity_builder",
  "chrono",

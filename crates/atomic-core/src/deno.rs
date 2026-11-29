@@ -12,17 +12,21 @@
 //!   every other variable reads as unset; a variable that changes the
 //!   runtime itself (the loader's, TLS trust, proxies, Rust's, Deno's,
 //!   Node's) cannot be declared;
-//! - may connect to exactly the hosts in `network`, and a declared name may
-//!   not resolve into loopback, link-local or private IPv4 space or IPv6
-//!   loopback unless the declaration names such an address itself;
+//! - may connect to exactly the hosts in `network`; a declared name may not
+//!   resolve into loopback, link-local, private, shared, multicast or
+//!   reserved space ([`GUARDED_RANGES`]) unless the declaration names that
+//!   exact address and port, and the refusal names the address it resolved
+//!   to (except through `fetch`, whose error says only "fetch failed").
+//!   `Deno.resolveDns` asks the system resolver, which is usually such an
+//!   address, so it is refused unless the atom declares the resolver;
 //! - may read the project, its inputs, scratch and the package cache, write
 //!   only scratch, and read or change machine facts only as `sys` names
 //!   them (`setPriority` changes one); Deno's permissions refuse atomic's
 //!   state directory, and each path is checked where its links lead;
 //! - may not start a process, load native code, start a worker, make a
 //!   symbolic link (Deno asks for read and write permission everywhere),
-//!   use `node:wasi` or prompt; a hard link needs read permission on its
-//!   target and write permission where it goes, as a copy would;
+//!   use `node:wasi` or prompt; a hard link needs read and write permission
+//!   on its target and write permission where it goes;
 //! - loads modules (`import` and `require()`) only from the project, and
 //!   npm packages only from inside the package cache, as the project's
 //!   `deno.lock` pins them, which is frozen: an import the lockfile lacks
@@ -329,23 +333,34 @@ impl Declaration {
 
 /// The npm packages a lockfile names must be ones whose cache folder stays
 /// inside the package cache: the folder is built from the name, so a name
-/// with a `..` or a separator in it would lead the resolver outside. A
-/// lockfile that cannot be read or parsed refuses.
+/// with a `..` or a separator in it would lead the resolver outside. Each
+/// lockfile version keeps its packages in its own place (2: `npm.packages`;
+/// 3: `packages.npm`; 4 and 5: `npm`), and Deno upgrades an older one as it
+/// reads it, reading each package's metadata from the cache as it goes, so
+/// every version is checked before Deno sees it. A version other than 2 to
+/// 5, or a lockfile that cannot be read or parsed, refuses.
 fn check_lockfile(path: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read the script's lockfile {}: {e}", path.display()))?;
     let lock: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("the script's lockfile {} is not JSON: {e}", path.display()))?;
-    let Some(npm) = lock.get("npm") else {
+    let version = lock.get("version").and_then(serde_json::Value::as_str);
+    let packages = match version {
+        Some("4" | "5") => lock.get("npm"),
+        Some("3") => lock.get("packages").and_then(|p| p.get("npm")),
+        Some("2") => lock.get("npm").and_then(|n| n.get("packages")),
+        _ => return Err(unknown_lockfile_version(path, version)),
+    };
+    let Some(packages) = packages else {
         return Ok(());
     };
-    let npm = npm.as_object().ok_or_else(|| {
+    let packages = packages.as_object().ok_or_else(|| {
         format!(
-            "the script's lockfile {} has an npm section that is not an object",
+            "the script's lockfile {} has npm packages that are not an object",
             path.display()
         )
     })?;
-    for id in npm.keys() {
+    for id in packages.keys() {
         if !npm_package_id(id) {
             return Err(format!(
                 "the script's lockfile {} names the npm package {id:?}, which is not a package's name and version",
@@ -354,6 +369,15 @@ fn check_lockfile(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The refusal of a lockfile version the runtime does not read.
+fn unknown_lockfile_version(path: &Path, version: Option<&str>) -> String {
+    format!(
+        "the script's lockfile {} has version {}, and the runtime reads versions 2 to 5",
+        path.display(),
+        version.map_or_else(|| "none".to_owned(), |v| format!("{v:?}"))
+    )
 }
 
 /// `name@version`, with an optional `@scope/` and peer suffix: each part of
@@ -410,10 +434,42 @@ fn check_host(host: &str) -> Result<(), String> {
     {
         return refused("is not a host name or address with an optional port");
     }
+    let bare = host_part(host);
+    if literal_ip(host).is_none() && numeric_shorthand(bare) {
+        return refused(
+            "is an address in a shorthand form (decimal, hex or octal parts); write it in full",
+        );
+    }
     if literal_ip(host).is_some_and(|ip| ip.is_unspecified()) {
         return refused("is the unspecified address, which means every address");
     }
     Ok(())
+}
+
+/// A host entry without its port.
+fn host_part(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').map_or(rest, |(ip, _)| ip);
+    }
+    match host.matches(':').count() {
+        1 => host.split_once(':').map_or(host, |(name, _)| name),
+        _ => host,
+    }
+}
+
+/// Whether `host` is made only of decimal or `0x` hex parts: a form the
+/// system resolver reads as an IPv4 address (`0`, `127.1`, `0x7f000001`,
+/// `2130706433`, `0177.0.0.1`) that is not written in full.
+fn numeric_shorthand(host: &str) -> bool {
+    !host.is_empty()
+        && host.split('.').all(|part| {
+            !part.is_empty()
+                && (part.chars().all(|c| c.is_ascii_digit())
+                    || part
+                        .strip_prefix("0x")
+                        .or_else(|| part.strip_prefix("0X"))
+                        .is_some_and(|hex| hex.chars().all(|c| c.is_ascii_hexdigit())))
+        })
 }
 
 /// The address a host entry names literally, without its port: `1.2.3.4`,
@@ -428,37 +484,78 @@ pub(crate) fn literal_ip(host: &str) -> Option<std::net::IpAddr> {
     host.rsplit_once(':').and_then(|(ip, _)| ip.parse().ok())
 }
 
-/// The address ranges a name may never resolve into, unless the declaration
-/// names an address in the range literally: IPv4 loopback, link-local (cloud
-/// metadata at 169.254.169.254 among them), private and this-network
-/// space, and IPv6 loopback and the unspecified address. Deno checks a
-/// resolved address against its deny list only, so a declared name such as
-/// `localhost`, or one whose DNS answer an attacker controls, would
-/// otherwise reach them. Deno's lists take no IPv6 ranges, so IPv6
-/// link-local (`fe80::/10`) and unique-local (`fc00::/7`) answers are not
-/// denied here; IPv4-mapped IPv6 answers are compared as IPv4.
-pub(crate) const PRIVATE_RANGES: [(&str, &str, u32); 8] = [
-    ("127.0.0.0/8", "127.0.0.0", 8),
-    ("169.254.0.0/16", "169.254.0.0", 16),
-    ("10.0.0.0/8", "10.0.0.0", 8),
-    ("172.16.0.0/12", "172.16.0.0", 12),
-    ("192.168.0.0/16", "192.168.0.0", 16),
-    ("0.0.0.0/8", "0.0.0.0", 8),
-    ("[::1]", "::1", 128),
-    ("[::]", "::", 128),
+/// The address ranges a name may not resolve into unless the declaration
+/// names the exact address (and port) itself: loopback, link-local (cloud
+/// metadata at 169.254.169.254 among them), private and shared (CGNAT,
+/// which holds Alibaba's metadata address and Tailscale's), benchmarking,
+/// multicast, reserved, broadcast and this-network IPv4 space, and IPv6
+/// loopback, unspecified, link-local and unique-local space. IPv4-mapped
+/// IPv6 answers are compared as IPv4. The host's own public address is not
+/// among them: only the OS sandbox can keep a script from it.
+pub(crate) const GUARDED_RANGES: [&str; 16] = [
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "255.255.255.255/32",
+    "0.0.0.0/8",
+    "::1/128",
+    "::/128",
+    "fe80::/10",
+    "fc00::/7",
+    "ff00::/8",
 ];
 
-/// [`PRIVATE_RANGES`], in Deno's form, less those holding an address the
-/// declaration names.
+/// The guarded ranges in the form Deno's deny list takes (IPv4 ranges and
+/// single IPv6 addresses; it takes no IPv6 ranges), less those holding an
+/// address the declaration names. The deny list is the first check of a
+/// resolved address; [`granted_addresses`] and the resolved-address policy
+/// the child sets hold every guarded range exactly.
 pub(crate) fn denied_ranges(network: &[String]) -> Vec<String> {
     let declared: Vec<std::net::IpAddr> = network.iter().filter_map(|h| literal_ip(h)).collect();
-    PRIVATE_RANGES
+    GUARDED_RANGES
         .iter()
-        .filter(|(_, base, bits)| {
-            base.parse::<std::net::IpAddr>()
-                .is_ok_and(|base| !declared.iter().any(|ip| in_range(*ip, base, *bits)))
+        .filter_map(|range| {
+            let (base, bits) = range.split_once('/')?;
+            let (base, bits) = (
+                base.parse::<std::net::IpAddr>().ok()?,
+                bits.parse::<u32>().ok()?,
+            );
+            if declared.iter().any(|ip| in_range(*ip, base, bits)) {
+                return None;
+            }
+            match base {
+                std::net::IpAddr::V4(_) => Some((*range).to_owned()),
+                std::net::IpAddr::V6(v6) if bits == 128 => Some(format!("[{v6}]")),
+                std::net::IpAddr::V6(_) => None,
+            }
         })
-        .map(|(deno, _, _)| (*deno).to_owned())
+        .collect()
+}
+
+/// The addresses the declaration names literally, each with its port or
+/// with none for any port.
+pub(crate) fn granted_addresses(network: &[String]) -> Vec<(std::net::IpAddr, Option<u16>)> {
+    network
+        .iter()
+        .filter_map(|host| {
+            let ip = literal_ip(host)?;
+            let port = if let Some(rest) = host.strip_prefix('[') {
+                rest.split_once("]:")
+                    .and_then(|(_, port)| port.parse().ok())
+            } else if host.parse::<std::net::IpAddr>().is_ok() {
+                None
+            } else {
+                host.rsplit_once(':')
+                    .and_then(|(_, port)| port.parse().ok())
+            };
+            Some((ip, port))
+        })
         .collect()
 }
 
@@ -508,7 +605,7 @@ fn check_env_name(name: &str) -> Result<(), String> {
 /// dynamic loader, the allocator, Rust and Deno settings, TLS trust and
 /// proxies. The child process holds every declared variable, so none of
 /// these may be declared.
-const RUNTIME_ENV_PREFIXES: [&str; 10] = [
+const RUNTIME_ENV_PREFIXES: [&str; 11] = [
     "LD_",
     "DYLD_",
     "MALLOC_",
@@ -518,11 +615,22 @@ const RUNTIME_ENV_PREFIXES: [&str; 10] = [
     "NODE_",
     "NPM_CONFIG_",
     "SSL_",
+    "OPENSSL_",
     "ATOMIC_WORKER_",
 ];
 
 /// Single variables of the same kind ([`RUNTIME_ENV_PREFIXES`]).
-const RUNTIME_ENV_NAMES: [&str; 3] = ["NO_PROXY", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"];
+const RUNTIME_ENV_NAMES: [&str; 9] = [
+    "NO_PROXY",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "GCONV_PATH",
+    "HOSTALIASES",
+    "RES_OPTIONS",
+    "LOCALDOMAIN",
+    "LOCPATH",
+    "TZDIR",
+];
 
 /// How the parent starts a script's child: the atomic binary, its
 /// arguments, and its whole environment.

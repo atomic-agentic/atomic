@@ -100,6 +100,8 @@ deno_error = "=0.7.1"
 deno_config = { version = "=0.110.0", features = ["workspace"] }
 sys_traits = { version = "0.1.28", features = ["real", "libc", "getrandom"] }
 async-trait = "0.1"
+# The address ranges the embedded runtime guards, as deno_permissions takes them.
+ipnet = "2.11"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 # Lets a test binary serve as the Astro compiler's child before libtest's
 # main; only in tests (atomic-core's compiler-in-tests feature). The version
@@ -193,6 +195,7 @@ deno_io = { path = "third_party/deno/deno_io" }
 deno_process = { path = "third_party/deno/deno_process" }
 deno_subprocess_windows = { path = "third_party/deno/deno_subprocess_windows" }
 deno_npm_cache = { path = "third_party/deno/deno_npm_cache" }
+deno_permissions = { path = "third_party/deno/deno_permissions" }
 libnghttp2 = { path = "third_party/deno/libnghttp2" }
 
 [patch."ssh://git@github.com/openai-oss-forks/tungstenite-rs.git"]

@@ -1,0 +1,108 @@
+diff --git a/deno_permissions/lib.rs b/deno_permissions/lib.rs
+index 231f035..43fde7b 100644
+--- a/deno_permissions/lib.rs
++++ b/deno_permissions/lib.rs
+@@ -82,7 +82,17 @@ fn format_permission_error(name: &'static str) -> String {
+       "specify the required permissions during compilation using `deno compile --allow-{name}`"
+     )
+   } else {
+-    format!("run again with the --allow-{name} flag")
++    // atomic: no one passes flags to atomic's runtime; the atom's
++    // declaration is what grants access.
++    let declared = match name {
++      "net" => "network.allow",
++      "env" => "env",
++      "sys" => "runtime.deno.sys",
++      "read" => "the project, its inputs, scratch and the package cache",
++      "write" => "the step's scratch directory",
++      _ => "nothing an atom can declare",
++    };
++    format!("which the atom does not declare ({declared})")
+   }
+ }
+ 
+@@ -4135,6 +4145,33 @@ pub struct PermissionsContainer {
+   /// Hosts already resolved for the import deny check. See
+   /// [`PermissionsContainer::resolve_host`].
+   resolved_import_hosts: ResolvedHostsCache,
++  /// atomic: what a resolved address must satisfy beyond the deny list.
++  resolved_net: Option<Arc<ResolvedNetPolicy>>,
++}
++
++/// atomic: addresses a name may resolve to only where they are granted
++/// exactly. A resolved address inside one of `guarded` passes
++/// [`PermissionsContainer::check_net_resolved`] only if `granted` holds that
++/// address with its port, or with no port. The deny list alone cannot say
++/// this: an address listed there is refused even where it is granted
++/// literally, and one left out of it is reachable through any granted name
++/// on any granted port.
++#[derive(Clone, Debug, Default)]
++pub struct ResolvedNetPolicy {
++  pub guarded: Vec<IpNet>,
++  pub granted: Vec<(IpAddr, Option<u16>)>,
++}
++
++impl ResolvedNetPolicy {
++  /// Whether `ip:port`, an address a name resolved to, may be reached.
++  pub fn allows(&self, ip: IpAddr, port: u16) -> bool {
++    let ip = normalize_ip(ip);
++    !self.guarded.iter().any(|net| net.contains(&ip))
++      || self.granted.iter().any(|(granted, granted_port)| {
++        normalize_ip(*granted) == ip
++          && granted_port.is_none_or(|granted_port| granted_port == port)
++      })
++  }
+ }
+ 
+ impl PermissionsContainer {
+@@ -4146,14 +4183,22 @@ impl PermissionsContainer {
+       descriptor_parser,
+       inner: Arc::new(Mutex::new(perms)),
+       resolved_import_hosts: Default::default(),
++      resolved_net: None,
+     }
+   }
+ 
++  /// atomic: holds every address a name resolves to to `policy` as well as
++  /// to the deny list.
++  pub fn set_resolved_net_policy(&mut self, policy: ResolvedNetPolicy) {
++    self.resolved_net = Some(Arc::new(policy));
++  }
++
+   pub fn deep_clone(&self) -> PermissionsContainer {
+     Self {
+       descriptor_parser: self.descriptor_parser.clone(),
+       inner: Arc::new(Mutex::new(self.inner.lock().clone())),
+       resolved_import_hosts: Default::default(),
++      resolved_net: self.resolved_net.clone(),
+     }
+   }
+ 
+@@ -4169,6 +4214,7 @@ impl PermissionsContainer {
+       descriptor_parser: self.descriptor_parser.clone(),
+       inner: Arc::new(Mutex::new(permissions)),
+       resolved_import_hosts: Default::default(),
++      resolved_net: self.resolved_net.clone(),
+     }
+   }
+ 
+@@ -4805,6 +4851,19 @@ impl PermissionsContainer {
+     let desc =
+       NetDescriptor(Host::Ip(normalize_ip(*resolved_ip)), Some(port.into()));
+     inner.net.check_resolved_ip_deny(&desc)?;
++    if let Some(policy) = &self.resolved_net
++      && !policy.allows(*resolved_ip, port)
++    {
++      let address = std::net::SocketAddr::new(normalize_ip(*resolved_ip), port);
++      return Err(PermissionCheckError::PermissionDenied(PermissionDeniedError {
++        access: format!("net access to \"{address}\""),
++        name: "net",
++        custom_message: Some(format!(
++          "Requires net access to \"{address}\", a loopback, link-local or private address a declared name resolved to; the atom declares no such address (network.allow)"
++        )),
++        state: PermissionState::Denied,
++      }));
++    }
+     Ok(())
+   }
+ 

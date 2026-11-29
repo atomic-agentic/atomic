@@ -88,13 +88,15 @@ bill of materials.
 - Copyright 2018-2026 the Deno authors
 - Use: atomic embeds V8 through `deno_core`, and runs scripts on
   `deno_runtime` and its extensions, all linked into the `atomic` binary.
-  Twenty crates are vendored in [`third_party/deno`](third_party/deno/README.md)
+  Twenty-one crates are vendored in [`third_party/deno`](third_party/deno/README.md)
   with atomic's changes: the `libs/core`, `libs/deno_v8` and `ext/node`
   changes of denoland/deno pull request 36665, which move them to the V8
   Codex pins; a `deno_runtime` trimmed to the extensions atomic uses; and
-  dependency versions moved to those atomic and Codex lock. That README lists
+  dependency versions moved to those atomic and Codex lock; and
+  `deno_permissions` with refusals that name the atom's declaration and a
+  policy for resolved addresses. That README lists
   each crate's crates.io checksum and change. `serde_v8`, `deno_ops`,
-  `deno_permissions`, `deno_resolver`, the npm crates and the other Deno
+  `deno_resolver`, the npm crates and the other Deno
   crates they use come unmodified from crates.io.
 
 ## libnghttp2 and nghttp2

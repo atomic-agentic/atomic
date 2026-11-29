@@ -72,6 +72,19 @@ copy
 sed -i.bak 's/^-version = "=0.4.46"$/-version = "=0.4.47"/' "${WORK}/vendor/patches/deno_npm_cache.diff"
 check fail "a patch that does not apply to the pinned release fails" "${ROOT}/scripts/deno-vendor-check.sh" "deno_npm_cache.diff does not apply to the pinned release"
 
+# The checkout itself: a file on disk that git does not track (as a vendored
+# crate's own .gitignore can arrange) fails, and so does a tracked file
+# missing from disk.
+printf 'ignored\n' >"${ROOT}/third_party/deno/deno_io/untracked-probe.txt"
+if "${ROOT}/scripts/deno-vendor-check.sh" >"${WORK}/out" 2>&1 || ! grep -qF "> third_party/deno/deno_io/untracked-probe.txt" "${WORK}/out"; then
+    echo "FAIL an untracked file in the checkout's third_party/deno did not fail"
+    sed 's/^/    /' "${WORK}/out"
+    failures=$((failures + 1))
+else
+    echo "ok   an untracked file in the checkout's third_party/deno fails"
+fi
+rm -f "${ROOT}/third_party/deno/deno_io/untracked-probe.txt"
+
 # Control: with the comparison removed, the edited source passes.
 copy
 printf '\n// tampered\n' >>"${WORK}/vendor/deno_core/runtime/setup.rs"

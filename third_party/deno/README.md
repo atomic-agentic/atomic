@@ -32,6 +32,7 @@ already lock.
 | `deno_process` | 0.75.0 | `74c55b2e36c7edbe0b90b9b7f9049f0d2f5aa318bde9637d1eb5767c2f309eaa` |
 | `deno_subprocess_windows` | 0.55.0 | `e2955b1cfba9d2c2db3712d6939ab54b1d80867c3de0691c2de6071f7c5dd879` |
 | `deno_npm_cache` | 0.79.0 | `06890eb8d717b717bd81c08be433174c0eb1ca7126b63cbe466bc911b0c82b4b` |
+| `deno_permissions` | 0.119.0 | `c90594920e898c112a21f2908e7cb57233c663980f96c27837c0548eb330e065` |
 | `libnghttp2` | 1.68.0 | `de061ac7dc8893bbb8b212a03444dc19f0f2f28e2be4c80dbc19aa9cc45586e5` |
 
 The Deno crates were published from <https://github.com/denoland/deno>. They
@@ -96,6 +97,16 @@ patch file shows how it moved:
   0.23.40). `deno_fs`, `deno_io`, `deno_process`,
   `deno_subprocess_windows`: `rand` and `os_pipe` by caret.
 - `deno_npm_cache`: `tar` 0.4.45, Codex's, not the exact 0.4.46.
+- [`patches/deno_permissions.diff`](patches/deno_permissions.diff): a
+  refusal names the atom's declaration (`network.allow`, `env`,
+  `runtime.deno.sys`, ...) instead of a command-line flag no one passes to
+  atomic; and `ResolvedNetPolicy`, which an embedder sets on a
+  `PermissionsContainer` to hold every address a name resolves to
+  (`check_net_resolved`, which Deno's connect, TLS, fetch, WebSocket and
+  node:net paths call) to guarded ranges that pass only where the exact
+  address, with its port, is granted. The deny list cannot say that: it
+  refuses a listed address even where it is granted literally, and cannot
+  express IPv6 ranges.
 - [`patches/libnghttp2.diff`](patches/libnghttp2.diff): `build.rs` no
   longer runs bindgen; `src/bindings.rs` is bindgen 0.71.1's output for
   nghttp2 1.68.0's `nghttp2/lib/includes/nghttp2/nghttp2.h` (SHA-256
