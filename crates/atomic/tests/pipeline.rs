@@ -8682,6 +8682,57 @@ fn self_review_cannot_claim_a_control_that_the_host_did_not_prove() {
     });
 }
 
+// Control selection reads every Rust source of the step's base and of the
+// candidate, within a bound. The two trees share their unchanged sources, so
+// those count once: a repository with more than half the bound in Rust,
+// unchanged by the step, is still selected for.
+#[cfg(target_os = "linux")]
+#[test]
+fn control_selection_counts_a_source_both_trees_share_once() {
+    on_codex_runtime(async {
+        let dir = scratch("control-selection-shared-sources");
+        let project = project(&dir);
+        let (pipeline, _) = real_control_fixture(&project, false);
+        // 17 MiB of Rust, past half the 32 MiB bound, in both trees.
+        let line = "// a long unchanged Rust source for the control-selection bound\n";
+        std::fs::write(
+            project.join("src/large.rs"),
+            line.repeat(17 * 1024 * 1024 / line.len() + 1),
+        )
+        .expect("large source");
+        plain_git(&project, &["add", "."]);
+        plain_git(&project, &["commit", "-q", "-m", "a large source"]);
+        let base = plain_git(&project, &["rev-parse", "HEAD"]);
+        let model = FakeModel::start(vec![
+            Reply::Text(json!({"done": true}).to_string()),
+            Reply::Text(complete_real_control_review().to_string()),
+            Reply::Text(json!({"verdict": "approve"}).to_string()),
+        ])
+        .await
+        .expect("fake model");
+        let rt = engine_with_controls_cargo(&dir, &model.base_url()).await;
+        rt.start(
+            PIPELINE,
+            "control-selection-shared-sources",
+            PipelineRun {
+                pipeline,
+                input: json!({"text": "a code change", "base": base}),
+            },
+        )
+        .await
+        .expect("start");
+        let out: Value = rt
+            .result("control-selection-shared-sources")
+            .await
+            .expect("the controls are selected and proved");
+        assert_eq!(out["done"], true);
+        assert_eq!(model.calls(), 3);
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_host_control_proof_uses_the_private_candidate_before_review() {
