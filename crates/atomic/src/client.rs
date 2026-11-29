@@ -49,7 +49,13 @@ pub fn for_project(state: &ProjectState, model: Option<&str>) -> anyhow::Result<
         remote: Some(format!("unix://{link}")),
         codex_home: state.codex_home(),
         records: state.private_dir().join("codex-client"),
-        stderr_log: Some(state.private_dir().join("terminal-client.log")),
+        // One of this process's own: a holder's client and an attached one's
+        // never share it.
+        stderr_log: Some(
+            state
+                .private_dir()
+                .join(format!("terminal-client-{}.log", std::process::id())),
+        ),
     })
 }
 

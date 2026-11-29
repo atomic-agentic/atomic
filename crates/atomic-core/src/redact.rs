@@ -4005,22 +4005,60 @@ fn hook_line(redacting: bool, message: impl FnOnce() -> String) -> Option<String
     (!redacting).then(message)
 }
 
-/// What the hook [`install_panic_hook`] installed last holds, for as long as
-/// that hook lives.
-static HOOK_ALIVE: std::sync::Mutex<Option<std::sync::Weak<()>>> = std::sync::Mutex::new(None);
+/// Where the hook [`install_panic_hook`] installed last is, as an address:
+/// the process's panic hook is atomic's only when it is that very hook, and
+/// it still lives ([`HOOK_ALIVE`]), so that its address is no other hook's
+/// that came to be where it was freed.
+static HOOK_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Whether the hook [`install_panic_hook`] installed last is still this
-/// process's, as its panic hook or inside a hook that wraps it and so calls
-/// it. False once code that is not atomic's has set a hook of its own in
-/// its place, as Codex's terminal client does (`color_eyre::install`), and
-/// before any was installed: then a panic's message is not redacted, and
-/// [`install_panic_hook`] puts atomic's back.
-pub fn panic_hook_kept() -> bool {
-    HOOK_ALIVE
+/// Held by the hook [`install_panic_hook`] installed last, for as long as
+/// that hook lives, and here.
+static HOOK_ALIVE: std::sync::Mutex<Option<std::sync::Arc<()>>> = std::sync::Mutex::new(None);
+
+/// The panic hook type.
+type Hook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// Where `hook` is.
+fn hook_address(hook: &Hook) -> usize {
+    std::ptr::from_ref(&**hook).cast::<()>() as usize
+}
+
+/// Put atomic's redacting panic hook back as the process's unless it is so
+/// already, and say whether it had to: it had to when code that is not
+/// atomic's set a hook of its own, as Codex's terminal client does
+/// (`color_eyre::install`), also one that wraps atomic's and so could write
+/// or trace a panic's message before calling it, and before any was
+/// installed. While it looks, the standard hook is the process's for an
+/// instant: a panic then is written by it, unredacted.
+pub fn keep_panic_hook() -> bool {
+    let current = std::panic::take_hook();
+    let ours = HOOK_AT.load(std::sync::atomic::Ordering::SeqCst);
+    let alive = HOOK_ALIVE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .is_some_and(|alive| alive.strong_count() > 0)
+        .is_some_and(|alive| std::sync::Arc::strong_count(alive) > 1);
+    // `scripts/controls/panic-hook-identity.row` switches this off.
+    if alive && hook_address(&current) == ours {
+        std::panic::set_hook(current);
+        return false;
+    }
+    install_panic_hook();
+    drop(current);
+    true
+}
+
+std::thread_local! {
+    /// Whether this thread's panics are written nowhere, for a thread whose
+    /// standard error leads back to itself.
+    static PANICS_UNWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Write nothing for a panic on this thread: for a thread that reads what
+/// this process writes to its standard error, which would wait on itself to
+/// write it.
+pub fn write_no_panics_on_this_thread() {
+    PANICS_UNWRITTEN.with(|p| p.set(true));
 }
 
 /// Where this thread's last panic happened (`file:line:column`), once, if
@@ -4038,24 +4076,31 @@ pub fn take_panic_location() -> Option<String> {
 /// panics, or does not finish, a fixed message is written once instead,
 /// and that panic is not redacted again. It also notes where the panic
 /// happened, for [`take_panic_location`]. Call it first thing in `main`,
-/// and again whenever [`panic_hook_kept`] says something replaced it.
+/// and again whenever something else replaced it (see [`keep_panic_hook`]).
 pub fn install_panic_hook() {
+    // Never zero-sized, so that each hook installed has an address of its
+    // own while it lives (see [`keep_panic_hook`]).
     let alive = std::sync::Arc::new(());
     *HOOK_ALIVE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(std::sync::Arc::downgrade(&alive));
-    std::panic::set_hook(Box::new(move |info| {
-        // Held for as long as this hook is, by the process or by a hook
-        // that wraps it: see [`panic_hook_kept`].
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::clone(&alive));
+    let hook: Hook = Box::new(move |info| {
         let _alive = &alive;
         if let Some(at) = info.location() {
             let _ = PANICKED_AT.try_with(|p| *p.borrow_mut() = Some(at.to_string()));
+        }
+        if PANICS_UNWRITTEN
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(false)
+        {
+            return;
         }
         if let Some(line) = hook_line(REDACTING_A_PANIC.with(std::cell::Cell::get), || {
             redact_panic(panic_text(info), logged)
         }) {
             eprintln!("{line}");
         }
-    }));
+    });
+    HOOK_AT.store(hook_address(&hook), std::sync::atomic::Ordering::SeqCst);
+    std::panic::set_hook(hook);
 }

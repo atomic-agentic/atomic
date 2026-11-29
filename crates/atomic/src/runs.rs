@@ -1243,7 +1243,9 @@ pub async fn serve(
             // `scripts/controls/bare-client-needs-answer.row` its second half.
             let client = if terminal && answering.is_some() {
                 let model = crate::client::project_model(&state);
-                Some(crate::client::for_project(&state, model.as_deref())?)
+                let client = crate::client::for_project(&state, model.as_deref())?;
+                client.preflight().await?;
+                Some(client)
             } else {
                 None
             };
@@ -1336,7 +1338,13 @@ pub async fn serve(
     // `scripts/controls/bare-client-all-in-one.row` switches this off.
     let client = match (terminal, hosted) {
         (false, _) => None,
-        (true, true) => Some(crate::client::for_project(&state, Some(engine.model()))?),
+        (true, true) => {
+            let client = crate::client::for_project(&state, Some(engine.model()))?;
+            // Before any run is recovered: Codex's client ends the process on
+            // some errors at its start, which are found and said here instead.
+            client.preflight().await?;
+            Some(client)
+        }
         (true, false) => {
             atomic_core::log_line!(
                 "atomic: warning: without Codex's app-server, Codex's terminal client does not \
@@ -1705,14 +1713,14 @@ async fn console_only(
             "atomic: opening Codex's terminal client on that process's app-server; closing it \
              leaves that process running"
         );
-        let exit = match until_closed(client, paths, signals).await {
-            Ok(code) => client_closed(code),
+        // Nothing of this process's ran: it exits as the client did.
+        return match until_closed(client, paths, signals).await {
+            Ok(code) => attached_exit(client_closed(code)),
             Err(signal) => {
                 atomic_core::log_line!("atomic: {signal}");
-                Exit::Served
+                Ok(())
             }
         };
-        stop(signals, "atomic", exit).await;
     }
     let console = bind_or_free(default)?;
     atomic_core::redact::Line::new()
@@ -1736,17 +1744,32 @@ async fn console_only(
                 "atomic: opening Codex's terminal client on that process's app-server; closing \
                  it stops this console and leaves that process running"
             );
-            match until_closed(client, paths, signals).await {
-                Ok(code) => client_closed(code),
+            let ended = until_closed(client, paths, signals).await;
+            task.abort();
+            // Nothing of this process's ran but the console: it exits as
+            // the client did.
+            return match ended {
+                Ok(code) => attached_exit(client_closed(code)),
                 Err(signal) => {
                     atomic_core::log_line!("atomic: {signal}");
-                    Exit::Served
+                    Ok(())
                 }
-            }
+            };
         }
     };
     task.abort();
     stop(signals, "atomic", exit).await
+}
+
+/// How an attached `atomic`, which ran nothing of its own, ends for how its
+/// client closed.
+fn attached_exit(exit: Exit) -> anyhow::Result<()> {
+    match exit {
+        Exit::Served => Ok(()),
+        Exit::Failed | Exit::Signalled => {
+            anyhow::bail!("Codex's terminal client did not close cleanly")
+        }
+    }
 }
 
 /// Run `client` until it closes, giving how it ended, or until a signal,

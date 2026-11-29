@@ -4908,12 +4908,16 @@ impl SkillInvocationContributor for NoSkillCatalog {
 /// start, with the same records, socket and sign-in. A turn on that home and
 /// sign-in later runs on it. For the holder of a project's execution lock,
 /// which names its server where other clients look (see
-/// [`advertise_app_server`]) before any atom has run.
+/// [`advertise_app_server`]) before any atom has run. A session another
+/// client starts on it works in `project`, its commands denied what atoms'
+/// are, `denied` among it (the project's scratch roots).
 pub async fn host_app_server(
     paths: &CodexPaths,
     codex_home: &Path,
     endpoint: &ModelEndpoint,
     guard: &StateGuard,
+    project: &Path,
+    denied: &[PathBuf],
 ) -> anyhow::Result<()> {
     if endpoint.sign_in.is_some() {
         crate::signin::protected()?;
@@ -4927,6 +4931,8 @@ pub async fn host_app_server(
         instructions: Arc::new(NoHostInstructions),
         socket_dir: socket_dir_of(guard, codex_home),
         guard,
+        project: Some(project),
+        denied,
     })
     .await
     .map(drop)
@@ -5160,6 +5166,8 @@ where
         instructions: user_instructions_provider,
         socket_dir: socket_dir_of(guard, codex_home),
         guard,
+        project: None,
+        denied: &spec.denied,
     })
     .await?;
     if endpoint.sign_in.is_some() && hosted.auth().auth().await.is_none() {

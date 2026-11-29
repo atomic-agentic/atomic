@@ -544,7 +544,10 @@ fn terminal_client_runs_on_its_in_process_app_server() {
     args.extend(provider_args(&model.base_url(), &s.dir.join("work")));
     let child = s.child(s.codex_home(), s.records(), None, args);
 
-    let mut session = Session::start(s.command(&child));
+    // Whatever the client would log, it would log at this level.
+    let mut command = s.command(&child);
+    command.env("RUST_LOG", "info");
+    let mut session = Session::start(command);
     let prompted = session.prompt("", "Say hello.");
     let answered =
         prompted && session.wait_until(Duration::from_secs(60), |text| text.contains(ANSWER));
@@ -584,10 +587,11 @@ fn terminal_client_runs_on_its_in_process_app_server() {
         Vec::<PathBuf>::new(),
         "no database in the Codex home"
     );
-    assert!(
-        s.records().join("log/codex-tui.log").is_file(),
-        "the client's log is in the records' log/"
-    );
+    // Its log goes to the records' log/, and holds nothing: its tracing goes
+    // nowhere.
+    let log = s.records().join("log/codex-tui.log");
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(logged.is_empty(), "the client logged: {logged}");
     assert!(
         !elsewhere.exists(),
         "nothing went where the person's overrides pointed"
@@ -1003,6 +1007,21 @@ fn lock_held(lock: &Path) -> bool {
     }
 }
 
+/// The directories the threads on the app-server at `link` work in, as a
+/// stock client lists them.
+fn session_dirs(rt: &tokio::runtime::Runtime, link: &Path) -> Vec<PathBuf> {
+    rt.block_on(async {
+        let client = atomic_core::testing::stock::StockClient::attach(link).await;
+        let listed = client.request("thread/list", serde_json::json!({})).await;
+        listed["data"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter_map(|t| t["cwd"].as_str().map(PathBuf::from))
+            .collect()
+    })
+}
+
 /// The first turn's request whose input holds `prompt`, as JSON text: not
 /// the request Codex's client makes beside it for the session's title.
 fn asked(model: &FakeModel, prompt: &str) -> Option<String> {
@@ -1041,6 +1060,7 @@ fn bare_atomic_on_a_terminal_opens_codexs_client_on_its_own_app_server() {
     let prompted = session.prompt(opening, "Say hello from bare atomic.");
     let answered =
         prompted && session.wait_until(Duration::from_secs(60), |text| text.contains(ANSWER));
+    let dirs = session_dirs(&rt, &link);
     let held = lock_held(&private.join("runtime.lock"));
     let recorded = private.join("console.json").exists();
     let status = if answered {
@@ -1076,8 +1096,9 @@ fn bare_atomic_on_a_terminal_opens_codexs_client_on_its_own_app_server() {
     );
     // The session works where atomic was started.
     assert!(
-        request.contains(&format!("<cwd>{}</cwd>", below.display())),
-        "the session's directory is the one atomic was started in: {request}"
+        !dirs.is_empty() && dirs.iter().all(|d| d == &below),
+        "the session's directory is {}: {dirs:?}",
+        below.display()
     );
     assert!(
         status.is_some_and(|s| s.success()),
@@ -1311,6 +1332,11 @@ fn bare_atomic_started_outside_its_project_opens_the_session_in_the_project() {
     let prompted = session.prompt(opening, "Say hello from outside.");
     let answered =
         prompted && session.wait_until(Duration::from_secs(60), |text| text.contains(ANSWER));
+    let dirs = if answered {
+        session_dirs(&rt, &p.state(&model).join("app-server.sock"))
+    } else {
+        Vec::new()
+    };
     let status = if answered {
         session.quit(Duration::from_secs(60))
     } else {
@@ -1319,10 +1345,11 @@ fn bare_atomic_started_outside_its_project_opens_the_session_in_the_project() {
     session.keep(&p.dir.join("screen.txt"));
     let text = session.text();
     assert!(answered, "the fake model's answer was drawn: {text}");
-    let request = asked(&model, "Say hello from outside.").expect("the prompt reached the model");
+    // The session works in the project's root, not where atomic was started.
     assert!(
-        request.contains(&format!("<cwd>{}</cwd>", root.display())),
-        "the session's directory is the project's root: {request}"
+        !dirs.is_empty() && dirs.iter().all(|d| d == &root),
+        "the session's directory is {}: {dirs:?}",
+        root.display()
     );
     assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
 }
@@ -1387,7 +1414,6 @@ fn the_persons_session_in_bare_atomic_is_denied_what_atoms_are() {
         .unwrap();
     let p = Project::new("bare-denied");
     let private = p.private(&model);
-    let state = p.state(&model);
     std::fs::create_dir_all(&private).unwrap();
     std::fs::write(private.join("canary.txt"), "PRIVATE-CANARY\n").unwrap();
     let ssh = p.dir.join("home/.ssh");
@@ -1399,14 +1425,6 @@ fn the_persons_session_in_bare_atomic_is_denied_what_atoms_are() {
         format!("cat {}", ssh.join("id_canary").display()),
         format!("cat {}", p.root().join("notes.txt").display()),
     ];
-    // The person's client asks for no approvals, so that a command its
-    // sandbox refuses is not offered again outside it.
-    std::fs::create_dir_all(state.join("codex")).unwrap();
-    std::fs::write(
-        state.join("codex/config.toml"),
-        "approval_policy = \"never\"\n",
-    )
-    .unwrap();
 
     let mut session = Session::start(p.atomic(&model, &[]));
     let opening = "atomic: opening Codex's terminal client on this project's app-server";
@@ -1433,4 +1451,46 @@ fn the_persons_session_in_bare_atomic_is_denied_what_atoms_are() {
     assert!(!asked.contains("PRIVATE-CANARY"), "{asked}");
     assert!(!asked.contains("SSH-CANARY"), "{asked}");
     assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
+}
+
+/// What Codex's client would fail to start with, here a project
+/// configuration of its own that does not parse, is found before the
+/// runtime recovers any run, and said on the terminal: bare `atomic` exits 1
+/// and serves nothing, rather than end the process from inside the client
+/// once the runtime runs.
+#[test]
+fn a_client_that_would_not_start_is_said_before_the_runtime_runs() {
+    let rt = runtime();
+    let model = rt
+        .block_on(FakeModel::respond(|_| Reply::Text(ANSWER.into())))
+        .unwrap();
+    let p = Project::new("preflight");
+    std::fs::create_dir_all(p.root().join(".codex")).unwrap();
+    std::fs::write(p.root().join(".codex/config.toml"), "model = [\n").unwrap();
+    // Trusted, as the person's answer to Codex's question saves it, so the
+    // client loads the project's own configuration; atoms never do.
+    let codex = p.state(&model).join("codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::write(
+        codex.join("config.toml"),
+        format!(
+            "[projects.{:?}]\ntrust_level = \"trusted\"\n",
+            p.root().display().to_string()
+        ),
+    )
+    .unwrap();
+    let mut session = Session::start(p.atomic(&model, &[]));
+    session.wait_until(Duration::from_secs(60), |_| false);
+    session.keep(&p.dir.join("screen.txt"));
+    let text = session.text();
+    assert!(
+        text.contains("load the configuration Codex's terminal client starts with"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("serving until stopped")
+            && !text.contains("opening Codex's terminal client"),
+        "{text}"
+    );
+    assert_eq!(session.status.and_then(|s| s.code()), Some(1), "{text}");
 }

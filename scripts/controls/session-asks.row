@@ -1,0 +1,1 @@
+session-asks|crates/atomic-core/src/codex/app_server.rs|        Constrained::allow_any(AskForApproval::OnRequest),|        Constrained::allow_any(AskForApproval::Never), // CONTROL_OFF: a session asks no one|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_session_is_configured_as_atomic_decides

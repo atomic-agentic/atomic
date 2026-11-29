@@ -466,6 +466,9 @@ pub struct Engine {
     /// The runtime its Codex atoms run on, whose app-server
     /// [`Engine::host_app_server`] starts.
     codex: CodexRuntime,
+    /// What every backend of the project denies its commands, which a
+    /// session another client starts on that server is denied too.
+    denied_scratch: Vec<std::path::PathBuf>,
 }
 
 impl Engine {
@@ -474,7 +477,7 @@ impl Engine {
     /// `atomic_core::codex::APP_SERVER_LINK`) for as long as this process
     /// runs.
     pub async fn host_app_server(&self) -> anyhow::Result<()> {
-        atomic_core::runtime::host_app_server(&self.codex).await
+        atomic_core::runtime::host_app_server(&self.codex, &self.denied_scratch).await
     }
 
     /// The model its Codex atoms, and the app-server it hosts, use.
@@ -711,6 +714,7 @@ pub async fn open(
         lane_policy,
         artifacts: store,
         codex,
+        denied_scratch: state.denied_scratch(),
     })
 }
 

@@ -4785,3 +4785,28 @@ fn the_console_link_is_written_whole_and_nothing_else_is() {
         "{line:?}"
     );
 }
+
+/// atomic's panic hook is kept only while it is itself the process's hook:
+/// a hook that wraps it, and so could write or trace a panic's message
+/// before calling it, is replaced, as is any other.
+#[test]
+fn a_hook_that_wraps_atomics_is_replaced() {
+    crate::testing::run_test_in_own_process(
+        "redact::tests::a_hook_that_wraps_atomics_is_replaced_alone",
+        &[],
+    );
+}
+
+#[test]
+#[ignore = "sets the process's panic hook: run by a_hook_that_wraps_atomics_is_replaced"]
+fn a_hook_that_wraps_atomics_is_replaced_alone() {
+    install_panic_hook();
+    assert!(!keep_panic_hook(), "atomic's own hook is kept");
+    let atomics = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| atomics(info)));
+    assert!(keep_panic_hook(), "a hook wrapping atomic's is replaced");
+    assert!(!keep_panic_hook(), "and atomic's is the process's again");
+    std::panic::set_hook(Box::new(|_| {}));
+    assert!(keep_panic_hook(), "another hook is replaced");
+    assert!(!keep_panic_hook(), "and atomic's is the process's again");
+}

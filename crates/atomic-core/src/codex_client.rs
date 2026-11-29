@@ -100,6 +100,81 @@ impl TerminalClient {
     /// cannot be made private, and a [`TerminalClient::stderr_log`] that
     /// cannot be opened privately.
     pub async fn run(self, paths: &CodexPaths) -> anyhow::Result<i32> {
+        let (cli, endpoint) = match self.prepared()? {
+            Prepared::Run(cli, endpoint) => (*cli, endpoint),
+            Prepared::Said(code) => return Ok(code),
+        };
+        let aside = match &self.stderr_log {
+            None => None,
+            Some(log) => Some(set_aside(log)?),
+        };
+        keep_client_tracing_empty();
+        let exit = keeping_the_panic_hook(Box::pin(codex_tui::run_main(
+            cli,
+            paths.arg0(),
+            codex_config::LoaderOverrides::default(),
+            endpoint,
+        )))
+        .await;
+        // Standard error back, and what was written to it said, before
+        // anything else is.
+        drop(aside);
+        let mut exit = exit.context("Codex's terminal client")?;
+        let fatal = match &exit.exit_reason {
+            codex_tui::ExitReason::Fatal(message) => {
+                crate::log_line!("ERROR: {message}");
+                true
+            }
+            codex_tui::ExitReason::UserRequested | codex_tui::ExitReason::TurnInterrupted => false,
+        };
+        // `codex resume` reaches no session of atomic's app-server, and the
+        // hint would print the name a model gave the session as it is.
+        // `scripts/controls/codex-client-no-resume-hint.row` switches this off.
+        (exit.resume_hint, exit.disconnect_info) = (None, None);
+        for line in exit.format_exit_messages(/*color_enabled*/ false) {
+            println!("{}", crate::terminal::block(&line));
+        }
+        Ok(if fatal { 1 } else { 0 })
+    }
+}
+
+impl TerminalClient {
+    /// Check, before anything else starts, what [`TerminalClient::run`]
+    /// refuses before the client starts, and load the configuration the
+    /// client starts with as it will: Codex's client ends the whole process
+    /// on some errors at its start, such as a configuration that does not
+    /// load, rather than return them.
+    pub async fn preflight(&self) -> anyhow::Result<()> {
+        let Prepared::Run(cli, _) = self.prepared()? else {
+            bail!("Codex's terminal client was given arguments it does not take");
+        };
+        let overrides = cli
+            .config_overrides
+            .parse_overrides()
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("read the client's -c settings")?;
+        let cwd = match &cli.cwd {
+            Some(dir) => Some(
+                codex_core_api::AbsolutePathBuf::from_absolute_path(dir)
+                    .with_context(|| format!("resolve {}", dir.display()))?,
+            ),
+            None => None,
+        };
+        // `scripts/controls/codex-client-preflight.row` switches this off.
+        codex_core_api::load_config_toml_with_layer_stack(
+            &self.codex_home,
+            cwd.as_ref(),
+            overrides,
+            codex_core_api::ConfigLoadOptions::default(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .context("load the configuration Codex's terminal client starts with")?;
+        Ok(())
+    }
+
+    /// What the client runs with, after the checks that refuse it.
+    fn prepared(&self) -> anyhow::Result<Prepared> {
         // `scripts/controls/codex-client-dispatched.row` switches this off.
         if !crate::codex::dispatched() {
             bail!(
@@ -128,7 +203,7 @@ impl TerminalClient {
                     .with_context(|| format!("attach Codex's terminal client to {addr}"))?,
             ),
         };
-        let parsed = std::iter::once(OsString::from(COMMAND)).chain(self.args);
+        let parsed = std::iter::once(OsString::from(COMMAND)).chain(self.args.iter().cloned());
         let parsed = match CommandLine::try_parse_from(parsed) {
             Ok(parsed) => parsed,
             Err(e) => {
@@ -137,47 +212,40 @@ impl TerminalClient {
                 // redaction like every other line atomic writes to stderr.
                 if e.use_stderr() {
                     crate::log_line!("{}", e.render().to_string().trim_end());
-                    return Ok(2);
+                    return Ok(Prepared::Said(2));
                 }
                 e.print().context("print the usage")?;
-                return Ok(0);
+                return Ok(Prepared::Said(0));
             }
         };
         let cli = client_cli(parsed, endpoint.is_some(), &self.records)?;
         // `scripts/controls/codex-client-private-records.row` switches this off.
         crate::state::private_dir(&self.records)
             .with_context(|| format!("make {} private", self.records.display()))?;
-        let aside = match &self.stderr_log {
-            None => None,
-            Some(log) => Some(set_aside(log)?),
-        };
-        let exit = keeping_the_panic_hook(Box::pin(codex_tui::run_main(
-            cli,
-            paths.arg0(),
-            codex_config::LoaderOverrides::default(),
-            endpoint,
-        )))
-        .await;
-        // Standard error back, and what was written to it said, before
-        // anything else is.
-        drop(aside);
-        let mut exit = exit.context("Codex's terminal client")?;
-        let fatal = match &exit.exit_reason {
-            codex_tui::ExitReason::Fatal(message) => {
-                crate::log_line!("ERROR: {message}");
-                true
-            }
-            codex_tui::ExitReason::UserRequested | codex_tui::ExitReason::TurnInterrupted => false,
-        };
-        // `codex resume` reaches no session of atomic's app-server, and the
-        // hint would print the name a model gave the session as it is.
-        // `scripts/controls/codex-client-no-resume-hint.row` switches this off.
-        (exit.resume_hint, exit.disconnect_info) = (None, None);
-        for line in exit.format_exit_messages(/*color_enabled*/ false) {
-            println!("{}", crate::terminal::block(&line));
-        }
-        Ok(if fatal { 1 } else { 0 })
+        Ok(Prepared::Run(Box::new(cli), endpoint))
     }
+}
+
+/// What [`TerminalClient::prepared`] gives.
+enum Prepared {
+    /// The client's command line, and the app-server it attaches to.
+    Run(
+        Box<codex_tui::Cli>,
+        Option<codex_tui::RemoteAppServerEndpoint>,
+    ),
+    /// Its arguments asked for help or the version, or did not parse, and
+    /// that was said: the exit code.
+    Said(i32),
+}
+
+/// Keep Codex's client's own tracing sinks (its log file, its log database
+/// and the buffer `/feedback` sends) empty: it installs them only where no
+/// subscriber is set, so one that keeps nothing is set first. What it
+/// traces, among it a panic its hook reports, is then written nowhere,
+/// unredacted or not. A process that set a subscriber of its own keeps it.
+fn keep_client_tracing_empty() {
+    // `scripts/controls/codex-client-no-tracing.row` switches this off.
+    let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());
 }
 
 /// Set this process's standard error aside in `log` (see
@@ -225,9 +293,7 @@ async fn keeping_the_panic_hook<F: std::future::Future>(client: F) -> F::Output 
 /// Put atomic's redacting panic hook back if something replaced it.
 fn keep_panic_hook() {
     // `scripts/controls/codex-client-panic-hook.row` switches this off.
-    if !crate::redact::panic_hook_kept() {
-        crate::redact::install_panic_hook();
-    }
+    crate::redact::keep_panic_hook();
 }
 
 /// The client's settings: the person's root `-c` overrides first, then the

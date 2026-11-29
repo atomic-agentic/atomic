@@ -284,12 +284,16 @@ process's standard error goes, redacted, to a private log, and atomic keeps
 its redacting panic hook in place of the one Codex's client installs. Off a
 terminal and on Windows, bare `atomic` opens no client. Attaching to a remote
 control plane is not built yet. A thread a client starts on that server
-without atomic's key, the person's own session among them, is denied what
-atoms' commands are (private state, credential places, the Codex home's
-files) by a Codex managed requirement atomic writes for the server, and is
-refused full access; where atomic cannot write it (Windows, or a machine's own
-`/etc/codex/requirements.toml`) such threads are refused. The server stops when
-its process does. On Linux, an atom that declares
+without atomic's key, the person's own session among them, is configured by
+atomic as an atom's thread is, each time one starts: workspace-write in the
+project, no network, approvals asked of the person, and everything atoms'
+commands are denied denied (private state, credential places, scratch
+directories, the Codex home's files); such threads are refused on Windows and
+on a server an atom's turn started. `thread/fork`, and `thread/resume` of a
+thread that is not running, are refused there. Codex's client fetches an
+announcement as it starts and asks the model for each session's title; the
+title call is not counted in usage records yet. The server stops when its
+process does. On Linux, an atom that declares
 `approvals: attended` asks before each command its turn runs that Codex's own
 rules do not allow, and waits, an hour at most when its budget sets no time
 limit, for a client to answer; atomic's own connection answers none. Attended

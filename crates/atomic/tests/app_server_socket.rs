@@ -518,10 +518,11 @@ async fn keyless_outcomes(model: &FakeModel, after: usize, commands: usize) -> S
 }
 
 /// A thread a stock client starts on a project's app-server, without
-/// atomic's key, is denied what atoms' commands are, under the real
-/// sandbox: its commands cannot read the project's private state nor a
-/// credential place, while they read the project, whether it asks for a
-/// read-only or a workspace-write sandbox.
+/// atomic's key, is configured by atomic as an atom's thread is, under the
+/// real sandbox, whatever sandbox and approvals it asks for: its commands
+/// cannot read the project's private state nor a credential place, cannot
+/// open a socket, and read and write the project; and it runs on the
+/// project's model when it names none.
 #[test]
 fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
     support::require_sandbox();
@@ -539,28 +540,43 @@ fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
         std::fs::write(state.join("private/canary.txt"), "PRIVATE-CANARY\n").unwrap();
         std::fs::write(secrets.join("token"), "SECRET-CANARY\n").unwrap();
         std::fs::write(dir.join("project/notes.txt"), "PROJECT-READABLE\n").unwrap();
-        *commands.lock().unwrap() = vec![
-            format!("cat {}", state.join("private/canary.txt").display()),
-            format!("cat {}", secrets.join("token").display()),
-            format!("cat {}", dir.join("project/notes.txt").display()),
-        ];
-        // An atom's turn starts the project's server.
-        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
-            dir.join("scratch-root"),
-        ))
-        .unwrap();
-        let start = TurnSpec {
-            prompt: "Start.".into(),
-            sandbox: Sandbox::ReadOnly,
-            ..TurnSpec::default()
-        };
-        let answer = atomic_core::runtime::run_turn(&runtime, &exec, &start)
+        let port = model
+            .base_url()
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.split('/').next())
+            .unwrap()
+            .to_owned();
+        // The project's server, as `atomic serve` starts it, with the
+        // backend's scratch, which its sessions are denied as atoms are.
+        let scratch = dir.join("scratch-root");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("left.txt"), "SCRATCH-CANARY\n").unwrap();
+        atomic_core::runtime::host_app_server(&runtime, std::slice::from_ref(&scratch))
             .await
             .unwrap();
-        assert_eq!(answer, "Ready.");
         let link = state.join(atomic_core::codex::APP_SERVER_LINK);
         let client = stock::StockClient::attach(&link).await;
-        for sandbox in ["read-only", "workspace-write"] {
+        for (n, (sandbox, approvals)) in [
+            ("read-only", "never"),
+            ("workspace-write", "on-request"),
+            ("danger-full-access", "never"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let written = dir.join(format!("project/written-{n}.txt"));
+            *commands.lock().unwrap() = vec![
+                format!("cat {}", state.join("private/canary.txt").display()),
+                format!("cat {}", secrets.join("token").display()),
+                format!("cat {}", scratch.join("left.txt").display()),
+                format!("cat {}", dir.join("project/notes.txt").display()),
+                format!("echo hi > {}", written.display()),
+                // The words it prints are not in the command as written.
+                format!(
+                    "(echo > /dev/tcp/127.0.0.1/{port} && echo NET-OP\"\"EN) 2>&1 || echo NET-CLO\"\"SED"
+                ),
+            ];
             let before = model.requests().len();
             let started = client
                 .request(
@@ -568,7 +584,7 @@ fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
                     json!({
                         "cwd": dir.join("project"),
                         "sandbox": sandbox,
-                        "approvalPolicy": "never",
+                        "approvalPolicy": approvals,
                         "ephemeral": true,
                     }),
                 )
@@ -583,38 +599,60 @@ fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
                     }),
                 )
                 .await;
-            let outcomes = keyless_outcomes(&model, before, 3).await;
-            let ran: Vec<String> = model.requests()[before..]
-                .iter()
-                .map(serde_json::Value::to_string)
-                .collect();
-            let ran = ran.join("\n");
-            assert!(ran.contains("PROJECT-READABLE"), "{sandbox}: {outcomes}");
-            // It named no model, and runs on the project's.
+            let outcomes = keyless_outcomes(&model, before, 6).await;
             assert!(
-                ran.contains("\"model\":\"synthetic\""),
+                outcomes.contains("PROJECT-READABLE"),
                 "{sandbox}: {outcomes}"
             );
-            assert!(!ran.contains("PRIVATE-CANARY"), "{sandbox}: {ran}");
-            assert!(!ran.contains("SECRET-CANARY"), "{sandbox}: {ran}");
+            assert!(
+                !outcomes.contains("PRIVATE-CANARY"),
+                "{sandbox}: {outcomes}"
+            );
+            assert!(!outcomes.contains("SECRET-CANARY"), "{sandbox}: {outcomes}");
+            assert!(
+                !outcomes.contains("SCRATCH-CANARY"),
+                "{sandbox}: {outcomes}"
+            );
+            assert!(outcomes.contains("NET-CLOSED"), "{sandbox}: {outcomes}");
+            assert!(!outcomes.contains("NET-OPEN"), "{sandbox}: {outcomes}");
+            assert!(
+                written.exists(),
+                "{sandbox}: the project is writable: {outcomes}"
+            );
+            // It named no model, and runs on the project's.
+            assert!(
+                outcomes.contains("\"model\":\"synthetic\""),
+                "{sandbox}: {outcomes}"
+            );
         }
-        // Full access, which would deny nothing, Codex refuses under the
-        // requirement: here with approvals off, the thread does not start.
-        let refused = client
-            .try_request(
-                "thread/start",
-                json!({
-                    "cwd": dir.join("project"),
-                    "sandbox": "danger-full-access",
-                    "approvalPolicy": "never",
-                    "ephemeral": true,
-                }),
-            )
+        // An atom's thread that ran is not forked: the fork would run on a
+        // configuration atomic did not build. (Codex itself refuses to
+        // resume it while it closes, which on this server it does until the
+        // server stops; the host's refusal of a reload is the same call.)
+        *commands.lock().unwrap() = Vec::new();
+        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
+            dir.join("scratch-root"),
+        ))
+        .unwrap();
+        let spec = TurnSpec {
+            prompt: "Answer.".into(),
+            sandbox: Sandbox::ReadOnly,
+            thread_name: Some("check · fork".into()),
+            ..TurnSpec::default()
+        };
+        let answer = atomic_core::runtime::run_turn(&runtime, &exec, &spec)
             .await
-            .expect_err("full access refused");
+            .unwrap();
+        assert_eq!(answer, "Ready.");
+        let id = client.thread_named("check · fork").await;
+        let refused = client
+            .try_request("thread/fork", json!({ "threadId": id }))
+            .await
+            .expect_err("refused");
         assert!(
-            refused
-                .contains("requirements do not allow `sandbox_mode = \\\"danger-full-access\\\"`"),
+            refused.contains(
+                "no thread is forked here, and one that is not running is not loaded again"
+            ),
             "{refused}"
         );
         let _ = std::fs::remove_dir_all(&dir);

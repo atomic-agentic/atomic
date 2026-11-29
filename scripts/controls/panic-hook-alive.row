@@ -1,0 +1,1 @@
+panic-hook-alive|crates/atomic-core/src/redact.rs|    if alive && hook_address(&current) == ours {|    if hook_address(&current) == ours { // CONTROL_OFF: a hook freed where atomic's was is taken for it|-p atomic-agentic --test codex_client -- a_panic_while_the_client_is_open_is_written_redacted

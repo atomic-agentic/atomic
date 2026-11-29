@@ -323,29 +323,39 @@ such as `atomic eval`, keeps its server under its own name,
 
 A thread a client starts there itself, without atomic's key, such as the
 session bare `atomic` opens in Codex's terminal client or one a stock `codex
---remote` starts, is configured by Codex from the server's settings and the
-client's request, under a Codex managed requirement that atomic writes for
-the server (`[permissions.filesystem] deny_read`, in a `requirements.toml` in
-the project's private state). The commands Codex sandboxes for such a thread
-cannot read what atoms' commands cannot:
+--remote` starts, is configured by atomic as it configures an atom's thread,
+afresh each time one starts, from the same inputs; atomic decides its policy,
+whatever sandbox or approvals the request asks for:
 
-- every project's private state under the atomic home: the store, the
-  console's links and records, Codex's records of threads;
-- atomic's credentials and keys, and the credential places in the home
-  directory atoms are denied (`~/.ssh`, `~/.aws`, `~/.netrc`, the browsers'
-  profiles and the rest);
-- the files in the project's Codex home, but its `tmp/`.
+- it works in the directory the request names when that resolves to a
+  directory inside the project, and otherwise in the project's root;
+- its commands run sandboxed with workspace-write on that directory and on a
+  temporary directory of its own, with no network (no socket opens), and
+  cannot read what atoms' commands cannot: every project's private state under
+  the atomic home (the store, the console's links and records, Codex's records
+  of threads), atomic's credentials and keys, the credential places in the
+  home directory atoms are denied (`~/.ssh`, `~/.aws`, `~/.netrc`, the
+  browsers' profiles and the rest), the project's scratch directories, and the
+  files in the project's Codex home but its `tmp/`; a working directory a
+  denial could be moved out of, or a link a command could point, refuses the
+  thread, as for an atom;
+- it asks the person for approvals (`on-request`). With those denials in its
+  sandbox, Codex never offers to run a command its sandbox refused outside it:
+  an approved command runs sandboxed too. Only what the person runs themselves
+  with `!` in the client runs outside the sandbox;
+- its commands get atomic's command environment: `HOME` at a path that does
+  not exist, no login shell and no shell snapshot;
+- from the request atomic takes the model (the project's when it names
+  none), its reasoning effort, service tier and personality, its base and
+  developer instructions, and whether it is ephemeral; a request naming a
+  model provider other than the project's endpoint is refused.
 
-They read the project, and write it when the thread's sandbox lets them. Codex
-keeps the denial in every sandbox the thread is given or changes to, and
-refuses it full access: with approvals off such a thread does not start, and
-otherwise it falls back to read-only. A command a person approves to run
-without the sandbox is not under it. Where atomic cannot write the
-requirement, such threads are refused: on Windows, and where the machine keeps
-Codex requirements of its own in `/etc/codex/requirements.toml`, in whose
-place a server loads the one file it is given. A thread whose client names no
-model runs on the project's; bare `atomic`'s client names it, and a stock
-client names its own.
+Such threads are refused on Windows, and on a server an atom's turn started,
+which knows no project directory. `thread/fork` of any thread, and
+`thread/resume` of a thread that is not running, are refused on atomic's
+server: both would build the thread's configuration from Codex's own files
+rather than atomic's. Following a running thread with `thread/resume` works as
+before.
 
 A Codex atom's turn asks for approvals only when the atom declares
 `approvals: attended` (see [atom files](atom-files.md#configuration)), on
@@ -582,24 +592,38 @@ under a supervisor, on Windows) it serves as above, with no client.
 
 The client opens a new session in the directory atomic was started in, or the
 project's root when that is outside the project, as `codex` does in a
-directory, on the server's model settings, which are the ones the project's
-atoms use; Codex asks once whether to trust the folder. The atoms' threads are
-in the client's session list (`/resume`), but none is opened for you: typing
-into an atom's thread would steer that atom. When the client closes it prints
-the session's token usage, and no hint to `codex resume`, which does not reach
-atomic's server. What the client records, its state databases and log, is in
-the project's private state, `codex-client/`; its prompt history stays in the
-project's Codex home, as any Codex client's there would. While the client is
-open, whatever the process writes to standard error, atomic's own lines
-included, goes to `terminal-client.log` in the project's private state, each
-line redacted, instead of drawing over the client; when the client closes the
-count of those lines and the last 20 of them are printed. A panic is written
-through atomic's redaction while the client is open too, although Codex's
-client installs a panic hook of its own as it starts: atomic puts its own back.
+directory, on the project's model; Codex asks once whether to trust the
+folder. The session is configured by atomic, not by the client (see [attach a
+Codex client](#attach-a-codex-client)): what it can read and write, and what it
+cannot, is what that section lists. The atoms' threads are in the client's
+session list (`/resume`), but none is opened for you: typing into an atom's
+thread would steer that atom, and one that has finished is not loaded again.
+When the client closes it prints the session's token usage, and no hint to
+`codex resume`, which does not reach atomic's server.
 
-What the person's session can read: the project, and whatever its sandbox
-allows elsewhere, but not what atoms' commands are denied (see [attach a Codex
-client](#attach-a-codex-client)).
+What the client records, its state databases, is in the project's private
+state, `codex-client/`; it writes no log of its own, its tracing being set to
+go nowhere, and its prompt history stays in the project's Codex home, as any
+Codex client's there would. While the client is open, whatever the process
+writes to standard error, atomic's own lines included, goes to
+`terminal-client-<pid>.log` in the project's private state, each line
+redacted, instead of drawing over the client: a line longer than 64 KiB is
+left out whole, and lines the file cannot take in time are left out and
+counted. When the client closes, or the process exits while it is open, the
+count of those lines and the last 20 of them are printed. A panic is written
+through atomic's redaction while the client is open too: Codex's client
+installs a panic hook of its own as it starts, and atomic puts its own back
+within 50 ms, and again whenever another hook takes its place or wraps it.
+Before the runtime recovers any run, atomic checks what the client starts
+with (its arguments and the configuration it loads), so that an error there
+is said before anything runs rather than ending the process once it does.
+
+Codex's client makes two calls of its own. As it starts it fetches an
+announcement from `raw.githubusercontent.com`, through the machine's proxy
+settings, which no setting turns off; with no network it waits at most two
+seconds and opens without one. Each new session also asks the model for a
+title, a second model call on the project's endpoint that atomic does not yet
+count in its usage records.
 
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,

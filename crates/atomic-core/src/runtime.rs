@@ -1263,13 +1263,18 @@ fn turn_tmpdir(workspace: &Workspace, spec: &mut TurnSpec, linux: bool) -> Resul
 }
 
 /// Start the app-server `runtime`'s Codex atoms run on, unless it runs
-/// already (see [`codex::host_app_server`]).
-pub async fn host_app_server(runtime: &CodexRuntime) -> anyhow::Result<()> {
+/// already (see [`codex::host_app_server`]): a session another client
+/// starts there works in the runtime's directory, the project's, its
+/// commands denied `denied` (the project's scratch roots) with all atoms'
+/// commands are denied.
+pub async fn host_app_server(runtime: &CodexRuntime, denied: &[PathBuf]) -> anyhow::Result<()> {
     codex::host_app_server(
         &runtime.paths,
         &runtime.codex_home,
         &runtime.endpoint,
         &runtime.guard,
+        &runtime.cwd,
+        denied,
     )
     .await
 }
