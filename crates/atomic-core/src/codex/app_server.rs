@@ -1428,6 +1428,71 @@ impl Drop for Client {
     }
 }
 
+/// Run `command` as Codex's terminal client runs a person's `!` command,
+/// with `thread/shellCommand`: outside every sandbox, on a thread of a
+/// hosted server for the Codex home `home`, whose working directory is
+/// `cwd` and whose commands get this process's environment with `env` set,
+/// as the session a person opens in a project gives them. Returns once
+/// `done` exists, or fails after `patience`.
+#[cfg(any(test, feature = "fake-model"))]
+pub async fn person_shell_command(
+    home: &Path,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    command: &str,
+    done: &Path,
+    patience: Duration,
+) -> anyhow::Result<()> {
+    use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
+    let model = crate::testing::FakeModel::start(Vec::new()).await?;
+    let endpoint = ModelEndpoint {
+        base_url: model.base_url(),
+        model: "synthetic".into(),
+        api_key_env: None,
+        sign_in: None,
+    };
+    let paths = CodexPaths::without_helpers();
+    let hosted = Hosted::for_plan(ServerPlan {
+        paths: &paths,
+        codex_home: home,
+        records: None,
+        endpoint: &endpoint,
+        instructions: Arc::new(NoHostInstructions),
+        socket_dir: home,
+    })
+    .await?;
+    let mut config = new_config(&endpoint, home, cwd, CodexPaths::without_helpers().0).await?;
+    config.permissions.shell_environment_policy = ShellEnvironmentPolicy {
+        inherit: ShellEnvironmentPolicyInherit::All,
+        ignore_default_excludes: true,
+        exclude: Vec::new(),
+        r#set: env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        include_only: Vec::new(),
+        use_profile: false,
+    };
+    let mut thread = hosted.start_thread(config, None, None, false, &[]).await?;
+    let client = Client::connect(&hosted.socket, Answers::Refuse).await?;
+    client
+        .request(
+            "thread/shellCommand",
+            json!({ "threadId": thread.id, "command": command }),
+        )
+        .await
+        .context("thread/shellCommand")?;
+    let until = std::time::Instant::now() + patience;
+    while !done.exists() {
+        if std::time::Instant::now() > until {
+            bail!("the shell command did not finish in {patience:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    thread.stop(Duration::from_secs(10)).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
