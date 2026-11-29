@@ -1,0 +1,1 @@
+hosted-thread-key|crates/atomic-core/src/codex/app_server.rs|            (Some(_), None) => Some(Err(NO_WAITING_THREAD.to_owned())),|            (Some(_), None) => None, // CONTROL_OFF: the server configures the thread itself|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_thread_start_naming_no_waiting_thread_is_refused

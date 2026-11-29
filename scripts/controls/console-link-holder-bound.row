@@ -1,0 +1,1 @@
+console-link-holder-bound|crates/atomic/src/console/session.rs|        let ours = same(holder.as_bytes(), self.holder.as_bytes());|        let ours = { let _ = holder; true }; // CONTROL_OFF|-p atomic-agentic --test console_cli -- bare_atomic_on_a_terminal_gives_a_link_to_the_console_a_running_serve_serves

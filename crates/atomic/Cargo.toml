@@ -26,7 +26,7 @@ sandbox-tests = ["atomic-core/exec-loopback-tests"]
 postgres-tests = ["atomic-durable/postgres-tests"]
 
 [dependencies]
-tokio = { workspace = true, features = ["rt", "signal", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "signal", "macros", "time", "net"] }
 futures-util = "=0.3.34"
 anyhow = { workspace = true }
 getrandom = { workspace = true }
@@ -52,6 +52,10 @@ opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
 # Reading a URL to show it without its credentials.
 url = { workspace = true }
+# The local console: its built pages embedded, served on loopback. Both are
+# at the versions Codex's lockfile already holds.
+axum = { version = "=0.8.8", default-features = false, features = ["tokio", "http1"] }
+include_dir = "=0.7.4"
 
 [dev-dependencies]
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

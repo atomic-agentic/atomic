@@ -1,0 +1,1 @@
+console-shared-store-headless|crates/atomic/src/runs.rs|    } else if engine::shared_store(&state, &args.engine)? {|    } else if false { // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_shared_store_serves_no_console_unless_asked

@@ -1919,6 +1919,70 @@ pub struct ConfigArgs {
 /// and with `--explain` where each came from. Detection runs as it would
 /// for `atomic run`; nothing else does.
 pub fn config(args: &ConfigArgs, project: Option<&Path>, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&config_document(&args.engine, project)?)?
+        );
+        return Ok(());
+    }
+    let (_, rows, notes) = explained(&args.engine, project)?;
+    let width = rows.iter().map(|(p, _, _)| p.len()).max().unwrap_or(0);
+    let shown: Vec<String> = rows
+        .iter()
+        .map(|(_, v, _)| match v {
+            Value::Null => "(not set)".to_owned(),
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .collect();
+    let value_width = shown.iter().map(String::len).max().unwrap_or(0);
+    let say = |line: String| println!("{}", atomic_core::redact::text(&line));
+    for ((path, _, source), value) in rows.iter().zip(&shown) {
+        if args.explain {
+            say(format!("{path:<width$}  {value:<value_width$}  {source}"));
+        } else {
+            say(format!("{path:<width$}  {value}"));
+        }
+    }
+    for note in &notes {
+        say(format!("note: {note}"));
+    }
+    Ok(())
+}
+
+/// What `atomic config --json` prints, with `engine` as its flags, and the
+/// console's API answers: every setting, its value masked and its source,
+/// and the notes, redacted besides.
+pub(crate) fn config_document(
+    engine: &EngineArgs,
+    project: Option<&Path>,
+) -> anyhow::Result<Value> {
+    let (root, rows, notes) = explained(engine, project)?;
+    let settings: Vec<Value> = rows
+        .iter()
+        .map(|(path, value, source)| {
+            serde_json::json!({"setting": path, "value": value, "source": source})
+        })
+        .collect();
+    // Masked already, and redacted besides, as everything atomic prints.
+    let mut doc = serde_json::json!({
+        "project": root,
+        "settings": settings,
+        "notes": notes,
+    });
+    atomic_core::redact::value(&mut doc);
+    Ok(doc)
+}
+
+/// Every setting the project at `project`, or here, resolves to with
+/// `engine`'s flags, each with its value masked and its source; and the
+/// notes. The project's root comes first.
+#[allow(clippy::type_complexity)] // each part is one of what config shows
+fn explained(
+    engine: &EngineArgs,
+    project: Option<&Path>,
+) -> anyhow::Result<(PathBuf, Vec<(String, Value, String)>, Vec<String>)> {
     let cwd = std::env::current_dir()?;
     let (root, in_project) = match crate::target::project_for(project, None, &cwd) {
         Ok(found) => (found.root().to_owned(), true),
@@ -1928,12 +1992,12 @@ pub fn config(args: &ConfigArgs, project: Option<&Path>, json: bool) -> anyhow::
     };
     let dir = config_dir(&root);
     let around = Surroundings::here();
-    if !in_project && selected_profile(&args.engine, &around)?.is_some() {
+    if !in_project && selected_profile(engine, &around)?.is_some() {
         anyhow::bail!(
             "a configuration profile needs a project; run from that project or pass --project"
         );
     }
-    let resolved = resolve(&dir, &args.engine, &around)
+    let resolved = resolve(&dir, engine, &around)
         .map_err(|e| anyhow::anyhow!("the configuration cannot be read: {e}"))?;
     let mut rows = resolved.explain(&|name| std::env::var(name).ok());
     let mut notes = resolved.notes.clone();
@@ -1994,45 +2058,7 @@ pub fn config(args: &ConfigArgs, project: Option<&Path>, json: bool) -> anyhow::
             source,
         ));
     }
-    if json {
-        let settings: Vec<Value> = rows
-            .iter()
-            .map(|(path, value, source)| {
-                serde_json::json!({"setting": path, "value": value, "source": source})
-            })
-            .collect();
-        // Masked already, and redacted besides, as everything atomic prints.
-        let mut doc = serde_json::json!({
-            "project": root,
-            "settings": settings,
-            "notes": notes,
-        });
-        atomic_core::redact::value(&mut doc);
-        println!("{}", serde_json::to_string_pretty(&doc)?);
-        return Ok(());
-    }
-    let width = rows.iter().map(|(p, _, _)| p.len()).max().unwrap_or(0);
-    let shown: Vec<String> = rows
-        .iter()
-        .map(|(_, v, _)| match v {
-            Value::Null => "(not set)".to_owned(),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
-        .collect();
-    let value_width = shown.iter().map(String::len).max().unwrap_or(0);
-    let say = |line: String| println!("{}", atomic_core::redact::text(&line));
-    for ((path, _, source), value) in rows.iter().zip(&shown) {
-        if args.explain {
-            say(format!("{path:<width$}  {value:<value_width$}  {source}"));
-        } else {
-            say(format!("{path:<width$}  {value}"));
-        }
-    }
-    for note in &notes {
-        say(format!("note: {note}"));
-    }
-    Ok(())
+    Ok((root, rows, notes))
 }
 
 #[cfg(test)]

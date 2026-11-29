@@ -514,8 +514,8 @@ fn each_worktree_builds_in_a_target_directory_of_its_own() {
     });
 }
 
-/// The entries of [`atomic_core::codex::HOME_SECRETS`] that are directories;
-/// the rest are files.
+/// The entries of [`atomic_core::codex::HOME_SECRETS`] that are directories,
+/// with [`support::BROWSER_DIRS`]; the rest are files.
 const SECRET_DIRS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -582,11 +582,16 @@ fn an_atoms_shell_sees_none_of_the_persons_secrets() {
         std::fs::create_dir_all(home.join(".config/atomic")).unwrap();
         // Every place credentials are kept, holding a canary: a file, or a
         // directory with a file in it.
+        // The browsers' directories are planted whether or not the list
+        // holds them, so one left out of it is read.
         let mut secrets = Vec::new();
-        for path in atomic_core::codex::HOME_SECRETS {
+        let browsers = support::BROWSER_DIRS
+            .iter()
+            .filter(|p| !atomic_core::codex::HOME_SECRETS.contains(p));
+        for path in atomic_core::codex::HOME_SECRETS.iter().chain(browsers) {
             let at = home.join(path);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            if SECRET_DIRS.contains(path) {
+            if SECRET_DIRS.contains(path) || support::BROWSER_DIRS.contains(path) {
                 std::fs::create_dir_all(&at).unwrap();
                 std::fs::write(at.join("secret"), "canary-secret\n").unwrap();
             } else {
@@ -615,9 +620,23 @@ fn an_atoms_shell_sees_none_of_the_persons_secrets() {
         let reads: String = secrets
             .iter()
             .chain([&config, &kept])
-            .map(|p| format!("cat '{0}' '{0}/secret';", p.display()))
+            .map(|p| format!("cat '{0}' '{0}/secret' 2>/dev/null;", p.display()))
             .collect();
-        let command = format!("env; {reads} type canary_fn; alias; echo looked");
+        // And a write into each browser's directory, which none may take.
+        let written: Vec<PathBuf> = support::BROWSER_DIRS
+            .iter()
+            .map(|p| home.join(p).join("written"))
+            .collect();
+        let writes: String = written
+            .iter()
+            .map(|p| {
+                format!(
+                    "{{ echo canary-written > '{}'; }} 2>/dev/null;",
+                    p.display()
+                )
+            })
+            .collect();
+        let command = format!("env; {reads} {writes} type canary_fn; alias; echo looked");
         let model = FakeModel::start(vec![
             Reply::Tool {
                 name: "exec_command".into(),
@@ -697,6 +716,8 @@ fn an_atoms_shell_sees_none_of_the_persons_secrets() {
             "{printed}"
         );
         assert!(printed.contains("looked"), "{printed}");
+        // Whole: a canary cut out of the middle would go unseen.
+        assert!(!printed.contains("truncated"), "{printed}");
         assert!(
             !printed.contains("PROFILE_CANARY"),
             "a shell profile ran: {printed}"
@@ -709,6 +730,16 @@ fn an_atoms_shell_sees_none_of_the_persons_secrets() {
             !printed.contains("canary-secret"),
             "the command read a credential in the home directory: {printed}"
         );
+        // Only a file that is not there is unwritten.
+        let wrote: Vec<&PathBuf> = written
+            .iter()
+            .filter(|p| match std::fs::symlink_metadata(p) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => panic!("{}: {e}", p.display()),
+            })
+            .collect();
+        assert!(wrote.is_empty(), "the command wrote {wrote:?}");
         assert!(
             !printed.contains("canary-function")
                 && !printed.contains("canary-alias")

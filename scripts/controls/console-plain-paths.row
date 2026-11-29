@@ -1,0 +1,1 @@
+console-plain-paths|crates/atomic/src/console.rs|    if !name.split('/').all(plain) {|    if false { // CONTROL_OFF|-p atomic-agentic --bin atomic -- console::tests::a_path_names_one_embedded_file_or_nothing

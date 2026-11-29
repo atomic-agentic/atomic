@@ -70,8 +70,8 @@ terminal reaches graph persistence through the graph component's tools/API.
 | Mode | What the same binary does |
 | --- | --- |
 | `atomic run` / `atomic runs resume` · v0.1 | Starts new work / recovers an existing unfinished run in the foreground |
-| `atomic serve` · v0.1 local | Runs the headless local runtime; team service support follows in v0.5 |
-| `atomic` · v0.5 | Runs the local interactive experience, or attaches its terminal client to an existing runtime |
+| `atomic serve` · v0.1 local | Runs the local runtime and, from v0.3, serves the local web console on loopback (none on a shared store unless asked); team service support follows in v0.5 |
+| `atomic` · v0.3 console, v0.5 interactive | In a project, `atomic serve` with the console; later, the local interactive experience, or its terminal client attached to an existing runtime |
 | `atomic runner` · later | Runs the execution role for a remote backend |
 
 The local control plane, graph, durability engine and Codex runtime run together.

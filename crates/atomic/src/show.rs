@@ -57,8 +57,9 @@ fn utc(ms: i64) -> String {
     )
 }
 
-/// Gather what the store has about `id` as one JSON document.
-async fn gather(rt: &Durare, id: &str) -> anyhow::Result<Option<Value>> {
+/// Gather what the store has about `id` as one JSON document: what
+/// `atomic runs show --json` prints, and the console's API answers.
+pub(crate) async fn gather(rt: &Durare, id: &str) -> anyhow::Result<Option<Value>> {
     let Some(record) = rt.own_run_record(id).await? else {
         return Ok(None);
     };
@@ -339,6 +340,37 @@ fn render(doc: &Value) -> String {
     out
 }
 
+/// The project's store, opened to read: no executor, no lock.
+pub(crate) async fn open_store(state: &atomic_core::state::ProjectState) -> anyhow::Result<Durare> {
+    let database = engine::database(state)?;
+    Durare::open(
+        &database,
+        None,
+        LAYOUT_VERSION,
+        &crate::engine::store_project(state)?,
+    )
+    .await
+    .with_context(|| format!("open the store at {}", engine::describe(&database)))
+}
+
+/// The failure of a run `id` that is not in `state`'s store.
+pub(crate) fn not_found(
+    state: &atomic_core::state::ProjectState,
+    id: &str,
+) -> anyhow::Result<Failure> {
+    let database = engine::database(state)?;
+    Ok(Failure::named(
+        "run.not_found",
+        Said::new().text("no run ").name(id).text(format!(
+            " in this project's store ({})",
+            engine::describe(&database)
+        )),
+        Said::new().text(
+            "give the id `atomic run` printed, from the project that ran it (or pass --project)",
+        ),
+    ))
+}
+
 /// `atomic runs show`.
 pub async fn show(
     args: ShowArgs,
@@ -346,28 +378,9 @@ pub async fn show(
     json: bool,
 ) -> anyhow::Result<()> {
     let state = crate::runs::state(project)?;
-    let database = engine::database(&state)?;
-    let rt = Durare::open(
-        &database,
-        None,
-        LAYOUT_VERSION,
-        &crate::engine::store_project(&state)?,
-    )
-    .await
-    .with_context(|| format!("open the store at {}", engine::describe(&database)))?;
+    let rt = open_store(&state).await?;
     let Some(doc) = gather(&rt, &args.run_id).await? else {
-        return Err(Failure::named(
-            "run.not_found",
-            Said::new().text("no run ").name(&args.run_id).text(format!(
-                " in this project's store ({})",
-                engine::describe(&database)
-            )),
-            Said::new().text(
-                "give the id `atomic run` printed, from the project that ran it (or pass \
-                 --project)",
-            ),
-        )
-        .into());
+        return Err(not_found(&state, &args.run_id)?.into());
     };
     if json {
         // What a model or a command wrote is in it: escaped for the

@@ -1,0 +1,1 @@
+console-link-cross-site|crates/atomic/src/console.rs|    if !fetched_from(&headers, &["none", "same-origin"]) {|    if false { // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_on_a_terminal_prints_a_link_that_opens_one_session_once

@@ -225,7 +225,7 @@ fn home_env(home: &Path) -> [(&'static str, String); 1] {
 /// expected to end by refusing at start: what it printed, or a failure that
 /// it is still running.
 fn serve(dir: &Path, project: &Path, env: &[(&str, String)]) -> Output {
-    let mut child = command(dir, project, &["serve"], env)
+    let mut child = command(dir, project, &["serve", "--no-console"], env)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

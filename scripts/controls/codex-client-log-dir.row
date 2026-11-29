@@ -1,0 +1,1 @@
+codex-client-log-dir|crates/atomic-core/src/codex_client.rs|        format!("log_dir={}", toml_path(&records.join("log"))?),|        "check_for_update_on_startup=false".to_owned(), // CONTROL_OFF|-p atomic-agentic --test codex_client -- terminal_client_runs_on_its_in_process_app_server

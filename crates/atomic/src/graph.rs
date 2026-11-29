@@ -28,7 +28,7 @@ pub enum GraphCommand {
     /// List committed items ready to claim without changing the store.
     Ready {
         /// Maximum number of items to return (1 to 1000).
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = READY_LIMIT)]
         limit: usize,
     },
     /// Inspect one committed item and its dependencies.
@@ -117,7 +117,7 @@ pub enum GraphCommand {
         #[arg(long)]
         status: Option<String>,
         /// Maximum number of results, from 1 to 100.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = SEARCH_LIMIT)]
         limit: usize,
     },
     /// Rebuild the local FTS5 index from committed graph items.
@@ -409,11 +409,125 @@ fn ready_json(record: ReadyInspection) -> anyhow::Result<serde_json::Value> {
     Ok(value)
 }
 
-pub async fn run(command: GraphCommand, state: &ProjectState, as_json: bool) -> anyhow::Result<()> {
+/// How many ready items `atomic graph ready` lists without `--limit`.
+pub(crate) const READY_LIMIT: usize = 100;
+
+/// How many results `atomic graph search` gives without `--limit`.
+pub(crate) const SEARCH_LIMIT: usize = 20;
+
+/// Refused unless `limit` is one `atomic graph ready` takes.
+pub(crate) fn check_ready_limit(limit: usize) -> anyhow::Result<()> {
+    if !(1..=1000).contains(&limit) {
+        bail!("--limit must be between 1 and 1000");
+    }
+    Ok(())
+}
+
+/// Refused unless `state`'s store is one the work-graph commands read.
+fn sqlite_only(state: &ProjectState) -> anyhow::Result<()> {
     let database = crate::engine::database(state)?;
     if matches!(database, Database::Postgres { .. }) {
         bail!("work-graph commands currently require a SQLite project store");
     }
+    Ok(())
+}
+
+/// The work graph, opened to inspect, as the commands that change nothing
+/// open it.
+pub(crate) async fn inspection_store(state: &ProjectState) -> anyhow::Result<SqliteStore> {
+    sqlite_only(state)?;
+    let path = state.database();
+    let opened = SqliteStore::open_for_inspection(&path).await;
+    opened.with_context(|| format!("open the work graph at {}", path.display()))
+}
+
+/// What `atomic graph ready --json` prints, and the console's API answers.
+pub(crate) async fn ready_document(
+    store: &SqliteStore,
+    limit: usize,
+) -> anyhow::Result<serde_json::Value> {
+    let items = store
+        .ready_for_inspection(limit)
+        .await?
+        .into_iter()
+        .map(ready_json)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(json!(items))
+}
+
+/// What `atomic graph show <id> --json` prints, and the console's API
+/// answers; `None` when there is no such item.
+pub(crate) async fn show_document(
+    store: &SqliteStore,
+    id: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let Some((shown, edges, acceptance_criteria)) = store.show_with_edges(id.to_owned()).await?
+    else {
+        return Ok(None);
+    };
+    let mut value = item_json(&shown.item);
+    value["acceptance_criteria"] = json!(acceptance_criteria);
+    value["blocked_by"] = json!(shown.blocked_by);
+    value["edges"] = json!(
+        edges
+            .iter()
+            .map(|edge| json!({
+                "kind": edge.kind, "to": edge.to
+            }))
+            .collect::<Vec<_>>()
+    );
+    value["notes"] = json!(
+        shown
+            .notes
+            .iter()
+            .map(|note| json!({
+                "text": note.text, "author": note.author, "trust": note.trust.as_str()
+            }))
+            .collect::<Vec<_>>()
+    );
+    value["holder"] = shown
+        .holder
+        .map(|holder| {
+            json!({
+                "claimant": holder.claimant, "epoch": holder.epoch
+            })
+        })
+        .unwrap_or(serde_json::Value::Null);
+    Ok(Some(value))
+}
+
+/// Whether `atomic graph search` takes this phrase, status and limit: a
+/// phrase of 1 to 256 bytes once trimmed, a status the graph knows, and 1
+/// to 100 results, as the store requires.
+pub(crate) fn search_is_valid(query: &str, status: Option<&str>, limit: usize) -> bool {
+    let query = query.trim();
+    let phrase = !query.is_empty() && query.len() <= 256;
+    let known = match status {
+        Some(status) => Status::parse(status).is_some(),
+        None => true,
+    };
+    phrase && known && (1..=100).contains(&limit)
+}
+
+/// The error of an item `id` that is not in the graph.
+pub(crate) fn not_found(id: &str) -> anyhow::Error {
+    anyhow::anyhow!("graph item {id} not found")
+}
+
+/// What `atomic graph search --json` prints, and the console's API answers.
+pub(crate) async fn search_document(
+    store: &SqliteStore,
+    query: &str,
+    status: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<serde_json::Value> {
+    let hits = store.search_items(query, status, limit).await?;
+    Ok(json!({"results": hits}))
+}
+
+pub async fn run(command: GraphCommand, state: &ProjectState, as_json: bool) -> anyhow::Result<()> {
+    sqlite_only(state)?;
+    let database = crate::engine::database(state)?;
     let path = state.database();
     let privileged = match &command {
         GraphCommand::Policy { action } => policy_write(action),
@@ -437,10 +551,10 @@ pub async fn run(command: GraphCommand, state: &ProjectState, as_json: bool) -> 
             SystemTime::now,
             crate::gates::operator_credential(state)?,
         )
+        .with_context(|| format!("open the work graph at {}", path.display()))?
     } else {
-        SqliteStore::open_for_inspection(&path).await
-    }
-    .with_context(|| format!("open the work graph at {}", path.display()))?;
+        inspection_store(state).await?
+    };
     let actor = if privileged {
         Actor::human("operator")
     } else {
@@ -448,16 +562,9 @@ pub async fn run(command: GraphCommand, state: &ProjectState, as_json: bool) -> 
     };
     match command {
         GraphCommand::Ready { limit } => {
-            if !(1..=1000).contains(&limit) {
-                bail!("--limit must be between 1 and 1000");
-            }
+            check_ready_limit(limit)?;
             if as_json {
-                let items = store
-                    .ready_for_inspection(limit)
-                    .await?
-                    .into_iter()
-                    .map(ready_json)
-                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let items = ready_document(&store, limit).await?;
                 println!("{}", serde_json::to_string(&items)?);
             } else {
                 let items = store.ready(actor, limit).await?;
@@ -473,38 +580,9 @@ pub async fn run(command: GraphCommand, state: &ProjectState, as_json: bool) -> 
             Ok(())
         }
         GraphCommand::Show { id } => {
-            let (shown, edges, acceptance_criteria) = store
-                .show_with_edges(id.clone())
+            let value = show_document(&store, &id)
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("graph item {id} not found"))?;
-            let mut value = item_json(&shown.item);
-            value["acceptance_criteria"] = json!(acceptance_criteria);
-            value["blocked_by"] = json!(shown.blocked_by);
-            value["edges"] = json!(
-                edges
-                    .iter()
-                    .map(|edge| json!({
-                        "kind": edge.kind, "to": edge.to
-                    }))
-                    .collect::<Vec<_>>()
-            );
-            value["notes"] = json!(
-                shown
-                    .notes
-                    .iter()
-                    .map(|note| json!({
-                        "text": note.text, "author": note.author, "trust": note.trust.as_str()
-                    }))
-                    .collect::<Vec<_>>()
-            );
-            value["holder"] = shown
-                .holder
-                .map(|holder| {
-                    json!({
-                        "claimant": holder.claimant, "epoch": holder.epoch
-                    })
-                })
-                .unwrap_or(serde_json::Value::Null);
+                .ok_or_else(|| not_found(&id))?;
             if as_json {
                 println!("{}", serde_json::to_string(&value)?);
             } else {
@@ -926,10 +1004,11 @@ pub async fn run(command: GraphCommand, state: &ProjectState, as_json: bool) -> 
             status,
             limit,
         } => {
-            let hits = store.search_items(&query, status.as_deref(), limit).await?;
             if as_json {
-                println!("{}", serde_json::to_string(&json!({"results":hits}))?);
+                let found = search_document(&store, &query, status.as_deref(), limit).await?;
+                println!("{}", serde_json::to_string(&found)?);
             } else {
+                let hits = store.search_items(&query, status.as_deref(), limit).await?;
                 for hit in hits {
                     println!(
                         "{} [{}] {} — {}",

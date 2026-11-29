@@ -1,0 +1,1902 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Atoms as threads on Codex's app-server, hosted in atomic's own process.
+//!
+//! Each Codex home a process runs atoms in gets one app-server, started with
+//! Codex's own entry point on a Unix socket in the project's private Codex
+//! records (or, with no project state, in the Codex home), and atomic reaches
+//! it over the socket as every other client does: a stock `codex --remote`
+//! attached to the same socket sees the same threads. A thread is started
+//! with `thread/start`, named for its step and run with `thread/name/set`,
+//! and each turn sent with `turn/start` and the atom's output schema.
+//!
+//! What the server would otherwise decide for itself, atomic decides as its
+//! host ([`AtomHost`], through Codex's `AppServerHost`): each thread's whole
+//! configuration (built as [`super::converse_async`] builds it), the
+//! extension registry (no host skills and no tools), the global
+//! instructions (none), the authentication and the environments commands
+//! run in. An atom's atomic tools reach its thread from atomic's `atomic`
+//! MCP server (see [`super::atomic_mcp`]), which the thread's configuration
+//! names with a token of the thread's own. The thread's events reach the turn that
+//! waits on them in-process, from the host's own observer, never from the
+//! server's notifications, which a busy server may drop or a slow client
+//! miss. Every fact atomic keeps comes from those events or from a request's
+//! reply.
+
+use super::atomic_mcp::{AtomicMcp, Binding};
+use super::*;
+use codex_app_server::{
+    AppServerExit, AppServerHost, AppServerHostHandle, AppServerRuntimeOptions, AppServerTransport,
+    PluginStartupTasks, RemoteControlStartupMode,
+};
+use codex_app_server_protocol::ThreadStartParams;
+use codex_core_api::{CodexThread, Op};
+use codex_extension_api::{ExtensionEventSink, ExtensionRegistry, ExtensionRegistryBuilder};
+use codex_protocol::ThreadId;
+use codex_protocol::protocol::Event;
+use futures_util::stream::{SplitSink, StreamExt};
+use futures_util::{FutureExt, SinkExt};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, Weak};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+
+/// The key, in a `thread/start` request's `config`, that names the
+/// configuration atomic built for the thread.
+const THREAD_KEY: &str = "atomic.thread";
+
+/// Why a `thread/start` that names atomic's key is refused when no thread
+/// waits under the key it names.
+const NO_WAITING_THREAD: &str = "atomic has no thread waiting under that key";
+
+/// How long the server has to start listening.
+const START_PATIENCE: Duration = Duration::from_secs(60);
+
+/// How long a request waits for its reply.
+const REQUEST_PATIENCE: Duration = Duration::from_secs(120);
+
+/// How long a thread atomic stops after a failed or cut-off turn has to shut
+/// down: it may still be at work, and must make no further model call.
+pub(super) const STOP_PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long a thread whose turn answered has to shut down. Its work is done
+/// and its answer good, so a slow machine is given longer before the step
+/// fails, and a correct answer is not spent again.
+pub(super) const STOP_PATIENCE_ANSWERED: Duration = Duration::from_secs(60);
+
+/// Whether the hosted server writes logs of its own: its standard-error
+/// printer, its log database and its feedback buffer. It does not: what it
+/// would log is outside atomic's redaction and its `--json` output.
+/// `scripts/controls/hosted-server-logs.row` switches this off.
+const SERVER_LOGS: bool = false;
+
+/// Why a turn ends when the thread's server stops under it.
+const SERVER_STOPPED: &str = "Codex's app-server stopped while the turn ran";
+
+/// Why a turn ends when its thread stops under it.
+const THREAD_STOPPED: &str = "the Codex thread stopped while the turn ran";
+
+/// One app-server for one Codex home and sign-in, hosted on the runtime
+/// that started it. It stops with that runtime; stopping it sooner, and
+/// atomic's own signal handling around it, are left to the process's
+/// shutdown (the server is started without signal handlers of its own).
+pub(super) struct Hosted {
+    socket: PathBuf,
+    host: Arc<AtomHost>,
+    server: tokio::task::JoinHandle<std::io::Result<AppServerExit>>,
+    /// atomic's `atomic` MCP server for this server's threads, started with
+    /// it, on the same runtime, or why it did not start: then only a thread
+    /// given atomic tools fails, and the server is not tried again while
+    /// this one runs.
+    atomic_mcp: Result<Arc<AtomicMcp>, String>,
+}
+
+/// Which server a turn uses: its Codex home, and the sign-in's own home
+/// when it has one, since one server has one authentication.
+type ServerKey = (PathBuf, Option<PathBuf>);
+
+static SERVERS: Mutex<Option<HashMap<ServerKey, Arc<Hosted>>>> = Mutex::new(None);
+
+/// Held, for one key, while its server is looked up and, if need be,
+/// started: two turns never start two servers for one home, and a start
+/// for one home never waits on another's.
+static STARTING: Mutex<Option<HashMap<ServerKey, Arc<tokio::sync::Mutex<()>>>>> = Mutex::new(None);
+
+/// Servers started by this process, so each has a socket of its own.
+static STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// What one thread's turns hear, while it runs.
+struct ThreadHooks {
+    events: mpsc::UnboundedSender<Event>,
+}
+
+type Threads = Arc<Mutex<HashMap<ThreadId, ThreadHooks>>>;
+
+/// atomic as the app-server's host.
+pub(super) struct AtomHost {
+    /// The server's own configuration.
+    config: Config,
+    auth: Arc<AuthManager>,
+    environments: Arc<EnvironmentManager>,
+    instructions: Arc<dyn UserInstructionsProvider>,
+    /// Configurations built for threads not yet started, by the key their
+    /// `thread/start` names.
+    pending: Mutex<HashMap<String, Config>>,
+    threads: Threads,
+    /// The threads the server has started, as it hands them over, so that
+    /// atomic can interrupt and shut down its own.
+    started: Mutex<HashMap<ThreadId, Weak<CodexThread>>>,
+}
+
+impl AppServerHost for AtomHost {
+    fn config(&self) -> Option<Config> {
+        Some(self.config.clone())
+    }
+
+    fn auth_manager(&self) -> Option<Arc<AuthManager>> {
+        Some(Arc::clone(&self.auth))
+    }
+
+    fn environment_manager(&self) -> Option<Arc<EnvironmentManager>> {
+        Some(Arc::clone(&self.environments))
+    }
+
+    fn thread_extensions(
+        &self,
+        _config: &Config,
+        event_sink: Arc<dyn ExtensionEventSink>,
+    ) -> Option<Arc<ExtensionRegistry<Config>>> {
+        // No extension gives a thread tools or context: an atom's atomic
+        // tools come from the `atomic` MCP server its configuration names.
+        // The one entry answers the question Codex asks before it searches
+        // the checkout for `.agents/skills` (see [`ATOMIC_NEEDS_HOST_SKILLS`]).
+        let mut extensions = ExtensionRegistryBuilder::<Config>::with_event_sink(event_sink);
+        extensions.skill_invocation_contributor(Arc::new(NoSkillCatalog));
+        Some(Arc::new(extensions.build()))
+    }
+
+    fn user_instructions(&self) -> Option<Arc<dyn UserInstructionsProvider>> {
+        Some(Arc::clone(&self.instructions))
+    }
+
+    fn thread_config<'a>(
+        &'a self,
+        params: &'a ThreadStartParams,
+    ) -> futures_util::future::BoxFuture<'a, Option<Result<Config, String>>> {
+        let key = params.config.as_ref().and_then(|c| c.get(THREAD_KEY));
+        let waiting = key
+            .and_then(Value::as_str)
+            .and_then(|key| self.pending.lock().expect("pending threads").remove(key));
+        let answer = match (key, waiting) {
+            // A thread some other client starts is the server's to configure.
+            (None, _) => None,
+            (Some(_), Some(config)) => Some(Ok(config)),
+            // Never a thread on Codex's own configuration in its place.
+            // `scripts/controls/hosted-thread-key.row` switches this off.
+            (Some(_), None) => Some(Err(NO_WAITING_THREAD.to_owned())),
+        };
+        Box::pin(std::future::ready(answer))
+    }
+
+    fn on_thread_started(&self, thread_id: ThreadId, thread: &Arc<CodexThread>) {
+        let mut started = self.started.lock().expect("started threads");
+        started.retain(|_, thread| thread.strong_count() > 0);
+        started.insert(thread_id, Arc::downgrade(thread));
+    }
+
+    fn installs_tracing(&self) -> bool {
+        SERVER_LOGS
+    }
+
+    fn on_thread_event(&self, thread_id: ThreadId, event: &Event) {
+        let threads = self.threads.lock().expect("hosted threads");
+        if let Some(hooks) = threads.get(&thread_id) {
+            // A turn that stopped listening has nothing left to hear.
+            let _ = hooks.events.send(event.clone());
+        }
+    }
+}
+
+/// Everything a server needs that is the same for every thread it runs.
+pub(super) struct ServerPlan<'a> {
+    pub(super) paths: &'a CodexPaths,
+    /// The project's Codex home, as each thread's configuration names it.
+    pub(super) codex_home: &'a Path,
+    /// Where the server keeps what it records of threads: the project's
+    /// private Codex records when it has them, which every project's
+    /// commands are denied, or else its Codex home.
+    pub(super) records: Option<&'a Path>,
+    pub(super) endpoint: &'a ModelEndpoint,
+    /// Where threads' global instructions come from.
+    pub(super) instructions: Arc<dyn UserInstructionsProvider>,
+    /// Where the server's socket is advertised: the project's state
+    /// directory, or, with no project state, the Codex home.
+    pub(super) socket_dir: &'a Path,
+}
+
+impl Hosted {
+    /// The running server for `plan`, started if there is none.
+    pub(super) async fn for_plan(plan: ServerPlan<'_>) -> anyhow::Result<Arc<Self>> {
+        let key: ServerKey = (
+            plan.codex_home.to_owned(),
+            plan.endpoint
+                .sign_in
+                .as_ref()
+                .map(|s| s.auth_home().to_path_buf()),
+        );
+        let starting = Arc::clone(
+            STARTING
+                .lock()
+                .expect("hosted server starts")
+                .get_or_insert_with(HashMap::new)
+                .entry(key.clone())
+                .or_default(),
+        );
+        let _starting = starting.lock().await;
+        if let Some(running) = SERVERS
+            .lock()
+            .expect("hosted servers")
+            .get_or_insert_with(HashMap::new)
+            .get(&key)
+            .filter(|s| s.running())
+        {
+            return Ok(Arc::clone(running));
+        }
+        let started = Arc::new(Self::start(&plan).await?);
+        SERVERS
+            .lock()
+            .expect("hosted servers")
+            .get_or_insert_with(HashMap::new)
+            .insert(key, Arc::clone(&started));
+        Ok(started)
+    }
+
+    async fn start(plan: &ServerPlan<'_>) -> anyhow::Result<Self> {
+        let n = STARTED.fetch_add(1, Ordering::Relaxed);
+        let home = plan.records.unwrap_or(plan.codex_home);
+        // The socket's link sits in the project's state directory, which no
+        // denial walks: the real socket it points at is in the directory
+        // Codex's sandbox masks, and a denial of anything in there leaves
+        // the sandbox unable to start. Every entry of the Codex home, and
+        // every link in the private state, is denied as what it points at.
+        // `scripts/controls/hosted-socket-place.row` switches this off.
+        let socket_dir = plan.socket_dir;
+        let socket = socket_dir.join(format!("app-server-{}-{n}.sock", std::process::id()));
+        // A link left by a server of an earlier process with this name.
+        match std::fs::symlink_metadata(&socket) {
+            Ok(_) => std::fs::remove_file(&socket)
+                .with_context(|| format!("remove the stale socket {}", socket.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Anything else, such as a home atomic may not search, is no
+            // sign that nothing is there.
+            // `scripts/controls/hosted-socket-unseen.row` switches this off.
+            Err(e) => return Err(stale_socket_unseen(e, &socket)),
+        }
+        forget_dead_servers(socket_dir).await;
+        // The server's own configuration, built for no thread: a thread
+        // started without atomic's key, by another client, gets nothing of
+        // an atom's settings.
+        let mut config = new_config(plan.endpoint, home, home, plan.paths.0.clone()).await?;
+        config.codex_home =
+            AbsolutePathBuf::from_absolute_path(home).context("resolve the server's home")?;
+        config.sqlite = SqliteConfig::from_sqlite_home_with_nfs_enforcement(
+            config.codex_home.clone(),
+            /*enforce_delete_on_nfs*/ false,
+        );
+        config.log_dir = config.codex_home.join("log").to_path_buf();
+        config.cwd = config.codex_home.clone();
+        // Threads are kept, named and listed for as long as the server runs,
+        // and never written down: what a turn sends and what a provider
+        // echoes back stays off the disk, as it did before atoms ran here.
+        // `scripts/controls/hosted-thread-store.row` switches this off.
+        config.experimental_thread_store = in_memory_store(n);
+        let auth = server_auth(plan.endpoint, &config).await?;
+        let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
+            config.codex_self_exe.clone(),
+            config.codex_linux_sandbox_exe.clone(),
+        )?;
+        let environments = Arc::new(local_environment(local_runtime_paths).await?);
+        // Its MCP server, on this runtime, which the server runs on too: the
+        // two stop together.
+        let atomic_mcp = AtomicMcp::start().await.map_err(|e| format!("{e:#}"));
+        let host = Arc::new(AtomHost {
+            config,
+            auth,
+            environments,
+            instructions: Arc::clone(&plan.instructions),
+            pending: Mutex::new(HashMap::new()),
+            threads: Arc::new(Mutex::new(HashMap::new())),
+            started: Mutex::new(HashMap::new()),
+        });
+        let options = AppServerRuntimeOptions {
+            plugin_startup_tasks: PluginStartupTasks::Skip,
+            remote_control_startup_mode: RemoteControlStartupMode::DisabledEphemeral,
+            // atomic keeps its own signal handling; stopping the server is
+            // the process's shutdown.
+            install_shutdown_signal_handler: false,
+            host: Some(AppServerHostHandle::new(
+                Arc::clone(&host) as Arc<dyn AppServerHost>
+            )),
+            ..AppServerRuntimeOptions::default()
+        };
+        let transport = AppServerTransport::UnixSocket {
+            socket_path: AbsolutePathBuf::from_absolute_path(&socket)
+                .context("resolve the app-server socket")?,
+        };
+        let mut server = tokio::spawn(codex_app_server::run_main_with_transport_options(
+            plan.paths.0.clone(),
+            server_overrides(&host.config),
+            codex_config::LoaderOverrides::default(),
+            /*strict_config*/ false,
+            /*default_analytics_enabled*/ false,
+            transport,
+            // Atom threads are listed where Codex's terminal client lists
+            // its own sessions.
+            SessionSource::Cli,
+            codex_websocket_auth::WebsocketAuthSettings::default(),
+            options,
+        ));
+        let until = std::time::Instant::now() + START_PATIENCE;
+        loop {
+            // A whole client, so the server sees a handshake finish rather
+            // than a connection dropped halfway through one.
+            if Client::connect(&socket).await.is_ok() {
+                break;
+            }
+            if server.is_finished() {
+                let exit = (&mut server).await;
+                bail!("Codex's app-server stopped before it listened: {exit:?}");
+            }
+            if std::time::Instant::now() > until {
+                server.abort();
+                bail!(
+                    "Codex's app-server did not listen at {} within {START_PATIENCE:?}",
+                    socket.display()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // atomic's own client goes to the real socket, never through the
+        // advertised link, which it would otherwise follow anew each time.
+        // `scripts/controls/hosted-socket-real.row` switches this off.
+        let socket = match std::fs::read_link(&socket) {
+            Ok(real) => socket_dir.join(real),
+            // Not a link: the socket itself, as on Windows.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => socket,
+            Err(e) => {
+                server.abort();
+                return Err(anyhow::Error::new(e).context(format!(
+                    "read the app-server socket's link {}",
+                    socket.display()
+                )));
+            }
+        };
+        Ok(Self {
+            socket,
+            host,
+            server,
+            atomic_mcp,
+        })
+    }
+
+    /// Whether the server, and its `atomic` MCP server, still run: one
+    /// whose runtime has gone has neither.
+    fn running(&self) -> bool {
+        // `scripts/controls/hosted-mcp-gone.row` switches this off.
+        !self.server.is_finished() && !self.atomic_mcp_stopped()
+    }
+
+    /// Whether the `atomic` MCP server started and has since stopped.
+    fn atomic_mcp_stopped(&self) -> bool {
+        match &self.atomic_mcp {
+            Ok(mcp) => mcp.is_finished(),
+            Err(_) => false,
+        }
+    }
+
+    /// The authentication every thread of this server uses.
+    pub(super) fn auth(&self) -> &Arc<AuthManager> {
+        &self.host.auth
+    }
+
+    /// Bind a thread to `tools` on this server's `atomic` MCP server.
+    pub(super) fn atomic_tools(&self, tools: Arc<dyn NativeToolHost>) -> anyhow::Result<Binding> {
+        match &self.atomic_mcp {
+            Ok(mcp) => mcp.bind(tools),
+            Err(why) => bail!("atomic's MCP server did not start: {why}"),
+        }
+    }
+
+    /// Start a thread with `config`, named `name`. `tools` is the binding
+    /// its configuration's `atomic` MCP server names: it is kept for as
+    /// long as the thread runs, and forgotten when it stops.
+    pub(super) async fn start_thread(
+        self: &Arc<Self>,
+        config: Config,
+        tools: Option<Binding>,
+        name: Option<&str>,
+    ) -> anyhow::Result<HostedThread> {
+        let key = thread_key()?;
+        // Taken by the server, or, however this ends, never to be.
+        let pending = Pending::insert(Arc::clone(&self.host), key.clone(), config);
+        let client = Client::connect(&self.socket).await?;
+        let started = client
+            .request(
+                "thread/start",
+                json!({ "config": { THREAD_KEY: key }, "ephemeral": false }),
+            )
+            .await;
+        drop(pending);
+        let started = started.context("start Codex thread")?;
+        let id = started["thread"]["id"]
+            .as_str()
+            .context("thread/start answered with no thread id")?
+            .to_owned();
+        let thread_id = ThreadId::from_string(&id).context("thread/start answered a bad id")?;
+        let codex_thread = self
+            .host
+            .started
+            .lock()
+            .expect("started threads")
+            .remove(&thread_id)
+            .and_then(|thread| thread.upgrade())
+            .context("the app-server did not hand over the thread it started")?;
+        let (events, received) = mpsc::unbounded_channel();
+        self.host
+            .threads
+            .lock()
+            .expect("hosted threads")
+            .insert(thread_id, ThreadHooks { events });
+        // From here on, however this ends, the thread is stopped and its
+        // hooks are removed.
+        let mut thread = HostedThread {
+            hosted: Arc::clone(self),
+            client,
+            id,
+            thread_id,
+            thread: codex_thread,
+            events: received,
+            stopped: false,
+            _tools: tools,
+        };
+        if let Some(name) = name {
+            let named = thread
+                .client
+                .request(
+                    "thread/name/set",
+                    json!({ "threadId": thread.id, "name": name }),
+                )
+                .await
+                .context("name the Codex thread");
+            if let Err(e) = named {
+                let _ = thread.stop(STOP_PATIENCE).await;
+                return Err(e);
+            }
+        }
+        Ok(thread)
+    }
+}
+
+/// A configuration waiting under its key for the `thread/start` that names
+/// it, removed when this is dropped, whether the start was answered, failed
+/// or was abandoned.
+struct Pending {
+    host: Arc<AtomHost>,
+    key: String,
+}
+
+impl Pending {
+    fn insert(host: Arc<AtomHost>, key: String, config: Config) -> Self {
+        host.pending
+            .lock()
+            .expect("pending threads")
+            .insert(key.clone(), config);
+        Self { host, key }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.host
+            .pending
+            .lock()
+            .expect("pending threads")
+            .remove(&self.key);
+    }
+}
+
+/// The in-memory thread store of server `n`.
+fn in_memory_store(n: u64) -> ThreadStoreConfig {
+    ThreadStoreConfig::InMemory {
+        id: format!("atomic-{}-{n}", std::process::id()),
+    }
+}
+
+/// Remove the links, in `dir`, of servers that are gone: a link
+/// `app-server-<pid>-<n>.sock` of another process whose socket no longer
+/// answers, and that socket too. A socket that answers is a live server's,
+/// whatever its pid, and stays. This is tidying, not a check: whatever it
+/// cannot tell is left as it is.
+async fn forget_dead_servers(dir: &Path) {
+    let own = format!("app-server-{}-", std::process::id());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("app-server-") || !name.ends_with(".sock") || name.starts_with(&own) {
+            continue;
+        }
+        let link = entry.path();
+        let Ok(target) = std::fs::read_link(&link) else {
+            continue;
+        };
+        let target = dir.join(target);
+        match codex_uds::UnixStream::connect(&target).await {
+            Ok(_) => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                let _ = std::fs::remove_file(&link);
+                // A refused connection also comes from a file that is no
+                // socket: what a link names is removed only when it is a
+                // socket in Codex's own socket directory.
+                // `scripts/controls/stale-socket-target.row` switches this off.
+                if e.kind() == std::io::ErrorKind::ConnectionRefused
+                    && is_dead_codex_socket(&target).await
+                {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+/// Whether `target` is a socket directly in Codex's socket directory, the
+/// only place a server's socket is. Anything else a link names, such as a
+/// file a crafted link points at, is left where it is, as is anything whose
+/// kind cannot be read.
+async fn is_dead_codex_socket(target: &Path) -> bool {
+    let Ok(sockets) = codex_uds::shared_daemon_socket_directory() else {
+        return false;
+    };
+    // Compared as written: `..` or a link on the way is never the directory.
+    // `scripts/controls/stale-socket-place.row` switches this off.
+    let in_place = target.parent() == Some(sockets.as_path());
+    // `scripts/controls/stale-socket-kind.row` switches this off.
+    let a_socket = codex_uds::is_stale_socket_path(target).await;
+    in_place && matches!(a_socket, Ok(true))
+}
+
+/// What the server reads besides its host's configuration. It reloads its
+/// configuration from its home for its own account requests, such as the
+/// lookup of the workspace a ChatGPT sign-in routes to: they go to the
+/// ChatGPT backend the threads use, never to Codex's default one.
+fn server_overrides(config: &Config) -> codex_utils_cli::CliConfigOverrides {
+    codex_utils_cli::CliConfigOverrides {
+        raw_overrides: vec![format!(
+            "chatgpt_base_url={}",
+            Value::String(config.chatgpt_base_url.clone())
+        )],
+    }
+}
+
+/// Why a server is not started when atomic cannot tell whether a stale
+/// socket is at `socket`.
+fn stale_socket_unseen(e: std::io::Error, socket: &Path) -> anyhow::Error {
+    anyhow::Error::new(e).context(format!("look for a stale socket at {}", socket.display()))
+}
+
+/// A fresh, unguessable key for one pending thread.
+fn thread_key() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("draw a thread key: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The authentication a server uses, as each thread's did before: the
+/// developer's own ChatGPT sign-in, kept apart from every project (see
+/// `crate::signin`), and never a key from the environment.
+async fn server_auth(
+    endpoint: &ModelEndpoint,
+    config: &Config,
+) -> anyhow::Result<Arc<AuthManager>> {
+    Ok(match &endpoint.sign_in {
+        Some(sign_in) => Arc::new(
+            AuthManager::new(
+                sign_in.auth_home().to_path_buf(),
+                /*enable_codex_api_key_env*/ false,
+                sign_in.store(),
+                config.auth_config().effective_chatgpt_workspaces(),
+                Some(config.chatgpt_base_url.clone()),
+                sign_in.keyring_kind(),
+                config.auth_route_config(),
+            )
+            .await,
+        ),
+        None => AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await?,
+    })
+}
+
+/// One running thread on a hosted server, with atomic's own connection to
+/// it and the thread itself. It is shut down by [`HostedThread::stop`], or,
+/// if that never runs, as the step that ran it is abandoned, when this is
+/// dropped: a turn atomic stops waiting for never runs on.
+pub(super) struct HostedThread {
+    hosted: Arc<Hosted>,
+    client: Client,
+    /// The thread's id, as the protocol spells it.
+    pub(super) id: String,
+    thread_id: ThreadId,
+    thread: Arc<CodexThread>,
+    events: mpsc::UnboundedReceiver<Event>,
+    stopped: bool,
+    /// The thread's binding to the `atomic` MCP server, forgotten after
+    /// the thread is stopped (fields drop after [`Drop::drop`]).
+    _tools: Option<Binding>,
+}
+
+impl HostedThread {
+    /// The thread's next event. Fails, rather than waits on, a thread that
+    /// has stopped or a server that has.
+    pub(super) async fn next_event(&mut self) -> anyhow::Result<Event> {
+        let mut check = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            tokio::select! {
+                biased;
+                event = self.events.recv() => {
+                    return event.context("the app-server stopped sending the thread's events");
+                }
+                () = self.thread.wait_until_terminated() => bail!(THREAD_STOPPED),
+                _ = check.tick() => {
+                    // `scripts/controls/hosted-server-gone.row` switches this off.
+                    if self.hosted.server.is_finished() {
+                        bail!(SERVER_STOPPED);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shut the thread down and wait for it, a bounded time: whatever turn it
+    /// runs ends, and it makes no further model call. Fails if it does not
+    /// within `patience`.
+    pub(super) async fn stop(&mut self, patience: Duration) -> anyhow::Result<()> {
+        self.stopped = true;
+        match tokio::time::timeout(patience, self.thread.shutdown_and_wait()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(anyhow::Error::new(e).context("shut down the Codex thread")),
+            Err(_) => bail!("the Codex thread did not stop within {patience:?}"),
+        }
+    }
+
+    /// Wait until the thread is idle, as `thread/read` reports it, so the
+    /// next `turn/start` starts a turn rather than steering one that is
+    /// still settling. Gives up after `patience`.
+    pub(super) async fn await_idle(&self, patience: Duration) -> anyhow::Result<()> {
+        let until = std::time::Instant::now() + patience;
+        loop {
+            let read = self
+                .client
+                .request("thread/read", json!({ "threadId": self.id }))
+                .await
+                .context("read the Codex thread")?;
+            let status = &read["thread"]["status"]["type"];
+            if status == "idle" {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= until {
+                bail!("turn input was not submitted: NotIdle (the thread is {status})");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Start a turn; returns its id.
+    pub(super) async fn start_turn(&self, spec: &TurnSpec) -> anyhow::Result<String> {
+        let mut params = json!({
+            "threadId": self.id,
+            "input": [{ "type": "text", "text": spec.prompt }],
+        });
+        if let Some(schema) = &spec.output_schema {
+            params["outputSchema"] = schema.clone();
+        }
+        let started = self
+            .client
+            .request("turn/start", params)
+            .await
+            .context("submit user input")?;
+        started["turn"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .context("turn/start answered with no turn id")
+    }
+
+    /// Interrupt the thread's running turn, if it has one.
+    pub(super) async fn interrupt(&self) -> anyhow::Result<()> {
+        self.thread
+            .submit(Op::Interrupt)
+            .await
+            .map(|_| ())
+            .context("interrupt the Codex turn")
+    }
+}
+
+impl Drop for HostedThread {
+    fn drop(&mut self) {
+        self.hosted
+            .host
+            .threads
+            .lock()
+            .expect("hosted threads")
+            .remove(&self.thread_id);
+        if !self.stopped {
+            // `scripts/controls/hosted-thread-dropped.row` switches this off.
+            stop_on_drop(Arc::clone(&self.thread));
+        }
+    }
+}
+
+/// Shut down `thread`, whose step was abandoned before it stopped it, and
+/// wait for it as [`HostedThread::stop`] does, before going on: on a
+/// multi-thread runtime, by blocking this worker; on any other, the
+/// shutdown is started and not waited for, and that is said.
+fn stop_on_drop(thread: Arc<CodexThread>) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        // No runtime: the process is ending, and the thread with it.
+        return;
+    };
+    let stop = async move { tokio::time::timeout(STOP_PATIENCE, thread.shutdown_and_wait()).await };
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        handle.spawn(stop);
+        crate::log_line!("an abandoned Codex thread is being shut down without waiting");
+        return;
+    }
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::task::block_in_place(|| handle.block_on(stop))
+    }));
+    if !matches!(stopped, Ok(Ok(Ok(())))) {
+        crate::log_line!("an abandoned Codex thread did not shut down within {STOP_PATIENCE:?}");
+    }
+}
+
+type Socket = tokio_tungstenite::WebSocketStream<codex_uds::UnixStream>;
+type Replies = Arc<Mutex<Option<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>>;
+
+/// atomic's connection to a hosted server: JSON-RPC over WebSocket over the
+/// Unix socket, as `codex --remote unix://…` speaks it. A task reads every
+/// frame, so the server never waits on atomic to take its notifications;
+/// it passes each reply to its request and drops the notifications, and
+/// answers every request the server makes of atomic with a refusal.
+struct Client {
+    sink: Arc<tokio::sync::Mutex<SplitSink<Socket, Message>>>,
+    replies: Replies,
+    next: AtomicI64,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Client {
+    async fn connect(socket: &Path) -> anyhow::Result<Self> {
+        let stream = codex_uds::UnixStream::connect(socket)
+            .await
+            .with_context(|| format!("connect to the app-server at {}", socket.display()))?;
+        let (ws, _) = tokio_tungstenite::client_async("ws://localhost/rpc", stream)
+            .await
+            .context("open the app-server's WebSocket")?;
+        let (sink, mut stream) = ws.split();
+        let sink = Arc::new(tokio::sync::Mutex::new(sink));
+        let replies: Replies = Arc::new(Mutex::new(Some(HashMap::new())));
+        let reader = tokio::spawn({
+            let sink = Arc::clone(&sink);
+            let replies = Arc::clone(&replies);
+            async move {
+                while let Some(Ok(frame)) = stream.next().await {
+                    let Message::Text(text) = frame else { continue };
+                    let Ok(message) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    match (message.get("id"), message.get("method")) {
+                        (Some(id), None) => {
+                            let Some(id) = id.as_i64() else { continue };
+                            let reply = match message.get("error") {
+                                Some(error) => Err(error.to_string()),
+                                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                            };
+                            let waiting = replies
+                                .lock()
+                                .expect("app-server replies")
+                                .as_mut()
+                                .and_then(|r| r.remove(&id));
+                            if let Some(waiting) = waiting {
+                                let _ = waiting.send(reply);
+                            }
+                        }
+                        (Some(id), Some(_)) => {
+                            let refusal = json!({
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "atomic answers no request from the app-server"
+                                }
+                            });
+                            let _ = sink
+                                .lock()
+                                .await
+                                .send(Message::Text(refusal.to_string().into()))
+                                .await;
+                        }
+                        // A notification: nothing atomic keeps depends on it.
+                        _ => {}
+                    }
+                }
+                // Closed: every request still waiting fails.
+                replies.lock().expect("app-server replies").take();
+            }
+        });
+        let client = Self {
+            sink,
+            replies,
+            next: AtomicI64::new(1),
+            reader,
+        };
+        client
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": { "name": "atomic", "version": env!("CARGO_PKG_VERSION") },
+                    "capabilities": { "experimentalApi": true }
+                }),
+            )
+            .await
+            .context("initialize atomic's app-server connection")?;
+        client.notify("initialized").await?;
+        Ok(client)
+    }
+
+    async fn notify(&self, method: &str) -> anyhow::Result<()> {
+        let message = json!({ "method": method });
+        self.sink
+            .lock()
+            .await
+            .send(Message::Text(message.to_string().into()))
+            .await
+            .with_context(|| format!("send {method} to the app-server"))
+    }
+
+    /// Send one request and wait for its reply.
+    async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        match self.replies.lock().expect("app-server replies").as_mut() {
+            Some(replies) => replies.insert(id, tx),
+            None => bail!("the app-server closed atomic's connection before {method}"),
+        };
+        let message = json!({ "id": id, "method": method, "params": params });
+        let sent = self
+            .sink
+            .lock()
+            .await
+            .send(Message::Text(message.to_string().into()))
+            .await;
+        if let Err(e) = sent {
+            if let Some(replies) = self.replies.lock().expect("app-server replies").as_mut() {
+                replies.remove(&id);
+            }
+            return Err(anyhow::Error::new(e).context(format!("send {method} to the app-server")));
+        }
+        match tokio::time::timeout(REQUEST_PATIENCE, rx).await {
+            Ok(Ok(Ok(result))) => Ok(result),
+            // A server's error can echo what it was sent.
+            Ok(Ok(Err(error))) => {
+                bail!("{method} failed: {}", crate::redact::excerpt(&error, 4096))
+            }
+            Ok(Err(_)) => bail!("the app-server closed atomic's connection during {method}"),
+            Err(_) => {
+                if let Some(replies) = self.replies.lock().expect("app-server replies").as_mut() {
+                    replies.remove(&id);
+                }
+                bail!("the app-server did not answer {method} within {REQUEST_PATIENCE:?}")
+            }
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.reader.abort();
+        // Closing the socket unsubscribes atomic from its threads.
+        if let Ok(mut sink) = self.sink.try_lock() {
+            let _ = sink.close().now_or_never();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{FakeModel, Reply};
+
+    #[derive(Debug)]
+    struct OneTool;
+
+    impl NativeToolHost for OneTool {
+        fn specs(&self) -> Vec<NativeToolSpec> {
+            vec![NativeToolSpec {
+                name: "graph_ready",
+                description: "Answer pong.",
+                parameters: json!({"type": "object", "properties": {}}),
+            }]
+        }
+
+        fn call<'a>(
+            &'a self,
+            _name: &'a str,
+            _arguments: Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(json!("pong")) })
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "atomic-app-server-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    /// Another process's links are forgotten when what they name is gone
+    /// or refuses connections, but only a dead socket in Codex's socket
+    /// directory is removed with its link: a file, a socket elsewhere and
+    /// a file in that directory survive a crafted link, and a link whose
+    /// target cannot be reached for another reason is kept.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_dead_codex_socket_is_removed_with_its_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::net::UnixListener;
+        crate::testing::on_codex_runtime(async {
+            let dir = scratch("forget");
+            let sockets =
+                codex_uds::prepare_shared_daemon_socket_directory().expect("Codex's socket dir");
+            let pid = std::process::id();
+            let link = |n: u32, target: &Path| {
+                let link = dir.join(format!("app-server-0-{n}.sock"));
+                symlink(target, &link).expect("link");
+                link
+            };
+            // A dead socket: bound, then its listener dropped.
+            let dead_socket = |path: &Path| {
+                drop(UnixListener::bind(path).expect("bind"));
+                assert!(path.exists(), "{} stays behind", path.display());
+            };
+            let file = dir.join("precious.txt");
+            std::fs::write(&file, "keep me").expect("file");
+            let to_file = link(1, &file);
+            let elsewhere = dir.join("elsewhere.sock");
+            dead_socket(&elsewhere);
+            let to_elsewhere = link(2, &elsewhere);
+            let codex_file = sockets.join(format!("atomic-test-file-{pid}"));
+            std::fs::write(&codex_file, "keep me too").expect("file in Codex's dir");
+            let to_codex_file = link(3, &codex_file);
+            let codex_dead = sockets.join(format!("atomic-test-dead-{pid}.sock"));
+            dead_socket(&codex_dead);
+            let to_codex_dead = link(4, &codex_dead);
+            // Behind a directory atomic may not search: permission denied.
+            let locked = dir.join("locked");
+            std::fs::create_dir(&locked).expect("locked dir");
+            let to_locked = link(5, &locked.join("s.sock"));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+                .expect("lock");
+            // A link to itself: a loop.
+            let looped = dir.join("app-server-0-6.sock");
+            symlink(&looped, &looped).expect("loop");
+
+            forget_dead_servers(&dir).await;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
+                .expect("unlock");
+
+            assert_eq!(std::fs::read_to_string(&file).expect("the file"), "keep me");
+            assert!(
+                elsewhere.exists(),
+                "a socket outside Codex's directory was removed"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&codex_file).expect("the file in Codex's dir"),
+                "keep me too"
+            );
+            assert!(
+                !codex_dead.exists(),
+                "the dead socket in Codex's directory stays"
+            );
+            for gone in [&to_file, &to_elsewhere, &to_codex_file, &to_codex_dead] {
+                assert!(gone.symlink_metadata().is_err(), "{} stays", gone.display());
+            }
+            for kept in [&to_locked, &looped] {
+                assert!(
+                    kept.symlink_metadata().is_ok(),
+                    "{} was removed",
+                    kept.display()
+                );
+            }
+            let _ = std::fs::remove_file(&codex_file);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// A hosted server for a fresh Codex home, on `model`.
+    async fn hosted(home: &Path, model: &FakeModel) -> Arc<Hosted> {
+        let endpoint = ModelEndpoint {
+            base_url: model.base_url(),
+            model: "synthetic".into(),
+            api_key_env: None,
+            sign_in: None,
+        };
+        let paths = CodexPaths::without_helpers();
+        Hosted::for_plan(ServerPlan {
+            paths: &paths,
+            codex_home: home,
+            records: None,
+            endpoint: &endpoint,
+            instructions: Arc::new(NoHostInstructions),
+            socket_dir: home,
+        })
+        .await
+        .expect("a hosted app-server")
+    }
+
+    /// A Codex home atomic cannot search starts no server: an error looking
+    /// for a stale socket there is not taken for "nothing is there".
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_home_atomic_cannot_search_starts_no_server() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("unsearchable");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let endpoint = ModelEndpoint {
+                base_url: model.base_url(),
+                model: "synthetic".into(),
+                api_key_env: None,
+                sign_in: None,
+            };
+            let paths = CodexPaths::without_helpers();
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000))
+                .expect("make the home unsearchable");
+            let started = Hosted::for_plan(ServerPlan {
+                paths: &paths,
+                codex_home: &home,
+                records: None,
+                endpoint: &endpoint,
+                instructions: Arc::new(NoHostInstructions),
+                socket_dir: &home,
+            })
+            .await;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))
+                .expect("restore the home");
+            let Err(refused) = started else {
+                panic!("a server started in a home atomic cannot search");
+            };
+            assert!(
+                format!("{refused:#}").contains("look for a stale socket"),
+                "{refused:#}"
+            );
+            assert_eq!(
+                refused
+                    .root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::PermissionDenied),
+                "{refused:#}"
+            );
+        });
+    }
+
+    /// atomic reaches its server by the real socket, not through the link
+    /// advertised for other clients: with that link gone, or pointed
+    /// elsewhere, atomic's threads still start on its own server.
+    #[test]
+    fn atomic_reaches_its_server_by_the_real_socket_not_the_advertised_link() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("real-socket");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let advertised: Vec<PathBuf> = std::fs::read_dir(&home)
+                .expect("the home")
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("app-server-") && n.ends_with(".sock"))
+                })
+                .collect();
+            assert_eq!(advertised.len(), 1, "{advertised:?}");
+            std::fs::remove_file(&advertised[0]).expect("remove the advertised link");
+            let endpoint = ModelEndpoint {
+                base_url: model.base_url(),
+                model: "synthetic".into(),
+                api_key_env: None,
+                sign_in: None,
+            };
+            let config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+                .await
+                .expect("a thread's configuration");
+            let thread = hosted
+                .start_thread(config, None, None)
+                .await
+                .expect("a thread on atomic's own server");
+            assert!(!thread.id.is_empty());
+        });
+    }
+
+    /// A `thread/start` that names atomic's key but no thread waiting under
+    /// it is refused: the server never starts a thread on its own
+    /// configuration in place of the one atomic built.
+    #[test]
+    fn a_thread_start_naming_no_waiting_thread_is_refused() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("unknown-key");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let client = Client::connect(&hosted.socket).await.expect("a client");
+            let refused = client
+                .request(
+                    "thread/start",
+                    json!({ "config": { THREAD_KEY: "0123456789abcdef" } }),
+                )
+                .await
+                .expect_err("a key no thread waits under");
+            assert!(
+                format!("{refused:#}").contains(NO_WAITING_THREAD),
+                "{refused:#}"
+            );
+            let loaded = client
+                .request("thread/loaded/list", json!({}))
+                .await
+                .expect("loaded threads");
+            assert_eq!(loaded["data"], json!([]), "no thread was started");
+        });
+    }
+
+    /// An atom's thread is a named thread on the hosted server: another
+    /// client reads it by its id, under its step and run, and Codex's
+    /// terminal client would list it, since `thread/list`'s default sources
+    /// include it.
+    #[test]
+    fn an_atom_thread_is_named_and_listed_on_the_hosted_server() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("named");
+            let model = FakeModel::start(vec![Reply::Text("pong".into())])
+                .await
+                .expect("fake model");
+            let endpoint = ModelEndpoint {
+                base_url: model.base_url(),
+                model: "synthetic".into(),
+                api_key_env: None,
+                sign_in: None,
+            };
+            let (answer, report) = converse_async(
+                &CodexPaths::without_helpers(),
+                &home,
+                &home,
+                &endpoint,
+                &Metering::none(),
+                &StateGuard::NoProjectState,
+                &TurnSpec {
+                    prompt: "ping".into(),
+                    thread_name: Some("implement · item-42".into()),
+                    ..TurnSpec::default()
+                },
+                |_| std::future::ready(None),
+            )
+            .await
+            .expect("one turn");
+            assert_eq!(answer, "pong");
+            let hosted = hosted(&home, &model).await;
+            let client = Client::connect(&hosted.socket).await.expect("a client");
+            let read = client
+                .request("thread/read", json!({ "threadId": report.thread_id }))
+                .await
+                .expect("the thread, read by another client");
+            assert_eq!(read["thread"]["name"], json!("implement · item-42"));
+            let listed = client
+                .request("thread/list", json!({}))
+                .await
+                .expect("the thread list");
+            let ids: Vec<&str> = listed["data"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .filter_map(|t| t["id"].as_str())
+                .collect();
+            assert!(
+                ids.contains(&report.thread_id.as_str()),
+                "{} is not in {ids:?}",
+                report.thread_id
+            );
+        });
+    }
+
+    fn endpoint_of(model: &FakeModel) -> ModelEndpoint {
+        ModelEndpoint {
+            base_url: model.base_url(),
+            model: "synthetic".into(),
+            api_key_env: None,
+            sign_in: None,
+        }
+    }
+
+    /// One turn of `prompt` on a hosted thread of `home`, with `meter`.
+    async fn one_hosted_turn(
+        home: &Path,
+        model: &FakeModel,
+        meter: &Metering,
+        prompt: &str,
+        tools: Option<Arc<dyn NativeToolHost>>,
+    ) -> anyhow::Result<(String, ThreadReport)> {
+        converse_async(
+            &CodexPaths::without_helpers(),
+            home,
+            home,
+            &endpoint_of(model),
+            meter,
+            &StateGuard::NoProjectState,
+            &TurnSpec {
+                prompt: prompt.into(),
+                native_tools: tools,
+                ..TurnSpec::default()
+            },
+            |_| std::future::ready(None),
+        )
+        .await
+    }
+
+    /// A model that answers its first call three seconds late with a call
+    /// of a tool no thread has, which, were the turn still running, Codex
+    /// would answer and call the model again.
+    async fn slow_tool_caller() -> FakeModel {
+        FakeModel::start(vec![
+            Reply::Delayed {
+                after: Duration::from_secs(3),
+                reply: Box::new(Reply::Tool {
+                    name: "graph_absent".into(),
+                    arguments: json!({}),
+                }),
+            },
+            Reply::Text("pong".into()),
+        ])
+        .await
+        .expect("fake model")
+    }
+
+    /// A meter that gives every turn one second.
+    struct OneSecond;
+
+    impl crate::usage::Meter for OneSecond {
+        fn admit(&self, call: crate::usage::Call) -> crate::usage::MeterFuture<'_, Ticket> {
+            Box::pin(async move {
+                Ok(Ticket {
+                    request: "run-1:step:0".into(),
+                    attempt: 1,
+                    model: call.model,
+                    admitted: std::time::Instant::now(),
+                    limit: crate::usage::Limit {
+                        output_tokens: None,
+                        time: Some(Duration::from_secs(1)),
+                    },
+                    bounded_by: None,
+                    release: crate::usage::Release::default(),
+                })
+            })
+        }
+
+        fn settle(&self, _: Ticket, _: Outcome) -> crate::usage::MeterFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// A turn cut off at its reserved time makes no model call after atomic
+    /// has returned from it: its thread is shut down, not left running on
+    /// the server.
+    #[test]
+    fn a_cut_off_turn_makes_no_model_call_after_atomic_returns() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("cut-off");
+            let model = slow_tool_caller().await;
+            let ended = one_hosted_turn(
+                &home,
+                &model,
+                &Metering::new(Arc::new(OneSecond)),
+                "ping",
+                None,
+            )
+            .await;
+            let error = ended.expect_err("cut off");
+            assert!(format!("{error:#}").contains("cut off"), "{error:#}");
+            assert_eq!(model.calls(), 1, "calls when atomic returned");
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert_eq!(model.calls(), 1, "a call made after atomic returned");
+        });
+    }
+
+    /// Nor does a turn whose step is abandoned, its future dropped, as a
+    /// caller's timeout drops it: the thread is shut down as it is dropped.
+    #[test]
+    fn an_abandoned_turn_makes_no_model_call_after_its_step_is_dropped() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("abandoned");
+            let model = slow_tool_caller().await;
+            {
+                let meter = Metering::none();
+                let turn = one_hosted_turn(&home, &model, &meter, "ping", None);
+                tokio::pin!(turn);
+                // Driven until its model call is in flight, then dropped, as
+                // a caller's timeout would drop it.
+                let until = std::time::Instant::now() + Duration::from_secs(30);
+                while model.calls() < 1 {
+                    assert!(std::time::Instant::now() < until, "the turn never called");
+                    tokio::select! {
+                        ended = &mut turn => panic!("the turn ended: {ended:?}"),
+                        () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                }
+            }
+            assert_eq!(model.calls(), 1, "calls when the step was dropped");
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert_eq!(model.calls(), 1, "a call made after the step was dropped");
+        });
+    }
+
+    /// A turn whose server stops under it fails, and says so, instead of
+    /// waiting forever for events that will not come.
+    #[test]
+    fn a_turn_whose_server_stops_fails_and_says_so() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("server-stops");
+            let gate = home.join("never");
+            let model = FakeModel::start(vec![Reply::Gated {
+                file: gate,
+                reply: Box::new(Reply::Text("pong".into())),
+            }])
+            .await
+            .expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let turn = tokio::spawn({
+                let home = home.clone();
+                async move {
+                    let model = model;
+                    let ended =
+                        one_hosted_turn(&home, &model, &Metering::none(), "ping", None).await;
+                    (ended, model)
+                }
+            });
+            // Once the turn waits on the model, the server goes.
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while hosted.host.threads.lock().expect("threads").is_empty() {
+                assert!(std::time::Instant::now() < until, "the turn never started");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            hosted.server.abort();
+            let (ended, _model) = tokio::time::timeout(Duration::from_secs(30), turn)
+                .await
+                .expect("the turn ended")
+                .expect("the turn's task");
+            let error = ended.expect_err("the server stopped");
+            assert!(format!("{error:#}").contains(SERVER_STOPPED), "{error:#}");
+        });
+    }
+
+    /// Every file under `dir`, at any depth.
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut queue = vec![dir.to_owned()];
+        while let Some(dir) = queue.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => queue.push(entry.path()),
+                    Ok(kind) if kind.is_file() => found.push(entry.path()),
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    /// A hosted turn leaves nothing of itself on disk: no skill bundled
+    /// with Codex installed in the home, no rollout or thread record (the
+    /// server keeps its threads in memory), and no log of the server's own
+    /// holding what the turn sent; the server writes no log at all.
+    #[test]
+    fn a_hosted_turn_leaves_no_skill_log_or_record_on_disk() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("nothing-on-disk");
+            let model = FakeModel::start(vec![Reply::Text("pong".into())])
+                .await
+                .expect("fake model");
+            let canary = "HOSTED-TURN-CANARY-a8f3";
+            let (answer, _) = one_hosted_turn(&home, &model, &Metering::none(), canary, None)
+                .await
+                .expect("one turn");
+            assert_eq!(answer, "pong");
+            assert!(
+                model.requests()[0].to_string().contains(canary),
+                "the turn sent it"
+            );
+            assert!(
+                !home.join("skills").exists(),
+                "bundled skills were installed"
+            );
+            assert!(!home.join("sessions").exists(), "a rollout was written");
+            // The state databases the server creates, as the availability
+            // notes list them: change both together.
+            let mut databases: Vec<String> = files_under(&home)
+                .iter()
+                .filter_map(|f| {
+                    f.file_name()?
+                        .to_str()?
+                        .strip_suffix(".sqlite")
+                        .map(str::to_owned)
+                })
+                .collect();
+            databases.sort();
+            assert_eq!(
+                databases,
+                ["goals_1", "logs_2", "memories_1", "queue_1", "state_5"]
+            );
+            for file in files_under(&home) {
+                let bytes = std::fs::read(&file).unwrap_or_default();
+                assert!(
+                    !bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
+                    "{} holds what the turn sent",
+                    file.display()
+                );
+            }
+            let hosted = hosted(&home, &model).await;
+            let client = Client::connect(&hosted.socket).await.expect("a client");
+            let upload = client
+                .request("feedback/upload", json!({ "classification": "bug" }))
+                .await
+                .expect_err("feedback upload");
+            assert!(format!("{upload:#}").contains("disabled"), "{upload:#}");
+        });
+    }
+
+    /// A thread start abandoned before it was answered, or refused, leaves
+    /// no configuration waiting under its key, and no hooks.
+    #[test]
+    fn a_thread_start_abandoned_or_refused_leaves_nothing_waiting() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("abandoned-start");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let endpoint = endpoint_of(&model);
+            let config = || new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0);
+            // Abandoned: polled once, as far as its first wait, then dropped.
+            {
+                let start = hosted.start_thread(config().await.expect("config"), None, None);
+                tokio::pin!(start);
+                let polled = futures_util::poll!(start.as_mut());
+                assert!(polled.is_pending(), "the start finished at once");
+                assert_eq!(
+                    hosted.host.pending.lock().expect("pending").len(),
+                    1,
+                    "the configuration waits while the start does"
+                );
+            }
+            assert!(hosted.host.pending.lock().expect("pending").is_empty());
+            assert!(hosted.host.threads.lock().expect("threads").is_empty());
+            // Refused after it started: a name the server will not set.
+            let refused = hosted
+                .start_thread(config().await.expect("config"), None, Some("   "))
+                .await;
+            let error = refused.err().expect("a thread named with nothing");
+            assert!(
+                format!("{error:#}").contains("name the Codex thread"),
+                "{error:#}"
+            );
+            assert!(hosted.host.pending.lock().expect("pending").is_empty());
+            assert!(hosted.host.threads.lock().expect("threads").is_empty());
+        });
+    }
+
+    /// Two atoms' threads on one server, at once: the one given atomic tools
+    /// is offered them, through the `atomic` MCP server, and the other is
+    /// not.
+    #[test]
+    fn only_the_thread_given_atomic_tools_is_offered_them() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("tools-per-thread");
+            let gate = home.join("release");
+            let model = FakeModel::respond({
+                let gate = gate.clone();
+                move |request| {
+                    if request.to_string().contains("WITH-TOOLS") {
+                        Reply::Gated {
+                            file: gate.clone(),
+                            reply: Box::new(Reply::Text("with".into())),
+                        }
+                    } else {
+                        Reply::Text("without".into())
+                    }
+                }
+            })
+            .await
+            .expect("fake model");
+            let model = Arc::new(model);
+            let with = tokio::spawn({
+                let (home, model) = (home.clone(), Arc::clone(&model));
+                async move {
+                    one_hosted_turn(
+                        &home,
+                        &model,
+                        &Metering::none(),
+                        "WITH-TOOLS",
+                        Some(Arc::new(OneTool)),
+                    )
+                    .await
+                }
+            });
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while model.calls() < 1 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the first turn never called"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (answer, _) = one_hosted_turn(&home, &model, &Metering::none(), "PLAIN", None)
+                .await
+                .expect("the plain turn");
+            assert_eq!(answer, "without");
+            std::fs::write(&gate, "").expect("release the first turn");
+            let (answer, _) = with
+                .await
+                .expect("the first turn's task")
+                .expect("the first turn");
+            assert_eq!(answer, "with");
+            let offered = |marker: &str| {
+                model
+                    .requests()
+                    .iter()
+                    .find(|r| r.to_string().contains(marker))
+                    .map(|r| r["tools"].to_string().contains("graph_ready"))
+                    .expect("a request")
+            };
+            assert!(
+                offered("WITH-TOOLS"),
+                "the thread with tools was not offered them"
+            );
+            assert!(!offered("PLAIN"), "the other thread was offered them");
+        });
+    }
+
+    /// A thread whose `atomic` MCP server will not serve it, here because
+    /// its token was forgotten, does not start: it never runs without the
+    /// tools its atom was given, and no model is called.
+    #[test]
+    fn a_thread_its_atomic_server_refuses_does_not_start() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-refused");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let mut config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("config");
+            let forgotten = hosted.atomic_tools(Arc::new(OneTool)).expect("a binding");
+            config.mcp_servers = Constrained::allow_any(HashMap::from([(
+                crate::codex::atomic_mcp::SERVER_NAME.to_owned(),
+                forgotten.server_config(),
+            )]));
+            drop(forgotten);
+            let refused = hosted.start_thread(config, None, None).await;
+            let error = refused.err().expect("a thread its atomic server refuses");
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("required MCP servers failed to initialize: atomic:")
+                    && error.contains("HTTP 401"),
+                "{error}"
+            );
+            assert_eq!(model.calls(), 0);
+            assert!(hosted.host.threads.lock().expect("threads").is_empty());
+        });
+    }
+
+    /// A client of the socket calls an atom thread's atomic tools directly,
+    /// with `mcpServer/tool/call` and no model, and is served as that
+    /// thread; the thread has no other server of atomic's to call.
+    #[test]
+    fn a_client_calls_an_atom_threads_atomic_tools_directly() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-direct");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let mut config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("config");
+            let binding = hosted.atomic_tools(Arc::new(OneTool)).expect("a binding");
+            config.mcp_servers = Constrained::allow_any(HashMap::from([(
+                crate::codex::atomic_mcp::SERVER_NAME.to_owned(),
+                binding.server_config(),
+            )]));
+            let mut thread = hosted
+                .start_thread(config, Some(binding), None)
+                .await
+                .expect("a thread");
+            let client = Client::connect(&hosted.socket).await.expect("a client");
+            let call = |server: &'static str| {
+                client.request(
+                    "mcpServer/tool/call",
+                    json!({ "threadId": thread.id, "server": server,
+                            "tool": "graph_ready", "arguments": {} }),
+                )
+            };
+            let served = call("atomic").await.expect("a direct call");
+            assert_eq!(served["content"][0]["text"], json!("\"pong\""), "{served}");
+            let admin = call("atomic-admin").await.expect_err("no admin server");
+            let admin = format!("{admin:#}");
+            assert!(admin.contains("atomic-admin"), "{admin}");
+            assert_eq!(model.calls(), 0);
+            thread.stop(STOP_PATIENCE).await.expect("stop the thread");
+        });
+    }
+
+    /// A server whose `atomic` MCP server has stopped is not used again:
+    /// the next turn for its home starts a new one.
+    #[test]
+    fn a_server_whose_atomic_server_stopped_is_replaced() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-mcp-gone");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let first = hosted(&home, &model).await;
+            assert!(Arc::ptr_eq(&first, &hosted(&home, &model).await));
+            let mcp = first.atomic_mcp.as_ref().expect("an MCP server");
+            mcp.stop();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while !mcp.is_finished() {
+                assert!(std::time::Instant::now() < until, "the MCP server ran on");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let second = hosted(&home, &model).await;
+            assert!(
+                !Arc::ptr_eq(&first, &second),
+                "a server with no MCP server was used again"
+            );
+            first.server.abort();
+        });
+    }
+
+    /// A thread another client starts on the server, configured by the
+    /// server itself, has no `atomic` server, even while an atom's thread
+    /// is bound to it.
+    #[test]
+    fn a_thread_another_client_starts_has_no_atomic_server() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-other-client");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let _atom = hosted
+                .atomic_tools(Arc::new(OneTool))
+                .expect("an atom's binding");
+            let client = Client::connect(&hosted.socket).await.expect("a client");
+            let started = client
+                .request("thread/start", json!({ "ephemeral": true }))
+                .await
+                .expect("another client's thread");
+            let id = started["thread"]["id"].as_str().expect("a thread id");
+            let refused = client
+                .request(
+                    "mcpServer/tool/call",
+                    json!({ "threadId": id, "server": "atomic",
+                            "tool": "graph_ready", "arguments": {} }),
+                )
+                .await
+                .expect_err("no atomic server");
+            let refused = format!("{refused:#}");
+            assert!(refused.contains("atomic"), "{refused}");
+            assert_eq!(model.calls(), 0);
+        });
+    }
+
+    /// A thread's requests to the `atomic` server carry its token, so a
+    /// turn whose requests there Codex's client would send by a proxy is
+    /// refused before its thread starts, and the proxy hears nothing; where
+    /// the client would go direct, the turn runs, and the proxy still hears
+    /// nothing. Each case runs in a process of its own, whose environment
+    /// names no proxy but the case's and is no CGI request unless the case
+    /// says so; each is decided as reqwest decides it: by the first of each
+    /// pair of variables that holds text, and with `HTTP_PROXY` ignored for
+    /// a CGI request.
+    #[test]
+    fn the_atomic_servers_token_never_goes_to_a_proxy() {
+        use std::ffi::OsStr;
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").expect("a proxy");
+        proxy
+            .set_nonblocking(true)
+            .expect("a listener that does not wait");
+        let url = format!("http://{}", proxy.local_addr().expect("its address"));
+        let url = OsStr::new(&url);
+        let heard = || match proxy.accept() {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(e) => panic!("the proxy's listener: {e}"),
+        };
+        #[cfg(unix)]
+        let not_text = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff");
+        let mut refused: Vec<Vec<(&str, &OsStr)>> =
+            ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+                .into_iter()
+                .map(|name| vec![(name, url)])
+                .collect();
+        let mut runs: Vec<Vec<(&str, &OsStr)>> = vec![
+            vec![("HTTP_PROXY", url), ("NO_PROXY", OsStr::new("127.0.0.1"))],
+            vec![("HTTP_PROXY", url), ("REQUEST_METHOD", OsStr::new("GET"))],
+        ];
+        #[cfg(unix)]
+        {
+            // An HTTP_PROXY that is not text is passed over for http_proxy.
+            refused.push(vec![("HTTP_PROXY", not_text), ("http_proxy", url)]);
+            // A NO_PROXY that is not text is passed over for no_proxy.
+            runs.push(vec![
+                ("HTTP_PROXY", url),
+                ("NO_PROXY", not_text),
+                ("no_proxy", OsStr::new("127.0.0.1")),
+            ]);
+        }
+        for env in &refused {
+            crate::testing::run_test_in_own_process_with(
+                "codex::app_server::tests::a_turn_a_proxy_would_carry_is_refused_alone",
+                PROXY_VARIABLES,
+                env,
+            );
+            assert!(!heard(), "with {env:?}, the proxy was sent a request");
+        }
+        for env in &runs {
+            crate::testing::run_test_in_own_process_with(
+                "codex::app_server::tests::a_turn_no_proxy_exempts_runs_alone",
+                PROXY_VARIABLES,
+                env,
+            );
+            assert!(!heard(), "with {env:?}, the proxy was sent a request");
+        }
+    }
+
+    /// What a proxy test's child process is started without.
+    const PROXY_VARIABLES: &[&str] = &[
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "REQUEST_METHOD",
+    ];
+
+    #[test]
+    #[ignore = "run by the_atomic_servers_token_never_goes_to_a_proxy in a child process"]
+    fn a_turn_a_proxy_would_carry_is_refused_alone() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-proxied");
+            let model = FakeModel::start(vec![Reply::Text("pong".into())])
+                .await
+                .expect("fake model");
+            let refused = one_hosted_turn(
+                &home,
+                &model,
+                &Metering::none(),
+                "ping",
+                Some(Arc::new(OneTool)),
+            )
+            .await
+            .expect_err("a refusal");
+            let refused = format!("{refused:#}");
+            assert!(
+                refused.contains(
+                    "would send the thread's MCP token there through a proxy in cleartext; set \
+                     NO_PROXY to include 127.0.0.1"
+                ),
+                "{refused}"
+            );
+            assert_eq!(model.calls(), 0);
+        });
+    }
+
+    #[test]
+    #[ignore = "run by the_atomic_servers_token_never_goes_to_a_proxy in a child process"]
+    fn a_turn_no_proxy_exempts_runs_alone() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("atomic-not-proxied");
+            let model = FakeModel::start(vec![Reply::Text("pong".into())])
+                .await
+                .expect("fake model");
+            let (answer, _) = one_hosted_turn(
+                &home,
+                &model,
+                &Metering::none(),
+                "ping",
+                Some(Arc::new(OneTool)),
+            )
+            .await
+            .expect("the turn");
+            assert_eq!(answer, "pong");
+        });
+    }
+
+    /// The hosted server installs no logging of its own: no process-wide
+    /// subscriber with its standard-error printer, log database and
+    /// feedback buffer. Run in a process of its own, which has none to begin
+    /// with.
+    #[test]
+    fn the_hosted_server_installs_no_logging_of_its_own() {
+        crate::testing::run_test_in_own_process(
+            "codex::app_server::tests::the_hosted_server_installs_no_logging_of_its_own_alone",
+            &[],
+        );
+    }
+
+    #[test]
+    #[ignore = "run by the_hosted_server_installs_no_logging_of_its_own in a child process"]
+    fn the_hosted_server_installs_no_logging_of_its_own_alone() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("no-logging");
+            let model = FakeModel::start(vec![Reply::Text("pong".into())])
+                .await
+                .expect("fake model");
+            let (answer, _) = one_hosted_turn(&home, &model, &Metering::none(), "ping", None)
+                .await
+                .expect("one turn");
+            assert_eq!(answer, "pong");
+        });
+        // Only the first global subscriber is installed: if the server took
+        // that place, this one is refused.
+        assert!(
+            tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default())
+                .is_ok(),
+            "the hosted server installed a subscriber of its own"
+        );
+    }
+
+    /// Codex's memories, which read and write across a person's sessions,
+    /// are off in every thread's configuration.
+    #[test]
+    fn codex_memories_are_off_for_atom_threads() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("memories");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("config");
+            assert!(!config.features.enabled(Feature::MemoryTool));
+        });
+    }
+}

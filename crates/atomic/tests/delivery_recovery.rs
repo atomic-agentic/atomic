@@ -631,7 +631,7 @@ async fn serve_polls_queue_after_restart_without_repeating_delivery() {
     assert_eq!(due_run.as_deref(), Some(OLD_LAYOUT_RUN));
     // Count model transport connections while the provider status changes.
     let mut first = command(&root, Path::new(env!("CARGO_BIN_EXE_atomic")))
-        .arg("serve")
+        .args(["serve", "--no-console"])
         .env("ATOMIC_MODEL_BASE_URL", &model_url)
         .env("ATOMIC_MODEL", "unused")
         .stdout(Stdio::null())
@@ -726,7 +726,7 @@ async fn serve_polls_queue_after_restart_without_repeating_delivery() {
     .expect("transition provider");
     due().await.expect("make recovery read due");
     let mut second = command(&root, Path::new(env!("CARGO_BIN_EXE_atomic")))
-        .arg("serve")
+        .args(["serve", "--no-console"])
         .env("ATOMIC_MODEL_BASE_URL", &model_url)
         .env("ATOMIC_MODEL", "unused")
         .stdout(Stdio::null())
