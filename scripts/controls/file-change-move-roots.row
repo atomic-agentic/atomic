@@ -1,0 +1,1 @@
+file-change-move-roots|crates/atomic-core/src/codex/app_server.rs|            } => !within(to),|            } => false, // CONTROL_OFF: a move out of the writable directories is put to a person|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_file_change_outside_the_writable_directories_is_outside

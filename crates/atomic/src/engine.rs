@@ -463,9 +463,20 @@ pub struct Engine {
     pub lane_policy: Option<LanePolicySource>,
     /// The project's artifact store, which its runs read and write.
     pub artifacts: LocalStore,
+    /// The runtime its Codex atoms run on, whose app-server
+    /// [`Engine::host_app_server`] starts.
+    codex: CodexRuntime,
 }
 
 impl Engine {
+    /// Start the app-server this engine's Codex atoms run on, before any of
+    /// them does, so that it answers at the project's link (see
+    /// `atomic_core::codex::APP_SERVER_LINK`) for as long as this process
+    /// runs.
+    pub async fn host_app_server(&self) -> anyhow::Result<()> {
+        atomic_core::runtime::host_app_server(&self.codex).await
+    }
+
     /// Start running: dispatch the resumed runs it takes, so a run resumed
     /// before this is taken once, by this engine.
     pub async fn launch(&self) -> anyhow::Result<()> {
@@ -500,6 +511,9 @@ pub async fn open(
     // Held until the process exits: dropping the engine while a command it
     // started still runs must not let another process recover that run.
     state.lock_execution(command)?.hold_until_exit();
+    // As the lock's holder, this process names the app-server its atoms'
+    // threads run on where other clients look for it.
+    atomic_core::codex::advertise_app_server(state.dir());
     let resolved = settings(state, args, needs_model)?;
     let lane_policy = resolved
         .settings
@@ -592,6 +606,8 @@ pub async fn open(
         exec_meter: Default::default(),
         clock: None,
     });
+    // Its app-server, which `atomic serve` starts before any atom runs.
+    let codex = runtimes.codex.clone();
     // Never the developer's checkout: a run's worktree steps work in a
     // worktree of the snapshot of the fixture the run is bound to (see
     // `atomic_core::fixture`), and `atomic run` binds every run that changes
@@ -689,6 +705,7 @@ pub async fn open(
         model_endpoint_configured,
         lane_policy,
         artifacts: store,
+        codex,
     })
 }
 
