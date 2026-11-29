@@ -42,9 +42,13 @@
 //!   load: whoever can write the package cache decides what they hold;
 //! - runs under limits on its memory, its V8 heap, its CPU time and its
 //!   open files, with no core files, in a session of its own, and is killed
-//!   at its time limit. The parent names a limit only from what it saw
-//!   itself: its own kill, its memory readings, the CPU time the kernel
-//!   counted.
+//!   at its time limit. The parent names the time limit, the memory limit
+//!   where it holds it (macOS) and the CPU limit from what it saw itself:
+//!   its own kill, its memory readings, the CPU time the kernel counted. The heap limit and the
+//!   ArrayBuffer budget come from the child's exit status instead (see
+//!   [`crate::child_exit`]), which a script can give with `Deno.exit` too:
+//!   the error then names the status and what the runtime means by it, not
+//!   a limit the parent saw reached.
 //!
 //! A refusal names what was refused: the host, variable or path.
 //!
@@ -622,15 +626,15 @@ fn check_env_name(name: &str) -> Result<(), String> {
         || upper.ends_with("_PROXY")
     {
         return Err(format!(
-            "the script declares the environment variable {name}, which changes how the runtime itself loads, connects or trusts certificates"
+            "the script declares the environment variable {name}, which changes how the runtime itself loads, connects, trusts certificates or records TLS keys"
         ));
     }
     Ok(())
 }
 
 /// Variables that reach the runtime itself, not just the script: the
-/// dynamic loader, the allocator, Rust and Deno settings, TLS trust and
-/// proxies. The child process holds every declared variable, so none of
+/// dynamic loader, the allocator, Rust and Deno settings, TLS trust, TLS
+/// key logging, proxies and the headers Deno adds to every fetch. The child process holds every declared variable, so none of
 /// these may be declared.
 const RUNTIME_ENV_PREFIXES: [&str; 11] = [
     "LD_",
@@ -647,8 +651,14 @@ const RUNTIME_ENV_PREFIXES: [&str; 11] = [
 ];
 
 /// Single variables of the same kind ([`RUNTIME_ENV_PREFIXES`]).
-const RUNTIME_ENV_NAMES: [&str; 9] = [
+const RUNTIME_ENV_NAMES: [&str; 12] = [
     "NO_PROXY",
+    // Where Deno's TLS writes every connection's keys, outside its own
+    // write permission.
+    "SSLKEYLOGFILE",
+    // Headers Deno's fetch adds to every request.
+    "X_DENO_FETCH_TOKEN",
+    "CDN_LOOP",
     "CURL_CA_BUNDLE",
     "REQUESTS_CA_BUNDLE",
     "GCONV_PATH",
@@ -733,8 +743,10 @@ pub struct Finished {
     pub code: i32,
     /// Its standard output.
     pub stdout: Vec<u8>,
-    /// Its standard error, at most [`atomic_exec::process::STDERR_LIMIT`]
-    /// bytes of it.
+    /// Its standard error: the first [`atomic_exec::process::STDERR_LIMIT`]
+    /// bytes it wrote, as UTF-8 (anything else replaced), of which the last
+    /// [`crate::redact::MAX_TEXT`] characters are kept, redacted and made
+    /// safe for a terminal, with its lines and tabs.
     pub stderr: Vec<u8>,
 }
 
@@ -827,7 +839,9 @@ pub fn run_command(
     let mut stdout = None;
     let status = loop {
         if let Some(watch) = memory.as_mut()
-            && let Err(breach) = watch.check(&mut child)
+            // `reap` collects the child, with its CPU time; a watch that
+            // collected it first would leave `reap` nothing to wait for.
+            && let Err(breach) = watch.check_uncollected(child.id())
         {
             kill(&mut child);
             return Err(match breach {
@@ -910,17 +924,24 @@ pub fn run_command(
     Ok(Finished {
         code,
         stdout,
-        stderr,
+        stderr: passed_on(&String::from_utf8_lossy(&stderr)).into_bytes(),
     })
 }
 
 fn with_stderr(message: &str, stderr: &[u8]) -> String {
-    let stderr = String::from_utf8_lossy(stderr);
-    if stderr.trim().is_empty() {
+    let stderr = passed_on(String::from_utf8_lossy(stderr).trim());
+    if stderr.is_empty() {
         message.to_owned()
     } else {
-        format!("{message}: {}", stderr.trim())
+        format!("{message}: {stderr}")
     }
+}
+
+/// What atomic passes on of a script's stderr, in an error or in
+/// [`Finished`]: its end, at most [`crate::redact::MAX_TEXT`] characters,
+/// redacted and then made safe for a terminal, its lines and tabs kept.
+fn passed_on(stderr: &str) -> String {
+    crate::terminal::block(&crate::redact::tail(stderr, crate::redact::MAX_TEXT))
 }
 
 /// The child's exit status and the CPU time it used, once it has ended;

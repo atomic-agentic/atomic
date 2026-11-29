@@ -1241,13 +1241,17 @@ fn variables_that_reach_the_runtime_cannot_be_declared() {
         "LOCALDOMAIN",
         "LOCPATH",
         "TZDIR",
+        "SSLKEYLOGFILE",
+        "sslkeylogfile",
+        "X_DENO_FETCH_TOKEN",
+        "CDN_LOOP",
     ] {
         let mut declaration = fixture.declaration.clone();
         declaration.env = vec![name.into()];
         let error = command(&declaration, LIMIT).expect_err(name);
         assert!(
             error.ends_with(
-                "which changes how the runtime itself loads, connects or trusts certificates"
+                "which changes how the runtime itself loads, connects, trusts certificates or records TLS keys"
             ),
             "{error}"
         );
@@ -1346,8 +1350,15 @@ fn limits_probe() {
                 unsafe { libc::getrlimit(resource, &mut limit) };
                 format!("{} {}", limit.rlim_cur, limit.rlim_max)
             };
+            // macOS has no limit the child can hold on its own memory; its
+            // parent holds it (see `child_memory`).
+            let data = if cfg!(target_os = "macos") {
+                String::new()
+            } else {
+                format!(" data {}", read(libc::RLIMIT_DATA))
+            };
             println!(
-                "core {} files {} cpu {}",
+                "core {} files {} cpu {}{data}",
                 read(libc::RLIMIT_CORE),
                 read(libc::RLIMIT_NOFILE),
                 read(libc::RLIMIT_CPU)
@@ -1373,9 +1384,209 @@ fn the_child_has_no_core_files_and_a_bounded_number_of_open_files() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let memory = memory_limit(HEAP_LIMIT);
+    let data = if cfg!(target_os = "macos") {
+        String::new()
+    } else {
+        format!(" data {memory} {memory}")
+    };
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        "core 0 0 files 1024 1024 cpu 7 8"
+        format!("core 0 0 files 1024 1024 cpu 7 8{data}")
+    );
+}
+
+/// The argument that makes this test binary start the rest of its command
+/// line with [`INHERITED_FD`] open (see [`keeps_a_descriptor`]).
+const KEEPS_A_DESCRIPTOR: &str = "__atomic-deno-keeps-a-descriptor";
+
+/// The descriptor [`keeps_a_descriptor`] leaves open.
+const INHERITED_FD: i32 = 200;
+
+// Runs before libtest's main, in a test binary started with
+// KEEPS_A_DESCRIPTOR: it makes INHERITED_FD a copy of its stdin without
+// close-on-exec, as whatever starts atomic may leave one, and runs the
+// rest of its arguments in its place.
+#[allow(unsafe_code)]
+#[ctor::ctor(unsafe)]
+fn keeps_a_descriptor() {
+    use std::os::unix::process::CommandExt;
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(KEEPS_A_DESCRIPTOR.as_ref()) {
+        return;
+    }
+    // SAFETY: dup2 takes two descriptors and touches no memory; the copy
+    // has no close-on-exec flag.
+    if unsafe { libc::dup2(0, INHERITED_FD) } != INHERITED_FD {
+        eprintln!("dup2: {}", std::io::Error::last_os_error());
+        std::process::exit(1);
+    }
+    let program = args.next().expect("a program to run");
+    let error = std::process::Command::new(program).args(args).exec();
+    eprintln!("exec: {error}");
+    std::process::exit(1);
+}
+
+/// The argument that makes this test binary open [`INHERITED_FD`], close
+/// what it was started with in the way the next argument names, and print
+/// whether the descriptor is still open (see [`closing_probe`]).
+const CLOSING_PROBE: &str = "__atomic-deno-closing-probe";
+
+// Runs before libtest's main, in a test binary started with CLOSING_PROBE:
+// each way the script's child closes its descriptors, alone.
+#[allow(unsafe_code)]
+#[ctor::ctor(unsafe)]
+fn closing_probe() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(CLOSING_PROBE.as_ref()) {
+        return;
+    }
+    // SAFETY: dup2 takes two descriptors and touches no memory.
+    if unsafe { libc::dup2(0, INHERITED_FD) } != INHERITED_FD {
+        eprintln!("dup2: {}", std::io::Error::last_os_error());
+        std::process::exit(1);
+    }
+    let closed = match args.next().as_deref().and_then(|way| way.to_str()) {
+        #[cfg(target_os = "linux")]
+        Some("range") => child::close_range_around(None),
+        Some("listed") => child::close_listed(None),
+        other => {
+            eprintln!("no way to close named {other:?}");
+            std::process::exit(1);
+        }
+    };
+    // SAFETY: F_GETFD only reads a descriptor's flags.
+    let open = unsafe { libc::fcntl(INHERITED_FD, libc::F_GETFD) } != -1;
+    match closed {
+        Ok(()) => println!("{}", if open { "open" } else { "closed" }),
+        Err(error) => println!("{error}"),
+    }
+    std::process::exit(0);
+}
+
+#[test]
+fn each_way_the_child_closes_its_descriptors_closes_them() {
+    let ways: &[&str] = if cfg!(target_os = "linux") {
+        &["range", "listed"]
+    } else {
+        &["listed"]
+    };
+    for way in ways {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([CLOSING_PROBE, way])
+            .stdin(std::process::Stdio::piped())
+            .output()
+            .expect("probe runs");
+        assert!(
+            output.status.success(),
+            "{way}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "closed",
+            "{way}"
+        );
+    }
+}
+
+// A descriptor the child was started with is closed before the script runs:
+// Node's `net.Socket({ fd })` takes one over by its number and asks no
+// permission.
+#[test]
+fn a_descriptor_the_child_was_started_with_is_closed() {
+    let fixture = Fixture::new("inherited-fd");
+    fixture.script(&format!(
+        r#"import net from "node:net";
+const adopted = await new Promise((resolve) => {{
+  try {{
+    const socket = new net.Socket({{ fd: {INHERITED_FD}, readable: true }});
+    socket.once("data", (data) => resolve(`read: ${{data}}`));
+    socket.once("error", (e) => resolve(`${{e.name}}: ${{e.message}}`));
+  }} catch (e) {{
+    resolve(`${{(e as Error).name}}: ${{(e as Error).message}}`);
+  }}
+}});
+console.log(JSON.stringify({{ adopted }}));
+Deno.exit(0);
+"#
+    ));
+    let mut script = command(&fixture.declaration, LIMIT).expect("command");
+    let program = std::mem::replace(
+        &mut script.program,
+        std::env::current_exe().expect("test binary"),
+    );
+    script.args.splice(
+        0..0,
+        [
+            KEEPS_A_DESCRIPTOR.to_owned(),
+            program.to_string_lossy().into_owned(),
+        ],
+    );
+    let finished = run_command(&script, b"the descriptor's data", LIMIT).expect("runs");
+    let stdout = String::from_utf8_lossy(&finished.stdout);
+    let answer: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "no answer ({e}): {stdout} / {}",
+            String::from_utf8_lossy(&finished.stderr)
+        )
+    });
+    // Taken over, it reads "the descriptor's data"; closed, it is no
+    // descriptor at all.
+    assert_eq!(
+        answer["adopted"], "TypeError: Unsupported fd type: UNKNOWN",
+        "{answer}"
+    );
+}
+
+// The memory watch the parent keeps on macOS leaves the child for the
+// parent to collect, with its exit status and CPU time: a script that
+// finishes between two readings finishes.
+#[test]
+fn a_watched_script_that_finishes_is_collected_with_its_status() {
+    let fixture = Fixture::new("watched");
+    fixture.script("console.log(JSON.stringify({ done: true }));\nDeno.exit(3);\n");
+    let finished = crate::child_memory::with_limit(1 << 40, || {
+        run(&fixture.declaration, b"", LIMIT).expect("the watched script runs")
+    });
+    assert_eq!(finished.code, 3);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&finished.stdout).expect("JSON"),
+        serde_json::json!({ "done": true })
+    );
+}
+
+// What a script writes on stderr is redacted, then made safe for a
+// terminal, wherever atomic passes it on: in what a finished run returns
+// and in the error a stopped one gives.
+#[test]
+fn a_scripts_stderr_is_redacted_before_atomic_passes_it_on() {
+    const SECRET: &str = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    let fixture = Fixture::new("stderr-secret");
+    let mut declaration = fixture.declaration.clone();
+    declaration.env = vec!["GITHUB_TOKEN".into()];
+    let with_secret = |source: &str| {
+        fixture.script(source);
+        let mut script = command(&declaration, LIMIT).expect("command");
+        script.env.push(("GITHUB_TOKEN".into(), SECRET.into()));
+        script
+    };
+    let print = "console.error(`the token is ${Deno.env.get(\"GITHUB_TOKEN\")}\\u001b[2J`);\n";
+    let finished = run_command(&with_secret(print), b"", LIMIT).expect("runs");
+    assert_eq!(finished.code, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&finished.stderr),
+        "the token is [REDACTED]\\u{001b}[2J\n"
+    );
+    let error = run_command(
+        &with_secret(&format!("{print}Deno.exit(81);\n")),
+        b"",
+        LIMIT,
+    )
+    .expect_err("status 81");
+    assert_eq!(
+        error,
+        "the script ended with exit status 81, the status its runtime gives when the script reaches its memory limit: the token is [REDACTED]\\u{001b}[2J"
     );
 }
 

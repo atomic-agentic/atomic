@@ -83,6 +83,16 @@ pub fn serve() -> i32 {
 
 fn start() -> Result<i32, Stop> {
     let failed = Stop::Failed;
+    // On macOS the supervisor's socket is the one descriptor kept.
+    #[cfg(target_os = "macos")]
+    let keep = crate::worker_lifetime::supervisor_fd();
+    #[cfg(not(target_os = "macos"))]
+    let keep = None;
+    if let Err(e) = close_inherited(keep) {
+        return Err(failed(format!(
+            "atomic: cannot close the descriptors the script's process was started with: {e}"
+        )));
+    }
     let mut args = std::env::args_os().skip(2);
     let (Some(request), None) = (args.next(), args.next()) else {
         return Err(failed(format!(
@@ -118,6 +128,107 @@ fn start() -> Result<i32, Stop> {
         .build()
         .map_err(|e| failed(format!("atomic: cannot start the script's runtime: {e}")))?;
     tokio.block_on(run(&checked, request.heap))
+}
+
+/// Closes every descriptor this process holds past the standard three but
+/// `keep`. Whatever started the child may have left some open without
+/// close-on-exec, and a script can take one over by its number, as
+/// `new net.Socket({ fd })` does with no permission asked, so none stays
+/// open. With `close_range` where the kernel has it (Linux 5.11 and later),
+/// and otherwise one at a time, as this process's descriptor directory
+/// lists them. An error stops the child before it reads its request.
+fn close_inherited(keep: Option<std::os::fd::RawFd>) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if close_range_around(keep).is_ok() {
+        return Ok(());
+    }
+    close_listed(keep)
+}
+
+/// [`close_inherited`] with `close_range`, around `keep`. A descriptor
+/// opened for the purpose must be gone after: a `close_range` that reports
+/// success and closes nothing, as a seccomp filter answering it with no
+/// error would, is an error.
+#[cfg(target_os = "linux")]
+pub(crate) fn close_range_around(keep: Option<std::os::fd::RawFd>) -> std::io::Result<()> {
+    // SAFETY: open reads one NUL-terminated path.
+    let probe = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if probe < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let ranges = match keep
+        .and_then(|fd| u32::try_from(fd).ok())
+        .filter(|fd| *fd >= 3)
+    {
+        Some(fd) => [(3, fd - 1), (fd.saturating_add(1), u32::MAX)],
+        None => [(3, u32::MAX), (1, 0)],
+    };
+    for (first, last) in ranges.into_iter().filter(|(first, last)| first <= last) {
+        // SAFETY: close_range takes integers and touches no memory; what it
+        // closes no object here owns.
+        if unsafe { libc::syscall(libc::SYS_close_range, first, last, 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            // SAFETY: the probe is this function's own.
+            unsafe { libc::close(probe) };
+            return Err(error);
+        }
+    }
+    // SAFETY: F_GETFD only reads a descriptor's flags.
+    if unsafe { libc::fcntl(probe, libc::F_GETFD) } != -1 {
+        // SAFETY: as above.
+        unsafe { libc::close(probe) };
+        return Err(std::io::Error::other(
+            "close_range reported success but left a descriptor open",
+        ));
+    }
+    Ok(())
+}
+
+/// [`close_inherited`] one descriptor at a time, as this process's
+/// descriptor directory lists them; a second listing must then show none
+/// past the standard three but `keep` and its own.
+pub(crate) fn close_listed(keep: Option<std::os::fd::RawFd>) -> std::io::Result<()> {
+    let open = |fd: &std::os::fd::RawFd| *fd >= 3 && Some(*fd) != keep;
+    for fd in listed_descriptors()?.into_iter().filter(open) {
+        // SAFETY: no object here owns the descriptor; the listing's own is
+        // among them and closed already, which is the one EBADF passed
+        // over.
+        if unsafe { libc::close(fd) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::EBADF | libc::EINTR)) {
+                return Err(error);
+            }
+        }
+    }
+    let left = listed_descriptors()?.into_iter().filter(open).count();
+    if left > 1 {
+        return Err(std::io::Error::other(format!(
+            "{} descriptors are still open after they were closed",
+            left - 1
+        )));
+    }
+    Ok(())
+}
+
+/// The descriptors this process holds, as its descriptor directory lists
+/// them, the listing's own included. A name that is not a descriptor is an
+/// error.
+fn listed_descriptors() -> std::io::Result<Vec<std::os::fd::RawFd>> {
+    let dir = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    std::fs::read_dir(dir)?
+        .map(|entry| {
+            let name = entry?.file_name();
+            name.to_str()
+                .and_then(|name| name.parse().ok())
+                .ok_or_else(|| {
+                    std::io::Error::other(format!("{dir} lists {name:?}, which is no descriptor"))
+                })
+        })
+        .collect()
 }
 
 /// The environment the script's process holds: the declared variables that
