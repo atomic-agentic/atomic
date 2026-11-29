@@ -59,21 +59,21 @@ enum Stop {
 pub fn serve() -> i32 {
     #[cfg(target_os = "macos")]
     if let Err(error) = crate::worker_lifetime::watch_supervisor() {
-        eprintln!("atomic: cannot watch the script's supervisor: {error}");
+        crate::log_line!("atomic: cannot watch the script's supervisor: {error}");
         return 1;
     }
     let status = match start() {
         Ok(code) => code,
         Err(Stop::Heap) => {
-            eprintln!("atomic: the script reached its V8 heap limit");
+            crate::log_line!("atomic: the script reached its V8 heap limit");
             crate::child_exit::HEAP
         }
         Err(Stop::Buffers) => {
-            eprintln!("atomic: the script reached its ArrayBuffer budget");
+            crate::log_line!("atomic: the script reached its ArrayBuffer budget");
             crate::child_exit::BUFFERS
         }
         Err(Stop::Failed(message)) => {
-            eprintln!("{message}");
+            crate::log_line!("{message}");
             1
         }
     };

@@ -78,7 +78,7 @@ pub fn dispatch_embedded_child() {
         std::process::exit(crate::deno::serve());
         #[cfg(not(unix))]
         {
-            eprintln!("atomic: the embedded Deno runtime is not available on this platform");
+            crate::log_line!("atomic: the embedded Deno runtime is not available on this platform");
             std::process::exit(1);
         }
     }
@@ -139,9 +139,10 @@ enum Stop {
     Failed(String),
 }
 
-// A test binary that links atomic-core serves compiler calls, and scripts on
-// the embedded Deno runtime, the way the atomic binary's `main` does, so
-// tests that compile atoms or run scripts in-process start the same child. It runs before libtest's `main`, which would read the
+// A test binary that links atomic-core serves compiler calls (and, in
+// atomic-core's own tests, scripts on the embedded Deno runtime) the way the
+// atomic binary's `main` does, so tests that compile atoms or run scripts
+// in-process start the same child. It runs before libtest's `main`, which would read the
 // argument as a test filter and print to stdout. Never in a release build:
 // only in atomic-core's own tests and with the dev-only feature.
 #[cfg(any(test, feature = "compiler-in-tests"))]
@@ -167,7 +168,10 @@ mod test_dispatch {
             }
             std::process::exit(serve());
         }
-        #[cfg(unix)]
+        // Only atomic-core's own tests run scripts in a test binary; other
+        // crates' tests start the atomic binary, so their binaries do not
+        // link the Deno runtime.
+        #[cfg(all(unix, test))]
         if std::env::args_os().nth(1).as_deref() == Some(crate::deno::CHILD_ARG.as_ref()) {
             std::hint::black_box(TEST_DISPATCH);
             std::process::exit(crate::deno::serve());
