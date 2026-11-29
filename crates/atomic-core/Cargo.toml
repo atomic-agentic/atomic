@@ -59,7 +59,9 @@ ignore = { workspace = true }
 jsonschema = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
-hyper-util = { workspace = true, features = ["tokio", "service", "server", "http1"] }
+# client-proxy-system: the system matcher atomic asks whether Codex's MCP
+# client would use a proxy, as reqwest's own does (see src/codex/atomic_mcp.rs).
+hyper-util = { workspace = true, features = ["client-proxy-system", "tokio", "service", "server", "http1"] }
 http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

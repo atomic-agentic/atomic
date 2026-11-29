@@ -238,13 +238,19 @@ drawn for that thread and forgotten when it stops, with the MCP sessions it
 opened; a request without a token the server knows is refused, a session
 serves only the token that opened it, and each call is served with the tools
 of the thread its own token was drawn for. Codex's MCP client cannot be told
-to skip proxies, so a turn whose requests to the server a proxy variable
-(`HTTP_PROXY` or `ALL_PROXY`, in either case) would send by a proxy is refused
-before its thread starts, as is any such turn on macOS or Windows, whose
-proxy settings atomic cannot read, unless `NO_PROXY` names `127.0.0.1`. The
-server holds at most 128 connections and closes one that sends no request
-headers within 10 seconds, and a call its caller cancels is dropped where it
-stands. The server lists only model-safe tools:
+to skip proxies, so a turn whose requests to the server it would send by a
+proxy is refused before its thread starts, naming `NO_PROXY` as the fix. The
+decision is the client's own, asked of the same matcher: the proxy variables
+(`HTTP_PROXY` or `ALL_PROXY`, in either case, the first of each pair that
+holds text, with `HTTP_PROXY` ignored in a CGI request) and, on macOS and
+Windows, the system's proxy settings, whose bypass list it does not read, so a
+system HTTP proxy there refuses the turn unless `NO_PROXY` names `127.0.0.1`.
+The server holds at most 128 connections and closes one that sends no request
+headers within 10 seconds; another process of the same user that holds all
+128 makes every atom thread given atomic tools fail to start. A call whose
+caller sends MCP's cancellation notice is dropped where it stands once the
+notice arrives. If the server cannot listen when its app-server starts, only
+threads given atomic tools fail, until the process is restarted. The server lists only model-safe tools:
 `graph_ready` and `graph_show`, and the proposals `graph_create`,
 `graph_close`, `graph_dep_add` and `graph_remember`, which land in the
 attempt's private candidate batch and commit nothing. A thread offered any

@@ -87,8 +87,10 @@ pub(super) struct Hosted {
     host: Arc<AtomHost>,
     server: tokio::task::JoinHandle<std::io::Result<AppServerExit>>,
     /// atomic's `atomic` MCP server for this server's threads, started with
-    /// it, on the same runtime.
-    atomic_mcp: Arc<AtomicMcp>,
+    /// it, on the same runtime, or why it did not start: then only a thread
+    /// given atomic tools fails, and the server is not tried again while
+    /// this one runs.
+    atomic_mcp: Result<Arc<AtomicMcp>, String>,
 }
 
 /// Which server a turn uses: its Codex home, and the sign-in's own home
@@ -298,7 +300,7 @@ impl Hosted {
         let environments = Arc::new(local_environment(local_runtime_paths).await?);
         // Its MCP server, on this runtime, which the server runs on too: the
         // two stop together.
-        let atomic_mcp = AtomicMcp::start().await?;
+        let atomic_mcp = AtomicMcp::start().await.map_err(|e| format!("{e:#}"));
         let host = Arc::new(AtomHost {
             config,
             auth,
@@ -383,7 +385,15 @@ impl Hosted {
     /// whose runtime has gone has neither.
     fn running(&self) -> bool {
         // `scripts/controls/hosted-mcp-gone.row` switches this off.
-        !self.server.is_finished() && !self.atomic_mcp.is_finished()
+        !self.server.is_finished() && !self.atomic_mcp_stopped()
+    }
+
+    /// Whether the `atomic` MCP server started and has since stopped.
+    fn atomic_mcp_stopped(&self) -> bool {
+        match &self.atomic_mcp {
+            Ok(mcp) => mcp.is_finished(),
+            Err(_) => false,
+        }
     }
 
     /// The authentication every thread of this server uses.
@@ -393,7 +403,10 @@ impl Hosted {
 
     /// Bind a thread to `tools` on this server's `atomic` MCP server.
     pub(super) fn atomic_tools(&self, tools: Arc<dyn NativeToolHost>) -> anyhow::Result<Binding> {
-        self.atomic_mcp.bind(tools)
+        match &self.atomic_mcp {
+            Ok(mcp) => mcp.bind(tools),
+            Err(why) => bail!("atomic's MCP server did not start: {why}"),
+        }
     }
 
     /// Start a thread with `config`, named `name`. `tools` is the binding
@@ -1660,9 +1673,10 @@ mod tests {
             let model = FakeModel::start(Vec::new()).await.expect("fake model");
             let first = hosted(&home, &model).await;
             assert!(Arc::ptr_eq(&first, &hosted(&home, &model).await));
-            first.atomic_mcp.stop();
+            let mcp = first.atomic_mcp.as_ref().expect("an MCP server");
+            mcp.stop();
             let until = std::time::Instant::now() + Duration::from_secs(10);
-            while !first.atomic_mcp.is_finished() {
+            while !mcp.is_finished() {
                 assert!(std::time::Instant::now() < until, "the MCP server ran on");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1708,36 +1722,80 @@ mod tests {
     }
 
     /// A thread's requests to the `atomic` server carry its token, so a
-    /// turn whose requests there a proxy variable would send by a proxy is
-    /// refused before its thread starts, and the proxy hears nothing; with
-    /// `NO_PROXY` naming the server's host, the turn runs, and the proxy
-    /// still hears nothing. Each case runs in a process of its own, whose
-    /// environment names the proxy.
+    /// turn whose requests there Codex's client would send by a proxy is
+    /// refused before its thread starts, and the proxy hears nothing; where
+    /// the client would go direct, the turn runs, and the proxy still hears
+    /// nothing. Each case runs in a process of its own, whose environment
+    /// names no proxy but the case's and is no CGI request unless the case
+    /// says so; each is decided as reqwest decides it: by the first of each
+    /// pair of variables that holds text, and with `HTTP_PROXY` ignored for
+    /// a CGI request.
     #[test]
     fn the_atomic_servers_token_never_goes_to_a_proxy() {
+        use std::ffi::OsStr;
         let proxy = std::net::TcpListener::bind("127.0.0.1:0").expect("a proxy");
         proxy
             .set_nonblocking(true)
             .expect("a listener that does not wait");
         let url = format!("http://{}", proxy.local_addr().expect("its address"));
+        let url = OsStr::new(&url);
         let heard = || match proxy.accept() {
             Ok(_) => true,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
             Err(e) => panic!("the proxy's listener: {e}"),
         };
-        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
-            crate::testing::run_test_in_own_process(
-                "codex::app_server::tests::a_turn_a_proxy_would_carry_is_refused_alone",
-                &[(name, url.as_str())],
-            );
-            assert!(!heard(), "with {name} set, the proxy was sent a request");
+        #[cfg(unix)]
+        let not_text = <OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff");
+        let mut refused: Vec<Vec<(&str, &OsStr)>> =
+            ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+                .into_iter()
+                .map(|name| vec![(name, url)])
+                .collect();
+        let mut runs: Vec<Vec<(&str, &OsStr)>> = vec![
+            vec![("HTTP_PROXY", url), ("NO_PROXY", OsStr::new("127.0.0.1"))],
+            vec![("HTTP_PROXY", url), ("REQUEST_METHOD", OsStr::new("GET"))],
+        ];
+        #[cfg(unix)]
+        {
+            // An HTTP_PROXY that is not text is passed over for http_proxy.
+            refused.push(vec![("HTTP_PROXY", not_text), ("http_proxy", url)]);
+            // A NO_PROXY that is not text is passed over for no_proxy.
+            runs.push(vec![
+                ("HTTP_PROXY", url),
+                ("NO_PROXY", not_text),
+                ("no_proxy", OsStr::new("127.0.0.1")),
+            ]);
         }
-        crate::testing::run_test_in_own_process(
-            "codex::app_server::tests::a_turn_no_proxy_exempts_runs_alone",
-            &[("HTTP_PROXY", url.as_str()), ("NO_PROXY", "127.0.0.1")],
-        );
-        assert!(!heard(), "with NO_PROXY set, the proxy was sent a request");
+        for env in &refused {
+            crate::testing::run_test_in_own_process_with(
+                "codex::app_server::tests::a_turn_a_proxy_would_carry_is_refused_alone",
+                PROXY_VARIABLES,
+                env,
+            );
+            assert!(!heard(), "with {env:?}, the proxy was sent a request");
+        }
+        for env in &runs {
+            crate::testing::run_test_in_own_process_with(
+                "codex::app_server::tests::a_turn_no_proxy_exempts_runs_alone",
+                PROXY_VARIABLES,
+                env,
+            );
+            assert!(!heard(), "with {env:?}, the proxy was sent a request");
+        }
     }
+
+    /// What a proxy test's child process is started without.
+    const PROXY_VARIABLES: &[&str] = &[
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "REQUEST_METHOD",
+    ];
 
     #[test]
     #[ignore = "run by the_atomic_servers_token_never_goes_to_a_proxy in a child process"]
@@ -1758,7 +1816,10 @@ mod tests {
             .expect_err("a refusal");
             let refused = format!("{refused:#}");
             assert!(
-                refused.contains("would carry the thread's MCP token there in cleartext; set NO_PROXY to include 127.0.0.1"),
+                refused.contains(
+                    "would send the thread's MCP token there through a proxy in cleartext; set \
+                     NO_PROXY to include 127.0.0.1"
+                ),
                 "{refused}"
             );
             assert_eq!(model.calls(), 0);

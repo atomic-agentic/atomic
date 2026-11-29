@@ -153,14 +153,34 @@ pub fn run_trusting_test_ca(test: &str, env: &[(&str, &str)]) {
 /// Run the ignored test `test` (its full path) of this test binary in a
 /// process of its own, with `env`, and panic unless that one test passes.
 pub fn run_test_in_own_process(test: &str, env: &[(&str, &str)]) {
-    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args([
-            "--ignored",
-            "--exact",
-            test,
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let env: Vec<(&str, &std::ffi::OsStr)> = env
+        .iter()
+        .map(|(name, value)| (*name, std::ffi::OsStr::new(*value)))
+        .collect();
+    run_test_in_own_process_with(test, &[], &env);
+}
+
+/// [`run_test_in_own_process`], with the variables `removed` taken out of
+/// the child's environment before `env` is added, and values that need not
+/// be text.
+pub fn run_test_in_own_process_with(
+    test: &str,
+    removed: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+) {
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    command.args([
+        "--ignored",
+        "--exact",
+        test,
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    for name in removed {
+        command.env_remove(name);
+    }
+    let out = command
         .envs(env.iter().copied())
         .output()
         .expect("run the test in a process of its own");

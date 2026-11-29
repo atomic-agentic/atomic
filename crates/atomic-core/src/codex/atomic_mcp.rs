@@ -15,7 +15,7 @@
 //! or one the server does not know, is refused before MCP sees it, and an
 //! MCP session serves only the token that opened it. Codex's client cannot
 //! be told to skip proxies, so a turn whose request to the server a proxy
-//! would or may carry is refused before the thread starts (see
+//! would carry is refused before the thread starts (see
 //! [`proxied`]).
 //!
 //! The server lists only tools in [`MODEL_SAFE_TOOLS`]: graph reads and
@@ -389,22 +389,28 @@ impl Binding {
 }
 
 /// Why the thread's requests to the `atomic` server at `url`, which carry
-/// its token, would or may go to a proxy in cleartext, if they would: Codex
-/// gives MCP clients reqwest's own proxy rules, whatever its
-/// `respect_system_proxy` says, and none can be told to skip proxies.
-/// `var` reads the proxy variables.
-pub(super) fn proxied(url: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let rules = crate::lite::ProxyRules::for_codex(cfg!(target_os = "linux"), false);
-    crate::lite::proxied_secret(
-        url,
-        crate::lite::Carried {
-            what: "atomic's MCP server",
-            secret: "the thread's MCP token",
-            https: false,
-        },
-        var,
-        rules,
-    )
+/// its token, would go to a proxy in cleartext, if they would. Codex's MCP
+/// client is reqwest's with its own proxy rules, whatever Codex's
+/// `respect_system_proxy` says, and cannot be told to skip proxies: those
+/// rules are hyper-util's system matcher, the one asked here, which reads
+/// the proxy variables and, on macOS and Windows, the system's proxy
+/// settings (not their bypass lists), with `NO_PROXY` exempting a host
+/// from either.
+pub(super) fn proxied(url: &str) -> Option<String> {
+    let Ok(uri) = url.parse::<axum::http::Uri>() else {
+        return Some(format!("atomic's MCP server address {url} does not parse"));
+    };
+    let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
+    // `scripts/controls/atomic-mcp-proxy.row` switches this off.
+    let proxied = matcher.intercept(&uri).is_some();
+    proxied.then(|| {
+        format!(
+            "atomic's MCP server {url} is plain http on this machine, and the proxy settings \
+             Codex's client follows (the proxy variables, or on macOS and Windows the system's) \
+             would send the thread's MCP token there through a proxy in cleartext; set NO_PROXY \
+             to include 127.0.0.1"
+        )
+    })
 }
 
 /// Tools for a thread given none, for `scripts/controls/` rows that give
@@ -552,12 +558,13 @@ impl ServerHandler for Handler {
 }
 
 /// Why a call ends when its caller cancels it.
-const CANCELLED: &str = "the call was cancelled, and nothing it would have done was done";
+const CANCELLED: &str = "the call was cancelled before it finished";
 
 /// Run one call: its arguments are bounded and checked against the tool's
-/// full schema before its host sees them, and a call its caller cancels
-/// (as Codex does when it stops waiting) is dropped where it stands, so
-/// nothing it would do lands after the caller was told it failed.
+/// full schema before its host sees them, and a call whose caller sends
+/// MCP's cancellation notice for it is dropped where it stands once the
+/// notice arrives, so it does no more after that. A caller that stops
+/// waiting without the notice leaves its call to finish.
 async fn call(
     bound: &Bound,
     tool: &BoundTool,
@@ -789,6 +796,34 @@ mod tests {
         message(&body)
     }
 
+    /// reqwest's clients, Codex's MCP client among them, decide whether to
+    /// use a proxy with hyper-util's system matcher, the one [`proxied`]
+    /// asks. The lock holds one hyper-util, which every reqwest uses, so the
+    /// two answers cannot come from different versions.
+    #[test]
+    fn reqwest_and_atomic_ask_one_hyper_util() {
+        let lock = include_str!("../../../../Cargo.lock");
+        let named = |name: &str| {
+            let line = format!("\nname = \"{name}\"\n");
+            lock.split("[[package]]")
+                .filter(|package| package.contains(&line))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named("hyper-util").len(),
+            1,
+            "the lock holds two hyper-utils"
+        );
+        let reqwests = named("reqwest");
+        assert!(!reqwests.is_empty(), "the lock holds no reqwest");
+        for package in reqwests {
+            assert!(
+                package.contains(" \"hyper-util\",\n"),
+                "a reqwest without hyper-util: {package}"
+            );
+        }
+    }
+
     /// No admin action is a model-safe tool, and a host that offers one,
     /// or any name outside the list, binds nothing.
     #[test]
@@ -997,8 +1032,8 @@ mod tests {
         });
     }
 
-    /// A call its caller cancels, as Codex does when it stops waiting, is
-    /// dropped where it stands: nothing it would do lands afterwards.
+    /// A call whose caller sends MCP's cancellation notice for it is
+    /// dropped where it stands once the notice arrives.
     #[test]
     fn a_cancelled_call_is_dropped_where_it_stands() {
         crate::testing::on_codex_runtime(async {

@@ -5052,17 +5052,13 @@ where
     // The thread's atomic tools, on the server's `atomic` MCP server under a
     // token of the thread's own, which only its configuration and its
     // binding hold. The token never goes to a proxy: a turn whose requests
-    // to the server one would or may carry is refused.
+    // to the server one would carry is refused.
     // A thread given no tools has no `atomic` server.
     // `scripts/controls/atomic-mcp-only-given.row` switches this off.
     let tools = match &spec.native_tools {
         Some(host) => {
             let binding = hosted.atomic_tools(Arc::clone(host))?;
-            let var = |name: &str| {
-                std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
-            };
-            // `scripts/controls/atomic-mcp-proxy.row` switches this off.
-            if let Some(why) = atomic_mcp::proxied(binding.url(), &var) {
+            if let Some(why) = atomic_mcp::proxied(binding.url()) {
                 bail!(why);
             }
             config.mcp_servers = Constrained::allow_any(HashMap::from([(
