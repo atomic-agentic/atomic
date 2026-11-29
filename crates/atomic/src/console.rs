@@ -9,12 +9,23 @@
 //! the address the console is bound to (or `localhost` at its port) is
 //! refused, so a page on another site whose name an attacker points at this
 //! machine (DNS rebinding) reads nothing. That check is not authentication:
-//! any program on this machine can still ask. Only `GET` and `HEAD` are
-//! served. A path names one embedded file, by plain segments only; a page's
+//! any program on this machine can still ask. Pages are served to `GET` and
+//! `HEAD`, the API to those and `POST`, a link to `GET` only; every other
+//! method gets 405. A path names one embedded file, by plain segments only; a page's
 //! directory asked for without its trailing slash is redirected to it, and
 //! anything else is 404: no directory is listed and nothing outside the
-//! embedded set is read. `/api/v0` is where the read API will be; until then
-//! it answers 404.
+//! embedded set is read.
+//!
+//! The pages are the same in every copy of atomic and hold no record of the
+//! project. What does, the API under `/api/v0`, answers only a browser
+//! holding a session that a link atomic printed on its own terminal opened,
+//! and a request that changes anything must come from the console's own
+//! origin with the session's CSRF token besides (see [`session`]). No
+//! response carries a CORS header, and no answer of the API or a link may be
+//! stored by the browser (`Cache-Control: no-store`).
+
+mod api;
+mod session;
 
 use crate::failure::Failure;
 use atomic_core::state::{LockHolder, ProjectState};
@@ -26,6 +37,10 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use include_dir::{Dir, include_dir};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+pub use api::Api;
+pub use session::{leave_link, may_print_link, print_link, say_no_link};
 
 /// The pages, built by `console/tools/build.mjs` and committed.
 static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/assets/console");
@@ -59,15 +74,21 @@ pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'
      style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; \
      object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
-/// The address the console is bound to, which a request's `Host` must name.
-#[derive(Clone, Copy, Debug)]
-struct Bound(SocketAddr);
+/// What every request is answered with: the address the console is bound
+/// to, which a request's `Host` must name, and its sessions.
+#[derive(Clone, Debug)]
+struct Served {
+    bound: SocketAddr,
+    sessions: Arc<session::Sessions>,
+    api: Arc<api::Api>,
+}
 
 /// A console listening on a loopback address, not yet serving.
 #[derive(Debug)]
 pub struct Console {
     listener: tokio::net::TcpListener,
     addr: SocketAddr,
+    sessions: Box<session::Sessions>,
 }
 
 /// Why the console could not listen where it was asked to.
@@ -129,6 +150,7 @@ impl Console {
         Ok(Self {
             listener,
             addr: bound,
+            sessions: Box::new(session::Sessions::new(bound.port())),
         })
     }
 
@@ -137,10 +159,36 @@ impl Console {
         format!("http://{}/", self.addr)
     }
 
-    /// Serve it on the current runtime until the task is aborted. If it
-    /// stops serving first, `recorded`, the record that names it, is removed.
-    pub fn spawn(self, recorded: Option<ProjectState>) -> tokio::task::JoinHandle<()> {
-        let app = router(Bound(self.addr));
+    /// Accept the links that another `atomic` leaves for this console, as
+    /// the recorded console of `holder`, the taking of `state`'s execution
+    /// lock this process holds. Called before the console is recorded, so
+    /// no link left for it is cleared.
+    pub fn admit_links(&mut self, state: &ProjectState, holder: &LockHolder) {
+        self.sessions.admit_links(state, holder);
+    }
+
+    /// Say, as `who`, on atomic's own terminal, the link that opens this
+    /// console once; where standard error is no terminal, how to get one.
+    pub fn announce_link(&self, who: &str) {
+        if !session::may_print_link() {
+            session::say_no_link(who);
+            return;
+        }
+        match self.sessions.link() {
+            Ok(token) => session::print_link(who, &self.url(), &token),
+            Err(e) => atomic_core::log_line!("{who}: warning: no link to the console: {e}"),
+        }
+    }
+
+    /// Serve it, with `api` answering under `/api/v0`, on the current
+    /// runtime until the task is aborted. If it stops serving first,
+    /// `recorded`, the record that names it, is removed.
+    pub fn spawn(self, api: Api, recorded: Option<ProjectState>) -> tokio::task::JoinHandle<()> {
+        let app = router(Served {
+            bound: self.addr,
+            sessions: Arc::from(self.sessions),
+            api: Arc::new(api),
+        });
         tokio::spawn(async move {
             let ended = axum::serve(self.listener, app).await;
             if let Some(state) = &recorded {
@@ -172,10 +220,12 @@ pub fn record(state: &ProjectState, holder: &LockHolder, console: &Console) -> s
     written
 }
 
-/// Remove this process's console record, as its console stops serving.
-/// Best effort: a record left behind names a token no later holder has.
+/// Remove this process's console record, and the links left for its
+/// console, as its console stops serving. Best effort: a record or link
+/// left behind names a token no later holder has.
 pub fn unrecord(state: &ProjectState) {
     let _ = std::fs::remove_file(state.console_record_file());
+    session::clear_links(state);
 }
 
 /// The console URL the holder of the lock recorded: only a record of that
@@ -202,41 +252,229 @@ pub fn served_by(state: &ProjectState, holder: &LockHolder) -> Option<String> {
     Some(url.to_owned())
 }
 
-/// The console's routes: the API under `/api/v0`, the pages elsewhere, every
-/// request checked for its `Host` and every response given the security
-/// headers.
-fn router(bound: Bound) -> Router {
+/// The console's routes: the links that open a session, the API under
+/// `/api/v0`, the pages elsewhere, every request checked for its `Host` and
+/// every response given the security headers.
+fn router(served: Served) -> Router {
     Router::new()
-        .nest("/api/v0", api())
+        .route("/open/{token}", axum::routing::any(open))
+        .route("/api/v0", axum::routing::any(api))
+        .route("/api/v0/", axum::routing::any(api))
+        .route("/api/v0/{*rest}", axum::routing::any(api))
         .fallback(page)
-        .layer(middleware::from_fn_with_state(bound, guard))
+        .layer(middleware::from_fn_with_state(served.clone(), guard))
         .layer(middleware::from_fn(secure))
-}
-
-/// The read API, not built yet: every path under it answers 404.
-fn api() -> Router {
-    Router::new().fallback(|| async { (StatusCode::NOT_FOUND, "no such API endpoint\n") })
+        .with_state(served)
 }
 
 /// Refuse a request this console must not answer: one whose `Host` is not
-/// the console's own address, or that is neither `GET` nor `HEAD`.
-async fn guard(State(bound): State<Bound>, request: Request, next: Next) -> Response {
-    if !host_is_ours(request.headers(), bound.0) {
+/// the console's own address, or that is neither `GET` nor `HEAD` nor a
+/// `POST` to the API.
+async fn guard(State(served): State<Served>, request: Request, next: Next) -> Response {
+    if !host_is_ours(request.headers(), served.bound) {
         return (
             StatusCode::FORBIDDEN,
             "refused: the console answers only requests addressed to its own loopback address\n",
         )
             .into_response();
     }
-    if request.method() != Method::GET && request.method() != Method::HEAD {
+    let write = request.method() == Method::POST && request.uri().path().starts_with("/api/v0/");
+    if !write && request.method() != Method::GET && request.method() != Method::HEAD {
         return (
             StatusCode::METHOD_NOT_ALLOWED,
             [(header::ALLOW, "GET, HEAD")],
-            "the console serves GET and HEAD only\n",
+            "the console serves GET and HEAD only, and POST to its API\n",
         )
             .into_response();
     }
     next.run(request).await
+}
+
+/// Whether `Sec-Fetch-Site`, if the browser sent it, says the request comes
+/// from one of `allowed`; a request with none, as a program's, passes here.
+fn fetched_from(headers: &HeaderMap, allowed: &[&str]) -> bool {
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    match (sites.next(), sites.next()) {
+        (None, _) => true,
+        (Some(site), None) => site.to_str().is_ok_and(|site| allowed.contains(&site)),
+        (Some(_), Some(_)) => false,
+    }
+}
+
+/// `GET /open/<token>`: open a session with a link's token and go to the
+/// console, or refuse a token opened before or never made. A link followed
+/// from another site's page is refused.
+async fn open(
+    State(served): State<Served>,
+    method: Method,
+    axum::extract::Path(token): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    // Only a browser opening the link spends it: not a `HEAD` that asks
+    // what is there.
+    if method != Method::GET {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET")],
+            "a link to the console is opened with GET only\n",
+        )
+            .into_response();
+    }
+    if !fetched_from(&headers, &["none", "same-origin"]) {
+        return (
+            StatusCode::FORBIDDEN,
+            "refused: a link to the console opens only from atomic's terminal, not from another \
+             site\n",
+        )
+            .into_response();
+    }
+    match served.sessions.open(&token) {
+        Some(opened) => (
+            StatusCode::SEE_OTHER,
+            [
+                (header::SET_COOKIE, opened.set_cookie),
+                (header::LOCATION, "/".to_owned()),
+            ],
+        )
+            .into_response(),
+        None => (
+            StatusCode::FORBIDDEN,
+            "refused: this link was opened before, or atomic did not make it; run `atomic` in \
+             this project from a terminal for a new one\n",
+        )
+            .into_response(),
+    }
+}
+
+/// A refusal or an error from the API, as `--json` reports one: status
+/// `status`, `{"error": {kind, description, action}}`.
+fn api_error(status: StatusCode, failure: &Failure) -> Response {
+    json_response(status, &crate::failure::document(failure))
+}
+
+/// `value` as a JSON response with `status`.
+fn json_response(status: StatusCode, value: &serde_json::Value) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        value.to_string(),
+    )
+        .into_response()
+}
+
+/// The refusal of a request with no open session.
+fn no_session() -> Response {
+    api_error(
+        StatusCode::UNAUTHORIZED,
+        &Failure::new(
+            "console.no_session",
+            "this request carries no open console session",
+            "open the console with the link atomic printed on its terminal, or run `atomic` in \
+             this project from a terminal for a new one",
+        ),
+    )
+}
+
+/// Whether `Origin` names the console's own origin: exactly one, `http://`
+/// and its own address (see [`authority_is_ours`]). A missing, repeated or
+/// `null` one does not.
+fn origin_is_ours(headers: &HeaderMap, bound: SocketAddr) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let (Some(origin), None) = (origins.next(), origins.next()) else {
+        return false;
+    };
+    origin
+        .to_str()
+        .ok()
+        .and_then(|origin| origin.strip_prefix("http://"))
+        .is_some_and(|authority| authority_is_ours(authority, bound))
+}
+
+/// Everything under `/api/v0`: refused without an open session, and a
+/// `POST` refused unless it comes from the console's own origin with the
+/// session's CSRF token.
+async fn api(
+    State(served): State<Served>,
+    method: Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let headers = &headers;
+    let Some(csrf) = served.sessions.csrf(headers) else {
+        return no_session();
+    };
+    let write = method == Method::POST;
+    if write {
+        let own_origin = origin_is_ours(headers, served.bound);
+        let from_its_page = fetched_from(headers, &["same-origin"]);
+        if !own_origin || !from_its_page {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                &Failure::new(
+                    "console.cross_origin",
+                    "a request that changes anything must come from the console's own page",
+                    "use the console's page at its own address",
+                ),
+            );
+        }
+        let given = headers
+            .get(session::CSRF_HEADER)
+            .and_then(|v| v.to_str().ok());
+        if !session::Sessions::csrf_matches(given, &csrf) {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                &Failure::new(
+                    "console.csrf",
+                    "a request that changes anything must carry its session's CSRF token",
+                    "use the console's page, which sends it",
+                ),
+            );
+        }
+    } else if !fetched_from(headers, &["same-origin", "none"]) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            &Failure::new(
+                "console.cross_origin",
+                "the console's API answers its own page only",
+                "use the console's page at its own address",
+            ),
+        );
+    }
+    let path = uri.path().to_owned();
+    match (write, path.as_str()) {
+        (false, "/api/v0/session") => match api::parameters(uri.query(), &[]) {
+            Ok(_) => api::polled(headers, &serde_json::json!({"csrf": csrf})),
+            Err(refused) => {
+                let (status, document) = refused.answer();
+                json_response(status, &document)
+            }
+        },
+        (true, "/api/v0/session/close") => match served.sessions.close(headers) {
+            Some(cleared) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/json".to_owned()),
+                    (header::SET_COOKIE, cleared),
+                ],
+                serde_json::json!({"closed": true}).to_string(),
+            )
+                .into_response(),
+            None => no_session(),
+        },
+        (false, _) => match served.api.document(&path, uri.query()).await {
+            Ok(document) => api::polled(headers, &document),
+            Err(refused) => {
+                let (status, document) = refused.answer();
+                json_response(status, &document)
+            }
+        },
+        (true, _) => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, HEAD")],
+            "this endpoint is read with GET and HEAD only\n",
+        )
+            .into_response(),
+    }
 }
 
 /// Whether `Host` names the console's own address: its IP address, or
@@ -250,6 +488,12 @@ fn host_is_ours(headers: &HeaderMap, bound: SocketAddr) -> bool {
     let Ok(host) = host.to_str() else {
         return false;
     };
+    authority_is_ours(host, bound)
+}
+
+/// Whether `host` (`<host>:<port>`) is the console's own address: its IP
+/// address, or `localhost`, at its port.
+fn authority_is_ours(host: &str, bound: SocketAddr) -> bool {
     let port = bound.port();
     let ip = match bound.ip() {
         IpAddr::V4(ip) => ip.to_string(),
@@ -260,6 +504,7 @@ fn host_is_ours(headers: &HeaderMap, bound: SocketAddr) -> bool {
 
 /// Give every response the console's security headers.
 async fn secure(request: Request, next: Next) -> Response {
+    let private = holds_records(request.uri().path());
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     for (name, value) in [
@@ -272,14 +517,29 @@ async fn secure(request: Request, next: Next) -> Response {
     }
     // Another site's page may neither load the console's files nor share a
     // browsing context with it, and nothing is served from a stale cache.
+    // What the API answers, and a link's answer, are not kept by the
+    // browser at all: its cache is on disk.
+    let cache = if private { "no-store" } else { "no-cache" };
     for (isolation, value) in [
         ("cross-origin-resource-policy", "same-origin"),
         ("cross-origin-opener-policy", "same-origin"),
-        ("cache-control", "no-cache"),
+        ("cache-control", cache),
     ] {
         headers.insert(isolation, HeaderValue::from_static(value));
     }
     response
+}
+
+/// Whether an answer to `path` is the API's or a link's, which no browser
+/// keeps.
+fn holds_records(path: &str) -> bool {
+    if path.starts_with("/open/") {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("/api/v0") else {
+        return false;
+    };
+    rest.chars().next().unwrap_or('/') == '/'
 }
 
 /// One embedded page or file, or 404.
@@ -526,6 +786,62 @@ mod tests {
             &["127.0.0.1:7357", "127.0.0.1:7357"],
         ] {
             assert!(!host_is_ours(&headers(refused), v4), "{refused:?}");
+        }
+    }
+
+    fn with(name: &str, values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(
+                header::HeaderName::from_bytes(name.as_bytes()).expect("a name"),
+                HeaderValue::from_str(value).expect("a header"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn only_the_consoles_own_origin_writes() {
+        let v4: SocketAddr = "127.0.0.1:7357".parse().expect("an address");
+        assert!(origin_is_ours(
+            &with("origin", &["http://127.0.0.1:7357"]),
+            v4
+        ));
+        assert!(origin_is_ours(
+            &with("origin", &["http://localhost:7357"]),
+            v4
+        ));
+        for refused in [
+            &[][..],
+            &["null"],
+            &["127.0.0.1:7357"],
+            &["https://127.0.0.1:7357"],
+            &["http://127.0.0.1:7358"],
+            &["http://127.0.0.1"],
+            &["http://127.0.0.1:7357/"],
+            &["http://attacker.example:7357"],
+            &["http://127.0.0.1:7357", "http://127.0.0.1:7357"],
+        ] {
+            assert!(!origin_is_ours(&with("origin", refused), v4), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_fetch_from_another_site_is_told_apart() {
+        let site = |values: &[&str], allowed: &[&str]| {
+            fetched_from(&with("sec-fetch-site", values), allowed)
+        };
+        assert!(site(&[], &["same-origin"]), "a program sends none");
+        assert!(site(&["same-origin"], &["same-origin"]));
+        assert!(site(&["none"], &["same-origin", "none"]));
+        for refused in [
+            &["cross-site"][..],
+            &["same-site"],
+            &["none"],
+            &["Same-Origin"],
+            &["same-origin", "same-origin"],
+        ] {
+            assert!(!site(refused, &["same-origin"]), "{refused:?}");
         }
     }
 }

@@ -1,0 +1,1 @@
+console-api-session-parameters|crates/atomic/src/console.rs|        (false, "/api/v0/session") => match api::parameters(uri.query(), &[]) {|        (false, "/api/v0/session") => match api::parameters(None, &[]) { // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_read_api_answers_what_each_json_command_prints_on_the_same_store

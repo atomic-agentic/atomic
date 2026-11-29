@@ -1,0 +1,1 @@
+console-session-idle|crates/atomic/src/console/session.rs|fresh(s.last, idle)|{ let _ = (s, idle); true }|-p atomic-agentic --test console_cli -- a_link_and_an_idle_session_lapse

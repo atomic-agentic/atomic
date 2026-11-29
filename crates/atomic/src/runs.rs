@@ -1218,7 +1218,7 @@ pub async fn serve(
         }
         Err(e) => return Err(e),
     };
-    let console = match plan {
+    let mut console = match plan {
         Plan::Off => None,
         Plan::Busy(addr) => {
             atomic_core::log_line!(
@@ -1237,6 +1237,11 @@ pub async fn serve(
     let own = state
         .lock_holder()
         .filter(|holder| holder.pid == std::process::id());
+    // A bare `atomic` that finds this record leaves the links it prints
+    // for this console, which takes them for this taking of the lock only.
+    if let (Some(console), Some(holder)) = (&mut console, &own) {
+        console.admit_links(&state, holder);
+    }
     let recorded = match (&console, &own) {
         (Some(console), Some(holder)) => match console::record(&state, holder, console) {
             Ok(()) => true,
@@ -1255,7 +1260,9 @@ pub async fn serve(
     let mut record_guard = Recorded(recorded.then_some(&state));
     let console = console.map(|console| {
         atomic_core::log_line!("atomic serve: console at {}", console.url());
-        console.spawn(recorded.then(|| state.clone()))
+        console.announce_link("atomic serve");
+        let api = console::Api::new(state.clone(), args.engine.clone());
+        console.spawn(api, recorded.then(|| state.clone()))
     });
     // Recovery queues unfinished runs before the engine dispatches them. A
     // recorded parallel run from an earlier binary must not bypass the new
@@ -1493,13 +1500,25 @@ async fn console_only(
     };
     // And only if the lock was not taken again while the record was read.
     let served = served.filter(|_| state.lock_holder() == holder);
-    if let Some(url) = served {
+    if let (Some(url), Some(holder)) = (served, &holder) {
         atomic_core::redact::Line::new()
             .plain("atomic: ")
             .shown(&held.to_string())
             .plain("; it serves this project's console at ")
             .shown(&url)
             .log();
+        // A link to that console, which only this terminal sees: the holder
+        // accepts it once, for this taking of the lock.
+        if !console::may_print_link() {
+            console::say_no_link("atomic");
+        } else {
+            match console::leave_link(state, holder) {
+                Ok(token) => console::print_link("atomic", &url, &token),
+                Err(e) => atomic_core::log_line!(
+                    "atomic: warning: cannot leave a link to that console: {e}"
+                ),
+            }
+        }
         return Ok(());
     }
     let console = bind_or_free(default)?;
@@ -1509,7 +1528,10 @@ async fn console_only(
         .plain("; serving the console only, without executing runs, at ")
         .shown(&console.url())
         .log();
-    let task = console.spawn(None);
+    console.announce_link("atomic");
+    // Bare `atomic` takes no flags: the settings' defaults.
+    let api = console::Api::new(state.clone(), crate::engine::EngineArgs::default());
+    let task = console.spawn(api, None);
     let signal = signals.next().await;
     task.abort();
     atomic_core::log_line!("atomic: {signal}");

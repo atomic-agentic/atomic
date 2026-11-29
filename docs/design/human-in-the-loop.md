@@ -291,3 +291,21 @@ API, offering:
 
 For traces the console links to the trace backend instead of building its own
 viewer. Every prompt and title it displays is treated as untrusted text.
+
+The local console that `atomic serve` and bare `atomic` serve from v0.3 has no
+sign-in. A link that atomic prints on its own terminal carries a one-time token,
+good for 10 minutes, which the browser exchanges for an `HttpOnly`,
+`SameSite=Strict` session cookie that lapses after 12 idle hours. atomic never
+writes the token to disk, the environment or the project. Every API request
+needs that session; a write also needs the console's own `Origin` and the
+session's CSRF token. A program on the same machine that reaches the port
+without the session reads nothing. That leaves three gaps, named in the CLI
+reference: the cookie also reaches other servers on `127.0.0.1`, the browser
+keeps it on disk where atoms' commands can read it today, and on macOS an exec
+atom's commands run unconfined. A second `atomic`
+gives its terminal a link to the running holder's console by leaving only the
+SHA-256 of a fresh token in the project's private state, which the holder takes
+once. See [the local console](../reference/cli.md#opening-the-console). Its
+read API, `/api/v0`, answers in the shapes of the matching `--json` commands,
+made by the same code, and is the first version of the HTTP API that the team
+service extends.

@@ -484,7 +484,7 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
         Some(Command::Graph(_)) => unreachable!("graph commands dispatch before store open"),
         Some(Command::Delivery(_)) => unreachable!("delivery commands dispatch before store open"),
         Some(Command::Goals(_)) => unreachable!("goal commands dispatch before store open"),
-        Some(Command::Parks(command)) => parks::run(command, &state).await,
+        Some(Command::Parks(command)) => parks::run(command, &state, json).await,
         Some(Command::Model(_)) => unreachable!("`atomic model` runs without a state directory"),
         Some(Command::Check { path, profile }) => {
             // `--project` selects the project even when CHECK's optional

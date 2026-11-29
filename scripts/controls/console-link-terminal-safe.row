@@ -1,0 +1,1 @@
+console-link-terminal-safe|crates/atomic-core/src/redact.rs|        crate::terminal::block(line.as_str())|        line.clone() // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- redact::tests::the_console_link_is_written_whole_and_nothing_else_is
