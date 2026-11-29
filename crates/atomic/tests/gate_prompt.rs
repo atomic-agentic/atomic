@@ -1819,6 +1819,39 @@ fn the_cli_sends_its_credential_only_to_the_process_running_the_project() {
     // Its process stops; its run waits at its gate, unfinished.
     drop(first);
     let private = p.private();
+    // Another process holds the execution lock, and the owner file names
+    // it: the lock's holder is alive, and is not what answers the socket.
+    let mut holder = Running(Some(
+        Command::new("python3")
+            .args([
+                "-c",
+                "import fcntl, sys, time\n\
+                 f = open(sys.argv[1], 'a')\n\
+                 fcntl.flock(f, fcntl.LOCK_EX)\n\
+                 print('locked', flush=True)\n\
+                 time.sleep(600)\n",
+            ])
+            .arg(private.join("runtime.lock"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    {
+        use std::io::BufRead;
+        let out = holder.0.as_mut().unwrap().stdout.take().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(out).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "locked");
+    }
+    std::fs::write(
+        private.join("runtime.lock.owner"),
+        format!(
+            "pid {} (atomic serve)\ntoken {}\n",
+            holder.0.as_ref().unwrap().id(),
+            "0123456789abcdef".repeat(2)
+        ),
+    )
+    .unwrap();
     let approved = on_codex_runtime_returning(move || async move {
         let host = std::sync::Arc::new(Counting::default());
         let _impostor = atomic_core::admin::serve(&private, host.clone()).unwrap();
@@ -1851,6 +1884,7 @@ fn the_cli_sends_its_credential_only_to_the_process_running_the_project() {
         calls, 0,
         "the credential went to a process not running the project"
     );
+    drop(holder);
 }
 
 /// `f`'s future, run on a Codex runtime of its own, and what it returns.
@@ -1935,4 +1969,71 @@ fn a_bang_command_in_a_session_in_the_project_approves_through_atomic_admin() {
         told.contains("atomic-admin: gate bang:pick: approve by local:dev (from-the-session)"),
         "the decision did not go through atomic-admin: {told}"
     );
+}
+
+/// While nothing holds the project's execution lock, `atomic gates approve`
+/// sends nothing to whatever answers atomic-admin's socket, even one whose
+/// pid the lock's owner file names, as it would once a holder that died
+/// left its pid there and another process got that pid: it decides in its
+/// own process.
+#[test]
+fn the_cli_sends_nothing_to_a_socket_while_nothing_holds_the_lock() {
+    support::require_sandbox();
+    let p = Project::new("admin-free-lock");
+    p.enroll();
+    let mut first = Waiting::start(
+        &p,
+        &[
+            "run",
+            "approval",
+            "--run-id",
+            "orphaned",
+            "--data",
+            r#"{"text": "v9"}"#,
+        ],
+    );
+    first.until("decide it from a terminal with");
+    // Its process stops; its run waits at its gate, unfinished, and the
+    // lock is free.
+    drop(first);
+    let private = p.private();
+    // The owner file names this process, as it would name whatever process
+    // got the dead holder's pid.
+    std::fs::write(
+        private.join("runtime.lock.owner"),
+        format!(
+            "pid {} (atomic run)\ntoken {}\n",
+            std::process::id(),
+            "0123456789abcdef".repeat(2)
+        ),
+    )
+    .unwrap();
+    let (approved, calls) = on_codex_runtime_returning(move || async move {
+        let host = std::sync::Arc::new(Counting::default());
+        let _impostor = atomic_core::admin::serve(&private, host.clone()).unwrap();
+        let approved = tokio::task::spawn_blocking(move || {
+            p.atomic(&[
+                "gates",
+                "approve",
+                "orphaned:pick",
+                "--command-id",
+                "decided-here",
+            ])
+        })
+        .await
+        .unwrap();
+        (approved, host.0.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    assert!(approved.status.success(), "{}", text(&approved));
+    assert!(
+        text(&approved).contains("nothing holds the project's execution lock"),
+        "{}",
+        text(&approved)
+    );
+    assert!(
+        text(&approved).contains("orphaned:pick approve by local:dev (decided-here)"),
+        "{}",
+        text(&approved)
+    );
+    assert_eq!(calls, 0, "the credential went to a process holding no lock");
 }

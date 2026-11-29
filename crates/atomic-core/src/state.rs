@@ -666,6 +666,25 @@ impl ProjectState {
         self.private_dir().join("console.json")
     }
 
+    /// Whether some process holds the execution lock now. Its owner file can
+    /// outlive a holder that died, naming a pid another process may since
+    /// have; the lock itself ends with its holder. A missing lock file means
+    /// none holds it; any other failure to tell is an error. Finding it free
+    /// takes it for an instant, so a process starting just then is told it
+    /// is held, as it would be by any holder.
+    pub fn execution_lock_is_held(&self) -> std::io::Result<bool> {
+        let file = match std::fs::File::open(self.lock_file()) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     /// Who holds the execution lock, as its holder wrote beside it once it
     /// took it: `None` when nothing readable of that shape is there. It says
     /// who took the lock last, which a caller that does not hold the lock

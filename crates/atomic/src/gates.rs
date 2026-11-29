@@ -458,7 +458,25 @@ async fn through_admin(
         Err(e) => return here(format!("atomic-admin did not answer: {e}")),
     };
     // The credential goes only to the process that runs the project's
-    // work, as its execution lock names it.
+    // work, as its execution lock names it. The owner file names a pid only
+    // while the lock is held: a holder that died leaves its pid there, for
+    // whatever process has it next.
+    let held = match state.execution_lock_is_held() {
+        Ok(held) => held,
+        Err(e) => {
+            return here(format!(
+                "cannot tell whether the project's execution lock is held: {e}"
+            ));
+        }
+    };
+    // `scripts/controls/admin-client-lock-held.row` switches this off.
+    if !held {
+        return here(
+            "nothing holds the project's execution lock, so what answers atomic-admin's socket \
+             is not running the project's work"
+                .into(),
+        );
+    }
     let holder = state.lock_holder().map(|h| h.pid);
     // `scripts/controls/admin-client-checks-peer.row` switches this off.
     let answering = client.peer_pid().and_then(|p| u32::try_from(p).ok());
