@@ -1119,13 +1119,16 @@ mod tests {
                 );
             }
             // Accepted in order: once the last held one is, the next is the
-            // one over the bound.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // one over the bound. Closed at once, well before the deadline
+            // for opening a session would close it.
+            tokio::time::sleep(Duration::from_millis(200)).await;
             let mut over = tokio::net::UnixStream::connect(&at)
                 .await
                 .expect("a connection");
             let mut byte = [0u8; 1];
-            let closed = tokio::time::timeout(Duration::from_secs(5), over.read(&mut byte)).await;
+            let soon = Duration::from_millis(400);
+            assert!(Duration::from_millis(200) + soon < INITIALIZE_DEADLINE);
+            let closed = tokio::time::timeout(soon, over.read(&mut byte)).await;
             assert!(
                 matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
                 "a connection over the bound was held: {closed:?}"
