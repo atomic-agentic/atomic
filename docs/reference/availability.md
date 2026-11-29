@@ -200,8 +200,15 @@ For v0.3, `atomic serve`, and bare `atomic` in a project, serve the local web
 console from the binary on loopback (`atomic serve` not on a shared store unless
 `--console-addr` is given; bare `atomic` on any store), its pages on sample
 records for now
-([CLI reference](cli.md#the-local-console)); its read API, its decisions in the
-browser and its screens on the project's own records are not built yet.
+([CLI reference](cli.md#the-local-console)). A link printed on atomic's own
+terminal opens a browser session once, within 10 minutes, and the session
+lapses after 12 idle hours; everything under `/api/v0/` needs that session,
+and a write also the console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (one at a time), gates, parks,
+the work graph (ready, show, search), goals and the resolved configuration in
+the matching `--json` commands' shapes, with conditional GET; there is no
+endpoint yet for a list of runs, definitions or eval reports. Its decisions
+in the browser and its screens on the project's own records are not built
+yet.
 `--profile` on `config`, `check`, `run`, `eval`, `serve` and `runs resume`
 selects a project or workspace member's `atomic.<profile>.yaml`, with
 `ATOMIC_PROFILE` as the fallback; invalid names and missing selected files

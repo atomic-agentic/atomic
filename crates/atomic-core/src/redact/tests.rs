@@ -4618,3 +4618,48 @@ fn json_readable_only_without_a_value_as_written_is_hidden_whole() {
         );
     }
 }
+
+#[test]
+fn the_console_link_is_written_whole_and_nothing_else_is() {
+    let token = "0123456789abcdef".repeat(4);
+    for url in [
+        "http://127.0.0.1:7357/",
+        "http://localhost:40001/",
+        "http://[::1]:7357/",
+    ] {
+        let line = console_link_line("atomic", url, &token);
+        assert!(line.contains(&format!("{url}open/{token}")), "{line}");
+    }
+    // Anything but atomic's console address and a token of 64 lowercase hex
+    // digits is redacted as any line is: the token does not reach the
+    // terminal whole.
+    let secret = concat!("sk-", "proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345");
+    for (url, token) in [
+        ("https://127.0.0.1:7357/", token.clone()),
+        ("http://example.com:7357/", token.clone()),
+        ("http://127.0.0.1/", token.clone()),
+        ("http://user:pass@127.0.0.1:7357/", token.clone()),
+        ("http://127.0.0.1:7357/x/", token.clone()),
+        ("http://127.0.0.1:7357/?q=1", token.clone()),
+        ("http://127.0.0.1:7357", token.clone()),
+        ("http://127.0.0.1:7357/", secret.to_owned()),
+        ("http://127.0.0.1:7357/", token.to_uppercase()),
+        ("http://127.0.0.1:7357/", token[..63].to_owned()),
+    ] {
+        let line = console_link_line("atomic", url, &token);
+        assert_eq!(
+            line,
+            logged(&format!(
+                "atomic: open the console with {url}open/{token} (it opens once, in one browser, \
+             within 10 minutes)"
+            )),
+            "{url} {token}"
+        );
+    }
+    // Made safe for a terminal, as every log line is.
+    let line = console_link_line("atomic\u{1b}]0;t\u{7}", "http://127.0.0.1:7357/", &token);
+    assert!(
+        !line.contains('\u{1b}') && !line.contains('\u{7}'),
+        "{line:?}"
+    );
+}

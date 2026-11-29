@@ -70,7 +70,7 @@ fn whole(value: f64, flag: &str) -> anyhow::Result<i64> {
     Ok(value.round() as i64)
 }
 
-pub async fn run(command: ParksCommand, state: &ProjectState) -> anyhow::Result<()> {
+pub async fn run(command: ParksCommand, state: &ProjectState, json: bool) -> anyhow::Result<()> {
     let database = crate::engine::database(state)?;
     let rt = Durare::open(
         &database,
@@ -81,6 +81,13 @@ pub async fn run(command: ParksCommand, state: &ProjectState) -> anyhow::Result<
     .await
     .with_context(|| format!("open the store at {}", crate::engine::describe(&database)))?;
     match command {
+        ParksCommand::List if json => {
+            // What a model wrote can be in a park's reason: escaped for the
+            // terminal, and still the same JSON.
+            let parks = release::waiting(&rt).await?;
+            println!("{}", crate::shown::pretty(&parks)?);
+            Ok(())
+        }
         ParksCommand::List => {
             for park in release::waiting(&rt).await? {
                 println!("{}  run {}  {}", park.id, park.run, park.reason);
