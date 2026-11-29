@@ -1360,19 +1360,15 @@ pub async fn serve(
     }
     // Bare `atomic` was asked for nothing but the console: say that it is
     // also the project's runtime, before it resumes anything.
-    if args.bare && client.is_some() {
+    if args.bare {
+        let until = if client.is_some() {
+            "until Codex's terminal client closes"
+        } else {
+            "until stopped (Ctrl-C stops it)"
+        };
         atomic_core::log_line!(
-            "atomic: this project has {} unfinished run(s); atomic resumes those it can now, as \
-             `atomic serve` does, and keeps executing the project's runs until Codex's terminal \
-             client closes",
-            unfinished_count
-        );
-    } else if args.bare {
-        atomic_core::log_line!(
-            "atomic: this project has {} unfinished run(s); atomic resumes those it can now, as \
-             `atomic serve` does, and keeps executing the project's runs until stopped \
-             (Ctrl-C stops it)",
-            unfinished_count
+            "atomic: this project has {unfinished_count} unfinished run(s); atomic resumes those \
+             it can now, as `atomic serve` does, and keeps executing the project's runs {until}"
         );
     }
     atomic_core::log_line!(
