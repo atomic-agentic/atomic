@@ -2646,7 +2646,7 @@ fn a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "run by a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key"]
+#[ignore = "run by a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key in a child process"]
 fn a_codex_atom_runs_on_a_chatgpt_sign_in_with_no_api_key_trusting_the_test_ca() {
     on_codex_runtime(async {
         let model = FakeModel::start_tls(vec![Reply::Text(

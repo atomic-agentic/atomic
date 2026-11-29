@@ -1623,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "run by the_hosted_server_installs_no_logging_of_its_own"]
+    #[ignore = "run by the_hosted_server_installs_no_logging_of_its_own in a child process"]
     fn the_hosted_server_installs_no_logging_of_its_own_alone() {
         crate::testing::on_codex_runtime(async {
             let home = scratch("no-logging");

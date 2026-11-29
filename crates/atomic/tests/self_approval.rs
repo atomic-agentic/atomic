@@ -1094,7 +1094,7 @@ fn a_signed_in_threads_command_cannot_read_the_sign_in() {
 }
 
 #[test]
-#[ignore = "run by a_signed_in_threads_command_cannot_read_the_sign_in"]
+#[ignore = "run by a_signed_in_threads_command_cannot_read_the_sign_in in a child process"]
 fn a_signed_in_threads_command_cannot_read_the_sign_in_trusting_the_test_ca() {
     on_codex_runtime(async {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
