@@ -1018,6 +1018,46 @@ fn with_nothing_answering_at_the_link_the_execution_lock_decides() {
     first.stop();
 }
 
+/// A link that answers while the project's execution lock is free is no
+/// control plane of the project's, even one that leads to another
+/// project's running server: bare `atomic` takes the lock, runs the project,
+/// says what it found, and names its own server there instead.
+#[cfg(unix)]
+#[test]
+fn an_answering_link_with_the_lock_free_leaves_bare_atomic_to_run_the_project() {
+    let dir = scratch("attach-planted");
+    let other = dir.join("elsewhere");
+    std::fs::write(other.join("atomic.yaml"), "atomic: 1\nname: other\n").expect("manifest");
+    let mut holder = Running::start(command(&dir, &other, &["serve", "--no-console"]));
+    holder.wait_for("serving until stopped");
+    let real = std::fs::read_link(state_dir(&dir, &other).join("app-server.sock"))
+        .expect("the other project's link");
+    let project = dir.join("project");
+    let state = state_dir(&dir, &project);
+    std::fs::create_dir_all(&state).expect("the state directory");
+    let link = state.join("app-server.sock");
+    std::os::unix::fs::symlink(&real, &link).expect("a planted link");
+
+    let (mut bare, _) = start_on_default(|| command(&dir, &project, &[]));
+    bare.wait_for("Codex clients attach");
+    bare.wait_for("unfinished run(s)");
+    let warned = format!(
+        "atomic: warning: an app-server answered at {} while no process held this project's \
+         execution lock: it was no control plane of this project's, and this process now runs \
+         the project",
+        link.display()
+    );
+    assert!(bare.seen.contains(&warned), "{}", bare.seen.join("\n"));
+    assert!(
+        !bare.seen.contains(&attached_line(&link)),
+        "{}",
+        bare.seen.join("\n")
+    );
+    assert_ne!(std::fs::read_link(&link).expect("its own link"), real);
+    bare.stop();
+    holder.stop();
+}
+
 /// Write the console record `record` for the project at `project`, as a
 /// holder would.
 fn write_record(dir: &Path, project: &Path, record: &serde_json::Value) {

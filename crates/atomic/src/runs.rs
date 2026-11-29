@@ -1173,16 +1173,16 @@ pub async fn serve(
     atomic_core::runtime::keep_trying_past_the_limit();
     let state = state(project)?;
     let default = console::default_addr()?;
-    // Bare `atomic` attaches first: a process whose app-server answers at
-    // the project's link is executing the project's runs, and this one
-    // starts no control plane of its own. Nothing answering there, the
-    // execution lock decides, as it does for every command.
-    // `scripts/controls/bare-attaches-first.row` switches this off.
-    if args.bare
-        && let Some(link) = answering_app_server(&state).await
-    {
-        return attached(&state, &link, default, &mut signals).await;
-    }
+    // Bare `atomic` looks for the running control plane first, by the
+    // app-server that answers at the project's link. Only the execution
+    // lock decides whether one runs: a link that answers while the lock is
+    // free is no control plane of this project's, and this process becomes
+    // it, removing that link as it takes the lock.
+    let answering = if args.bare {
+        answering_app_server(&state).await
+    } else {
+        None
+    };
     let plan = if args.no_console {
         Plan::Off
     } else if let Some(addr) = args.console_addr {
@@ -1227,10 +1227,26 @@ pub async fn serve(
     {
         Ok(engine) => engine,
         Err(e) if args.bare && lock_is_held(&e) => {
+            // Attached: the holder runs the project, and this process
+            // starts no control plane of its own.
+            // `scripts/controls/bare-attaches-first.row` switches this off.
+            if let Some(link) = &answering {
+                say_attached(link);
+            }
             return console_only(&state, default, &e, &mut signals).await;
         }
         Err(e) => return Err(e),
     };
+    if let Some(link) = &answering {
+        atomic_core::redact::Line::new()
+            .plain("atomic: warning: an app-server answered at ")
+            .shown(&link.display().to_string())
+            .plain(
+                " while no process held this project's execution lock: it was no control plane \
+                 of this project's, and this process now runs the project",
+            )
+            .log();
+    }
     let mut console = match plan {
         Plan::Off => None,
         Plan::Busy(addr) => {
@@ -1519,15 +1535,9 @@ async fn answering_app_server(state: &ProjectState) -> Option<PathBuf> {
     answers.then_some(link)
 }
 
-/// Bare `atomic` attached to the control plane whose app-server answers at
-/// `link`: say so, and how a Codex client attaches, then name its console,
-/// or serve one alone, as when it is refused the execution lock.
-async fn attached(
-    state: &ProjectState,
-    link: &Path,
-    default: std::net::SocketAddr,
-    signals: &mut Signals,
-) -> anyhow::Result<()> {
+/// Say, as bare `atomic` refused the execution lock, that the holder's
+/// app-server answers at `link`, and how a Codex client attaches there.
+fn say_attached(link: &Path) {
     let link = link.display().to_string();
     atomic_core::redact::Line::new()
         .plain(
@@ -1539,8 +1549,6 @@ async fn attached(
         .shown(&link)
         .plain("`")
         .log();
-    let held = anyhow::Error::new(state.held_by());
-    console_only(state, default, &held, signals).await
 }
 
 /// Bare `atomic` where another process holds the execution lock: if that
