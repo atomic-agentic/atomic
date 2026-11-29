@@ -23,7 +23,7 @@ workspace = true
 # do nothing.
 failpoints = []
 # The scripted fake model (atomic_core::testing), for other crates' tests.
-fake-model = []
+fake-model = ["dep:tokio-rustls"]
 # ExecSandbox::reaching_loopback_for_tests, which lets a confined command
 # reach this machine's loopback interface on any port, for the sandbox suites
 # that serve on it. Never in a build that runs atoms.
@@ -80,6 +80,8 @@ codex-uds = { workspace = true }
 codex-websocket-auth = { workspace = true }
 futures-util = "=0.3.34"
 tokio-tungstenite = "=0.28.0"
+# The fake model's HTTPS, for its tests and other crates'.
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring"], optional = true }
 codex-core-api = { workspace = true }
 codex-extension-api = { workspace = true }
 codex-protocol = { workspace = true }
@@ -119,3 +121,4 @@ tempfile = "=3.27.0"
 # Reads the licences of the syntaxes and themes Codex's terminal client
 # embeds through two-face, to check the copy release archives ship.
 two-face = { version = "0.5", default-features = false, features = ["syntect-onig"] }
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring"] }

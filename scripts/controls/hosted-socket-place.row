@@ -1,0 +1,1 @@
+hosted-socket-place|crates/atomic-core/src/codex/app_server.rs|        let home = plan.records.unwrap_or(plan.codex_home);|        let home = plan.codex_home; // CONTROL_OFF: the socket's link in the Codex home|-p atomic-agentic --test graph_work_loop -- reference_coding_lane_offline_runs_the_declared_lane_to_both_human_gates

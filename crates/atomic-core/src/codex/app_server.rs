@@ -3,7 +3,8 @@
 //! Atoms as threads on Codex's app-server, hosted in atomic's own process.
 //!
 //! Each Codex home a process runs atoms in gets one app-server, started with
-//! Codex's own entry point on a Unix socket in that home, and atomic reaches
+//! Codex's own entry point on a Unix socket in the project's private Codex
+//! records (or, with no project state, in the Codex home), and atomic reaches
 //! it over the socket as every other client does: a stock `codex --remote`
 //! attached to the same socket sees the same threads. A thread is started
 //! with `thread/start`, named for its step and run with `thread/name/set`,
@@ -228,9 +229,12 @@ impl Hosted {
 
     async fn start(plan: &ServerPlan<'_>) -> anyhow::Result<Self> {
         let n = STARTED.fetch_add(1, Ordering::Relaxed);
-        let socket = plan
-            .codex_home
-            .join(format!("app-server-{}-{n}.sock", std::process::id()));
+        // In the server's home, the private records when the project has
+        // them: never in the Codex home, whose every entry, a link as what
+        // it points at, is denied to atoms' commands, and the real socket a
+        // link here points at is in the directory Codex's sandbox masks.
+        let home = plan.records.unwrap_or(plan.codex_home);
+        let socket = home.join(format!("app-server-{}-{n}.sock", std::process::id()));
         // A link left by a server of an earlier process with this name.
         match std::fs::symlink_metadata(&socket) {
             Ok(_) => std::fs::remove_file(&socket)
@@ -242,7 +246,6 @@ impl Hosted {
             Err(e) => return Err(stale_socket_unseen(e, &socket)),
         }
         let mut config = plan.config.clone();
-        let home = plan.records.unwrap_or(plan.codex_home);
         config.codex_home =
             AbsolutePathBuf::from_absolute_path(home).context("resolve the server's home")?;
         config.sqlite = SqliteConfig::from_sqlite_home_with_nfs_enforcement(
@@ -282,7 +285,7 @@ impl Hosted {
         };
         let mut server = tokio::spawn(codex_app_server::run_main_with_transport_options(
             plan.paths.0.clone(),
-            codex_utils_cli::CliConfigOverrides::default(),
+            server_overrides(plan.config),
             codex_config::LoaderOverrides::default(),
             /*strict_config*/ false,
             /*default_analytics_enabled*/ false,
@@ -381,6 +384,19 @@ impl Hosted {
                 .context("name the Codex thread")?;
         }
         Ok(thread)
+    }
+}
+
+/// What the server reads besides its host's configuration. It reloads its
+/// configuration from its home for its own account requests, such as the
+/// lookup of the workspace a ChatGPT sign-in routes to: they go to the
+/// ChatGPT backend the threads use, never to Codex's default one.
+fn server_overrides(config: &Config) -> codex_utils_cli::CliConfigOverrides {
+    codex_utils_cli::CliConfigOverrides {
+        raw_overrides: vec![format!(
+            "chatgpt_base_url={}",
+            Value::String(config.chatgpt_base_url.clone())
+        )],
     }
 }
 

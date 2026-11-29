@@ -5264,10 +5264,36 @@ async fn new_config_reading(
     let auth_config = bootstrap_auth_config(codex_home.as_path(), &bootstrap)?;
     let requirements = bootstrap.config_layer_stack.requirements();
     let requirements_toml = bootstrap.config_layer_stack.requirements_toml();
+    // Every ChatGPT route, not only the model's: nothing reaches the real
+    // backend from a test.
+    let (chatgpt_base_url, chatgpt_base_url_is_explicit) =
+        match endpoint.sign_in.as_ref().and_then(|s| s.backend()) {
+            Some(backend) => (format!("{backend}/"), true),
+            None => (
+                auth_config
+                    .chatgpt_base_url
+                    .clone()
+                    .unwrap_or_else(|| "https://chatgpt.com/backend-api/".to_string()),
+                auth_config.chatgpt_base_url.is_some(),
+            ),
+        };
+    // The ChatGPT backend is also the thread's one layer: Codex's app-server
+    // rebuilds a thread's configuration from its layers for the lookups it
+    // makes for it, such as the workspace a sign-in routes to.
+    let mut session_layer = codex_config::TomlValue::Table(Default::default());
+    if let codex_config::TomlValue::Table(table) = &mut session_layer {
+        table.insert(
+            "chatgpt_base_url".to_owned(),
+            codex_config::TomlValue::String(chatgpt_base_url.clone()),
+        );
+    }
     // Preserve auth restrictions for every manager rebuilt from Config without importing
     // execution settings, plugins, or hooks from the bootstrap configuration.
     let config_layer_stack = ConfigLayerStack::new(
-        Vec::new(),
+        vec![codex_config::ConfigLayerEntry::new(
+            codex_config::ConfigLayerSource::SessionFlags,
+            session_layer,
+        )],
         ConfigRequirements {
             allowed_login_methods: requirements.allowed_login_methods.clone(),
             allowed_chatgpt_workspaces: requirements.allowed_chatgpt_workspaces.clone(),
@@ -5470,11 +5496,8 @@ async fn new_config_reading(
         model_reasoning_summary: None,
         model_catalog: None,
         model_verbosity: None,
-        chatgpt_base_url: auth_config
-            .chatgpt_base_url
-            .clone()
-            .unwrap_or_else(|| "https://chatgpt.com/backend-api/".to_string()),
-        chatgpt_base_url_is_explicit: auth_config.chatgpt_base_url.is_some(),
+        chatgpt_base_url,
+        chatgpt_base_url_is_explicit,
         respect_system_proxy,
         apps_mcp_product_sku: None,
         responses_api_metadata: BTreeMap::new(),
@@ -5522,12 +5545,6 @@ async fn new_config_reading(
         tool_suggest: ToolSuggestConfig::default(),
         otel: OtelConfig::default(),
     };
-    if let Some(backend) = endpoint.sign_in.as_ref().and_then(|s| s.backend()) {
-        // Every ChatGPT route, not only the model's: nothing reaches the
-        // real backend from a test.
-        config.chatgpt_base_url = format!("{backend}/");
-        config.chatgpt_base_url_is_explicit = true;
-    }
     config
         .features
         .set(Features::with_defaults())
