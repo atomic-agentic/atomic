@@ -82,12 +82,14 @@ and target.
 
 The one V8 is Codex's: its patch block points `v8` at Codex's rusty_v8 fork,
 152.2.0 plus one Rust-only commit. atomic's Astro compiler worker and
-captured helpers run on it through `deno_core`. The latest `deno_core`
-release (0.413.0) requires `v8` 150.4.0 through `deno_v8` 0.5.0, so atomic
-carries those two releases in [`third_party/deno`](../third_party/deno/README.md)
-with the upstream change that moves them to 152.2.0 (denoland/deno pull
-request 36665), and `scripts/codex-pin.sh` patches them in after Codex's
-entries. When Codex moves to another V8, that change has to be carried for
+captured helpers run on it through `deno_core`, and scripts through the
+embedded Deno runtime (`deno_runtime`) on the same `deno_core`. The latest
+`deno_core` release (0.413.0) requires `v8` 150.4.0 through `deno_v8` 0.5.0,
+so atomic carries those two releases in
+[`third_party/deno`](../third_party/deno/README.md) with the upstream change
+that moves them to 152.2.0 (denoland/deno pull request 36665), along with a
+trimmed `deno_runtime` and the Deno crates it needs, and
+`scripts/codex-pin.sh` patches them in after Codex's entries. When Codex moves to another V8, that change has to be carried for
 the new version too, unless a `deno_core` release already reaches it; until
 then the bump fails `scripts/lock-check.sh`.
 

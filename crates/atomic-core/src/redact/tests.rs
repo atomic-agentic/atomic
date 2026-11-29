@@ -3512,7 +3512,8 @@ fn a_name_and_value_pair_that_does_not_parse_is_read_as_text() {
     }
     // Cut by the bound on what is redacted in one piece.
     let long = format!("{pair}{}", " ".repeat(MAX_TEXT));
-    let mut out = json!({ "note": long[..pair.len() - 1].to_owned() + &" x".repeat(MAX_TEXT / 2) });
+    let mut out =
+        json!({ "note": long[..pair.len() - 1].to_owned() + " x".repeat(MAX_TEXT / 2).as_str() });
     value(&mut out);
     assert!(
         !out.to_string().contains(&key[4..]),

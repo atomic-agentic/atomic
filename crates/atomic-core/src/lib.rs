@@ -22,6 +22,8 @@ mod compiler_process;
 pub mod config;
 pub mod context;
 pub mod credential;
+#[cfg(unix)]
+pub mod deno;
 pub mod editor;
 pub mod eval;
 pub mod evaluation;

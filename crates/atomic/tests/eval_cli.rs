@@ -1531,7 +1531,7 @@ fn a_plain_evals_hostile_answer_reaches_no_terminal_raw() {
         let url = model.base_url();
         let out = eval_async(&dir, &project, &url, &["note", "--live"]).await;
         let raw = String::from_utf8_lossy(&out.stdout).into_owned()
-            + &String::from_utf8_lossy(&out.stderr);
+            + String::from_utf8_lossy(&out.stderr).as_ref();
         for c in ['\u{1b}', '\u{7f}', '\u{9b}', '\u{202e}', '\u{E0041}'] {
             assert!(
                 !raw.contains(c),

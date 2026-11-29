@@ -223,3 +223,83 @@ reason = "v8x 149.4.0-rc.4 (deno_v8's alternative backend, locked but never buil
 crate = "rustc-hash"
 version = "1.1.0"
 reason = "bindgen 0.70.1 requires ^1"
+
+[[exception]]
+crate = "elliptic-curve"
+version = "0.14.0"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "crypto-bigint"
+version = "0.7.9"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "sec1"
+version = "0.8.1"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "der"
+version = "0.8.3"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "pkcs8"
+version = "0.11.0"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "spki"
+version = "0.8.1"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "ff"
+version = "0.14.0"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "group"
+version = "0.14.0"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "signature"
+version = "3.0.0"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "base16ct"
+version = "1.0.0"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "keccak"
+version = "0.2.2"
+reason = "RustCrypto's next major beside Codex's, for Ed448 and X448 in the embedded Deno runtime's node:crypto and WebCrypto: ed448-goldilocks 0.14.0-pre.15 through deno_node_crypto and deno_crypto_provider (third_party/deno)"
+
+[[exception]]
+crate = "yasna"
+version = "0.5.2"
+reason = "an extra version beside Codex's, through deno_node_crypto (PKCS#12 for node:tls pfx) in the embedded Deno runtime"
+
+[[exception]]
+crate = "dashmap"
+version = "5.5.3"
+reason = "an extra version beside Codex's, through deno_maybe_sync (deno_resolver, deno_config, deno_cache_dir) in the embedded Deno runtime"
+
+[[exception]]
+crate = "compact_str"
+version = "0.7.1"
+reason = "an extra version beside Codex's, through swc_ecma_codegen (deno_ast), which strips TypeScript for the embedded Deno runtime"
+
+[[exception]]
+crate = "siphasher"
+version = "0.3.11"
+reason = "an extra version beside Codex's, through swc_common (deno_ast), which strips TypeScript for the embedded Deno runtime"
+
+[[exception]]
+crate = "winnow"
+version = "0.6.26"
+reason = "an extra version beside Codex's, through yaml_parser (deno_resolver) in the embedded Deno runtime"
