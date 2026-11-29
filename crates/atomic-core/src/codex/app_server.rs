@@ -35,6 +35,7 @@
 
 use super::atomic_mcp::{AtomicMcp, Binding};
 use super::*;
+use crate::codex::locked_permissions;
 use codex_app_server::{
     AppServerExit, AppServerHost, AppServerHostHandle, AppServerRuntimeOptions, AppServerTransport,
     PluginStartupTasks, RemoteControlStartupMode, ThreadApproval,
@@ -390,11 +391,8 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
         )?,
         &denied,
     )?;
-    config.permissions = Permissions::from_approval_and_profile(
-        // `scripts/controls/session-asks.row` switches this off.
-        Constrained::allow_any(AskForApproval::OnRequest),
-        Constrained::allow_any(profile),
-    )?;
+    // `scripts/controls/session-asks.row` switches this off.
+    config.permissions = locked_permissions(AskForApproval::OnRequest, profile)?;
     refuse_uncovered_store(Sandbox::WorkspaceWrite, &plan.guard, &writable)?;
     let temp = TurnTemp::create(&plan.guard)?;
     let mut env = BTreeMap::new();
@@ -446,10 +444,91 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
     Ok(config)
 }
 
+/// Why a request that moves a thread's environments is refused.
+const ENVIRONMENT_KEPT: &str = "atomic keeps every thread on its app-server where it started";
+
+/// Where a thread works as it starts.
+struct Placed {
+    cwd: AbsolutePathBuf,
+    environments: Vec<codex_protocol::protocol::TurnEnvironmentSelection>,
+}
+
+/// Whether every one of `asked` resolves to the same directory as one of
+/// `had`; one that cannot be resolved does not.
+fn roots_within(asked: &[Option<AbsolutePathBuf>], had: &[Option<AbsolutePathBuf>]) -> bool {
+    let real = |root: &Option<AbsolutePathBuf>| {
+        root.as_ref()
+            .and_then(|root| std::fs::canonicalize(root.as_path()).ok())
+    };
+    let had: Vec<PathBuf> = had.iter().filter_map(real).collect();
+    asked
+        .iter()
+        .all(|root| real(root).is_some_and(|root| had.contains(&root)))
+}
+
+/// Why a request that names `cwd` and `environments` would move a thread
+/// placed as `placed`; `None` when it stays where it is: the same working
+/// directory, and each environment one it started with, in the same
+/// directory, with workspace roots among those it had. A directory that
+/// cannot be resolved is a move.
+fn moved(
+    placed: &Placed,
+    cwd: Option<&AbsolutePathBuf>,
+    environments: &[codex_protocol::protocol::TurnEnvironmentRequest],
+) -> Option<String> {
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    // `scripts/controls/environment-cwd-kept.row` switches this off.
+    if let Some(cwd) = cwd
+        && !same(cwd.as_path(), placed.cwd.as_path())
+    {
+        return Some(format!("it started in {}", placed.cwd.display()));
+    }
+    for request in environments {
+        let Some(kept) = placed
+            .environments
+            .iter()
+            .find(|kept| kept.environment_id == request.environment_id)
+        else {
+            return Some(format!(
+                "it started with no environment {}",
+                request.environment_id
+            ));
+        };
+        let in_place = match (request.cwd.to_abs_path().ok(), kept.cwd.to_abs_path().ok()) {
+            (Some(asked), Some(kept)) => same(asked.as_path(), kept.as_path()),
+            _ => false,
+        };
+        let asked: Vec<_> = request
+            .workspace_roots
+            .iter()
+            .map(|root| root.to_abs_path().ok())
+            .collect();
+        let had: Vec<_> = kept
+            .workspace_roots
+            .iter()
+            .map(|root| root.to_abs_path().ok())
+            .collect();
+        // `scripts/controls/environment-roots-kept.row` switches this off.
+        let roots_kept = roots_within(&asked, &had);
+        if !in_place || !roots_kept {
+            return Some(format!(
+                "its environment {} started where it is",
+                request.environment_id
+            ));
+        }
+    }
+    None
+}
+
 /// What one thread's turns hear, and what atomic decides of its approvals,
 /// while it runs.
 struct ThreadHooks {
-    events: mpsc::UnboundedSender<Event>,
+    /// Where the thread's events go, to the turn that waits on them; `None`
+    /// for a session, whose turns no one in atomic waits on.
+    events: Option<mpsc::UnboundedSender<Event>>,
     /// Whether a person on a client may answer the thread's approvals.
     attended: bool,
     /// Each tool call the model has made in the thread's current turn, by
@@ -688,6 +767,10 @@ pub(super) struct AtomHost {
     /// Every atom's thread this server has run, running or stopped, whose
     /// approvals are atomic's to decide.
     atoms: Mutex<std::collections::HashSet<ThreadId>>,
+    /// Where each thread the server started works, as it started: its
+    /// working directory and its environments, which no later request moves
+    /// (see [`AppServerHost::thread_environment_refused`]).
+    placed: Mutex<HashMap<ThreadId, Placed>>,
     /// How a thread another client starts, without atomic's key, is
     /// configured.
     sessions: Sessions,
@@ -766,9 +849,68 @@ impl AppServerHost for AtomHost {
     }
 
     fn on_thread_started(&self, thread_id: ThreadId, thread: &Arc<CodexThread>) {
-        let mut started = self.started.lock().expect("started threads");
-        started.retain(|_, thread| thread.strong_count() > 0);
-        started.insert(thread_id, Arc::downgrade(thread));
+        {
+            let mut started = self.started.lock().expect("started threads");
+            started.retain(|_, thread| thread.strong_count() > 0);
+            started.insert(thread_id, Arc::downgrade(thread));
+        }
+        // Where it works now is where it stays. Read before the thread is
+        // handed to any client: the server answers `thread/start` only once
+        // this returns, so no request can move it first.
+        // (A thread of its own waits on the snapshot, since this hook is not
+        // async and runs on a worker of the runtime.)
+        let snapshot = std::thread::scope(|scope| {
+            let handle = tokio::runtime::Handle::current();
+            scope
+                .spawn(move || handle.block_on(thread.config_snapshot()))
+                .join()
+                .ok()
+        });
+        // With none, nothing is placed, and every move is refused.
+        if let Some(snapshot) = snapshot {
+            self.placed.lock().expect("placed threads").insert(
+                thread_id,
+                Placed {
+                    cwd: snapshot.cwd().clone(),
+                    environments: snapshot.environment_selections().to_vec(),
+                },
+            );
+        }
+        // A session atomic configured has its approvals decided as an
+        // attended atom's are: a person answers a command, never one that
+        // asks past the sandbox, and no file change is put to anyone. An
+        // atom's thread, handed over here before its turn knows it, is
+        // given its own hooks as soon as it does.
+        // `scripts/controls/session-approvals.row` switches this off.
+        if matches!(self.sessions, Sessions::Built(_)) {
+            self.atoms.lock().expect("atom threads").insert(thread_id);
+            self.threads
+                .lock()
+                .expect("hosted threads")
+                .entry(thread_id)
+                .or_insert_with(|| ThreadHooks {
+                    events: None,
+                    attended: true,
+                    calls: HashMap::new(),
+                    roots: Vec::new(),
+                });
+        }
+    }
+
+    fn thread_environment_refused(
+        &self,
+        thread_id: ThreadId,
+        cwd: Option<&AbsolutePathBuf>,
+        environments: &[codex_protocol::protocol::TurnEnvironmentRequest],
+    ) -> Option<String> {
+        let placed = self.placed.lock().expect("placed threads");
+        // `scripts/controls/environment-unplaced.row` switches this off.
+        let Some(placed) = placed.get(&thread_id) else {
+            return Some(format!(
+                "{ENVIRONMENT_KEPT}: atomic does not know where this thread started"
+            ));
+        };
+        moved(placed, cwd, environments).map(|why| format!("{ENVIRONMENT_KEPT}: {why}"))
     }
 
     fn installs_tracing(&self) -> bool {
@@ -792,7 +934,9 @@ impl AppServerHost for AtomHost {
                 _ => {}
             }
             // A turn that stopped listening has nothing left to hear.
-            let _ = hooks.events.send(event.clone());
+            if let Some(events) = &hooks.events {
+                let _ = events.send(event.clone());
+            }
         }
     }
 
@@ -958,6 +1102,7 @@ impl Hosted {
             threads: Arc::new(Mutex::new(HashMap::new())),
             started: Mutex::new(HashMap::new()),
             atoms: Mutex::new(std::collections::HashSet::new()),
+            placed: Mutex::new(HashMap::new()),
             sessions,
         });
         let options = AppServerRuntimeOptions {
@@ -1121,7 +1266,7 @@ impl Hosted {
         self.host.threads.lock().expect("hosted threads").insert(
             thread_id,
             ThreadHooks {
-                events,
+                events: Some(events),
                 attended,
                 calls: HashMap::new(),
                 // A root that cannot be resolved lets nothing be written.
@@ -2681,6 +2826,44 @@ mod tests {
         });
     }
 
+    /// A request that would move a thread atomic does not know the start of
+    /// is refused, as one that would move a known thread out of where it
+    /// started, or to a directory that cannot be resolved; one that leaves it
+    /// where it is goes on.
+    #[test]
+    fn a_move_of_a_thread_is_refused() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("moves");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let unknown = hosted
+                .host
+                .thread_environment_refused(ThreadId::new(), None, &[])
+                .expect("refused");
+            assert!(
+                unknown.contains("atomic does not know where this thread started"),
+                "{unknown}"
+            );
+            let here =
+                AbsolutePathBuf::from_absolute_path(std::fs::canonicalize(&home).expect("home"))
+                    .expect("absolute");
+            let placed = Placed {
+                cwd: here.clone(),
+                environments: Vec::new(),
+            };
+            assert_eq!(moved(&placed, Some(&here), &[]), None);
+            let elsewhere = home.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).expect("a directory");
+            let elsewhere = AbsolutePathBuf::from_absolute_path(&elsewhere).expect("absolute");
+            assert!(moved(&placed, Some(&elsewhere), &[]).is_some());
+            let gone = AbsolutePathBuf::from_absolute_path(home.join("gone")).expect("absolute");
+            assert!(
+                moved(&placed, Some(&gone), &[]).is_some(),
+                "unresolved is a move"
+            );
+        });
+    }
+
     /// A fork of a thread is refused, since the server would build its
     /// configuration itself: here a fork of a running thread another client
     /// started. (A resume of a thread that ran and stopped is refused too:
@@ -3221,7 +3404,7 @@ mod tests {
             serde_json::from_value(event).expect("an approval request")
         };
         let hooks = |attended: bool, calls: &[(&str, bool)]| ThreadHooks {
-            events: mpsc::unbounded_channel().0,
+            events: Some(mpsc::unbounded_channel().0),
             attended,
             calls: calls.iter().map(|(c, p)| ((*c).to_owned(), *p)).collect(),
             roots: vec![PathBuf::from("/")],

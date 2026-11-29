@@ -269,11 +269,11 @@ fn set_aside(log: &Path) -> anyhow::Result<std::convert::Infallible> {
 /// `client` run to its end with atomic's redacting panic hook kept as the
 /// process's. Codex's client replaces it as it starts (`color_eyre::install`
 /// sets a hook that writes a panic unredacted, and the client then wraps that
-/// in one that also restores the terminal). This looks whether atomic's hook
-/// is still the process's each [`HOOK_CHECK`], on the task that polls the
-/// client, so never between the client's two steps of that startup, which no
-/// await separates, and once more when the client has ended; each time it is
-/// not, it is installed again in place of whatever replaced it. A panic of
+/// in one that also restores the terminal). This installs atomic's hook again
+/// each [`HOOK_CHECK`], in one swap that replaces whatever hook is the
+/// process's, on the task that polls the client, so never between the
+/// client's two steps of that startup, which no await separates, and once
+/// more when the client has ended. A panic of
 /// the client's own task then restores the terminal as it unwinds through
 /// the client's guards, rather than in a hook.
 async fn keeping_the_panic_hook<F: std::future::Future>(client: F) -> F::Output {

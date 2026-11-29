@@ -1,1 +1,0 @@
-panic-hook-identity|crates/atomic-core/src/redact.rs|    if alive && hook_address(&current) == ours {|    if alive { // CONTROL_OFF: a hook that holds atomic's is taken for atomic's|-p atomic-agentic-core --lib --features fake-model -- redact::tests::a_hook_that_wraps_atomics_is_replaced

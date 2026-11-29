@@ -4005,47 +4005,15 @@ fn hook_line(redacting: bool, message: impl FnOnce() -> String) -> Option<String
     (!redacting).then(message)
 }
 
-/// Where the hook [`install_panic_hook`] installed last is, as an address:
-/// the process's panic hook is atomic's only when it is that very hook, and
-/// it still lives ([`HOOK_ALIVE`]), so that its address is no other hook's
-/// that came to be where it was freed.
-static HOOK_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Held by the hook [`install_panic_hook`] installed last, for as long as
-/// that hook lives, and here.
-static HOOK_ALIVE: std::sync::Mutex<Option<std::sync::Arc<()>>> = std::sync::Mutex::new(None);
-
-/// The panic hook type.
-type Hook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
-
-/// Where `hook` is.
-fn hook_address(hook: &Hook) -> usize {
-    std::ptr::from_ref(&**hook).cast::<()>() as usize
-}
-
-/// Put atomic's redacting panic hook back as the process's unless it is so
-/// already, and say whether it had to: it had to when code that is not
-/// atomic's set a hook of its own, as Codex's terminal client does
-/// (`color_eyre::install`), also one that wraps atomic's and so could write
-/// or trace a panic's message before calling it, and before any was
-/// installed. While it looks, the standard hook is the process's for an
-/// instant: a panic then is written by it, unredacted.
-pub fn keep_panic_hook() -> bool {
-    let current = std::panic::take_hook();
-    let ours = HOOK_AT.load(std::sync::atomic::Ordering::SeqCst);
-    let alive = HOOK_ALIVE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|alive| std::sync::Arc::strong_count(alive) > 1);
-    // `scripts/controls/panic-hook-identity.row` switches this off.
-    if alive && hook_address(&current) == ours {
-        std::panic::set_hook(current);
-        return false;
-    }
+/// Make atomic's redacting panic hook the process's, in place of whatever
+/// hook is: one that is not atomic's, as Codex's terminal client sets
+/// (`color_eyre::install`), one that wraps atomic's and so could write or
+/// trace a panic's message before calling it, or atomic's own. It is one
+/// swap: there is no moment when another hook, or the standard one, is the
+/// process's because of it.
+pub fn keep_panic_hook() {
+    // `scripts/controls/panic-hook-replaced.row` switches this off.
     install_panic_hook();
-    drop(current);
-    true
 }
 
 std::thread_local! {
@@ -4078,14 +4046,7 @@ pub fn take_panic_location() -> Option<String> {
 /// happened, for [`take_panic_location`]. Call it first thing in `main`,
 /// and again whenever something else replaced it (see [`keep_panic_hook`]).
 pub fn install_panic_hook() {
-    // Never zero-sized, so that each hook installed has an address of its
-    // own while it lives (see [`keep_panic_hook`]).
-    let alive = std::sync::Arc::new(());
-    *HOOK_ALIVE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::clone(&alive));
-    let hook: Hook = Box::new(move |info| {
-        let _alive = &alive;
+    std::panic::set_hook(Box::new(|info| {
         if let Some(at) = info.location() {
             let _ = PANICKED_AT.try_with(|p| *p.borrow_mut() = Some(at.to_string()));
         }
@@ -4100,7 +4061,5 @@ pub fn install_panic_hook() {
         }) {
             eprintln!("{line}");
         }
-    });
-    HOOK_AT.store(hook_address(&hook), std::sync::atomic::Ordering::SeqCst);
-    std::panic::set_hook(hook);
+    }));
 }

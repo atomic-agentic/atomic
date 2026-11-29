@@ -658,3 +658,195 @@ fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// The requests a client may send to move a thread out of what atomic gave
+/// it, each with what its refusal says: full access, the network, a
+/// writable root outside, no approvals, another directory, another
+/// workspace root; and a turn asking for full access.
+fn overrides(
+    thread: &str,
+    cwd: &Path,
+    outside: &Path,
+) -> Vec<(&'static str, serde_json::Value, &'static str)> {
+    let settings = |extra: serde_json::Value| {
+        let mut params = json!({ "threadId": thread });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        params
+    };
+    let sandbox = "the sandbox atomic gave this thread";
+    let kept = "atomic keeps every thread on its app-server where it started";
+    vec![
+        (
+            "thread/settings/update",
+            settings(json!({ "sandboxPolicy": { "type": "dangerFullAccess" } })),
+            sandbox,
+        ),
+        (
+            "thread/settings/update",
+            settings(
+                json!({ "sandboxPolicy": { "type": "workspaceWrite", "networkAccess": true } }),
+            ),
+            sandbox,
+        ),
+        (
+            "thread/settings/update",
+            settings(
+                json!({ "sandboxPolicy": { "type": "workspaceWrite", "writableRoots": [outside] } }),
+            ),
+            sandbox,
+        ),
+        (
+            "thread/settings/update",
+            settings(json!({ "approvalPolicy": "never" })),
+            "is not in the allowed set [",
+        ),
+        (
+            "thread/settings/update",
+            settings(json!({ "cwd": outside })),
+            kept,
+        ),
+        (
+            "thread/settings/update",
+            settings(json!({ "environments": [{
+                "environmentId": "local",
+                "cwd": cwd,
+                "runtimeWorkspaceRoots": [cwd, outside],
+            }] })),
+            kept,
+        ),
+        (
+            "turn/start",
+            settings(json!({
+                "input": [{ "type": "text", "text": "Anything." }],
+                "sandboxPolicy": { "type": "dangerFullAccess" },
+            })),
+            sandbox,
+        ),
+    ]
+}
+
+/// `call`, asking to run outside the sandbox.
+fn escalated_call(call: Reply) -> Reply {
+    match call {
+        Reply::Tool {
+            name,
+            mut arguments,
+        } => {
+            arguments["sandbox_permissions"] = json!("require_escalated");
+            arguments["justification"] = json!("Allow it?");
+            Reply::Tool { name, arguments }
+        }
+        other => other,
+    }
+}
+
+/// Send each of [`overrides`] for `thread` and require its refusal.
+async fn all_refused(client: &stock::StockClient, thread: &str, cwd: &Path, outside: &Path) {
+    for (method, params, said) in overrides(thread, cwd, outside) {
+        let refused = client
+            .try_request(method, params.clone())
+            .await
+            .expect_err("refused");
+        assert!(refused.contains(said), "{method} {params}: {refused}");
+    }
+}
+
+/// A session a stock client starts keeps the sandbox, the approvals and
+/// the directory atomic gave it: a later request for full access, the
+/// network, another writable root, no approvals or another directory is
+/// refused; and its commands' approvals are atomic's to decide as an
+/// attended atom's are, so one that asks to run outside the sandbox is
+/// refused before anyone is asked.
+#[test]
+fn a_session_keeps_what_atomic_gave_it() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let model = FakeModel::respond(|request| {
+            let text = request.to_string();
+            if !text.contains("Escalate.") {
+                return Reply::Text("Ready.".into());
+            }
+            if text.contains("function_call_output") {
+                return Reply::Text("Done.".into());
+            }
+            escalated_call(shell_call(request, "true"))
+        })
+        .await
+        .unwrap();
+        let (dir, state, runtime) = sandboxed("session-kept", &model);
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        atomic_core::runtime::host_app_server(&runtime, &[])
+            .await
+            .unwrap();
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        let started = client
+            .request(
+                "thread/start",
+                json!({ "cwd": dir.join("project"), "ephemeral": true }),
+            )
+            .await;
+        let id = started["thread"]["id"].as_str().unwrap().to_owned();
+        all_refused(&client, &id, &dir.join("project"), &outside).await;
+        // A call asking to run outside the sandbox is refused by atomic, and
+        // the client is never asked.
+        let before = model.requests().len();
+        client
+            .request(
+                "turn/start",
+                json!({ "threadId": id, "input": [{ "type": "text", "text": "Escalate." }] }),
+            )
+            .await;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let outcome = loop {
+            let found = model.requests()[before..]
+                .iter()
+                .map(serde_json::Value::to_string)
+                .find(|r| r.contains("function_call_output"));
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(std::time::Instant::now() < until, "the call never ended");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert!(outcome.contains("out of its sandbox"), "{outcome}");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// An attended atom's thread, followed by a stock client while it waits on
+/// an approval, keeps its sandbox, approvals and directory just as a
+/// session does: each request to move it out is refused.
+#[test]
+fn an_atoms_thread_keeps_what_atomic_gave_it() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let model = caller_of(json!({"cmd": "touch inside.txt", "yield_time_ms": 20000})).await;
+        let (dir, state, runtime) = sandboxed("atom-kept", &model);
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let turn = attended(runtime, &dir, "check · kept");
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        stock::wait_for(&link).await;
+        let mut client = stock::StockClient::attach(&link).await;
+        let id = client.follow("check · kept").await;
+        let approval = client
+            .next_approval(std::time::Duration::from_secs(60))
+            .await
+            .expect("no approval reached the stock client within a minute");
+        let cwd = approval.params["cwd"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("project"));
+        all_refused(&client, &id, &cwd, &outside).await;
+        client
+            .answer(&approval, json!({ "decision": "decline" }))
+            .await;
+        assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

@@ -339,10 +339,16 @@ whatever sandbox or approvals the request asks for:
   files in the project's Codex home but its `tmp/`; a working directory a
   denial could be moved out of, or a link a command could point, refuses the
   thread, as for an atom;
-- it asks the person for approvals (`on-request`). With those denials in its
-  sandbox, Codex never offers to run a command its sandbox refused outside it:
-  an approved command runs sandboxed too. Only what the person runs themselves
-  with `!` in the client runs outside the sandbox;
+- it asks the person for approvals (`on-request`), and atomic decides them
+  first as it does an attended atom's: a person answers a command that asks
+  for nothing past the sandbox, which then runs in the sandbox; a command
+  that asks to run outside the sandbox or for more, a network approval and
+  every file change are refused before anyone is asked. Only what the person
+  runs themselves with `!` in the client runs outside the sandbox;
+- a later request cannot change what atomic gave it: `turn/start`,
+  `thread/settings/update` and `turn/settings/update` asking for another
+  approval policy, full access, the network, another writable root or another
+  working directory or workspace root are refused, for an atom's thread too;
 - its commands get atomic's command environment: `HOME` at a path that does
   not exist, no login shell and no shell snapshot;
 - from the request atomic takes the model (the project's when it names
@@ -355,7 +361,9 @@ which knows no project directory. `thread/fork` of any thread, and
 `thread/resume` of a thread that is not running, are refused on atomic's
 server: both would build the thread's configuration from Codex's own files
 rather than atomic's. Following a running thread with `thread/resume` works as
-before.
+before. A server an atom's turn started (as under `atomic run`) knows no
+project directory, and refuses sessions: a client attached to it can follow
+the atoms' threads but not start one of its own.
 
 A Codex atom's turn asks for approvals only when the atom declares
 `approvals: attended` (see [atom files](atom-files.md#configuration)), on
@@ -613,7 +621,7 @@ counted. When the client closes, or the process exits while it is open, the
 count of those lines and the last 20 of them are printed. A panic is written
 through atomic's redaction while the client is open too: Codex's client
 installs a panic hook of its own as it starts, and atomic puts its own back
-within 50 ms, and again whenever another hook takes its place or wraps it.
+within 50 ms, and every 50 ms after, in one swap, whatever hook has taken its place.
 Before the runtime recovers any run, atomic checks what the client starts
 with (its arguments and the configuration it loads), so that an error there
 is said before anything runs rather than ending the process once it does.
