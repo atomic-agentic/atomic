@@ -251,8 +251,8 @@ fn keep_client_tracing_empty() {
 /// Set this process's standard error aside in `log` (see
 /// [`TerminalClient::stderr_log`]) until what this returns is dropped.
 #[cfg(unix)]
-fn set_aside(log: &Path) -> anyhow::Result<aside::StderrAside> {
-    aside::StderrAside::start(log)
+fn set_aside(log: &Path) -> anyhow::Result<aside::ErrorsAside> {
+    aside::ErrorsAside::start(log)
         .with_context(|| format!("set standard error aside in {}", log.display()))
 }
 

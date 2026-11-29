@@ -3,7 +3,7 @@
 //! This process's standard error, set aside in a private file while Codex's
 //! terminal client draws on the terminal.
 //!
-//! Descriptor 2 is pointed at a pipe for as long as a [`StderrAside`] lives.
+//! Descriptor 2 is pointed at a pipe for as long as a [`ErrorsAside`] lives.
 //! A thread of its own reads the pipe, cuts what it reads into lines, and
 //! redacts each through [`crate::redact::lines_to`], whoever wrote it:
 //! atomic's own log lines, which are redacted already, and anything else in
@@ -47,11 +47,11 @@ const TOO_LONG: &str = "atomic: a line longer than 64 KiB was left out\n";
 /// What is written in place of a line whose redaction failed.
 const UNREDACTED: &str = "atomic: a line that could not be redacted was left out\n";
 
-/// Descriptor 2 as it was while a [`StderrAside`] lives, for the exit
+/// Descriptor 2 as it was while a [`ErrorsAside`] lives, for the exit
 /// handler; -1 otherwise.
 static SAVED: AtomicI32 = AtomicI32::new(-1);
 
-/// The file lines go to while a [`StderrAside`] lives, for the exit handler.
+/// The file lines go to while a [`ErrorsAside`] lives, for the exit handler.
 static LOG: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 /// Set once the writer has written every line the reader read.
@@ -62,13 +62,13 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// Standard error set aside; see the module's documentation.
-pub(super) struct StderrAside {
+pub(super) struct ErrorsAside {
     /// Descriptor 2 as it was, closed on exec.
     saved: Option<OwnedFd>,
     log: PathBuf,
 }
 
-impl StderrAside {
+impl ErrorsAside {
     /// Point descriptor 2 at a pipe whose lines go to `log`, made private
     /// and emptied, never through a link. Nothing is changed if `log`
     /// cannot be opened so, or the pipe cannot be made.
@@ -103,7 +103,7 @@ impl StderrAside {
     }
 }
 
-impl Drop for StderrAside {
+impl Drop for ErrorsAside {
     fn drop(&mut self) {
         let Some(saved) = self.saved.take() else {
             return;
@@ -155,9 +155,10 @@ fn say_again(log: &Path) {
     };
     let all: Vec<&str> = text.lines().collect();
     for line in &all[all.len().saturating_sub(SAID_AGAIN)..] {
-        // Redacted as it was written; made safe for a terminal again,
-        // which changes nothing that was.
-        eprintln!("  {}", crate::terminal::block(line));
+        // Redacted as it was written, and redacted and made safe for a
+        // terminal again as any log line is, so what the file holds reaches
+        // the terminal only through redaction, whoever wrote the file.
+        crate::log_line!("  {line}");
     }
 }
 
