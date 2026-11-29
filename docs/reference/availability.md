@@ -204,10 +204,10 @@ records for now
 browser and its screens on the project's own records are not built yet.
 For v0.3, every Codex atom runs as a thread on Codex's app-server, which
 atomic hosts in its own process: one server for each Codex home and sign-in a
-process uses, listening on a Unix socket kept with the project's private
-Codex records, `app-server-<pid>-<n>.sock`, a link to the socket Codex keeps
-under the system's temporary directory. atomic's own client drives the thread over that
-socket, and builds the thread's configuration, extensions and instructions
+process uses, listening on a Unix socket advertised in the project's state
+directory, `app-server-<pid>-<n>.sock`, a link to the socket Codex keeps under
+the system's temporary directory. atomic's own client drives the thread over
+that socket, and builds the thread's configuration, extensions and instructions
 itself, as it did before. Each thread is named for its step and run
 (`<step> · <run id>`), is kept in memory for as long as the server runs and
 never written to disk, and carries the session source of Codex's terminal

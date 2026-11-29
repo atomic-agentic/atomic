@@ -200,6 +200,9 @@ pub(super) struct ServerPlan<'a> {
     pub(super) config: &'a Config,
     /// Where threads' global instructions come from.
     pub(super) instructions: Arc<dyn UserInstructionsProvider>,
+    /// Where the server's socket is advertised: the project's state
+    /// directory, or, with no project state, the Codex home.
+    pub(super) socket_dir: &'a Path,
 }
 
 impl Hosted {
@@ -235,12 +238,15 @@ impl Hosted {
 
     async fn start(plan: &ServerPlan<'_>) -> anyhow::Result<Self> {
         let n = STARTED.fetch_add(1, Ordering::Relaxed);
-        // In the server's home, the private records when the project has
-        // them: never in the Codex home, whose every entry, a link as what
-        // it points at, is denied to atoms' commands, and the real socket a
-        // link here points at is in the directory Codex's sandbox masks.
         let home = plan.records.unwrap_or(plan.codex_home);
-        let socket = home.join(format!("app-server-{}-{n}.sock", std::process::id()));
+        // The socket's link sits in the project's state directory, which no
+        // denial walks: the real socket it points at is in the directory
+        // Codex's sandbox masks, and a denial of anything in there leaves
+        // the sandbox unable to start. Every entry of the Codex home, and
+        // every link in the private state, is denied as what it points at.
+        // `scripts/controls/hosted-socket-place.row` switches this off.
+        let socket_dir = plan.socket_dir;
+        let socket = socket_dir.join(format!("app-server-{}-{n}.sock", std::process::id()));
         // A link left by a server of an earlier process with this name.
         match std::fs::symlink_metadata(&socket) {
             Ok(_) => std::fs::remove_file(&socket)
@@ -328,6 +334,21 @@ impl Hosted {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // atomic's own client goes to the real socket, never through the
+        // advertised link, which it would otherwise follow anew each time.
+        // `scripts/controls/hosted-socket-real.row` switches this off.
+        let socket = match std::fs::read_link(&socket) {
+            Ok(real) => socket_dir.join(real),
+            // Not a link: the socket itself, as on Windows.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => socket,
+            Err(e) => {
+                server.abort();
+                return Err(anyhow::Error::new(e).context(format!(
+                    "read the app-server socket's link {}",
+                    socket.display()
+                )));
+            }
+        };
         Ok(Self {
             socket,
             host,
@@ -804,6 +825,7 @@ mod tests {
             endpoint: &endpoint,
             config: &config,
             instructions: Arc::new(NoHostInstructions),
+            socket_dir: home,
         })
         .await
         .expect("a hosted app-server")
@@ -837,6 +859,7 @@ mod tests {
                 endpoint: &endpoint,
                 config: &config,
                 instructions: Arc::new(NoHostInstructions),
+                socket_dir: &home,
             })
             .await;
             std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))
@@ -856,6 +879,44 @@ mod tests {
                 Some(std::io::ErrorKind::PermissionDenied),
                 "{refused:#}"
             );
+        });
+    }
+
+    /// atomic reaches its server by the real socket, not through the link
+    /// advertised for other clients: with that link gone, or pointed
+    /// elsewhere, atomic's threads still start on its own server.
+    #[test]
+    fn atomic_reaches_its_server_by_the_real_socket_not_the_advertised_link() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("real-socket");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let advertised: Vec<PathBuf> = std::fs::read_dir(&home)
+                .expect("the home")
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("app-server-") && n.ends_with(".sock"))
+                })
+                .collect();
+            assert_eq!(advertised.len(), 1, "{advertised:?}");
+            std::fs::remove_file(&advertised[0]).expect("remove the advertised link");
+            let endpoint = ModelEndpoint {
+                base_url: model.base_url(),
+                model: "synthetic".into(),
+                api_key_env: None,
+                sign_in: None,
+            };
+            let config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+                .await
+                .expect("a thread's configuration");
+            let thread = hosted
+                .start_thread(config, None, None)
+                .await
+                .expect("a thread on atomic's own server");
+            assert!(!thread.id.is_empty());
         });
     }
 

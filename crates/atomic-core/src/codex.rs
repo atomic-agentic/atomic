@@ -5063,6 +5063,10 @@ where
         endpoint: &endpoint,
         config: &config,
         instructions: user_instructions_provider,
+        socket_dir: match guard {
+            StateGuard::Deny(private) => &private.state_dir,
+            StateGuard::NoProjectState => codex_home,
+        },
     })
     .await?;
     if endpoint.sign_in.is_some() && hosted.auth().auth().await.is_none() {

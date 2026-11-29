@@ -14,7 +14,7 @@ atoms through Codex's thread manager directly and offered recovery through
 `atomic runs resume` and a local `atomic serve`, with no interactive stack at
 all.
 
-The server listens on a Unix socket kept with the project's private state, and
+The server listens on a Unix socket in the project's state directory, and
 atomic's own client reaches it over that socket, as every other client does. Codex's
 app-server cannot share one instance between an in-process client and a
 listener, so atomic does not use its in-process entry point. atomic is the
