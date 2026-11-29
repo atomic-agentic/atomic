@@ -93,8 +93,9 @@ On Linux, an atom that runs commands, an exec atom or a codex atom, needs
 bubblewrap and unprivileged user namespaces. Where the sandbox cannot start,
 atomic stops before such a step runs, saying what it needs and recording
 nothing, so the run continues once resumed where the sandbox can start; atoms
-that run no commands, such as lite atoms, run as usual. On macOS and Windows the
-command is not confined yet.
+that run no commands, such as lite atoms, run as usual. On macOS an exec atom's
+command runs under Seatbelt, the macOS sandbox; on Windows exec commands are
+refused.
 
 A step runs at least once, and Atomic cannot see what a command does to other
 systems. If execution is interrupted after the command started and before its
@@ -523,9 +524,9 @@ local console's session among them) and the pages they cached:
   `AppData/Local/Microsoft/Edge/User Data`, `AppData/Local/Mozilla` and
   `AppData/Roaming/Mozilla`.
 
-The macOS and Windows places are denied under the home on Linux too, and
-listed for when commands are confined on those systems, which they are not
-yet. A browser not listed here, or a profile kept somewhere else, is not
+The macOS and Windows places are denied under the home on every system, and
+the Windows ones are listed for when commands are confined there, which they
+are not yet. A browser not listed here, or a profile kept somewhere else, is not
 denied. These places are denied
 under `$HOME` and under the home directory the system records for your user,
 wherever the variables that move them (`XDG_CONFIG_HOME`, `ZDOTDIR`,
