@@ -76,6 +76,7 @@ use std::sync::Arc;
 
 mod app_server;
 mod atomic_mcp;
+pub use app_server::{APP_SERVER_LINK, advertise_app_server, app_server_answers};
 
 /// The provider id atomic registers for its model endpoint.
 const ENDPOINT_PROVIDER_ID: &str = "atomic-endpoint";
@@ -131,6 +132,13 @@ pub struct TurnSpec {
     /// The name the thread is listed under, such as `implement · item-42`
     /// for a step and its run. Only a first turn's is used.
     pub thread_name: Option<String>,
+    /// What happens to an approval a command or a file change of the
+    /// thread's turns needs: `Unattended`, the default, never asks (Codex's
+    /// `never`); `Attended` asks for each command and file change that
+    /// Codex's own rules do not allow (Codex's `untrusted`) and leaves the
+    /// request to a person on a client of the app-server. Only a first
+    /// turn's is used.
+    pub approvals: crate::typed::Approvals,
 }
 
 /// Model-visible definition of one host-owned tool.
@@ -4895,6 +4903,93 @@ impl SkillInvocationContributor for NoSkillCatalog {
     }
 }
 
+/// Start, unless it runs already, the app-server that threads of
+/// `codex_home` on `endpoint`, under `guard`, run on: the one a turn would
+/// start, with the same records, socket and sign-in. A turn on that home and
+/// sign-in later runs on it. For the holder of a project's execution lock,
+/// which names its server where other clients look (see
+/// [`advertise_app_server`]) before any atom has run.
+pub async fn host_app_server(
+    paths: &CodexPaths,
+    codex_home: &Path,
+    endpoint: &ModelEndpoint,
+    guard: &StateGuard,
+) -> anyhow::Result<()> {
+    if endpoint.sign_in.is_some() {
+        crate::signin::protected()?;
+    }
+    let server_records = codex_records(guard)?;
+    app_server::Hosted::for_plan(app_server::ServerPlan {
+        paths,
+        codex_home,
+        records: server_records.as_deref(),
+        endpoint,
+        instructions: Arc::new(NoHostInstructions),
+        socket_dir: socket_dir_of(guard, codex_home),
+    })
+    .await
+    .map(drop)
+}
+
+/// Why an attended turn is refused where an atom's commands can reach the
+/// app-server, and so answer an approval themselves.
+const ATTENDED_PLATFORM: &str = "attended atoms run on Linux only for now: elsewhere an exec \
+     atom's commands run unconfined, can reach the app-server's socket and could answer an \
+     attended atom's approvals";
+
+/// Why an attended turn is refused when its thread would run on a server
+/// no client finds at the project's link.
+const ATTENDED_UNLINKED: &str = "an attended atom's turn runs only on the app-server named by the \
+     project's app-server.sock, where a person's client finds it: run it under `atomic serve`, \
+     `atomic run` or `atomic runs resume`, which hold the project's execution lock";
+
+/// How long an attended turn may wait, in all, when its atom's budget sets
+/// no time limit: an approval nobody answers does not hold the step for
+/// ever.
+#[cfg(not(test))]
+pub(crate) const ATTENDED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// The same, short, for tests that wait it out.
+#[cfg(test)]
+pub(crate) const ATTENDED_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why an attended turn with no time limit of its own fails at
+/// [`ATTENDED_PATIENCE`].
+const ATTENDED_TIMED_OUT: &str = "the attended turn waited as long as atomic lets one wait, \
+     with nobody answering its approval";
+
+/// Whether attended atoms may run on operating system `os`: only where no
+/// atom's command can reach the app-server's socket, which on Linux every
+/// kind of atom's command runs masked from.
+fn attended_runs_on(os: &str) -> bool {
+    // `scripts/controls/attended-linux-only.row` switches this off.
+    os == "linux"
+}
+
+/// Where the server of threads under `guard` is advertised: the project's
+/// state directory, or, with no project state, the Codex home.
+fn socket_dir_of<'a>(guard: &'a StateGuard, codex_home: &'a Path) -> &'a Path {
+    match guard {
+        StateGuard::Deny(private) => &private.state_dir,
+        StateGuard::NoProjectState => codex_home,
+    }
+}
+
+/// Why an attended turn is refused when its sandbox denies nothing.
+const ATTENDED_UNCONFINED: &str = "an attended atom's turn needs a sandbox that denies atomic's \
+     state: with nothing denied, Codex would offer to run a command its sandbox refused \
+     again without the sandbox, on a person's approval";
+
+/// The approval policy of a thread with `approvals`: an unattended thread
+/// never asks; an attended one asks for every command and file change that
+/// no rule allows, and an approved one still runs in its sandbox.
+fn approval_policy(approvals: crate::typed::Approvals) -> AskForApproval {
+    match approvals {
+        crate::typed::Approvals::Unattended => AskForApproval::Never,
+        // `scripts/controls/attended-policy.row` switches this off.
+        crate::typed::Approvals::Attended => AskForApproval::UnlessTrusted,
+    }
+}
+
 /// Conversation with asynchronous checks between turns. Each turn is
 /// admitted by `meter` before it is submitted and settled once after it.
 #[allow(clippy::too_many_arguments)] // each is one thing every thread needs
@@ -4946,8 +5041,12 @@ where
         config.log_dir = records.join("log");
     }
     config.developer_instructions = spec.developer_instructions.clone();
+    let attended = spec.approvals == crate::typed::Approvals::Attended;
+    if attended && !attended_runs_on(std::env::consts::OS) {
+        bail!(ATTENDED_PLATFORM);
+    }
     config.permissions = Permissions::from_approval_and_profile(
-        Constrained::allow_any(AskForApproval::Never),
+        Constrained::allow_any(approval_policy(spec.approvals)),
         Constrained::allow_any(deny_also(
             permission_profile_with(
                 spec.sandbox,
@@ -4999,6 +5098,14 @@ where
         env.entry("TMPDIR".into())
             .or_insert_with(|| temp.0.display().to_string());
     }
+    // The directories its sandbox lets the thread write, where an approved
+    // file change may write too: none for a read-only thread.
+    let write_roots: Vec<PathBuf> = match spec.sandbox {
+        crate::typed::Sandbox::WorkspaceWrite => std::iter::once(cwd.to_owned())
+            .chain(writable_roots.iter().cloned())
+            .collect(),
+        crate::typed::Sandbox::ReadOnly => Vec::new(),
+    };
     if !writable_roots.is_empty() {
         let mut roots = vec![config.cwd.clone()];
         for root in &writable_roots {
@@ -5022,6 +5129,19 @@ where
         .features
         .set_enabled(Feature::ShellSnapshot, false)
         .context("turn shell snapshots off")?;
+    // An approval never takes a command out of its sandbox: Codex offers to
+    // run a command or patch the sandbox refused once more, unconfined, only
+    // when the thread's sandbox denies nothing, since a denial is enforced
+    // by the sandbox alone. An attended thread with no denial is refused.
+    // `scripts/controls/attended-needs-denials.row` switches this off.
+    if attended
+        && !config
+            .permissions
+            .file_system_sandbox_policy()
+            .has_denied_read_restrictions()
+    {
+        bail!(ATTENDED_UNCONFINED);
+    }
     if let Some(sign_in) = &endpoint.sign_in {
         crate::signin::protected()?;
         // Codex's login restrictions hold for the sign-in as for its own.
@@ -5037,10 +5157,7 @@ where
         records: records.as_deref(),
         endpoint: &endpoint,
         instructions: user_instructions_provider,
-        socket_dir: match guard {
-            StateGuard::Deny(private) => &private.state_dir,
-            StateGuard::NoProjectState => codex_home,
-        },
+        socket_dir: socket_dir_of(guard, codex_home),
     })
     .await?;
     if endpoint.sign_in.is_some() && hosted.auth().auth().await.is_none() {
@@ -5048,6 +5165,11 @@ where
             "no one is signed in with ChatGPT: sign in with `atomic model login`, or configure a \
              model endpoint"
         );
+    }
+    // A person's client finds only the server the project's link names.
+    // `scripts/controls/attended-linked-server.row` switches this off.
+    if attended && !hosted.named_by_link(socket_dir_of(guard, codex_home)) {
+        bail!(ATTENDED_UNLINKED);
     }
     // The thread's atomic tools, on the server's `atomic` MCP server under a
     // token of the thread's own, which only its configuration and its
@@ -5075,7 +5197,13 @@ where
     config.ephemeral = false;
     config.thread_unload_delay = std::time::Duration::ZERO;
     let mut thread = hosted
-        .start_thread(config, tools, spec.thread_name.as_deref())
+        .start_thread(
+            config,
+            tools,
+            spec.thread_name.as_deref(),
+            attended,
+            &write_roots,
+        )
         .await?;
     let thread_id = thread.id.clone();
 
@@ -5123,7 +5251,13 @@ where
             said: None,
         };
         let (turn, progress) = span
-            .run(run_turn(&mut thread, &current, limit.time, &mut recorder))
+            .run(run_turn(
+                &mut thread,
+                &current,
+                // `scripts/controls/attended-bounded.row` switches this off.
+                limit.time.or(attended.then_some(ATTENDED_PATIENCE)),
+                &mut recorder,
+            ))
             .await;
         if let (Err(e), Some(span)) = (&turn, span.span()) {
             // What this turn says of itself, for this step's span and its
@@ -5175,6 +5309,11 @@ where
             break Err(meter_error(e));
         }
         match turn {
+            // An attended turn with no time limit of its own, cut off at
+            // atomic's bound: nobody answered its approval in time.
+            Err(e) if e.downcast_ref::<CutOff>().is_some() && limit.time.is_none() => {
+                break Err(e.context(ATTENDED_TIMED_OUT));
+            }
             // A turn cut off at its reserved time used up the active time
             // its atom had left: the run parks, as at any other cap.
             Err(e) if e.downcast_ref::<CutOff>().is_some() => {
@@ -6075,8 +6214,16 @@ async fn turn(
             // A provider's error can echo what it was sent.
             EventMsg::Error(event) => bail!("{}", crate::redact::excerpt(&event.message, 4096)),
             EventMsg::TurnAborted(_) => bail!("turn aborted"),
-            EventMsg::ExecApprovalRequest(_) => bail!("turn requested exec approval"),
-            EventMsg::ApplyPatchApprovalRequest(_) => bail!("turn requested patch approval"),
+            // An attended thread's approvals wait for a person on a client
+            // of the app-server; atomic's own client leaves them be.
+            // `scripts/controls/attended-command-waits.row` switches this off.
+            EventMsg::ExecApprovalRequest(_) if !thread.attended() => {
+                bail!("turn requested exec approval")
+            }
+            // `scripts/controls/attended-change-waits.row` switches this off.
+            EventMsg::ApplyPatchApprovalRequest(_) if !thread.attended() => {
+                bail!("turn requested patch approval")
+            }
             EventMsg::RequestPermissions(_) => bail!("turn requested permissions"),
             EventMsg::RequestUserInput(_) => bail!("turn requested user input"),
             EventMsg::DynamicToolCallRequest(_) => bail!("turn requested a dynamic tool call"),
