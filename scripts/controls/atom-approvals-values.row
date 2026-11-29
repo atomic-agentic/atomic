@@ -1,0 +1,1 @@
+atom-approvals-values|crates/atomic-core/src/atom.rs|        Some(Value::String(s)) if s == "unattended" => {}|        Some(_) => {} // CONTROL_OFF: any value of approvals loads|-p atomic-agentic-core --lib --features fake-model -- atom::tests::approvals_are_attended_or_unattended_and_attended_only_for_codex_atoms
