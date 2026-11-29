@@ -29,6 +29,16 @@ gets the link that opens it, which atomic prints on a terminal only: run bare
 `atomic` in the project from a terminal for a link to that console. See
 [the local console](../reference/cli.md#the-local-console).
 
+The process running the project's work also hosts Codex's app-server for its
+Codex atoms, named by a link in the project's state directory that keeps its
+name from one process to the next, on Linux and macOS. A second `atomic` in
+the project finds it there and attaches instead of starting a control plane of
+its own, and a stock Codex terminal client attaches to it with
+`codex --remote "unix://$(atomic debug state-dir)/app-server.sock"`, to follow
+the atoms' threads and answer the approvals of atoms that declare
+`approvals: attended`. See
+[attach a Codex client](../reference/cli.md#attach-a-codex-client).
+
 ## Inspect local work before adding a backend
 
 `atomic runs show <run-id>` is the planned built-in inspection path for steps,

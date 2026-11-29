@@ -904,6 +904,120 @@ fn bare_atomic_names_the_console_a_running_serve_already_serves() {
     holder.stop();
 }
 
+/// The state directory of the project at `project`.
+fn state_dir(dir: &Path, project: &Path) -> PathBuf {
+    let out = finished(command(dir, project, &["debug", "state-dir"]));
+    assert!(out.status.success(), "{}", text(&out));
+    PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+/// What bare `atomic` says when it attaches to the control plane whose
+/// app-server answers at `link`.
+fn attached_line(link: &Path) -> String {
+    format!(
+        "atomic: this project's runs are being executed already, and that process's app-server \
+         answers at {l}; attach a Codex client with `codex --remote unix://{l}`",
+        l = link.display()
+    )
+}
+
+/// A second `atomic` in the project finds the running control plane by its
+/// app-server, at the project's link, and attaches to it instead of starting
+/// its own: it names the running serve's console and exits, having executed
+/// and recovered nothing, and the execution lock is still the first one's,
+/// taken once.
+#[test]
+fn a_second_atomic_attaches_to_the_running_control_plane_by_its_app_server() {
+    let dir = scratch("attach");
+    let project = dir.join("project");
+    let link = state_dir(&dir, &project).join("app-server.sock");
+    let (mut holder, default) = start_on_default(|| command(&dir, &project, &["serve"]));
+    assert_eq!(
+        holder.wait_for("Codex clients attach"),
+        format!(
+            "atomic serve: Codex clients attach with `codex --remote unix://{}`",
+            link.display()
+        )
+    );
+    holder.wait_for("serving until stopped");
+    let taken = lock_holder(&dir, &project);
+    assert_eq!(taken.0, holder.child.id());
+
+    let ended = Running::start(with_default(command(&dir, &project, &[]), default))
+        .ends_without("serving the console only");
+    assert_eq!(ended.code, Some(0), "{}", ended.said.join("\n"));
+    assert!(
+        ended.said.contains(&attached_line(&link)),
+        "{}",
+        ended.said.join("\n")
+    );
+    let named = format!(
+        "atomic: another atomic process is executing this project's runs: pid {} (atomic \
+         serve); it serves this project's console at http://{default}/",
+        holder.child.id()
+    );
+    assert!(ended.said.contains(&named), "{}", ended.said.join("\n"));
+    assert!(
+        !ended
+            .said
+            .iter()
+            .any(|l| l.contains("unfinished run(s)") || l.contains("atomic serve:")),
+        "the second atomic started a control plane: {}",
+        ended.said.join("\n")
+    );
+    assert_eq!(lock_holder(&dir, &project), taken);
+    holder.stop();
+}
+
+/// With nothing answering at the project's link, the execution lock
+/// decides: a link to nothing that an earlier process left does not stop a
+/// bare `atomic` from becoming the control plane, which names its own server
+/// there; and with a link that loops on itself in its place, a second bare
+/// `atomic` attaches to nothing and, refused the lock, names the first one's
+/// console.
+#[cfg(unix)]
+#[test]
+fn with_nothing_answering_at_the_link_the_execution_lock_decides() {
+    let dir = scratch("attach-stale");
+    let project = dir.join("project");
+    let state = state_dir(&dir, &project);
+    std::fs::create_dir_all(&state).expect("the state directory");
+    let link = state.join("app-server.sock");
+    let gone = dir.join("gone.sock");
+    std::os::unix::fs::symlink(&gone, &link).expect("a left link");
+    let (mut first, _) = start_on_default(|| command(&dir, &project, &[]));
+    first.wait_for("Codex clients attach");
+    first.wait_for("unfinished run(s)");
+    assert!(
+        !first.seen.contains(&attached_line(&link)),
+        "{}",
+        first.seen.join("\n")
+    );
+    assert_ne!(std::fs::read_link(&link).expect("its own link"), gone);
+
+    std::fs::remove_file(&link).expect("remove its link");
+    std::os::unix::fs::symlink(&link, &link).expect("a link to itself");
+    let ended = Running::start(command(&dir, &project, &[])).ends_without("unfinished run(s)");
+    assert_eq!(ended.code, Some(0), "{}", ended.said.join("\n"));
+    // Refused the lock, it names the holder's console, as it always has.
+    let named = format!(
+        "atomic: another atomic process is executing this project's runs: pid {} (atomic \
+         serve); it serves this project's console at http://",
+        first.child.id()
+    );
+    assert!(
+        ended.said.iter().any(|l| l.starts_with(&named)),
+        "{}",
+        ended.said.join("\n")
+    );
+    assert!(
+        !ended.said.contains(&attached_line(&link)),
+        "attached to a link nothing answers at: {}",
+        ended.said.join("\n")
+    );
+    first.stop();
+}
+
 /// Write the console record `record` for the project at `project`, as a
 /// holder would.
 fn write_record(dir: &Path, project: &Path, record: &serde_json::Value) {

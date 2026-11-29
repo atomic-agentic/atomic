@@ -4995,6 +4995,37 @@ impl SkillInvocationContributor for NoSkillCatalog {
     }
 }
 
+/// Start, unless it runs already, the app-server that threads of
+/// `codex_home` on `endpoint`, under `guard`, run on: the one a turn would
+/// start, with the same records, socket and sign-in. A turn on that home and
+/// sign-in later runs on it. For the holder of a project's execution lock,
+/// which names its server where other clients look (see
+/// [`advertise_app_server`]) before any atom has run.
+pub async fn host_app_server(
+    paths: &CodexPaths,
+    codex_home: &Path,
+    endpoint: &ModelEndpoint,
+    guard: &StateGuard,
+) -> anyhow::Result<()> {
+    if endpoint.sign_in.is_some() {
+        crate::signin::protected()?;
+    }
+    let server_records = codex_records(guard)?;
+    app_server::Hosted::for_plan(app_server::ServerPlan {
+        paths,
+        codex_home,
+        records: server_records.as_deref(),
+        endpoint,
+        instructions: Arc::new(NoHostInstructions),
+        socket_dir: match guard {
+            StateGuard::Deny(private) => &private.state_dir,
+            StateGuard::NoProjectState => codex_home,
+        },
+    })
+    .await
+    .map(drop)
+}
+
 /// Why an attended turn is refused when its sandbox denies nothing.
 const ATTENDED_UNCONFINED: &str = "an attended atom's turn needs a sandbox that denies atomic's \
      state: with nothing denied, Codex would offer to run a command its sandbox refused \

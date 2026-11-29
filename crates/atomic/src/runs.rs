@@ -114,6 +114,9 @@ const PARKING: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a stopping process gives running work to reach a checkpoint.
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
+/// How long bare `atomic` waits for the project's app-server to answer.
+const ATTACH_PATIENCE: Duration = Duration::from_secs(5);
+
 /// `atomic run`.
 #[derive(Debug, Args)]
 pub struct RunArgs {
@@ -1170,6 +1173,16 @@ pub async fn serve(
     atomic_core::runtime::keep_trying_past_the_limit();
     let state = state(project)?;
     let default = console::default_addr()?;
+    // Bare `atomic` attaches first: a process whose app-server answers at
+    // the project's link is executing the project's runs, and this one
+    // starts no control plane of its own. Nothing answering there, the
+    // execution lock decides, as it does for every command.
+    // `scripts/controls/bare-attaches-first.row` switches this off.
+    if args.bare
+        && let Some(link) = answering_app_server(&state).await
+    {
+        return attached(&state, &link, default, &mut signals).await;
+    }
     let plan = if args.no_console {
         Plan::Off
     } else if let Some(addr) = args.console_addr {
@@ -1264,6 +1277,22 @@ pub async fn serve(
         let api = console::Api::new(state.clone(), args.engine.clone());
         console.spawn(api, recorded.then(|| state.clone()))
     });
+    // The app-server its Codex atoms run on, started now, so that a Codex
+    // client or a bare `atomic` finds it at the project's link before any
+    // atom runs. One that cannot start is said: an atom's turn tries again.
+    // `scripts/controls/serve-hosts-app-server.row` switches this off.
+    match engine.host_app_server().await {
+        Ok(()) if cfg!(unix) => atomic_core::redact::Line::new()
+            .plain("atomic serve: Codex clients attach with `codex --remote unix://")
+            .shown(&state.app_server_link().display().to_string())
+            .plain("`")
+            .log(),
+        Ok(()) => {}
+        Err(e) => atomic_core::log_line!(
+            "atomic serve: warning: Codex's app-server did not start: {e:#}; no Codex client \
+             can attach until an atom's turn starts it"
+        ),
+    }
     // Recovery queues unfinished runs before the engine dispatches them. A
     // recorded parallel run from an earlier binary must not bypass the new
     // CLI admission guard through this batch recovery path.
@@ -1475,6 +1504,43 @@ fn holder_pid(held: &anyhow::Error) -> Option<u32> {
         .next()?
         .parse()
         .ok()
+}
+
+/// The project's app-server link, if a server answers there within
+/// [`ATTACH_PATIENCE`]: the one the holder of the execution lock names. A
+/// link that is missing, that an earlier holder left, or that cannot be
+/// read or followed gives none, and the execution lock decides.
+async fn answering_app_server(state: &ProjectState) -> Option<PathBuf> {
+    let link = state.app_server_link();
+    let answers = atomic_core::codex::app_server_answers(&link, ATTACH_PATIENCE)
+        .await
+        .is_ok();
+    // `scripts/controls/bare-attach-needs-answer.row` switches this off.
+    answers.then_some(link)
+}
+
+/// Bare `atomic` attached to the control plane whose app-server answers at
+/// `link`: say so, and how a Codex client attaches, then name its console,
+/// or serve one alone, as when it is refused the execution lock.
+async fn attached(
+    state: &ProjectState,
+    link: &Path,
+    default: std::net::SocketAddr,
+    signals: &mut Signals,
+) -> anyhow::Result<()> {
+    let link = link.display().to_string();
+    atomic_core::redact::Line::new()
+        .plain(
+            "atomic: this project's runs are being executed already, and that process's \
+                app-server answers at ",
+        )
+        .shown(&link)
+        .plain("; attach a Codex client with `codex --remote unix://")
+        .shown(&link)
+        .plain("`")
+        .log();
+    let held = anyhow::Error::new(state.held_by());
+    console_only(state, default, &held, signals).await
 }
 
 /// Bare `atomic` where another process holds the execution lock: if that

@@ -1262,6 +1262,18 @@ fn turn_tmpdir(workspace: &Workspace, spec: &mut TurnSpec, linux: bool) -> Resul
     Ok(())
 }
 
+/// Start the app-server `runtime`'s Codex atoms run on, unless it runs
+/// already (see [`codex::host_app_server`]).
+pub async fn host_app_server(runtime: &CodexRuntime) -> anyhow::Result<()> {
+    codex::host_app_server(
+        &runtime.paths,
+        &runtime.codex_home,
+        &runtime.endpoint,
+        &runtime.guard,
+    )
+    .await
+}
+
 /// Run `spec` as one turn on a fresh thread of `runtime`, in a workspace
 /// `backend` opens from the runtime's directory with the spec's sandbox,
 /// writable roots and environment, and return the final message. For tools

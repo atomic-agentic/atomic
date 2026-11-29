@@ -123,7 +123,10 @@ terminal client.
 - **Attach first.** atomic looks for a local `atomic serve` on its Unix socket,
   then for a `--remote` URL or a configured remote. An exclusive lock on the
   project's state directory guarantees that two processes never run workflows
-  against the same database.
+  against the same database. From v0.3 the local half is built: bare `atomic`
+  probes the project's `app-server.sock`, which the lock's holder names its
+  app-server by and starts as it starts, and attaches when a server answers
+  there; with nothing answering, the lock decides.
 - **Closing a client.** Closing a client that is attached to a service running
   on its own leaves the service up. In all-in-one mode, closing the client stops
   the runtime inside it, and nothing hands the work to a background process.

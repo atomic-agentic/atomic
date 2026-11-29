@@ -698,6 +698,17 @@ impl ProjectState {
         hex(&token).then_some(LockHolder { pid, owner, token })
     }
 
+    /// The refusal a command taking the execution lock now would be given
+    /// while another process holds it, naming that process as it said who
+    /// it is, without taking or trying the lock.
+    pub fn held_by(&self) -> LockError {
+        let path = self.lock_file();
+        LockError::Held {
+            owner: holder(&path),
+            path,
+        }
+    }
+
     /// Take the project's execution lock for `command`, or say who holds it.
     /// The state directory must exist.
     pub fn lock_execution(&self, command: &str) -> Result<ExecutionLock, LockError> {

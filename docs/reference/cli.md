@@ -479,7 +479,18 @@ or eval reports: no `--json` command prints them today.
 
 Bare `atomic`, with no command, in a project is `atomic serve` with the console,
 on a shared store too, since it is the operator's own command on this machine
-(it says so there). It takes the execution lock before the console's address.
+(it says so there). It attaches first: when an app-server answers, within 5
+seconds, at the project's link `<state>/app-server.sock` (see
+[attach a Codex client](#attach-a-codex-client)), another process is
+executing the project's runs, and bare `atomic` starts no control plane of its
+own. It says that the server answers there and how to attach a Codex client,
+takes no lock and recovers nothing, and goes on as below for a process that
+holds the lock. A link that is missing, that names a server that has stopped,
+or that cannot be followed leaves the decision to the execution lock, which it
+takes before the console's address. `atomic serve`, and bare `atomic` holding
+the lock, start that app-server before recovering any run and print `atomic
+serve: Codex clients attach with ...` with the link; one that cannot start is a
+warning, and an atom's turn starts it later.
 Holding the lock, it first says how many unfinished runs the project has and
 that it resumes them, as `atomic serve` does, until Ctrl-C stops it; when
 another program holds `127.0.0.1:7357`, it serves the console at a free
