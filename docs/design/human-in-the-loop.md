@@ -107,6 +107,20 @@ process:
 | `atomic` | Graph reads and proposals, messages, workflow status, `workflow_start` | Models and people |
 | `atomic-admin` | Gate decisions (approve, reject), run control (cancel, retry, fork, pause), taking an atom over, and settling an `outcome_unknown` effect | People only, through a direct tool call from a client |
 
+The `atomic` server is built for Codex atoms from v0.3, with the graph tools
+so far (see [availability](../reference/availability.md)). It runs on a
+loopback port beside the hosted app-server, and each atom thread's
+configuration names it with a bearer token drawn for that thread alone, so a
+call is always served as the thread whose token it carries: nothing in a
+request's arguments or metadata chooses another caller. It lists only tools
+from a fixed model-safe set, and a thread offered any other name does not
+start, so an admin action cannot be listed there by mistake. atomic checks
+every call's arguments against the tool's full JSON Schema before the tool
+runs, and a graph write is a proposal in the attempt's private candidate
+batch, which is published only through the candidate's own review.
+`atomic-admin`, not built yet, is a second server: no model is offered its
+tools, and a client calls them directly with `mcpServer/tool/call`.
+
 What protects the admin tools is not that models cannot see them. Each admin
 call has to present a human credential that the sandbox has no way to read. On
 a laptop that is a per-user token in the OS keyring, used over an admin socket

@@ -229,6 +229,38 @@ turns on atom threads. The commands of a Codex atom's turn, which run in
 Codex's sandbox, cannot reach it, nor on Linux can an exec atom's commands,
 which run under the same sandbox helper; on macOS an exec atom's commands run
 unconfined and can.
+A Codex atom given atomic's graph tools (a step that claims a graph item and
+runs in a worktree) reaches them through atomic's `atomic` MCP server, not as
+tools of its own thread: one server for each hosted app-server, on a loopback
+port, speaking MCP's Streamable HTTP with rmcp at Codex's pinned revision. The
+thread's configuration names the server with a bearer token
+drawn for that thread and forgotten when it stops, with the MCP sessions it
+opened; a request without a token the server knows is refused, a session
+serves only the token that opened it, and each call is served with the tools
+of the thread its own token was drawn for. Codex's MCP client cannot be told
+to skip proxies, so a turn whose requests to the server it would send by a
+proxy is refused before its thread starts, naming `NO_PROXY` as the fix. The
+decision is the client's own, asked of the same matcher: the proxy variables
+(`HTTP_PROXY` or `ALL_PROXY`, in either case, the first of each pair that
+holds text, with `HTTP_PROXY` ignored in a CGI request) and, on macOS and
+Windows, the system's proxy settings, whose bypass list it does not read, so a
+system HTTP proxy there refuses the turn unless `NO_PROXY` names `127.0.0.1`.
+The server holds at most 128 connections and closes one that sends no request
+headers within 10 seconds; another process of the same user that holds all
+128 makes every atom thread given atomic tools fail to start. A call whose
+caller sends MCP's cancellation notice is dropped where it stands once the
+notice arrives. If the server cannot listen when its app-server starts, only
+threads given atomic tools fail, until the process is restarted. The server lists only model-safe tools:
+`graph_ready` and `graph_show`, and the proposals `graph_create`,
+`graph_close`, `graph_dep_add` and `graph_remember`, which land in the
+attempt's private candidate batch and commit nothing. A thread offered any
+other name does not start. Every call's arguments are checked against the
+tool's full JSON Schema before the tool runs. The model sees the tools in the
+`mcp__atomic` namespace, and a client of the socket can call them on an atom's
+thread, as that atom, with `mcpServer/tool/call`; a thread another client
+starts has no `atomic` server. Message tools, workflow status and
+`workflow_start` are not on it yet, and `atomic-admin`, the server for gate
+decisions and the other human-only actions, is not built.
 On a ChatGPT sign-in the server also looks up, at the ChatGPT backend and only
 over HTTPS, the workspace the sign-in routes to, as Codex's own clients do.
 The process that holds the project's execution lock also names its server

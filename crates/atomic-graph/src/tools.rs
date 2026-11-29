@@ -212,38 +212,32 @@ impl NativeToolHost for GraphTurnTools {
                 description: "List committed ready graph items.",
                 parameters: json!({"type":"object","additionalProperties":false,
                     "required":["limit"],"properties":{"limit":{"type":"integer","minimum":1,"maximum":100}}}),
-                external_context: true,
             },
             NativeToolSpec {
                 name: "graph_show",
                 description: "Show an item with this attempt's provisional graph proposals overlaid.",
                 parameters: json!({"type":"object","additionalProperties":false,
                     "required":["item_id"],"properties":{"item_id":{"type":"string","minLength":1,"maxLength":160}}}),
-                external_context: true,
             },
             NativeToolSpec {
                 name: "graph_create",
                 description: "Propose an item in this attempt's private candidate batch; it is not committed.",
                 parameters: proposal_schema(0),
-                external_context: false,
             },
             NativeToolSpec {
                 name: "graph_close",
                 description: "Propose a close intent; it is not committed.",
                 parameters: proposal_schema(1),
-                external_context: false,
             },
             NativeToolSpec {
                 name: "graph_dep_add",
                 description: "Propose a graph edge; it is not committed.",
                 parameters: proposal_schema(2),
-                external_context: false,
             },
             NativeToolSpec {
                 name: "graph_remember",
                 description: "Propose a note; it is not committed.",
                 parameters: proposal_schema(3),
-                external_context: false,
             },
         ]
     }

@@ -2530,7 +2530,8 @@ fn graph_tool_followup_publishes_with_candidate_and_replays_after_crash() {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let model = FakeModel::respond(move |request| {
             match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 => Reply::Tool {
+                0 => Reply::McpTool {
+                    server: "atomic".into(),
                     name: "graph_create".into(),
                     arguments: json!({
                         "title":"Tool follow-up", "body":"Agent-authored follow-up",
@@ -2538,19 +2539,10 @@ fn graph_tool_followup_publishes_with_candidate_and_replays_after_crash() {
                     }),
                 },
                 1 => {
-                    let provisional_id = request["input"]
-                        .as_array()
-                        .and_then(|input| {
-                            input
-                                .iter()
-                                .rev()
-                                .find(|item| item["type"] == "function_call_output")
-                        })
-                        .and_then(|item| item["output"].as_str())
-                        .and_then(|output| serde_json::from_str::<Value>(output).ok())
-                        .and_then(|receipt| receipt["provisional_id"].as_str().map(str::to_owned));
+                    let provisional_id = proposed_id_from_tool_receipt(request);
                     match provisional_id {
-                        Some(from) => Reply::Tool {
+                        Some(from) => Reply::McpTool {
+                            server: "atomic".into(),
                             name: "graph_dep_add".into(),
                             arguments: json!({
                                 "from":from, "kind":"discovered-from", "to":CHILDREN[0],
@@ -2741,7 +2733,9 @@ fn proposed_id_from_tool_receipt(request: &Value) -> Option<String> {
         .find(|entry| entry["type"] == "function_call_output")?
         .get("output")?
         .as_str()
-        .and_then(|output| serde_json::from_str::<Value>(output).ok())?
+        // An MCP tool's output, as Codex passes it to the model.
+        .and_then(|output| output.split_once("\nOutput:\n"))
+        .and_then(|(_, output)| serde_json::from_str::<Value>(output).ok())?
         .get("provisional_id")?
         .as_str()
         .map(str::to_owned)
@@ -2754,17 +2748,20 @@ fn reviewer_rejected_close_and_followup_leave_committed_graph_unchanged() {
         let due_at = 1_900_000_000_000_i64;
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let model = FakeModel::respond(move |request| match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-            0 => Reply::Tool {
+            0 => Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_create".into(),
                 arguments: json!({"title":title,"body":"Proposed by the atom",
                     "kind":"task","priority":2,"parent":CHILDREN[0],"due_at":due_at}),
             },
-            1 => Reply::Tool {
+            1 => Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_dep_add".into(),
                 arguments: json!({"from":proposed_id_from_tool_receipt(request).expect("create receipt"),
                     "kind":"discovered-from","to":CHILDREN[0]}),
             },
-            2 => Reply::Tool {
+            2 => Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_close".into(),
                 arguments: json!({"item_id":CHILDREN[0],"reason":"Proposed close"}),
             },
@@ -2844,12 +2841,14 @@ fn dated_agent_followup_reaches_review_before_publication() {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let continue_review = release.join("continue-review");
         let model = FakeModel::respond(move |request| match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-            0 => Reply::Tool {
+            0 => Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_create".into(),
                 arguments: json!({"title":title,"body":"Untrusted atom text",
                     "kind":"task","priority":2,"parent":CHILDREN[0],"due_at":due_at}),
             },
-            1 => Reply::Tool {
+            1 => Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_dep_add".into(),
                 arguments: json!({"from":proposed_id_from_tool_receipt(request).expect("create receipt"),
                     "kind":"discovered-from","to":CHILDREN[0]}),
@@ -2945,7 +2944,8 @@ fn dated_agent_followup_reaches_review_before_publication() {
 fn graph_tool_proposal_without_review_binding_refuses_before_reviewer() {
     on_codex_runtime(async {
         let model = FakeModel::start(vec![
-            Reply::Tool {
+            Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_create".into(),
                 arguments: json!({
                     "title":"Hidden follow-up", "body":"Must be reviewed",
@@ -3006,7 +3006,8 @@ fn graph_tool_proposal_without_review_binding_refuses_before_reviewer() {
 fn graph_tool_proposal_without_any_reviewer_never_publishes() {
     on_codex_runtime(async {
         let model = FakeModel::start(vec![
-            Reply::Tool {
+            Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_create".into(),
                 arguments: json!({
                     "title":"Unreviewed follow-up", "body":"Must be reviewed",

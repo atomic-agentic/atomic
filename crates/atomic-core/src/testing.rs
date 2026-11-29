@@ -36,6 +36,17 @@ pub enum Reply {
     /// Several function calls in one response, each `(call id, tool name,
     /// arguments)`, in order. Streamed only, on a Responses call.
     Calls(Vec<(String, String, Value)>),
+    /// A function call to a tool of the named MCP server, as Codex lists
+    /// it to the model: by its own name, in the server's namespace,
+    /// `mcp__<server>`.
+    McpTool {
+        /// The MCP server's name, such as `atomic`.
+        server: String,
+        /// The tool's name.
+        name: String,
+        /// Its arguments.
+        arguments: Value,
+    },
     /// An HTTP error with this status and body.
     Http {
         /// The status code.
@@ -148,14 +159,34 @@ pub fn run_trusting_test_ca(test: &str, env: &[(&str, &str)]) {
 /// Run the ignored test `test` (its full path) of this test binary in a
 /// process of its own, with `env`, and panic unless that one test passes.
 pub fn run_test_in_own_process(test: &str, env: &[(&str, &str)]) {
-    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-        .args([
-            "--ignored",
-            "--exact",
-            test,
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let env: Vec<(&str, &std::ffi::OsStr)> = env
+        .iter()
+        .map(|(name, value)| (*name, std::ffi::OsStr::new(*value)))
+        .collect();
+    run_test_in_own_process_with(test, &[], &env);
+}
+
+/// [`run_test_in_own_process`], with the variables `removed` taken out of
+/// the child's environment before `env` is added, and values that need not
+/// be text.
+pub fn run_test_in_own_process_with(
+    test: &str,
+    removed: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+) {
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    command.args([
+        "--ignored",
+        "--exact",
+        test,
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    for name in removed {
+        command.env_remove(name);
+    }
+    let out = command
         .envs(env.iter().copied())
         .output()
         .expect("run the test in a process of its own");
@@ -484,6 +515,15 @@ fn output_item(reply: &Reply) -> Value {
             "type": "function_call", "id": "fc_synthetic", "call_id": "call_synthetic",
             "name": name, "arguments": arguments.to_string(), "status": "completed"
         }),
+        Reply::McpTool {
+            server,
+            name,
+            arguments,
+        } => json!({
+            "type": "function_call", "id": "fc_synthetic", "call_id": "call_synthetic",
+            "namespace": format!("mcp__{server}"), "name": name,
+            "arguments": arguments.to_string(), "status": "completed"
+        }),
         Reply::Http { .. }
         | Reply::Delayed { .. }
         | Reply::Gated { .. }
@@ -531,6 +571,18 @@ fn chat_completion(request: &Value, reply: &Reply) -> Value {
             "role": "assistant", "content": null,
             "tool_calls": [{"id": "call_synthetic", "type": "function",
                             "function": {"name": name, "arguments": arguments.to_string()}}]
+        }),
+        // Chat Completions has no namespaces: the call names the tool in
+        // Codex's flat form for MCP tools, `mcp__<server>__<tool>`.
+        Reply::McpTool {
+            server,
+            name,
+            arguments,
+        } => json!({
+            "role": "assistant", "content": null,
+            "tool_calls": [{"id": "call_synthetic", "type": "function",
+                            "function": {"name": format!("mcp__{server}__{name}"),
+                                         "arguments": arguments.to_string()}}]
         }),
         Reply::Text(text) | Reply::WithoutUsage(text) | Reply::Broken(text) => {
             json!({"role": "assistant", "content": text})
