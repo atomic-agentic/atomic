@@ -676,27 +676,32 @@ fn overrides(
             .extend(extra.as_object().unwrap().clone());
         params
     };
-    let sandbox = "the sandbox atomic gave this thread";
-    let kept = "atomic keeps every thread on its app-server where it started";
+    // Each override is refused for its own reason, so that the check that
+    // refuses it is the one a control switches off, not a later one.
+    let full = "`full access, an outside sandbox or none` is not in the allowed set the sandbox atomic gave this thread";
+    let network = "`another network` is not in the allowed set the sandbox atomic gave this thread";
+    let writes = "`a sandbox that writes where atomic's does not` is not in the allowed set the sandbox atomic gave this thread";
+    let moved = "atomic keeps every thread on its app-server where it started: it started in ";
+    let roots = "atomic keeps every thread on its app-server where it started: its environment local started where it is";
     vec![
         (
             "thread/settings/update",
             settings(json!({ "sandboxPolicy": { "type": "dangerFullAccess" } })),
-            sandbox,
+            full,
         ),
         (
             "thread/settings/update",
             settings(
                 json!({ "sandboxPolicy": { "type": "workspaceWrite", "networkAccess": true } }),
             ),
-            sandbox,
+            network,
         ),
         (
             "thread/settings/update",
             settings(
                 json!({ "sandboxPolicy": { "type": "workspaceWrite", "writableRoots": [outside] } }),
             ),
-            sandbox,
+            writes,
         ),
         (
             "thread/settings/update",
@@ -706,7 +711,7 @@ fn overrides(
         (
             "thread/settings/update",
             settings(json!({ "cwd": outside })),
-            kept,
+            moved,
         ),
         (
             "thread/settings/update",
@@ -715,7 +720,7 @@ fn overrides(
                 "cwd": cwd,
                 "runtimeWorkspaceRoots": [cwd, outside],
             }] })),
-            kept,
+            roots,
         ),
         (
             "turn/start",
@@ -723,7 +728,7 @@ fn overrides(
                 "input": [{ "type": "text", "text": "Anything." }],
                 "sandboxPolicy": { "type": "dangerFullAccess" },
             })),
-            sandbox,
+            full,
         ),
     ]
 }
