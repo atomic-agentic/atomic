@@ -9,7 +9,7 @@ against it.
 | [`codex.toml`](codex.toml) | [openai/codex](https://github.com/openai/codex), the `codex-rs` workspace, built from atomic's fork [atomic-agentic/codex](https://github.com/atomic-agentic/codex) |
 | [`lock-exceptions.toml`](lock-exceptions.toml) | Where `Cargo.lock` differs from Codex's lockfile at the pinned revision, each with its reason. `Cargo.lock` starts from Codex's, and `scripts/lock-check.sh` fails on any unlisted difference |
 | [`v8.toml`](v8.toml) | The prebuilt V8 archives atomic links, pinned by SHA-256 per target (`scripts/v8-archive.sh` verifies them), and V8 versions `Cargo.lock` holds but never builds, each with its reason. `scripts/lock-check.sh` fails when more than one other V8 version is locked; see [one V8](#one-v8) |
-| [`forks.toml`](forks.toml) | Every fork the build uses, with its pinned revision: the Codex fork, the durare fork and the sqlx fork. `scripts/forks-check.sh` checks it against `Cargo.lock` |
+| [`forks.toml`](forks.toml) | Every fork the build uses, with its pinned revision: atomic's Codex and durare forks, and the forks Codex uses (sqlx, rusty_v8, crossterm) or Astro's compiler uses (Oxc). `scripts/forks-check.sh` checks it against `Cargo.lock`, and `scripts/lock-check.sh` checks that every crate Codex's lockfile takes from git resolves to Codex's version and source |
 
 ## Codex
 
@@ -56,7 +56,19 @@ when the pin moves.
 | `.git` is read-only under `workspace-write` | Added as a default read-only subpath of each project root, with `.agents`, `.codex` and `.aws` | `protocol/src/permissions.rs` |
 | V8 stays out of the core path | Only `code-mode-runtime` depends on `v8`, and only `code-mode-host` depends on it. `core`, `app-server` and `tools` depend on `codex-code-mode`, which does not | the crates' `Cargo.toml` files |
 | Crates atomic uses exist | `core-api`, `ext/extension-api`, `app-server`, `arg0`, `thread-manager-sample` | directory listing |
+| The terminal client's entry point | `codex_tui::run_main(Cli, Arg0DispatchPaths, LoaderOverrides, Option<RemoteAppServerEndpoint>)`, `codex_tui::resolve_remote_addr`, and `Cli::no_daemon`, which keeps the client off Codex's shared background daemon; `sqlite_home` and `log_dir` move its state databases and logs out of the Codex home | `tui/src/lib.rs`, `tui/src/cli.rs`, `core/src/config/mod.rs` |
 | The sample uses one Codex crate | `thread-manager-sample` depends only on `codex-core-api` | `thread-manager-sample/Cargo.toml` |
+
+### Adding a Codex crate
+
+A Codex crate atomic has not used before can bring dependencies `Cargo.lock`
+does not hold yet, and cargo resolves them to their newest releases rather
+than to Codex's. `scripts/lock-check.sh` lists each one ("is not in Codex's
+lockfile"); pin it to Codex's version with
+`cargo update -p <crate>@<version> --precise <Codex's version>`, dependents
+first where one requires the other's newer release. A bump needs none of
+this: `scripts/codex-bump.sh` reseeds `Cargo.lock` from Codex's lockfile,
+which already holds every crate Codex builds.
 
 ## One V8
 

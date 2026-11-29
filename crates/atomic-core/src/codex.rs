@@ -1346,6 +1346,12 @@ impl StateGuard {
 static PERSON_CODEX_HOME: std::sync::OnceLock<Option<std::ffi::OsString>> =
     std::sync::OnceLock::new();
 
+/// Whether this process started through [`dispatch`], which points
+/// `CODEX_HOME` at atomic's own Codex home before any thread starts.
+pub(crate) fn dispatched() -> bool {
+    PERSON_CODEX_HOME.get().is_some()
+}
+
 /// The person's environment, as atomic was started with it: `CODEX_HOME`
 /// as it was before [`dispatch`] replaced it.
 fn person_env(name: &str) -> Option<std::ffi::OsString> {
@@ -2694,6 +2700,12 @@ impl CodexPaths {
     /// executable, run under the helper's name.
     pub fn linux_sandbox(&self) -> Option<&Path> {
         self.0.codex_linux_sandbox_exe.as_deref()
+    }
+
+    /// Codex's own form of these paths, for Codex's terminal client
+    /// ([`crate::codex_client`]).
+    pub(crate) fn arg0(&self) -> Arg0DispatchPaths {
+        self.0.clone()
     }
 
     /// Paths for a process that did not start through [`dispatch`], such as
