@@ -5770,11 +5770,12 @@ pub(crate) fn point_at_endpoint(
 
 /// The provider atomic registers for `endpoint`, which has no sign-in, as
 /// [`point_at_endpoint`] makes it, with the proxy rules `codex_home`'s
-/// configuration and the machine's requirements set.
+/// configuration and the machine's requirements set, and whether those
+/// rules follow the system's proxy settings.
 pub(crate) async fn endpoint_provider(
     endpoint: &ModelEndpoint,
     codex_home: &Path,
-) -> anyhow::Result<codex_model_provider_info::ModelProviderInfo> {
+) -> anyhow::Result<(codex_model_provider_info::ModelProviderInfo, bool)> {
     let bootstrap = load_config_toml_with_layer_stack(
         codex_home,
         None,
@@ -5800,7 +5801,7 @@ pub(crate) async fn endpoint_provider(
         |name| std::env::var(name).ok(),
         respect_system_proxy,
     )?;
-    Ok(provider)
+    Ok((provider, respect_system_proxy))
 }
 
 /// Codex's login settings for a sign-in kept in `codex_home`, as a

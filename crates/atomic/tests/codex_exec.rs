@@ -430,6 +430,8 @@ struct Child {
     /// The project's state directory, whose denials the session has;
     /// `None` for none.
     state_dir: Option<PathBuf>,
+    /// The directory whose state the session has.
+    root: PathBuf,
     args: Vec<String>,
 }
 
@@ -457,6 +459,7 @@ fn codex_exec_child() {
                 Some(dir) => atomic_core::codex::StateGuard::deny_state_dir(dir).unwrap(),
                 None => atomic_core::codex::StateGuard::NoProjectState,
             },
+            root: child.root,
         };
         let code = match exec.run(&paths).await {
             Ok(code) => code,
@@ -524,6 +527,7 @@ fn exec_refuses_another_codex_home() {
         codex_home: other.clone(),
         records: s.dir.join("private/codex"),
         state_dir: Some(s.dir.join("state")),
+        root: s.work(),
         args: vec!["p".into()],
     });
     assert_eq!(
@@ -547,6 +551,7 @@ fn exec_refuses_a_session_with_no_denials() {
         codex_home: home,
         records: s.dir.join("private/codex"),
         state_dir: None,
+        root: s.work(),
         args: vec!["p".into()],
     });
     assert_eq!(
@@ -570,6 +575,7 @@ fn exec_refuses_records_it_cannot_make_private() {
         codex_home: home,
         records: records.clone(),
         state_dir: Some(s.dir.join("state")),
+        root: s.work(),
         args: vec!["p".into()],
     });
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -602,6 +608,94 @@ fn exec_refuses_commands_on_another_machine() {
         ),
         "{stderr}"
     );
+    assert_eq!(model.calls(), 0, "nothing reached the model");
+}
+
+/// A working directory outside the directory whose state atomic exec has
+/// is refused: the session's records and denials would be another's.
+#[test]
+fn exec_refuses_a_working_directory_outside_its_state() {
+    let rt = runtime();
+    let model = rt.block_on(FakeModel::start(Vec::new())).unwrap();
+    let s = Scratch::new("outside-cwd");
+    let outside = s.dir.join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    let out = s.run(s.atomic(
+        &model.base_url(),
+        &["exec", "-C", outside.to_str().unwrap(), "p"],
+    ));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "error: the working directory {} is outside {}, whose state atomic exec was started \
+             with: run atomic exec from inside it",
+            outside.display(),
+            s.work().display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(model.calls(), 0, "nothing reached the model");
+}
+
+/// A Codex sign-in in the Codex home refuses the session: Codex would sign
+/// in with it, and fetch what a workspace manages for it.
+#[test]
+fn exec_refuses_a_codex_sign_in_in_its_codex_home() {
+    let rt = runtime();
+    let model = rt.block_on(FakeModel::start(Vec::new())).unwrap();
+    let s = Scratch::new("codex-auth");
+    let auth = s.state_dir().join("codex/auth.json");
+    std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+    std::fs::write(&auth, "{}").unwrap();
+    let out = s.run(s.atomic(&model.base_url(), &["exec", "p"]));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "error: {} holds a Codex sign-in, which atomic exec does not use: remove it",
+            auth.display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(model.calls(), 0, "nothing reached the model");
+}
+
+/// A `PATH` through which Codex, running git outside the sandbox, could run
+/// a program a command made is refused: a relative entry, and one inside
+/// the working directory.
+#[test]
+fn exec_refuses_a_path_a_command_could_plant_a_program_on() {
+    let rt = runtime();
+    let model = rt.block_on(FakeModel::start(Vec::new())).unwrap();
+    let s = Scratch::new("path");
+    let system = std::env::var("PATH").unwrap();
+    let inside = s.work().join("bin");
+    for (path, said) in [
+        (
+            format!("bin:{system}"),
+            "error: PATH holds \"bin\", which is not an absolute directory: Codex runs git from \
+             it outside the sandbox, so a program a command made there would run unconfined"
+                .to_owned(),
+        ),
+        (
+            format!("{}:{system}", inside.display()),
+            format!(
+                "error: PATH holds {}, inside {}, the session's working or temporary directory: \
+                 Codex runs git from PATH outside the sandbox, so a program put there would run \
+                 unconfined",
+                inside.display(),
+                s.work().display()
+            ),
+        ),
+    ] {
+        let mut command = s.atomic(&model.base_url(), &["exec", "p"]);
+        command.env("PATH", &path);
+        let out = s.run(command);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{path}: {stderr}");
+        assert!(stderr.contains(&said), "{path}: {stderr}");
+    }
     assert_eq!(model.calls(), 0, "nothing reached the model");
 }
 
@@ -680,6 +774,96 @@ fn exec_edits_a_file_in_its_working_directory() {
         tool_outputs(&model).contains("wrote-it"),
         "{}",
         tool_outputs(&model)
+    );
+}
+
+/// The session's commands get Codex's core variables, the time zone and
+/// locale, and the session's own temporary directory, and nothing
+/// else of atomic's environment: not the variable that holds the endpoint's
+/// key, whatever it is called, nor any other credential. They reach no
+/// network, loopback included.
+// needs_sandbox
+#[cfg(feature = "sandbox-tests")]
+#[test]
+fn exec_commands_get_a_narrow_environment_and_no_network() {
+    support::require_sandbox();
+    let rt = runtime();
+    let probe = rt.block_on(FakeModel::start(Vec::new())).unwrap();
+    let port = probe
+        .base_url()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cmd = format!(
+        "env; echo; python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {port}), 2)'; \
+         echo net=$?; echo looked"
+    );
+    let model = rt
+        .block_on(FakeModel::start(vec![
+            Reply::Tool {
+                name: "exec_command".into(),
+                arguments: serde_json::json!({"cmd": cmd, "yield_time_ms": 20000}),
+            },
+            Reply::Text(ANSWER.into()),
+            Reply::Text("A title".into()),
+        ]))
+        .unwrap();
+    let s = Scratch::new("environment");
+    let state = s.state_dir();
+    let mut command = s.atomic(&model.base_url(), &["exec", "Look at the environment."]);
+    for (name, value) in [
+        // The endpoint's key, in a variable whose name no pattern withholds.
+        ("ATOMIC_MODEL_API_KEY_ENV", "LC_LLM_CREDENTIAL"),
+        ("LC_LLM_CREDENTIAL", "canary-endpoint-key"),
+        ("FOO_TOKEN", "canary-token"),
+        ("MYSQL_PWD", "canary-mysql"),
+        ("REDIS_URL", "redis://user:canary-redis@db"),
+        ("TZ", "UTC"),
+        ("LANG", "C.UTF-8"),
+        ("LC_TIME", "C"),
+    ] {
+        command.env(name, value);
+    }
+    let out = s.run(command);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let seen = tool_outputs(&model);
+    assert!(seen.contains("looked"), "the command ran: {seen}");
+    for canary in [
+        "canary-endpoint-key",
+        "canary-token",
+        "canary-mysql",
+        "canary-redis",
+    ] {
+        assert!(
+            !seen.contains(canary),
+            "{canary} reached the command: {seen}"
+        );
+    }
+    for given in [
+        "TZ=UTC",
+        "LANG=C.UTF-8",
+        "LC_TIME=C",
+        &format!("HOME={}", s.home().display()),
+        "PATH=",
+    ] {
+        assert!(seen.contains(given), "{given} was given: {seen}");
+    }
+    let tmp = format!("TMPDIR={}", state.join("tmp/turn-").display());
+    assert!(seen.contains(&tmp), "the session's own TMPDIR: {seen}");
+    assert!(seen.contains("net=1"), "no network: {seen}");
+    assert_eq!(
+        probe.calls(),
+        0,
+        "nothing reached loopback from the command"
     );
 }
 

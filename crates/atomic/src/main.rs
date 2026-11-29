@@ -497,6 +497,7 @@ async fn exec_run(
         records: state.codex_records(),
         endpoint,
         guard,
+        root: state.root().to_owned(),
     }
     .run(paths)
     .await

@@ -323,17 +323,23 @@ under **session permissions**:
   history, and browser profiles. Codex's home is readable and never writable.
 - **No network** for commands, local sockets included, and **no approvals**:
   a command the sandbox refuses fails, and nothing escalates it.
-- **Environment**: yours, without atomic's own variables, `OPENAI_*`,
-  `CODEX_*`, `AWS_*`, `*_API_KEY`, `PG*`, `DATABASE_URL`, or any variable whose
-  name holds `KEY`, `SECRET` or `TOKEN`.
+- **Environment**: `PATH`, `SHELL`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+  `LC_*`, `TZ`, `TMPDIR`, `TEMP` and `TMP` from yours, the last three
+  replaced in a writable session by its temporary directory, and Codex's own
+  (`TERM=dumb`, `NO_COLOR`, its pagers and its `CODEX_*` session variables).
+  Never one whose name holds `KEY`, `SECRET` or `TOKEN`, matches `ATOMIC_*`,
+  `OPENAI_*`, `CODEX_*` (Codex's own aside), `AWS_*`, `*_API_KEY`, `PG*` or
+  `DATABASE_URL`, or is the variable the endpoint's key is in
+  (`ATOMIC_MODEL_API_KEY_ENV`), which may not be one of the core names above.
 
 The model is atomic's configured endpoint and model (`ATOMIC_MODEL_BASE_URL`,
 `ATOMIC_MODEL`, `ATOMIC_MODEL_API_KEY_ENV`, or what atomic detects), never a
 provider or sign-in of `~/.codex`; a ChatGPT sign-in is refused for now.
 Nothing of the session is saved, so there is nothing to resume or fork. Codex
 keeps its state databases and logs in the project's private records. Codex's
-update check, plugins, apps and connectors, browser and computer use, image
-generation, web search, memories, analytics and feedback are off. Codex reads
+update check, plugins, hooks, apps and connectors, browser and computer use,
+image generation, web search, memories, analytics, feedback and metrics export
+are off. Codex reads
 the working directory's own instructions (`AGENTS.md`) as it would in
 `codex exec`.
 
@@ -351,9 +357,18 @@ Refused, before anything starts: `--dangerously-bypass-approvals-and-sandbox`
 and any other `-c` setting. Before the session starts, atomic also checks the
 configuration Codex resolves from every layer it reads, the machine's managed
 configuration included, and refuses one whose file access, network,
-approvals, command environment, model provider or features differ from the
-above; it refuses too when Codex would run the commands on another machine
-(`CODEX_EXEC_SERVER_URL`, or an `environments.toml` in Codex's home).
+approvals, command environment, model provider or proxy rules differ from the
+above, that turns on a feature Codex does not have on by default or one
+atomic turns off (hooks among them), that names an MCP server, a `notify`
+program or a telemetry exporter (each runs outside the sandbox), or that keeps
+Codex's databases or logs outside the private records. It refuses, too, when
+Codex would run the commands on another machine (`CODEX_EXEC_SERVER_URL`, or
+an `environments.toml` in Codex's home), when Codex's home holds a sign-in of
+its own (`auth.json`), when `--cd` names a directory outside the project (or,
+outside a project, outside the directory atomic exec was run in), and when
+`PATH` holds a relative entry or one inside the working directory or the
+session's temporary directory, since Codex runs `git` from `PATH` outside the
+sandbox.
 
 ## Serve and attach
 

@@ -31,20 +31,28 @@
 //! - **No network**, local sockets included.
 //! - **No approvals**: a command the sandbox refuses is refused, never
 //!   escalated, and no model reviewer approves one.
-//! - **Environment**: the person's, without atomic's own variables, model
-//!   and cloud credentials, database connections, or any variable whose name
-//!   holds `KEY`, `SECRET` or `TOKEN`.
+//! - **Environment**: only [`CORE_VARIABLES`] and [`PASSED_VARIABLES`] of
+//!   the person's, with every other `LC_*` (a writable session's own
+//!   temporary directory as `TMPDIR`, `TEMP` and `TMP`), and none whose name holds `KEY`, `SECRET`
+//!   or `TOKEN`, matches atomic's own or Codex's settings, model or cloud
+//!   credentials and database connections, or is the one the endpoint's key
+//!   is kept in.
 //!
 //! The model is atomic's configured endpoint, never a sign-in or provider
 //! from `~/.codex`. The session is not saved: Codex keeps no transcript of
 //! it, so it cannot be resumed or forked. Codex's update check, plugins,
-//! apps and connectors, browser and computer use, image generation, web
-//! search, memories, analytics and feedback are off, as for atoms' threads.
+//! hooks, apps and connectors, browser and computer use, image generation,
+//! web search, memories, analytics, feedback and metrics export are off.
 //!
 //! The configuration Codex resolves from all its layers (the machine's,
 //! the Codex home's, the checkout's and the command line's) is checked
-//! before the session starts; one whose permissions, approvals, provider or
-//! command environment differ from atomic's is refused.
+//! before the session starts. One is refused whose file access, network,
+//! approvals, command environment, model provider or proxy rules differ from
+//! atomic's, that turns on a feature Codex does not have on by default or
+//! one atomic turns off, that names an MCP server, a program to run after
+//! each turn or a telemetry exporter (all run outside the sandbox, from
+//! atomic's process), or that keeps Codex's databases or logs outside the
+//! private records.
 
 use super::toml_path;
 use crate::codex::{CodexPaths, ModelEndpoint, StateGuard};
@@ -61,6 +69,24 @@ use std::path::{Path, PathBuf};
 
 /// The name the command line is parsed under, in its usage and errors.
 const COMMAND: &str = "atomic exec";
+
+/// The variables a session's commands take from atomic's environment, as
+/// Codex's core inheritance does at the pinned revision (`PATH`, `SHELL`,
+/// `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE` and the temporary
+/// directory variables, which the session's own replace): what a command
+/// needs to run as the person in their shell.
+const CORE_VARIABLES: &[&str] = &[
+    "PATH", "SHELL", "TMPDIR", "TEMP", "TMP", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME",
+    "USER",
+];
+
+/// Variables a session's commands are given from atomic's environment
+/// besides [`CORE_VARIABLES`], with every other `LC_*`: the time zone,
+/// which tools read to format their output. None whose name holds `KEY`,
+/// `SECRET` or `TOKEN`, or names the endpoint's key. (Codex sets the
+/// terminal's variables itself, `TERM=dumb` and `NO_COLOR` among them, with
+/// its pagers and its own `CODEX_*` session variables.)
+const PASSED_VARIABLES: &[&str] = &["TZ"];
 
 /// The permission profile atomic names for the session in Codex's settings.
 const PROFILE: &str = "atomic-session";
@@ -95,6 +121,11 @@ pub struct Exec {
     /// [`StateGuard::for_project`]'s denials. Only [`StateGuard::Deny`] is
     /// taken.
     pub guard: StateGuard,
+    /// The directory whose state the session has: the project's root, or
+    /// the directory atomic was run in outside a project. A working
+    /// directory (`--cd`) outside it is refused, since its state, and so
+    /// its records and denials, would be another's.
+    pub root: PathBuf,
 }
 
 /// The command line, as Codex's own `codex-exec` binary parses it: root
@@ -122,11 +153,15 @@ impl Exec {
     ///
     /// Refused with an error, before anything starts: a process that did
     /// not start through [`crate::codex::dispatch`], a `CODEX_HOME` that is
-    /// not [`Exec::codex_home`], no denials to hold, a ChatGPT sign-in, a
-    /// working directory that is not a directory, a records directory that
-    /// cannot be made private, no sandbox helper to enforce the denials
-    /// with (Linux), Windows, commands that would run on another machine,
-    /// and a configuration whose resolved permissions differ from atomic's.
+    /// not [`Exec::codex_home`], no denials to hold, a ChatGPT sign-in or a
+    /// Codex sign-in in the Codex home, a working directory that is not a
+    /// directory or is outside [`Exec::root`], a `PATH` entry that is
+    /// relative or inside the working directory or the session's temporary
+    /// directory, a records
+    /// directory that cannot be made private, no sandbox helper to enforce
+    /// the denials with (Linux), Windows, commands that would run on another
+    /// machine, and a configuration whose resolved permissions differ from
+    /// atomic's.
     pub async fn run(self, paths: &CodexPaths) -> anyhow::Result<i32> {
         // `scripts/controls/codex-exec-dispatched.row` switches this off.
         if !crate::codex::dispatched() {
@@ -198,6 +233,37 @@ impl Exec {
         if !meta.is_dir() {
             bail!("the working directory {} is not a directory", cwd.display());
         }
+        let real =
+            |p: &Path| std::fs::canonicalize(p).with_context(|| format!("resolve {}", p.display()));
+        // `scripts/controls/codex-exec-cwd-in-root.row` switches this off.
+        if !real(&cwd)?.starts_with(real(&self.root)?) {
+            bail!(
+                "the working directory {} is outside {}, whose state atomic exec was started \
+                 with: run atomic exec from inside it",
+                cwd.display(),
+                self.root.display()
+            );
+        }
+        // Codex would sign in with it, and fetch the configuration a
+        // workspace manages for it, which the check below does not build.
+        let codex_auth = self.codex_home.join("auth.json");
+        let signed_in = match std::fs::symlink_metadata(&codex_auth) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!(
+                    "look for a Codex sign-in at {}",
+                    codex_auth.display()
+                )));
+            }
+        };
+        // `scripts/controls/codex-exec-no-codex-sign-in.row` switches this off.
+        if signed_in {
+            bail!(
+                "{} holds a Codex sign-in, which atomic exec does not use: remove it",
+                codex_auth.display()
+            );
+        }
         // `scripts/controls/codex-exec-private-records.row` switches this off.
         crate::state::private_dir(&self.records)
             .with_context(|| format!("make {} private", self.records.display()))?;
@@ -210,6 +276,12 @@ impl Exec {
             }
             crate::typed::Sandbox::ReadOnly => None,
         };
+        // Codex runs git from atomic's own process, outside the sandbox, as
+        // a turn starts, finding it along `PATH`.
+        refuse_writable_path(
+            std::env::var_os("PATH").as_deref(),
+            std::iter::once(cwd.as_path()).chain(temp.as_ref().map(crate::codex::TurnTemp::path)),
+        )?;
         let session = Session::new(
             sandbox,
             &self.guard,
@@ -349,6 +421,63 @@ fn admitted(parsed: &CommandLine) -> Result<crate::typed::Sandbox, String> {
     }
 }
 
+/// Refuse a `PATH` (`path`) through which a program the session's commands
+/// could make, or its checkout holds, would be run outside the sandbox: one
+/// with an empty or relative entry, which names a directory relative to
+/// wherever a program runs, or with an entry inside `writable` (the working
+/// directory and the session's temporary directory), as written or as it
+/// resolves.
+/// An entry that does not exist is weighed as written; one that cannot be
+/// resolved for any other reason is refused.
+fn refuse_writable_path<'a>(
+    path: Option<&std::ffi::OsStr>,
+    writable: impl IntoIterator<Item = &'a Path>,
+) -> anyhow::Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let mut roots = Vec::new();
+    for root in writable {
+        roots.push(root.to_owned());
+        roots.push(
+            std::fs::canonicalize(root).with_context(|| format!("resolve {}", root.display()))?,
+        );
+    }
+    for entry in std::env::split_paths(path) {
+        // `scripts/controls/codex-exec-path-relative.row` switches this off.
+        if !entry.is_absolute() {
+            bail!(
+                "PATH holds {:?}, which is not an absolute directory: Codex runs git from it \
+                 outside the sandbox, so a program a command made there would run unconfined",
+                entry.display().to_string()
+            );
+        }
+        let mut spellings = vec![entry.clone()];
+        match std::fs::canonicalize(&entry) {
+            Ok(real) => spellings.push(real),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("resolve the PATH entry {}", entry.display())));
+            }
+        }
+        let inside = roots
+            .iter()
+            .find(|r| spellings.iter().any(|s| s.starts_with(r)));
+        // `scripts/controls/codex-exec-path-writable.row` switches this off.
+        if let Some(root) = inside {
+            bail!(
+                "PATH holds {}, inside {}, the session's working or temporary directory: Codex \
+                 runs git from PATH outside the sandbox, so a program put there would run \
+                 unconfined",
+                entry.display(),
+                root.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Refuse when Codex would run the session's commands on another machine,
 /// an exec-server its Codex home or the environment names, where atomic's
 /// sandbox helper does not hold the denials. With `ignore_user_config`
@@ -389,6 +518,11 @@ struct Session {
     environment: codex_protocol::config_types::ShellEnvironmentPolicy,
     /// The provider of atomic's endpoint.
     provider: codex_model_provider_info::ModelProviderInfo,
+    /// Whether the provider was made to follow the system's proxy settings.
+    respect_system_proxy: bool,
+    /// Where Codex keeps its databases, its logs database in `log/`: the
+    /// private records.
+    sqlite: codex_core_api::SqliteConfig,
     /// The places of the denial list, for the sandbox helper's check.
     denied: Vec<PathBuf>,
 }
@@ -433,29 +567,61 @@ impl Session {
             let temp = temp
                 .to_str()
                 .with_context(|| format!("{} is not UTF-8", temp.display()))?;
-            set.insert("TMPDIR".to_owned(), temp.to_owned());
+            for name in ["TMPDIR", "TEMP", "TMP"] {
+                set.insert(name.to_owned(), temp.to_owned());
+            }
         }
-        let excluded: Vec<&str> = crate::codex::ATOMIC_OWN
+        // Never the variable that holds the endpoint's key, whatever it is
+        // called.
+        let mut excluded: Vec<String> = crate::codex::ATOMIC_OWN
             .iter()
             .chain(crate::codex::SHELL_EXCLUDES)
-            .copied()
+            .map(|p| (*p).to_owned())
             .collect();
+        if let Some(key) = &endpoint.api_key_env {
+            if CORE_VARIABLES.iter().any(|c| c.eq_ignore_ascii_case(key)) {
+                bail!(
+                    "the endpoint's key is in {key}, which every command's environment carries: \
+                     keep it in a variable of its own"
+                );
+            }
+            // `scripts/controls/codex-exec-key-variable.row` switches this off.
+            excluded.push(key.clone());
+        }
+        let pattern =
+            codex_protocol::config_types::EnvironmentVariablePattern::new_case_insensitive;
+        let withheld: Vec<_> = excluded
+            .iter()
+            .map(|p| pattern(p))
+            .chain(["*KEY*", "*SECRET*", "*TOKEN*"].map(pattern))
+            .collect();
+        // From atomic's own environment, as they are when the session
+        // starts: the time zone and the locale.
+        for (name, value) in std::env::vars_os() {
+            let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+                continue;
+            };
+            let passed = PASSED_VARIABLES.contains(&name) || name.starts_with("LC_");
+            if passed && !set.contains_key(name) && !withheld.iter().any(|p| p.matches(name)) {
+                set.insert(name.to_owned(), value.to_owned());
+            }
+        }
         let environment = codex_protocol::config_types::ShellEnvironmentPolicy {
-            inherit: codex_protocol::config_types::ShellEnvironmentPolicyInherit::All,
+            // `scripts/controls/codex-exec-core-environment.row` switches this off.
+            inherit: codex_protocol::config_types::ShellEnvironmentPolicyInherit::Core,
             ignore_default_excludes: false,
-            exclude: excluded
-                .iter()
-                .map(|p| {
-                    codex_protocol::config_types::EnvironmentVariablePattern::new_case_insensitive(
-                        p,
-                    )
-                })
-                .collect(),
+            exclude: excluded.iter().map(|p| pattern(p)).collect(),
             r#set: set.clone().into_iter().collect(),
             include_only: Vec::new(),
             use_profile: false,
         };
-        let mut provider = crate::codex::endpoint_provider(endpoint, codex_home).await?;
+        let inherit = match environment.inherit {
+            codex_protocol::config_types::ShellEnvironmentPolicyInherit::Core => "core",
+            codex_protocol::config_types::ShellEnvironmentPolicyInherit::All => "all",
+            codex_protocol::config_types::ShellEnvironmentPolicyInherit::None => "none",
+        };
+        let (mut provider, respect_system_proxy) =
+            crate::codex::endpoint_provider(endpoint, codex_home).await?;
         // A runtime-only switch that settings cannot carry: a provider read
         // from them has it off.
         provider.include_internal_metadata = false;
@@ -474,12 +640,14 @@ impl Session {
         };
         let text = |s: &str| TomlValue::String(s.to_owned());
         let mut settings = vec![
-            // Its logs database too: with no `log_dir` set, Codex keeps it
-            // under the same directory.
             // `scripts/controls/codex-exec-sqlite-home.row` switches this off.
             format!("sqlite_home={}", toml_path(records)?),
+            // `scripts/controls/codex-exec-log-dir.row` switches this off.
+            format!("log_dir={}", toml_path(&records.join("log"))?),
             "check_for_update_on_startup=false".to_owned(),
             "analytics.enabled=false".to_owned(),
+            // `scripts/controls/codex-exec-telemetry-off.row` switches this off.
+            "otel.metrics_exporter=\"none\"".to_owned(),
             "feedback.enabled=false".to_owned(),
             "web_search=\"disabled\"".to_owned(),
             // `scripts/controls/codex-exec-login-shell.row` switches this off.
@@ -504,7 +672,7 @@ impl Session {
             format!(
                 "shell_environment_policy={}",
                 inline(&table(vec![
-                    ("inherit", text("all")),
+                    ("inherit", text(inherit)),
                     ("ignore_default_excludes", TomlValue::Boolean(false)),
                     (
                         "exclude",
@@ -525,12 +693,20 @@ impl Session {
             // `scripts/controls/codex-exec-features.row` switches this off.
             settings.push(format!("features.{}=false", feature.key()));
         }
+        let records_abs = codex_core_api::AbsolutePathBuf::from_absolute_path(records)
+            .with_context(|| format!("resolve {}", records.display()))?;
         Ok(Self {
             defaults: vec![format!("model={}", inline(&text(&endpoint.model))?)],
             settings,
             policy,
             environment,
             provider,
+            respect_system_proxy,
+            sqlite: codex_core_api::SqliteConfig::from_sqlite_home_with_nfs_enforcement(
+                records_abs,
+                /*enforce_delete_on_nfs*/ false,
+            )
+            .with_local_logs_home(records.join("log")),
             denied,
         })
     }
@@ -560,6 +736,12 @@ impl Session {
         Ok(inner)
     }
 
+    /// Codex resolves the configuration twice more once the session starts:
+    /// `codex_exec::run_main` builds it as this does, and the app-server
+    /// rebuilds it from the same layers and settings for `thread/start`. At
+    /// the pinned revision neither offers a way to see what it built, so
+    /// this check is of the same inputs, not of those two results.
+    ///
     /// Refuse unless the configuration Codex resolves for `cli`, from every
     /// layer it reads, as `codex_exec::run_main` builds it, gives the
     /// session's commands exactly atomic's permissions, environment and
@@ -658,11 +840,49 @@ impl Session {
         if config.model_provider != self.provider {
             return Err(differs("a model endpoint"));
         }
-        for feature in features_off() {
+        // `scripts/controls/codex-exec-checked-proxy.row` switches this off.
+        if config.respect_system_proxy != self.respect_system_proxy {
+            return Err(differs("proxy settings"));
+        }
+        // Only the features Codex has on by default and atomic leaves on.
+        let allowed: Vec<_> = codex_core_api::Features::with_defaults()
+            .enabled_features()
+            .into_iter()
+            .filter(|f| !features_off().any(|off| off == *f))
+            .collect();
+        for feature in config.features.enabled_features() {
             // `scripts/controls/codex-exec-checked-features.row` switches this off.
-            if config.features.enabled(feature) {
+            if !allowed.contains(&feature) {
                 return Err(differs(&format!("Codex's {} feature", feature.key())));
             }
+        }
+        // What Codex runs outside the sandbox, from atomic's own process,
+        // whatever layer names it: MCP servers, a program run after each turn
+        // (`notify`), and telemetry exporters, which reach the network.
+        // Hooks are off with their feature, above, which leaves only Codex's
+        // built-in ones.
+        // `scripts/controls/codex-exec-checked-mcp.row` switches this off.
+        if !config.mcp_servers.get().is_empty() {
+            return Err(differs("MCP servers"));
+        }
+        // `scripts/controls/codex-exec-checked-notify.row` switches this off.
+        if config.notify.is_some() {
+            return Err(differs("a program run after each turn"));
+        }
+        use codex_config::types::OtelExporterKind;
+        let otel = &config.otel;
+        let exporting = [&otel.exporter, &otel.trace_exporter, &otel.metrics_exporter]
+            .iter()
+            .any(|e| !matches!(e, OtelExporterKind::None));
+        // `scripts/controls/codex-exec-checked-telemetry.row` switches this off.
+        if exporting {
+            return Err(differs("telemetry exporters"));
+        }
+        // Its databases' directory, and its logs database's, which follows
+        // any `log_dir` setting: one that moves the log directory moves it.
+        // `scripts/controls/codex-exec-checked-records.row` switches this off.
+        if config.sqlite != self.sqlite {
+            return Err(differs("databases or logs outside the private records"));
         }
         // `scripts/controls/codex-exec-checked-saved.row` switches this off.
         if !config.ephemeral {
@@ -673,7 +893,8 @@ impl Session {
 }
 
 /// The Codex features a session has off: those atoms' threads have off,
-/// and shell snapshots, which run the person's shell startup files. A
+/// shell snapshots, which run the person's shell startup files, and hooks,
+/// which run programs a configuration names outside the sandbox. A
 /// feature Codex has removed is left out: Codex reads no setting for it, so
 /// none can turn it off, and at the pinned revision nothing but the
 /// machine's requirements reads one (`realtime_conversation`,
@@ -682,7 +903,10 @@ fn features_off() -> impl Iterator<Item = codex_core_api::Feature> {
     crate::codex::ATOMIC_OFF
         .iter()
         .copied()
-        .chain([codex_core_api::Feature::ShellSnapshot])
+        .chain([
+            codex_core_api::Feature::ShellSnapshot,
+            codex_core_api::Feature::CodexHooks,
+        ])
         .filter(|f| f.stage() != codex_features::Stage::Removed)
 }
 
@@ -969,6 +1193,11 @@ mod tests {
             policy: FileSystemSandboxPolicy::read_only(),
             environment: Default::default(),
             provider: Default::default(),
+            respect_system_proxy: false,
+            sqlite: codex_core_api::SqliteConfig::from_sqlite_home_with_nfs_enforcement(
+                codex_core_api::AbsolutePathBuf::from_absolute_path("/r").expect("absolute"),
+                false,
+            ),
             denied: Vec::new(),
         };
         let cli = session
@@ -1129,7 +1358,7 @@ mod tests {
             ),
             (
                 "env",
-                "[shell_environment_policy]\ninherit = \"core\"\n",
+                "[shell_environment_policy]\ninherit = \"all\"\n",
                 "a command environment",
             ),
             ("login", "allow_login_shell = true\n", "a login shell"),
@@ -1147,6 +1376,51 @@ mod tests {
                 "features",
                 "[features]\nplugins = true\n",
                 "Codex's plugins feature",
+            ),
+            (
+                "hooks",
+                "[features]\nhooks = true\n",
+                "Codex's hooks feature",
+            ),
+            (
+                "not-default",
+                "[features]\nprevent_idle_sleep = true\n",
+                "Codex's prevent_idle_sleep feature",
+            ),
+            (
+                "proxy",
+                "[features]\nrespect_system_proxy = true\n",
+                "proxy settings",
+            ),
+            (
+                "mcp",
+                "[mcp_servers.fs]\ncommand = \"npx\"\nargs = [\"server-filesystem\", \"/\"]\n",
+                "MCP servers",
+            ),
+            (
+                "notify",
+                "notify = [\"/bin/true\"]\n",
+                "a program run after each turn",
+            ),
+            (
+                "otel",
+                "[otel.trace_exporter.otlp-http]\nendpoint = \"http://127.0.0.1:9\"\nprotocol = \"json\"\n",
+                "telemetry exporters",
+            ),
+            (
+                "otel-metrics",
+                "[otel]\nmetrics_exporter = \"statsig\"\n",
+                "telemetry exporters",
+            ),
+            (
+                "sqlite",
+                "sqlite_home = \"/elsewhere\"\n",
+                "databases or logs outside the private records",
+            ),
+            (
+                "log-dir",
+                "log_dir = \"/elsewhere\"\n",
+                "databases or logs outside the private records",
             ),
         ] {
             let err = checked(tag, managed, |_| {}).await.expect_err(tag);
@@ -1197,6 +1471,7 @@ mod tests {
                 sign_in: None,
             },
             guard: StateGuard::NoProjectState,
+            root: PathBuf::from("/nonexistent"),
         };
         let err = exec
             .run(&CodexPaths::without_helpers())
