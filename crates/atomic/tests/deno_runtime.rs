@@ -11,6 +11,9 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+mod support;
+
 const LIMIT: Duration = Duration::from_secs(60);
 
 fn fixture(name: &str) -> (PathBuf, Declaration) {
@@ -124,9 +127,11 @@ fn the_atomic_binary_runs_a_script_under_its_declaration() {
 // The binary carries its runtime's JavaScript: with the source trees its
 // Deno crates were built from hidden, it still runs the script. Needs
 // bubblewrap, as the sandbox suites do.
-#[cfg(feature = "sandbox-tests")]
+// needs_sandbox
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[test]
 fn the_atomic_binary_needs_no_source_tree() {
+    support::require_sandbox();
     let (root, declaration) = fixture("no-sources");
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
     let port = listener.local_addr().expect("address").port();
