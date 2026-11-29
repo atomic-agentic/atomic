@@ -285,7 +285,7 @@ fn owner() -> &'static str {
 
 /// When process `pid` started, in the system's own units, where it says:
 /// clock ticks after boot on Linux, microseconds since the epoch on macOS.
-fn started(pid: u32) -> Option<u64> {
+pub(crate) fn started(pid: u32) -> Option<u64> {
     crate::process::started(pid)
 }
 

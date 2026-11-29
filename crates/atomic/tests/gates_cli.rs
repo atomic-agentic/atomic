@@ -187,6 +187,19 @@ fn a_gate_is_approved_from_a_second_terminal_while_the_run_waits() {
         assert!(text(&listed).contains(&id), "{}", text(&listed));
         assert!(text(&listed).contains("Ship it"), "{}", text(&listed));
 
+        // A comment longer than a decision takes is refused, by name and
+        // without being repeated back, and decides nothing.
+        let long = "x".repeat(4097);
+        let refused = t.atomic(&["gates", "approve", &id, "--comment", &long]);
+        assert!(!refused.status.success(), "{}", text(&refused));
+        assert!(
+            text(&refused).contains("the decision's comment is longer than 4096 characters"),
+            "{}",
+            text(&refused)
+        );
+        assert!(!text(&refused).contains(&long[..200]), "{}", text(&refused));
+        // It decided nothing: the approval below is the one recorded.
+
         let approved = t.atomic(&["gates", "approve", &id, "--comment", "go"]);
         assert!(approved.status.success(), "{}", text(&approved));
         let resolution: Resolution = tokio::time::timeout(Duration::from_secs(30), rt.result(&run))
