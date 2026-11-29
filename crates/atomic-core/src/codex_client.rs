@@ -105,9 +105,15 @@ impl TerminalClient {
         let parsed = match CommandLine::try_parse_from(parsed) {
             Ok(parsed) => parsed,
             Err(e) => {
-                let code = if e.use_stderr() { 2 } else { 0 };
+                // Help and version go to stdout as clap prints them; a parse
+                // error quotes the person's arguments, so it goes through
+                // redaction like every other line atomic writes to stderr.
+                if e.use_stderr() {
+                    crate::log_line!("{}", e.render().to_string().trim_end());
+                    return Ok(2);
+                }
                 e.print().context("print the usage")?;
-                return Ok(code);
+                return Ok(0);
             }
         };
         let cli = client_cli(parsed, endpoint.is_some(), &self.records)?;
@@ -124,7 +130,7 @@ impl TerminalClient {
         .context("Codex's terminal client")?;
         let fatal = match &exit.exit_reason {
             codex_tui::ExitReason::Fatal(message) => {
-                eprintln!("ERROR: {message}");
+                crate::log_line!("ERROR: {message}");
                 true
             }
             codex_tui::ExitReason::UserRequested | codex_tui::ExitReason::TurnInterrupted => false,
