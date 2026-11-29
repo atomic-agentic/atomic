@@ -20,15 +20,25 @@
 //! - It is `<private>/admin.sock`, in the project's private state, which
 //!   every atom's sandbox denies on Linux (see [`crate::codex::StateGuard`]):
 //!   an atom's command cannot see it to reach it.
-//! - It is a stream socket. Codex's sandbox refuses every `connect`, but not
-//!   a datagram `sendmsg`; a datagram sent to a stream socket's path is
+//! - It is a stream socket. A command with no network is refused every
+//!   `connect` by Codex's filter, but not a datagram `sendmsg`; one whose
+//!   network goes through atomic's proxy may connect over IP and is refused
+//!   Unix sockets altogether. A datagram sent to a stream socket's path is
 //!   refused by the kernel (`EPROTOTYPE`), wherever the socket is.
 //!
+//! The client checks the server before it sends a credential: the private
+//! directory, as opened, is its owner's alone, and the caller can ask
+//! [`AdminClient::peer_pid`] which process answered.
+//!
+//! A connection has [`INITIALIZE_DEADLINE`] to open its MCP session and is
+//! closed once it has sent nothing for [`IDLE_LIMIT`], so connections that
+//! say nothing cannot hold every one of the [`MAX_CONNECTIONS`] places.
+//!
 //! This module is built only on Linux, where atomic has verified both layers
-//! and keeps credentials. On macOS an exec atom's commands run unconfined,
-//! could read the private state and reach a socket there, and no credential
-//! is kept ([`crate::credential::protected_platform`]), so there is no
-//! `atomic-admin` there at all.
+//! and keeps credentials. On macOS an exec atom's commands have run
+//! unconfined, and no operator credential is kept there
+//! ([`crate::credential::protected_platform`]), so there is no `atomic-admin`
+//! there until macOS keeps one.
 //!
 //! The tools are listed in [`TOOLS`]. A tool's arguments are checked against
 //! its full JSON Schema here, before the host sees them. A decision names a
@@ -60,11 +70,32 @@ pub const SOCKET_NAME: &str = "admin.sock";
 pub const CREDENTIAL_META: &str = "atomic/credential";
 
 /// The largest tool argument accepted, serialized.
-const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
+pub const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
+
+/// The longest text a decision's gate, command id, proposal or comment may
+/// be, as its tool's schema says.
+pub const MAX_TEXT_CHARS: usize = 4096;
 
 /// The most connections the server holds open at once; one more is closed
 /// as soon as it is accepted.
-const MAX_CONNECTIONS: usize = 16;
+pub const MAX_CONNECTIONS: usize = 16;
+
+/// How long a connection has to open its MCP session (shorter in this
+/// crate's own tests).
+pub const INITIALIZE_DEADLINE: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(10)
+};
+
+/// How long a connection may send nothing before it is closed (shorter in
+/// this crate's own tests). A client waiting for an answer sends nothing, so
+/// this is well past the client's own patience for one.
+pub const IDLE_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(120)
+};
 
 /// How long a client waits for the server's answer to one message.
 const CLIENT_PATIENCE: Duration = Duration::from_secs(60);
@@ -113,7 +144,7 @@ fn list_schema() -> Value {
 /// What a decision names besides its answer.
 fn decision_properties() -> serde_json::Map<String, Value> {
     let text = |description: &str| {
-        json!({"type": "string", "minLength": 1, "maxLength": 4096,
+        json!({"type": "string", "minLength": 1, "maxLength": MAX_TEXT_CHARS,
         "description": description})
     };
     serde_json::Map::from_iter([
@@ -305,8 +336,8 @@ pub enum AdminError {
 
 /// The private directory, opened, and the path that names the socket in
 /// it: through the open directory, so a deep state directory never makes
-/// the path too long for a Unix socket, and the socket lands in the
-/// directory that was checked, whatever is renamed meanwhile.
+/// the path too long for a Unix socket, and the socket is named in the
+/// directory whose descriptor was checked, whatever is renamed meanwhile.
 struct Placed {
     _dir: std::fs::File,
     at: PathBuf,
@@ -314,16 +345,35 @@ struct Placed {
 
 fn placed(private: &Path) -> Result<Placed, AdminError> {
     use std::os::fd::AsRawFd;
-    let dir = std::fs::File::open(private).map_err(|source| AdminError::Io {
+    use std::os::unix::fs::MetadataExt;
+    let io = |source| AdminError::Io {
         path: private.to_owned(),
         source,
-    })?;
+    };
+    let dir = std::fs::File::open(private).map_err(io)?;
+    // What was opened, not what the path names now: a directory of this
+    // user's alone.
+    let meta = dir.metadata().map_err(io)?;
+    // `scripts/controls/admin-private-descriptor.row` switches this off.
+    let alone =
+        meta.is_dir() && meta.uid() == crate::state::effective_uid() && meta.mode() & 0o077 == 0;
+    if !alone {
+        return Err(AdminError::Unsafe {
+            path: private.to_owned(),
+            why: format!(
+                "is not a directory its owner alone can enter (mode {:o}, owner {})",
+                meta.mode() & 0o7777,
+                meta.uid()
+            ),
+        });
+    }
     let at = PathBuf::from(format!("/proc/self/fd/{}/{SOCKET_NAME}", dir.as_raw_fd()));
     Ok(Placed { _dir: dir, at })
 }
 
 /// A running `atomic-admin` server. Dropping it stops it and removes its
-/// socket.
+/// socket; a process that exits without dropping it leaves the socket, which
+/// then refuses connections, and the next server there replaces it.
 pub struct AdminServer {
     socket: PathBuf,
     cancellation: CancellationToken,
@@ -479,13 +529,64 @@ async fn accept(
         let cancellation = cancellation.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Ok(running) = handler.serve(tokio::io::split(stream)).await {
+            let (read, write) = tokio::io::split(stream);
+            let read = Idle::new(read, IDLE_LIMIT);
+            // `scripts/controls/admin-initialize-deadline.row` switches this off.
+            let opened = tokio::time::timeout(INITIALIZE_DEADLINE, handler.serve((read, write)));
+            if let Ok(Ok(running)) = opened.await {
                 tokio::select! {
                     _ = running.waiting() => {}
                     () = cancellation.cancelled() => {}
                 }
             }
         });
+    }
+}
+
+/// A connection's reading side, which fails once it has read nothing for
+/// its limit, so the session over it ends.
+struct Idle<R> {
+    inner: R,
+    limit: Duration,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<R> Idle<R> {
+    fn new(inner: R, limit: Duration) -> Self {
+        Self {
+            inner,
+            limit,
+            deadline: Box::pin(tokio::time::sleep(limit)),
+        }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Idle<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let before = buf.filled().len();
+        let this = &mut *self;
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(read) => {
+                if buf.filled().len() > before {
+                    let next = tokio::time::Instant::now() + this.limit;
+                    this.deadline.as_mut().reset(next);
+                }
+                Poll::Ready(read)
+            }
+            // `scripts/controls/admin-idle-limit.row` switches this off.
+            Poll::Pending => match this.deadline.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the connection sent nothing for too long",
+                ))),
+                Poll::Pending => Poll::Pending,
+            },
+        }
     }
 }
 
@@ -558,9 +659,11 @@ async fn call(
     }
     // `scripts/controls/admin-schema.row` switches this off.
     if let Err(e) = tool.validator.validate(&arguments) {
+        // Bounded: the error can quote the argument, which may be long.
         return Reply::refused(format!(
-            "invalid tool argument at `{}`: {e}",
-            e.instance_path()
+            "invalid tool argument at `{}`: {}",
+            e.instance_path(),
+            crate::redact::bounded(&e.to_string(), 200)
         ));
     }
     host.call(tool.tool.name, arguments, credential).await
@@ -572,6 +675,7 @@ pub struct AdminClient {
     lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
     write: tokio::net::unix::OwnedWriteHalf,
     next: u64,
+    peer: Option<i32>,
 }
 
 impl AdminClient {
@@ -605,12 +709,20 @@ impl AdminClient {
             }
         };
         drop(placed);
+        let peer = stream
+            .peer_cred()
+            .map_err(|source| AdminError::Io {
+                path: socket.clone(),
+                source,
+            })?
+            .pid();
         let (read, write) = stream.into_split();
         use tokio::io::AsyncBufReadExt;
         let mut client = Self {
             lines: tokio::io::BufReader::new(read).lines(),
             write,
             next: 0,
+            peer,
         };
         client.initialize().await?;
         Ok(Some(client))
@@ -673,6 +785,12 @@ impl AdminClient {
         }
         self.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .await
+    }
+
+    /// The process that answered, as the kernel says, if it says: the one to
+    /// compare with whoever should be serving before sending a credential.
+    pub fn peer_pid(&self) -> Option<i32> {
+        self.peer
     }
 
     /// The tools the server lists, by name.
@@ -1020,6 +1138,76 @@ mod tests {
                 .expect("connect")
                 .expect("served");
             assert_eq!(client.tools().await.expect("tools").len(), TOOLS.len());
+        });
+    }
+
+    /// A connection that never opens its MCP session is closed after
+    /// [`INITIALIZE_DEADLINE`], and one that opened it but then sends
+    /// nothing after [`IDLE_LIMIT`], so neither keeps its place.
+    #[test]
+    fn silent_connections_are_closed() {
+        use tokio::io::AsyncReadExt;
+        crate::testing::on_codex_runtime(async {
+            let scratch = crate::state::TestScratch::new("admin-silent");
+            let private = private(&scratch);
+            let _server = serve(&private, Arc::new(Recording::default())).expect("serve");
+            let placed = placed(&private).expect("placed");
+            let mut silent = tokio::net::UnixStream::connect(&placed.at)
+                .await
+                .expect("a connection");
+            let mut byte = [0u8; 1];
+            // Closed by the deadline, before the idle limit could close it.
+            assert!(INITIALIZE_DEADLINE + Duration::from_secs(1) < IDLE_LIMIT);
+            let closed = tokio::time::timeout(
+                INITIALIZE_DEADLINE + Duration::from_secs(1),
+                silent.read(&mut byte),
+            )
+            .await;
+            assert!(
+                matches!(closed, Ok(Ok(0)) | Ok(Err(_))),
+                "a connection that never initialized was held: {closed:?}"
+            );
+
+            let mut client = AdminClient::connect(&private)
+                .await
+                .expect("connect")
+                .expect("served");
+            assert_eq!(client.tools().await.expect("tools").len(), TOOLS.len());
+            tokio::time::sleep(IDLE_LIMIT + Duration::from_secs(1)).await;
+            let gone = client.tools().await.expect_err("an idle session was held");
+            assert!(
+                matches!(&gone, AdminError::Protocol(why)
+                    if why.starts_with("closed before answering") || why.starts_with("send:")
+                        || why.starts_with("read:")),
+                "{gone}"
+            );
+        });
+    }
+
+    /// A client sends nothing to a socket in a directory that, as opened,
+    /// others can enter, though the server once was there: it is refused
+    /// before it connects.
+    #[test]
+    fn a_client_refuses_a_directory_others_can_enter() {
+        use std::os::unix::fs::PermissionsExt;
+        crate::testing::on_codex_runtime(async {
+            let scratch = crate::state::TestScratch::new("admin-open-dir");
+            let private = private(&scratch);
+            let _server = serve(&private, Arc::new(Recording::default())).expect("serve");
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755))
+                .expect("open it");
+            let refused = AdminClient::connect(&private).await;
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))
+                .expect("close it");
+            let Err(AdminError::Unsafe { why, .. }) = refused.map(|c| c.is_some()) else {
+                panic!("a client connected through a directory others can enter");
+            };
+            assert!(
+                why.starts_with("is not a directory its owner alone can enter (mode 755"),
+                "{why}"
+            );
+            let client = AdminClient::connect(&private).await.expect("connect");
+            assert!(client.expect("served").peer_pid() == Some(std::process::id() as i32));
         });
     }
 }
