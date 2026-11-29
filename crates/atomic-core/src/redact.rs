@@ -3683,7 +3683,7 @@ pub(crate) fn console_link_line(who: &str, url: &str, token: &str) -> String {
          10 minutes)"
     );
     if console && token_ok && line.chars().count() <= MAX_TEXT {
-        crate::terminal::block(&line)
+        crate::terminal::block(line.as_str())
     } else {
         logged(&line)
     }
