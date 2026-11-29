@@ -172,7 +172,8 @@ fn parked_graph_author_uses_first_turn_identity_when_later_candidate_publishes()
             .await
             .expect("root item");
         let model = FakeModel::start(vec![
-            Reply::Tool {
+            Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_create".into(),
                 arguments: json!({
                     "title":"After park", "body":"first attempt identity",
@@ -347,11 +348,56 @@ fn parked_graph_author_uses_first_turn_identity_when_later_candidate_publishes()
     });
 }
 
+/// Words in the name of every human-only action (atomic-admin's): gate
+/// decisions, run control, taking an atom over and settling an unknown
+/// outcome.
+const ADMIN_WORDS: &[&str] = &[
+    "admin",
+    "gate",
+    "approve",
+    "reject",
+    "decide",
+    "cancel",
+    "retry",
+    "fork",
+    "pause",
+    "take_over",
+    "takeover",
+    "settle",
+    "outcome",
+    "resend",
+    "policy",
+    "trust",
+];
+
+/// Every tool a model request offers, as (namespace, name), sorted.
+fn offered_tools(request: &serde_json::Value) -> Vec<(Option<String>, String)> {
+    let mut offered = Vec::new();
+    for tool in request["tools"].as_array().expect("a tool list") {
+        let name = tool["name"].as_str().expect("a tool name").to_owned();
+        match tool["tools"].as_array() {
+            Some(inner) if tool["type"] == "namespace" => {
+                for inner in inner {
+                    let inner = inner["name"].as_str().expect("a tool name").to_owned();
+                    offered.push((Some(name.clone()), inner));
+                }
+            }
+            _ => offered.push((None, name)),
+        }
+    }
+    offered.sort();
+    offered
+}
+
+/// A model thread lists atomic's model-safe tools and no admin tool, and its
+/// call of one, through the `atomic` MCP server, reaches only the attempt's
+/// private proposal buffer.
 #[test]
 fn codex_model_call_reaches_private_graph_buffer() {
     on_codex_runtime(async {
         let model = FakeModel::start(vec![
-            Reply::Tool {
+            Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_create".into(),
                 arguments: json!({"title":"From model","body":"Candidate only",
                     "kind":"task","priority":1}),
@@ -397,7 +443,32 @@ fn codex_model_call_reaches_private_graph_buffer() {
             .expect("Codex turn");
         assert_eq!(answer, "Done.");
         assert_eq!(model.calls(), 2);
-        assert!(model.requests()[0].to_string().contains("graph_create"));
+        // The model is offered atomic's tools, from the `atomic` MCP server,
+        // and no admin tool under any name.
+        let offered = offered_tools(&model.requests()[0]);
+        let atomic: Vec<&str> = offered
+            .iter()
+            .filter_map(|(namespace, name)| {
+                (namespace.as_deref() == Some("mcp__atomic")).then_some(name.as_str())
+            })
+            .collect();
+        assert_eq!(
+            atomic,
+            [
+                "graph_close",
+                "graph_create",
+                "graph_dep_add",
+                "graph_ready",
+                "graph_remember",
+                "graph_show"
+            ]
+        );
+        for (namespace, name) in &offered {
+            let listed = format!("{}{name}", namespace.as_deref().unwrap_or_default());
+            for admin in ADMIN_WORDS {
+                assert!(!listed.contains(admin), "{listed} is offered to the model");
+            }
+        }
         let tool_result = model.requests()[1]["input"]
             .as_array()
             .expect("second model input")
