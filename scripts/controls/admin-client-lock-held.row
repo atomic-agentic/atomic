@@ -1,0 +1,1 @@
+admin-client-lock-held|crates/atomic/src/gates.rs|    if !held {|    if held && !held { // CONTROL_OFF: a free lock trusted|-p atomic-agentic --test gate_prompt --features sandbox-tests -- the_cli_sends_nothing_to_a_socket_while_nothing_holds_the_lock

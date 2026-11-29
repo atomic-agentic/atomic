@@ -705,6 +705,11 @@ pub async fn open(
             .await
             .context("take resumed runs on the durable runtime")?;
     }
+    // The process that holds the execution lock serves the human-only
+    // actions, for a person's own client.
+    // Until the process exits (see `crate::admin::stop`).
+    #[cfg(target_os = "linux")]
+    crate::admin::start(state, &database, &store_project(state)?).await;
     Ok(Engine {
         rt,
         store_description: describe(&database),

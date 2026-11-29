@@ -1,0 +1,1 @@
+admin-argument-size|crates/atomic-core/src/admin.rs|        Ok(bytes) if bytes.len() <= MAX_ARGUMENT_BYTES => {}|        Ok(bytes) if !bytes.is_empty() => {} // CONTROL_OFF: any size|-p atomic-agentic-core --lib --features fake-model -- admin::tests::every_call_needs_a_credential_and_arguments_that_fit
