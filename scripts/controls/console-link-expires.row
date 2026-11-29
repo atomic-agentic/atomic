@@ -1,0 +1,1 @@
+console-link-expires|crates/atomic/src/console/session.rs|            Some(made) => fresh(made, self.lifetimes.link),|            Some(_) => true, // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_link_and_an_idle_session_lapse

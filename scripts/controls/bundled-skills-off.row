@@ -1,0 +1,1 @@
+bundled-skills-off|crates/atomic-core/src/codex.rs|        table.insert("skills".to_owned(), no_bundled_skills());|        let _ = no_bundled_skills(); // CONTROL_OFF: Codex's bundled skills installed|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_hosted_turn_leaves_no_skill_log_or_record_on_disk

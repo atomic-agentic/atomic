@@ -157,7 +157,7 @@ async fn cli_serve_with_limit(root: &Path, project: &Path, url: &str) -> Output 
     let (root, project, url) = (root.to_owned(), project.to_owned(), url.to_owned());
     tokio::task::spawn_blocking(move || {
         let mut child = Command::new(env!("CARGO_BIN_EXE_atomic"))
-            .args(["--json", "serve"])
+            .args(["--json", "serve", "--no-console"])
             .current_dir(project)
             .env("HOME", root.join("home"))
             .env("ATOMIC_HOME", root.join("state-home"))
@@ -905,9 +905,19 @@ fn child_command(
         .env_remove("ATOMIC_TEST_HELPER_RUNTIME")
         .env_remove("OPENAI_API_KEY")
         .env_remove("OPENAI_BASE_URL")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdin(std::process::Stdio::null());
+    // What the worker prints, a panic or an error above all, goes to a log
+    // beside its fixture, which a wait on the worker shows when it fails.
+    let log = worker_log(root);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .expect("the worker's log");
+    use std::io::Write;
+    writeln!(file, "== worker {role}").expect("the worker's log");
+    let stdout = file.try_clone().expect("the worker's log");
+    cmd.stdout(stdout).stderr(file);
     match failpoint {
         Some(name) => {
             cmd.env("ATOMIC_FAILPOINT", name);
@@ -1464,7 +1474,10 @@ async fn editorial_panel(
     .env("HOME", root.join("home"))
     .spawn()
     .expect("start panel");
-    wait_for("author model call", || model.calls() == 1).await;
+    wait_for_worker("author model call", &mut worker, root, || {
+        model.calls() == 1
+    })
+    .await;
     let lane_run = if matches!(history, Some(PanelHistory::Parallel)) {
         let rt = durable(root).await;
         let steps = rt.steps(RUN).await.expect("parallel parent steps");
@@ -2529,7 +2542,8 @@ fn graph_tool_followup_publishes_with_candidate_and_replays_after_crash() {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let model = FakeModel::respond(move |request| {
             match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 => Reply::Tool {
+                0 => Reply::McpTool {
+                    server: "atomic".into(),
                     name: "graph_create".into(),
                     arguments: json!({
                         "title":"Tool follow-up", "body":"Agent-authored follow-up",
@@ -2537,19 +2551,10 @@ fn graph_tool_followup_publishes_with_candidate_and_replays_after_crash() {
                     }),
                 },
                 1 => {
-                    let provisional_id = request["input"]
-                        .as_array()
-                        .and_then(|input| {
-                            input
-                                .iter()
-                                .rev()
-                                .find(|item| item["type"] == "function_call_output")
-                        })
-                        .and_then(|item| item["output"].as_str())
-                        .and_then(|output| serde_json::from_str::<Value>(output).ok())
-                        .and_then(|receipt| receipt["provisional_id"].as_str().map(str::to_owned));
+                    let provisional_id = proposed_id_from_tool_receipt(request);
                     match provisional_id {
-                        Some(from) => Reply::Tool {
+                        Some(from) => Reply::McpTool {
+                            server: "atomic".into(),
                             name: "graph_dep_add".into(),
                             arguments: json!({
                                 "from":from, "kind":"discovered-from", "to":CHILDREN[0],
@@ -2740,7 +2745,9 @@ fn proposed_id_from_tool_receipt(request: &Value) -> Option<String> {
         .find(|entry| entry["type"] == "function_call_output")?
         .get("output")?
         .as_str()
-        .and_then(|output| serde_json::from_str::<Value>(output).ok())?
+        // An MCP tool's output, as Codex passes it to the model.
+        .and_then(|output| output.split_once("\nOutput:\n"))
+        .and_then(|(_, output)| serde_json::from_str::<Value>(output).ok())?
         .get("provisional_id")?
         .as_str()
         .map(str::to_owned)
@@ -2753,17 +2760,20 @@ fn reviewer_rejected_close_and_followup_leave_committed_graph_unchanged() {
         let due_at = 1_900_000_000_000_i64;
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let model = FakeModel::respond(move |request| match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-            0 => Reply::Tool {
+            0 => Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_create".into(),
                 arguments: json!({"title":title,"body":"Proposed by the atom",
                     "kind":"task","priority":2,"parent":CHILDREN[0],"due_at":due_at}),
             },
-            1 => Reply::Tool {
+            1 => Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_dep_add".into(),
                 arguments: json!({"from":proposed_id_from_tool_receipt(request).expect("create receipt"),
                     "kind":"discovered-from","to":CHILDREN[0]}),
             },
-            2 => Reply::Tool {
+            2 => Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_close".into(),
                 arguments: json!({"item_id":CHILDREN[0],"reason":"Proposed close"}),
             },
@@ -2843,12 +2853,14 @@ fn dated_agent_followup_reaches_review_before_publication() {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let continue_review = release.join("continue-review");
         let model = FakeModel::respond(move |request| match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-            0 => Reply::Tool {
+            0 => Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_create".into(),
                 arguments: json!({"title":title,"body":"Untrusted atom text",
                     "kind":"task","priority":2,"parent":CHILDREN[0],"due_at":due_at}),
             },
-            1 => Reply::Tool {
+            1 => Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_dep_add".into(),
                 arguments: json!({"from":proposed_id_from_tool_receipt(request).expect("create receipt"),
                     "kind":"discovered-from","to":CHILDREN[0]}),
@@ -2876,7 +2888,10 @@ fn dated_agent_followup_reaches_review_before_publication() {
         let mut run = child_command(&root, &url, &base, "start", None)
             .spawn()
             .expect("reviewed graph run");
-        wait_for("dated proposal at reviewer", || model.calls() == 4).await;
+        wait_for_worker("dated proposal at reviewer", &mut run, &root, || {
+            model.calls() == 4
+        })
+        .await;
         let request = model.requests()[3].to_string();
         assert!(
             request.contains(title),
@@ -2941,7 +2956,8 @@ fn dated_agent_followup_reaches_review_before_publication() {
 fn graph_tool_proposal_without_review_binding_refuses_before_reviewer() {
     on_codex_runtime(async {
         let model = FakeModel::start(vec![
-            Reply::Tool {
+            Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_create".into(),
                 arguments: json!({
                     "title":"Hidden follow-up", "body":"Must be reviewed",
@@ -3002,7 +3018,8 @@ fn graph_tool_proposal_without_review_binding_refuses_before_reviewer() {
 fn graph_tool_proposal_without_any_reviewer_never_publishes() {
     on_codex_runtime(async {
         let model = FakeModel::start(vec![
-            Reply::Tool {
+            Reply::McpTool {
+                server: "atomic".into(),
                 name: "graph_create".into(),
                 arguments: json!({
                     "title":"Unreviewed follow-up", "body":"Must be reviewed",
@@ -3876,7 +3893,10 @@ fn process_killed_during_graph_model_turn_reuses_its_claim_on_recovery() {
         let mut running = child_command(&root, &url, &base, "start", None)
             .spawn()
             .expect("start graph process");
-        wait_for("the first graph model turn", || model.calls() == 1).await;
+        wait_for_worker("the first graph model turn", &mut running, &root, || {
+            model.calls() == 1
+        })
+        .await;
         let before = graph_claim_and_close_evidence(&root).await;
         assert_eq!(before[0].1, 1, "model turn began without a durable claim");
         assert_eq!(before[0].2.len(), 1, "first item was claimed twice");
@@ -6654,6 +6674,44 @@ async fn wait_for(what: &str, holds: impl Fn() -> bool) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("timed out waiting for {what}");
+}
+
+/// Where the workers of the fixture at `root` write what they print.
+fn worker_log(root: &Path) -> PathBuf {
+    root.join("worker.log")
+}
+
+/// The end of the log of the fixture at `root`'s workers.
+fn worker_log_tail(root: &Path) -> String {
+    let log = std::fs::read_to_string(worker_log(root)).unwrap_or_else(|e| format!("({e})"));
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(60)..].join("\n")
+}
+
+/// Poll until `holds`, as [`wait_for`] does, but fail as soon as `worker`
+/// exits first, and show the end of its log either way it fails.
+async fn wait_for_worker(
+    what: &str,
+    worker: &mut std::process::Child,
+    root: &Path,
+    holds: impl Fn() -> bool,
+) {
+    for _ in 0..1_200 {
+        if holds() {
+            return;
+        }
+        if let Some(status) = worker.try_wait().expect("poll the worker") {
+            panic!(
+                "the worker exited ({status}) before {what}; its log ends:\n{}",
+                worker_log_tail(root)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "timed out waiting for {what}; the worker's log ends:\n{}",
+        worker_log_tail(root)
+    );
 }
 
 /// A worktree atomic made for the author's turn, under the project's private

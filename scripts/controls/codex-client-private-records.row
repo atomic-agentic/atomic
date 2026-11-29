@@ -1,0 +1,1 @@
+codex-client-private-records|crates/atomic-core/src/codex_client.rs|        crate::state::private_dir(&self.records)|        Ok::<(), crate::state::StateError>(()) // CONTROL_OFF|-p atomic-agentic --test codex_client -- terminal_client_refuses_records_it_cannot_make_private terminal_client_runs_on_its_in_process_app_server

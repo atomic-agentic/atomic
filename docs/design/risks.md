@@ -34,7 +34,7 @@ stable.
 
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
-| One app-server instance might be unable to handle its in-process client and a socket listener at the same time | Clients cannot attach to atom threads | M9 tests this first; the fallback is for atomic to talk to its own server over the socket, as any client would |
+| One app-server instance might be unable to handle its in-process client and a socket listener at the same time | Clients cannot attach to atom threads | It cannot, at the pinned Codex revision; atomic takes the fallback and talks to its own server over the socket, as any client would |
 | A TUI fork would have to track a large, fast-moving crate | Rebasing eats time | The first CLI release uses the stock TUI and needs no fork; the extended TUI keeps atomic's panes in their own modules, reached through two hook points |
 | Experimental app-server methods change | Live updates or approval routing break after a bump | Clients can fall back to polling the admin tools, and the tests cover both paths |
 | An in-turn approval lives only in memory | After a restart, someone answers a prompt that is gone | Any decision that must outlast a restart is a durable gate between steps; in-turn prompts are kept for sandbox escalations |
@@ -44,7 +44,7 @@ stable.
 
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
-| v0.7 adds a Deno that atomic downloads and manages for code atoms and scripts (atomic embeds the native Astro compiler and Boa helper runtime) | A first-use download that some networks block, and an executable fetched at run time | The managed Deno will be one version per release, checked against a hash built into atomic, installable offline from an archive, never fetched by a server at run time, and never fetched by a project with no atom code; managed requirements can forbid the download or point it at a mirror |
+| v0.7 adds a Deno that atomic downloads and manages for code atoms and scripts (atomic embeds the native Astro compiler and a V8 helper runtime) | A first-use download that some networks block, and an executable fetched at run time | The managed Deno will be one version per release, checked against a hash built into atomic, installable offline from an archive, never fetched by a server at run time, and never fetched by a project with no atom code; managed requirements can forbid the download or point it at a mirror |
 | TypeScript workflow code that is not deterministic | A replay takes a different path | Workflow code gets no permissions, a seeded random source and a recorded clock; `atomic check` flags an `await` outside a context call |
 | Packs turn into a second supply chain | A pack ships a prompt that leaks context, or a new version reaches further | Packs are hash-pinned in the lock; first-party packs are signed; other packs are declarative only unless pinned at `team`; every permission lands in the policy lock, and `atomic update` shows prompt and permission diffs |
 | Atom code may import any npm package | A compromised dependency acts with the atom's credentials | The lockfile is frozen and pins each version exactly; packages never run install scripts; a release must reach a minimum age before it can be locked; the network reaches only declared hosts; and code loads only from trusted origins |

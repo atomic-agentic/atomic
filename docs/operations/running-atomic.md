@@ -10,10 +10,10 @@ See [availability](../reference/availability.md) for the implementation stages.
 
 | Entry point | Intended use |
 | --- | --- |
-| `atomic` · v0.5 | Interactive coding and live supervision |
+| `atomic` · v0.3 console, v0.5 interactive | In a project, `atomic serve` with the local console; later, interactive coding and live supervision |
 | `atomic run <name> --input <file.json>` | A named reusable task or workflow |
 | `atomic runs resume <run-id>` · v0.1 | Recover an existing unfinished local run in the foreground |
-| `atomic serve` · v0.1 local | Run a headless runtime; a supervisor keeps it independent of your terminal |
+| `atomic serve` · v0.1 local | Run the local runtime, with the local web console on loopback from v0.3 (`--no-console` for none); a supervisor keeps it independent of your terminal |
 
 Source files stay in your project. Local databases, transcripts, artifacts and
 attempt worktrees belong in the platform's user-data directories, separate from
@@ -22,6 +22,12 @@ the application checkout.
 A durable workflow survives loss of the process through saved state and recovery.
 It does not keep executing while no runtime process is running. For unattended
 progress or long waits, keep `atomic serve` running under your usual supervisor.
+It serves the local console at `http://127.0.0.1:7357/` unless that address is
+taken, when it says so and runs without it; on a shared PostgreSQL store it
+serves no console unless `--console-addr` names one. A supervisor's log never
+gets the link that opens it, which atomic prints on a terminal only: run bare
+`atomic` in the project from a terminal for a link to that console. See
+[the local console](../reference/cli.md#the-local-console).
 
 ## Inspect local work before adding a backend
 

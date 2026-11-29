@@ -1,0 +1,1 @@
+console-host-once|crates/atomic/src/console.rs|    let (Some(host), None) = (hosts.next(), hosts.next()) else {|    let (Some(host), _) = (hosts.next(), hosts.next()) else { // CONTROL_OFF|-p atomic-agentic --bin atomic -- console::tests::only_the_consoles_own_address_is_its_host

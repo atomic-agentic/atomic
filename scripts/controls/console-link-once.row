@@ -1,0 +1,1 @@
+console-link-once|crates/atomic/src/console/session.rs|        let made = self.links.lock().ok()?.remove(&link);|        let made = self.links.lock().ok()?.get(&link).copied(); // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_on_a_terminal_prints_a_link_that_opens_one_session_once
