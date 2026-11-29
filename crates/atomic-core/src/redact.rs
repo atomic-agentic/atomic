@@ -3650,6 +3650,45 @@ pub(crate) fn sign_in_line(address: &str) -> String {
     crate::terminal::block(&line)
 }
 
+/// Tell the person the link that opens atomic's local console once,
+/// `{url}open/{token}`, written as it is. The token is a secret, but this
+/// line is how it reaches the person, so redacting it would leave no way in;
+/// atomic prints it only to its own terminal. It is written whole only when
+/// `url` is atomic's console address (`http://` on loopback, with a port, no
+/// user, password, query or fragment, and the path `/`) and `token` is 64
+/// lowercase hex digits; anything else is redacted as any line is. Either is
+/// then made safe for a terminal, as every log line is.
+pub fn log_console_link(who: &str, url: &str, token: &str) {
+    eprintln!("{}", console_link_line(who, url, token));
+}
+
+/// What [`log_console_link`] writes.
+pub(crate) fn console_link_line(who: &str, url: &str, token: &str) -> String {
+    let console = url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "http"
+            && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+            && u.port().is_some()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.path() == "/"
+            && u.query().is_none()
+            && u.fragment().is_none()
+    }) && url.ends_with('/');
+    let token_ok = token.len() == 64
+        && token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let line = format!(
+        "{who}: open the console with {url}open/{token} (it opens once, in one browser, within \
+         10 minutes)"
+    );
+    if console && token_ok && line.chars().count() <= MAX_TEXT {
+        crate::terminal::block(&line)
+    } else {
+        logged(&line)
+    }
+}
+
 /// Write one log line to stderr, redacted and bounded to [`MAX_TEXT`]
 /// characters, and then made safe for a terminal, which can lengthen it. atomic's own log lines go
 /// through this, never straight to `eprintln!`: what they name, a run's id

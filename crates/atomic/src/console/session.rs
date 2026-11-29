@@ -42,7 +42,6 @@
 use atomic_core::state::{LockHolder, ProjectState};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -407,19 +406,16 @@ fn make_private_dir(dir: &Path) -> std::io::Result<()> {
 /// pipe. A terminal can still be recorded, which is why a link opens once
 /// and lapses.
 pub fn may_print_link() -> bool {
-    std::io::stderr().is_terminal()
+    atomic_core::redact::stderr_is_terminal()
 }
 
 /// Print, on atomic's own terminal, the link `url` + `open/<token>` that
 /// opens the console once; `who` starts the line.
 pub fn print_link(who: &str, url: &str, token: &str) {
     // Written as it is, not through redaction, which would take the token
-    // for a secret: everything in it is atomic's own, a loopback URL and
-    // hex digits.
-    eprintln!(
-        "{who}: open the console with {url}open/{token} (it opens once, in one browser, within \
-         10 minutes)"
-    );
+    // for a secret; atomic_core::redact writes it whole only when it is a
+    // loopback console URL and 64 hex digits.
+    atomic_core::redact::log_console_link(who, url, token);
 }
 
 /// Say, where no link may be printed, how to get one.
