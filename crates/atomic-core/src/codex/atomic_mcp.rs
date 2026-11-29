@@ -200,7 +200,7 @@ impl AtomicMcp {
     /// one twice, or one whose schema does not compile or is not an object.
     pub(super) fn bind(self: &Arc<Self>, host: Arc<dyn NativeToolHost>) -> anyhow::Result<Binding> {
         let mut tools: Vec<BoundTool> = Vec::new();
-        let mut names = std::collections::HashSet::new();
+        let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for spec in host.specs() {
             // `scripts/controls/atomic-mcp-model-safe.row` switches this off.
             anyhow::ensure!(
