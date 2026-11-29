@@ -1,1 +1,0 @@
-bare-client-session-directory|crates/atomic/src/client.rs|    let mut args = vec!["--cd".into(), session_dir(state).into_os_string()];|    let mut args: Vec<std::ffi::OsString> = Vec::new(); // CONTROL_OFF: the session opens where atomic was started|-p atomic-agentic --test codex_client -- bare_atomic_started_outside_its_project_opens_the_session_in_the_project

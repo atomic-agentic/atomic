@@ -33,14 +33,11 @@ pub fn for_project(state: &ProjectState, model: Option<&str>) -> anyhow::Result<
     let link = link
         .to_str()
         .with_context(|| format!("{} is not valid Unicode", link.display()))?;
-    // The session's directory, given: the client otherwise opens its
-    // session in this process's working directory, which `--project` lets
-    // be outside the project.
-    // `scripts/controls/bare-client-session-directory.row` switches this off.
+    // The session's directory and model, as the client shows them: the
+    // server decides both for itself (a directory outside the project is
+    // the project's root there, a model it is not given is the project's),
+    // and the client draws what it asked for.
     let mut args = vec!["--cd".into(), session_dir(state).into_os_string()];
-    // The project's model, given: the client otherwise asks for Codex's own
-    // default, which the project's endpoint may not serve.
-    // `scripts/controls/bare-client-model.row` switches this off.
     if let Some(model) = model {
         args.extend(["--model".into(), model.into()]);
     }

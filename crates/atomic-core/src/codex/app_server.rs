@@ -1274,12 +1274,6 @@ fn server_overrides(config: &Config) -> codex_utils_cli::CliConfigOverrides {
         "chatgpt_base_url={}",
         Value::String(config.chatgpt_base_url.clone())
     )];
-    // The project's model, for a thread another client starts that names
-    // none.
-    // `scripts/controls/keyless-thread-model.row` switches this off.
-    if let Some(model) = &config.model {
-        raw_overrides.push(format!("model={}", Value::String(model.clone())));
-    }
     let provider = &config.model_provider;
     // `scripts/controls/hosted-server-provider.row` switches this off.
     if config.model_provider_id == ENDPOINT_PROVIDER_ID {

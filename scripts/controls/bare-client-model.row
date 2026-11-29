@@ -1,1 +1,0 @@
-bare-client-model|crates/atomic/src/client.rs|        args.extend(["--model".into(), model.into()]);|        let _ = model; // CONTROL_OFF: the client asks for Codex's default model|-p atomic-agentic --test codex_client -- bare_atomic_on_a_terminal_opens_codexs_client_on_its_own_app_server a_second_bare_atomic_opens_codexs_client_on_the_holders_app_server
