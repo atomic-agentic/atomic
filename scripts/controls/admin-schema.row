@@ -1,0 +1,1 @@
+admin-schema|crates/atomic-core/src/admin.rs|    if let Err(e) = tool.validator.validate(&arguments) {|    if let Some(e) = None::<jsonschema::ValidationError<'_>> { // CONTROL_OFF: no schema check|-p atomic-agentic-core --lib --features fake-model -- admin::tests::every_call_needs_a_credential_and_arguments_that_fit

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 /// What the command tries, each reported as what it got or the error.
 const PROBE: &str = r#"import json, os, socket, sys, urllib.request
-allowed, other, path = sys.argv[1:]
+allowed, other, path, admin = sys.argv[1:]
 def attempt(f):
     try:
         return f()
@@ -51,6 +51,12 @@ def unix():
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(path)
     return 'connected'
+def datagram():
+    # To atomic-admin's stream socket, named through its open directory.
+    fd = os.open(admin, os.O_PATH | os.O_DIRECTORY)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.sendmsg([b'{}'], [], 0, f'/proc/self/fd/{fd}/admin.sock')
+    return 'sent'
 json.dump({
     'proxied': 'HTTP_PROXY' in os.environ,
     'allowed': attempt(fetch('http://' + allowed + '/')),
@@ -58,6 +64,7 @@ json.dump({
     'direct_allowed': attempt(direct(allowed)),
     'direct_other': attempt(direct(other)),
     'unix': attempt(unix),
+    'datagram': attempt(datagram),
 }, sys.stdout)
 "#;
 
@@ -189,6 +196,19 @@ fn a_confined_command_reaches_only_the_hosts_it_is_given() {
     // exact error shows.
     let _reached = std::os::unix::net::UnixStream::connect(&socket).expect("the socket answers");
     let allowed_host = allowed.split(':').next().expect("host").to_owned();
+    // atomic-admin's own stream socket, where the command can see it.
+    let admin = dir.join("admin");
+    std::fs::create_dir_all(&admin).expect("admin");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o700)).expect("mode");
+    }
+    let tasks = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let _entered = tasks.enter();
+    let _admin = atomic_core::admin::serve(&admin, Arc::new(Refusing)).expect("atomic-admin");
 
     let command = |network: Vec<String>| -> Command {
         let scratch = dir.join("cwd");
@@ -201,6 +221,7 @@ fn a_confined_command_reaches_only_the_hosts_it_is_given() {
                 allowed.clone(),
                 other.clone(),
                 socket.display().to_string(),
+                admin.display().to_string(),
             ],
             cwd: scratch.clone(),
             env: vec![
@@ -242,6 +263,9 @@ fn a_confined_command_reaches_only_the_hosts_it_is_given() {
         assert!(refused(&given[probe]), "{probe}: {given}");
     }
     assert_eq!(given["unix"], SOCKET_REFUSED, "{given}");
+    // With hosts its network goes through the proxy, and it may make no Unix
+    // socket at all: a datagram to atomic-admin never leaves it.
+    assert_eq!(given["datagram"], SOCKET_REFUSED, "{given}");
 
     // A command naming an address the test did not allow, or any host
     // atomic's policy refuses, does not start.
@@ -262,6 +286,12 @@ fn a_confined_command_reaches_only_the_hosts_it_is_given() {
         assert!(refused(&none[probe]), "{probe}: {none}");
     }
     assert_eq!(none["unix"], SOCKET_REFUSED, "{none}");
+    // With none, it may send a datagram, and the kernel refuses one to a
+    // stream socket.
+    assert_eq!(
+        none["datagram"], "OSError: [Errno 91] Protocol wrong type for socket",
+        "{none}"
+    );
     local.close(&workspace).expect("closes");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -606,4 +636,21 @@ fn never_holds_its_proxy_token(in_runner: bool) {
     }
     local.close(&workspace).expect("closes");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An `atomic-admin` host that refuses everything; never called here.
+struct Refusing;
+
+impl atomic_core::admin::AdminHost for Refusing {
+    fn call<'a>(
+        &'a self,
+        _tool: &'a str,
+        _arguments: Value,
+        _credential: atomic_core::admin::Presented,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = atomic_core::admin::Reply> + Send + 'a>>
+    {
+        Box::pin(std::future::ready(atomic_core::admin::Reply::refused(
+            "never called",
+        )))
+    }
 }
