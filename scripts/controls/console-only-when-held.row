@@ -1,0 +1,1 @@
+console-only-when-held|crates/atomic/src/runs.rs|        Some(atomic_core::state::LockError::Held { .. })|        _ // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_bare_atomic_that_fails_otherwise_fails_as_before a_lock_that_cannot_be_opened_is_refused_not_served_around

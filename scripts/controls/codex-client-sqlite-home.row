@@ -1,0 +1,1 @@
+codex-client-sqlite-home|crates/atomic-core/src/codex_client.rs|        format!("sqlite_home={}", toml_path(records)?),|        "check_for_update_on_startup=false".to_owned(), // CONTROL_OFF|-p atomic-agentic --test codex_client -- terminal_client_runs_on_its_in_process_app_server

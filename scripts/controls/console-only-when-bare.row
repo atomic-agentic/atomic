@@ -1,0 +1,1 @@
+console-only-when-bare|crates/atomic/src/runs.rs|        Err(e) if args.bare && lock_is_held(&e) => {|        Err(e) if lock_is_held(&e) => { // CONTROL_OFF|-p atomic-agentic --test console_cli -- with_the_execution_lock_held_bare_atomic_serves_the_console_alone

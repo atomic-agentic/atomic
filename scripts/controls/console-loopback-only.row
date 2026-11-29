@@ -1,0 +1,1 @@
+console-loopback-only|crates/atomic/src/console.rs|        if !addr.ip().is_loopback() {|        if false { // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_given_console_address_that_is_busy_or_outside_stops_serve_clearly

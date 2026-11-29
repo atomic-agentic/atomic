@@ -96,7 +96,10 @@ during that wait stops it at once, without those spans.
 A step that replays from its checkpoint after a restart makes no span: only
 work that runs does. Each span's strings are redacted before they are
 exported, as atomic's log lines and error reports are: values in the formats
-of well-known keys and tokens, values given to a secret's name (`password`,
+of well-known keys and tokens, wherever one starts: at the start, or after
+anything but an ASCII letter or digit, `_` or `-`, so in a file path or a
+URL's path or query too, after a percent-encoded byte such as `%2F`, and
+after a backslash, as in a Windows path; values given to a secret's name (`password`,
 `api_key`, `AWS_SECRET_KEY`, `DB_PASS`), and credential-looking values given to
 a name such as `token` or `pass`, become `[REDACTED]`; a count or a kind of
 token (`max_token`, `prompt_token`) only hints. Each string is cut to 4,096

@@ -3,7 +3,8 @@
 #
 # Write the CycloneDX SBOM for the atomic binary and check that it lists every
 # fork in deps/forks.toml at its pinned revision. It also lists the bundled
-# Astro compiler payloads.
+# Astro compiler payloads, the embedded console's npm packages and files, and
+# the prebuilt V8 archive deps/v8.toml pins.
 #
 #   scripts/sbom.sh                       # writes target/sbom/atomic-agentic.cdx.json
 #   scripts/sbom.sh --target <triple> --binary <path>
@@ -68,6 +69,67 @@ dependency.setdefault("dependsOn", []).extend(refs)
 pathlib.Path(file).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 print("SBOM includes pinned Astro/TypeScript libraries and bundled payload hashes")
 PY_ASTRO
+
+# The npm packages the embedded console ships, at the versions its build
+# recorded, and the hash of each built file.
+python3 -I - "${SBOM}" "${ROOT}" <<'PY_CONSOLE'
+import json, pathlib, sys
+file, root = sys.argv[1:]
+manifest = json.loads((pathlib.Path(root) / "crates/atomic/assets/console-manifest.json").read_text())
+doc = json.loads(pathlib.Path(file).read_text(encoding="utf-8"))
+refs = []
+if not manifest.get("shipped"):
+    sys.exit("scripts/sbom.sh: the console manifest lists no shipped npm packages")
+for name, entry in sorted(manifest["shipped"].items()):
+    purl = f"pkg:npm/{name.replace('@', '%40')}@{entry['version']}"
+    doc.setdefault("components", []).append({"type": "library", "name": name, "version": entry["version"], "bom-ref": purl, "purl": purl, "licenses": [{"license": {"id": entry["license"]}}]})
+    refs.append(purl)
+for name, digest in sorted(manifest["assets"].items()):
+    ref = "atomic:console:" + name
+    doc["components"].append({"type": "file", "name": "console/" + name, "bom-ref": ref, "hashes": [{"alg": "SHA-256", "content": digest}]})
+    refs.append(ref)
+owner = doc["metadata"]["component"]["bom-ref"]
+dependency = next((item for item in doc.setdefault("dependencies", []) if item["ref"] == owner), None)
+if dependency is None:
+    dependency = {"ref": owner, "dependsOn": []}
+    doc["dependencies"].append(dependency)
+dependency.setdefault("dependsOn", []).extend(refs)
+pathlib.Path(file).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+print(f"SBOM includes the console's {len(manifest['shipped'])} shipped npm packages and its built files' hashes")
+PY_CONSOLE
+
+# The prebuilt V8 archive linked into the binary, which cargo metadata does not
+# see: one file component per archive, with the hash deps/v8.toml pins.
+V8_TARGET="${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}"
+python3 -I - "${SBOM}" "${ROOT}" "${V8_TARGET}" <<'PY_V8'
+import json, pathlib, re, sys
+file, root, target = sys.argv[1:]
+lock = pathlib.Path(root, "Cargo.lock").read_text(encoding="utf-8")
+versions = {m.group(1) for m in re.finditer(r'\[\[package\]\]\nname = "v8"\nversion = "([^"]+)"', lock)}
+if not versions:
+    sys.exit(0)
+archives = []
+for block in pathlib.Path(root, "deps/v8.toml").read_text(encoding="utf-8").split("[[archive]]")[1:]:
+    fields = dict(re.findall(r'^(\w+) = "([^"]*)"', block, re.M))
+    if fields.get("crate") == "v8" and fields.get("version") in versions and fields.get("target") == target:
+        archives.append(fields)
+if len(archives) != len(versions):
+    sys.exit(f"scripts/sbom.sh: deps/v8.toml pins no V8 {sorted(versions)} archive for {target}")
+doc = json.loads(pathlib.Path(file).read_text(encoding="utf-8"))
+owner = doc["metadata"]["component"]["bom-ref"]
+dependency = next(item for item in doc.setdefault("dependencies", []) if item["ref"] == owner)
+for archive in archives:
+    ref = f"atomic:v8:{archive['file']}"
+    url = f"https://github.com/denoland/rusty_v8/releases/download/v{archive['version']}/{archive['file']}"
+    doc.setdefault("components", []).append({"type": "file", "name": archive["file"], "version": archive["version"],
+        "bom-ref": ref, "description": "prebuilt V8 static library linked by the v8 crate",
+        "licenses": [{"license": {"id": "BSD-3-Clause"}}],
+        "hashes": [{"alg": "SHA-256", "content": archive["sha256"]}],
+        "externalReferences": [{"type": "distribution", "url": url}]})
+    dependency.setdefault("dependsOn", []).append(ref)
+    print(f"SBOM includes the V8 {archive['version']} archive for {target} (sha256 {archive['sha256']})")
+pathlib.Path(file).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+PY_V8
 
 
 if [ -n "${BINARY}" ]; then

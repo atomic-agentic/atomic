@@ -1,0 +1,9 @@
+---
+import TraceWorkspace from '../../components/TraceWorkspace.astro';
+import { traces } from '../../data/traces';
+export function getStaticPaths() {
+  return traces.map(({ id }) => ({ params: { id }, props: { traceId: id } }));
+}
+const { traceId } = Astro.props as { traceId: string };
+---
+<TraceWorkspace {traceId} />

@@ -1,0 +1,1 @@
+console-unrecord-on-stop|crates/atomic/src/runs.rs|    record_guard.remove();|    let _ = &mut record_guard; // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_removes_its_console_record_when_it_stops

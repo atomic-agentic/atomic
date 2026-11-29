@@ -1,0 +1,34 @@
+---
+import Nav from '../components/Nav.astro';
+import DemoState from '../components/DemoState.astro';
+import type { Screen } from '../data/navigation';
+import '../styles/global.css';
+import '../styles/console.css';
+import '../styles/geometry.css';
+
+interface Props {
+  active: Screen;
+  title: string;
+}
+const { active, title } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  </head>
+  <body>
+    <a class="skip-link" href="#workspace">Skip to workspace</a>
+    <div class="console-shell">
+      <div class="nav-column"><Nav {active} /></div>
+      <main class="console-main" id="workspace">
+        <slot />
+      </main>
+    </div>
+    <DemoState />
+  </body>
+</html>
