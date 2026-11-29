@@ -303,3 +303,8 @@ reason = "an extra version beside Codex's, through swc_common (deno_ast), which 
 crate = "winnow"
 version = "0.6.26"
 reason = "an extra version beside Codex's, through yaml_parser (deno_resolver) in the embedded Deno runtime"
+
+[[exception]]
+crate = "libz-sys"
+version = "1.1.33"
+reason = "replaces Codex's locked 1.1.29 (owner decision): RUSTSEC-2026-0418 (the build script prints the environment into the build directory) and RUSTSEC-2026-0544 (heap buffer overflow in zlib) are fixed by 1.1.33; Codex builds libz-sys only on Windows, through curl-sys, while atomic builds it for node:zlib and fetch decompression in the embedded Deno runtime"

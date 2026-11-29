@@ -65,6 +65,7 @@ ignore = [
     { id = "RUSTSEC-2026-0551", reason = "hickory-proto: reached only through Codex's network proxy (codex-network-proxy, rama-dns); atomic builds Codex's permissions with no managed network, so the proxy never starts; remove when Codex's rama moves to a fixed hickory" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz: unmaintained, no known vulnerability; only the durare fork uses it, for cron time zones; remove when the fork replaces it" },
     { id = "RUSTSEC-2026-0559", reason = "chrono-tz-build: unmaintained, no known vulnerability; build dependency of chrono-tz in the durare fork; remove with chrono-tz" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3: only its AVX-512 backend is wrong, and 4.1.3 selects that backend only when compiled with a nightly toolchain; atomic builds with the stable toolchain Codex pins (1.95.0), so the serial or AVX2 backend runs. Reached through Codex's codex-agent-identity (crypto_box) and the embedded Deno runtime's deno_crypto and ed25519-dalek; remove when a fixed release is locked" },
 ]
 
 [licenses]
