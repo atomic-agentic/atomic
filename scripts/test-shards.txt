@@ -86,6 +86,7 @@ test shell_env
 test state_cli
 test console_cli
 test console_shell
+test deno_runtime
 test turn_workspace
 test sandbox_registry
 test worktree_step
