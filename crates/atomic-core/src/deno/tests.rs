@@ -1283,3 +1283,22 @@ fn a_script_cannot_fake_or_hide_a_limit() {
         "{error}"
     );
 }
+
+// In Deno an empty allow list allows everything; an atom that declares no
+// machine fact reads none. (Hosts are covered too, but the private-range
+// deny list also keeps a loopback test server out, so facts show it.)
+#[test]
+fn no_declared_fact_reads_no_fact() {
+    let fixture = Fixture::new("no-facts");
+    fixture.script(&format!(
+        r#"{TRY}
+console.log(JSON.stringify({{ release: await attempt(() => Deno.osRelease()) }}));
+"#
+    ));
+    let answer = fixture.answer(&fixture.declaration);
+    assert_eq!(
+        answer["release"],
+        "NotCapable: Requires sys access to \"osRelease\", run again with the --allow-sys flag",
+        "{answer}"
+    );
+}
