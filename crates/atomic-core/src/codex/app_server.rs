@@ -925,7 +925,7 @@ impl Drop for Client {
 /// as the session a person opens in a project gives them. Returns once
 /// `done` exists, or fails after `patience`.
 #[cfg(any(test, feature = "fake-model"))]
-pub(crate) async fn person_shell_command(
+pub async fn person_shell_command(
     home: &Path,
     cwd: &Path,
     env: &[(&str, &str)],

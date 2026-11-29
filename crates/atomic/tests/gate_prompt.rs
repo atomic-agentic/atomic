@@ -1908,7 +1908,7 @@ fn a_bang_command_in_a_session_in_the_project_approves_through_atomic_admin() {
     let done_at = done.clone();
     on_codex_runtime(async move {
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        atomic_core::testing::person_shell_command(
+        atomic_core::codex::person_shell_command(
             &home,
             &root,
             &env,
