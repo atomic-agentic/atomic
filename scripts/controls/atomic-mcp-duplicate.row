@@ -1,0 +1,1 @@
+atomic-mcp-duplicate|crates/atomic-core/src/codex/atomic_mcp.rs|                names.insert(spec.name),|                names.len() < usize::MAX, // CONTROL_OFF: a tool may be offered twice|-p atomic-agentic-core --lib --features fake-model -- codex::atomic_mcp::tests::a_tool_offered_twice_or_with_no_object_schema_binds_nothing

@@ -53,10 +53,10 @@ The same pipeline runs for every model-backed atom:
    value can terminate its own wrapper; the value goes in byte for byte, without
    escaping. Values never enter the developer instructions.
 3. **Start** a thread, or a single call for a lite atom, with the atom's model,
-   sandbox, network policy and only its listed tools. In v0.1 Codex atoms run
-   through Codex's `ThreadManager`; from v0.5 they run on the embedded
-   app-server so the CLI can attach (see
-   [people in the loop](human-in-the-loop.md)). A Codex thread is given no
+   sandbox, network policy and only its listed tools. From v0.3 Codex atoms run
+   as threads on the app-server atomic hosts, so other clients can attach
+   (see [people in the loop](human-in-the-loop.md)); in v0.1 they ran through
+   Codex's `ThreadManager`. A Codex thread is given no
    instructions Codex finds on its own, because an atom's inputs are only what
    its file declares. Three things are switched off for it: repository
    instruction discovery, so no `AGENTS.md` or `AGENTS.override.md` from the

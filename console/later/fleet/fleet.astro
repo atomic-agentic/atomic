@@ -1,0 +1,9 @@
+---
+import Console from '../layouts/Console.astro';
+import PageHeader from '../components/PageHeader.astro';
+import FleetTable from '../components/react/FleetTable';
+---
+<Console active="fleet" title="Fleet · Atomic">
+  <PageHeader title="Fleet" />
+  <FleetTable client:load />
+</Console>

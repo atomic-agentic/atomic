@@ -1,0 +1,1 @@
+atomic-mcp-origin|crates/atomic-core/src/codex/atomic_mcp.rs|            .enforce_origin_validation();|            .disable_allowed_origins(); // CONTROL_OFF: a browser page is let in|-p atomic-agentic-core --lib --features fake-model -- codex::atomic_mcp::tests::a_token_reaches_only_its_own_threads_tools

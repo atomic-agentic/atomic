@@ -1,0 +1,1 @@
+console-host-check|crates/atomic/src/console.rs|    if !host_is_ours(request.headers(), served.bound) {|    if false && host_is_ours(request.headers(), served.bound) { // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_request_for_another_host_or_with_another_method_is_refused

@@ -1,0 +1,9 @@
+---
+interface Props {
+  table: 'runs' | 'projects' | 'settings' | 'evals' | 'atoms';
+  labels: string[];
+}
+const { table, labels } = Astro.props;
+---
+
+<div class={`${table}-head`}>{labels.map((label) => <span>{label}</span>)}</div>

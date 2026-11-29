@@ -1,0 +1,1 @@
+console-link-get-only|crates/atomic/src/console.rs|    if method != Method::GET {|    if false { // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_on_a_terminal_prints_a_link_that_opens_one_session_once

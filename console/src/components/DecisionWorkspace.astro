@@ -1,0 +1,89 @@
+---
+import Console from '../layouts/Console.astro';
+import PageHeader from './PageHeader.astro';
+import StatePill from './StatePill.astro';
+import Disclosure from './Disclosure.astro';
+import GateActions from './react/GateActions';
+import QuestionActions from './react/QuestionActions';
+import ParkActions from './react/ParkActions';
+import { approval, budgetPark, question, queue } from '../data/decisions';
+import type { QueueItem } from '../data/decisions';
+import { used } from '../lib/geometry';
+
+interface Props { panel?: QueueItem['panel'] }
+const { panel } = Astro.props;
+const decision = queue.find((item) => item.panel === panel) ?? queue[0];
+const patchClasses = { file: 'patch-file', removed: 'error-text', added: 'success-text' };
+---
+<Console active="decisions" title={panel && decision ? `${decision.title} · Decisions · Atomic` : 'Decisions · Atomic'}>
+  <PageHeader title="Decisions">
+    <a class="action-secondary" href="/decisions/history/">History</a>
+  </PageHeader>
+  <div class="decision-workspace" data-subpage={!!panel || undefined}>
+    <section class="console-panel decision-queue" aria-label="Waiting decisions">
+      <div class="panel-bar"><h2>Waiting</h2><span class="panel-count" data-pending-count={queue.length}>{queue.length}</span></div>
+      {queue.map((item) => (
+        <a class="decision-row record-link" href={`/decisions/${item.panel}/`} data-pending-decision={item.panel} aria-current={decision?.panel === item.panel ? 'page' : undefined}>
+          <span class="record-stack"><strong>{item.title}</strong><small>{item.kind} · {item.due}{item.panel !== 'park' && ' left'}</small></span>
+          <span class="record-arrow" aria-hidden="true">›</span>
+        </a>
+      ))}
+      <p class="empty-state" data-pending-empty hidden>All caught up.</p>
+    </section>
+
+    {decision && (
+      <section class="console-panel decision-detail" aria-labelledby="decision-title" data-demo-unresolved={panel ? undefined : decision.panel}>
+        <div class="record-heading">
+          <a class="quiet-link mobile-back" href="/decisions/"><span aria-hidden="true">‹</span> Back to queue</a>
+          <div class="decision-kicker">
+            <StatePill tone={decision.panel === 'question' ? 'blue' : 'amber'}>{decision.kind}</StatePill>
+            <a class="quiet-link mono-secondary" href={`/runs/${decision.run}/`}>Open run <span aria-hidden="true">↗</span></a>
+          </div>
+          <h2 id="decision-title">{decision.title}</h2>
+          <span class="mono-secondary">{decision.run} · {decision.step}</span>
+        </div>
+        <div data-demo-result={decision.panel} class="decision-result" role="status" tabindex="-1" hidden>
+          <strong data-result-outcome></strong>
+          <span data-result-note></span>
+          <a class="quiet-link" href="/decisions/">Back to queue <span aria-hidden="true">↗</span></a>
+        </div>
+        <div data-demo-unresolved={decision.panel}>
+          {decision.panel === 'approval' && (
+            <>
+              <div class="decision-body">
+                <p class="card-description">{approval.show.summary}</p>
+                <div class="decision-facts"><span><strong>{approval.due} left</strong> · {approval.onTimeout === 'reject' ? 'rejects on timeout' : 'uses default on timeout'}</span><span class="approval-tier">{approval.tier} tier · {approval.approvers.join(', ')}</span></div>
+                <pre class="patch" aria-label="Proposed diff">{approval.show.patch.map((line, index) => (
+                  <Fragment>{index > 0 && '\n'}<span class={patchClasses[line.kind]}>{line.text}</span></Fragment>
+                ))}</pre>
+                <div class="check-strip">{approval.show.checks.map((check) => <span><span aria-hidden="true">✓</span> {check}</span>)}</div>
+                <Disclosure title="Evidence" detail={`${approval.evidence.length} artifacts`}>
+                  <div class="record-stack"><strong>Proposal digest</strong><code>{approval.proposalDigest}</code></div>
+                  <p class="footnote">A changed proposal requires a new approval.</p>
+                  {approval.evidence.map((item) => <div class="evidence-entry"><span>{item.label}</span><code class="digest">{item.digest}</code></div>)}
+                </Disclosure>
+              </div>
+              <GateActions client:load />
+            </>
+          )}
+          {decision.panel === 'question' && (
+            <div class="decision-body">
+              {question.due && <p class="card-description">Defaults to <strong>{question.defaultChoice}</strong> in {question.due}.</p>}
+              <QuestionActions choices={question.choices} defaultChoice={question.defaultChoice} canRemember={question.remember} client:load />
+            </div>
+          )}
+          {decision.panel === 'park' && (
+            <div class="decision-body">
+              <div class="stack-6">
+                <div class="budget-usage"><span class="grow">Tokens used</span><strong>{budgetPark.used} / {budgetPark.cap}</strong></div>
+                <div role="img" class:list={['full-meter', used(budgetPark.usedPercent)]} aria-label={`${budgetPark.used} of ${budgetPark.cap} tokens used`}></div>
+              </div>
+              <ParkActions cap={budgetPark.tokenCap} client:load />
+            </div>
+          )}
+        </div>
+      </section>
+    )}
+    {!panel && decision && <p class="console-panel empty-state decision-detail" data-idle-preview={decision.panel} hidden>Select a decision to continue.</p>}
+  </div>
+</Console>

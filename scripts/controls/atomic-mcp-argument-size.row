@@ -1,0 +1,1 @@
+atomic-mcp-argument-size|crates/atomic-core/src/codex/atomic_mcp.rs|        Ok(bytes) if bytes.len() <= MAX_ARGUMENT_BYTES => {}|        Ok(_) => {} // CONTROL_OFF: an argument of any size goes on|-p atomic-agentic-core --lib --features fake-model -- codex::atomic_mcp::tests::arguments_are_checked_against_the_full_schema

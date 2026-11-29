@@ -1,0 +1,1 @@
+console-fetch-site-once|crates/atomic/src/console.rs|        (Some(_), Some(_)) => false,|        (Some(_), Some(_)) => true, // CONTROL_OFF|-p atomic-agentic --bin atomic -- console::tests::a_fetch_from_another_site_is_told_apart

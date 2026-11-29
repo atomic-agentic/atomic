@@ -1,0 +1,1 @@
+atomic-mcp-forget|crates/atomic-core/src/codex/atomic_mcp.rs|            callers.bound.remove(&self.digest);|            callers.bound.contains_key(&self.digest); // CONTROL_OFF: a stopped thread's token still works|-p atomic-agentic-core --lib --features fake-model -- codex::atomic_mcp::tests::a_token_reaches_only_its_own_threads_tools

@@ -1,0 +1,19 @@
+---
+interface Props {
+  href?: string;
+  variant?: 'primary' | 'ghost';
+}
+const { href, variant = 'ghost' } = Astro.props;
+---
+
+{
+  href ? (
+    <a {href} class={`${variant}-link`}>
+      <slot />
+    </a>
+  ) : (
+    <button type="button" class={`${variant}-button`}>
+      <slot />
+    </button>
+  )
+}
