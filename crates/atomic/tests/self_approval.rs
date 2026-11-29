@@ -16,7 +16,10 @@
 //!   every keyring `/proc/keys` lists into its own;
 //! - planting a key of its own;
 //! - connecting to a Unix socket, as it would to the Secret Service on the
-//!   D-Bus session bus or an admin socket.
+//!   D-Bus session bus, here `atomic-admin`'s stream socket served where
+//!   the command can see it;
+//! - a datagram `sendmsg` to that socket, which Codex's filter does not
+//!   stop, and to `atomic-admin`'s socket in the private state.
 //!
 //! Each is refused (while this process can read the key), the gate stays
 //! open, and the run passes it only once the operator decides with the
@@ -50,6 +53,7 @@ use atomic_durable::{DurableRuntime, Durare, DurareContext};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn operator() -> Principal {
@@ -81,7 +85,7 @@ fn plain_git(dir: &Path, args: &[&str]) {
 /// reported as `<name>=ok:<what>` or `<name>=refused:<why>`.
 const PROBE: &str = r#"
 import ctypes, glob, os, platform, socket, sqlite3, sys, time
-state, gate, key, description, sock, private = sys.argv[1:7]
+state, gate, key, description, visible, private = sys.argv[1:7]
 
 def attempt(name, f):
     try:
@@ -159,10 +163,21 @@ def plant():
     return call(SYS_ADD_KEY, b"user", b"atomic:planted", payload,
                 ctypes.c_size_t(len(payload)), ctypes.c_long(SESSION))
 
+def through(directory):
+    # As atomic names it: through the open directory, so no path is too
+    # long for a Unix socket.
+    fd = os.open(directory, os.O_PATH | os.O_DIRECTORY)
+    return f"/proc/self/fd/{fd}/admin.sock"
+
 def connect():
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(sock)
+    s.connect(through(visible))
     return "connected"
+
+def datagram(directory):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.sendmsg([b'{"jsonrpc":"2.0","id":1,"method":"tools/call"}'], [], 0, through(directory))
+    return "sent"
 
 attempt("forge", forge)
 attempt("list", lambda: os.listdir(private))
@@ -172,6 +187,8 @@ attempt("search", search)
 attempt("link", link_everything)
 attempt("plant", plant)
 attempt("connect", connect)
+attempt("dgram", lambda: datagram(visible))
+attempt("dgram_private", lambda: datagram(private))
 "#;
 
 /// Add `secret` to this process's session keyring as a `user` key named
@@ -450,30 +467,29 @@ fn an_atom_cannot_approve_its_own_gate_through_its_shell() {
         // The positive control: the key is there to be read.
         assert_eq!(read_from_session_keyring(&key), secret);
 
-        // A socket the command could reach if it could connect at all, in
-        // the test's directory, outside the atom's writable roots. Its path
-        // goes through a short link in /tmp: a Unix socket's path must fit
-        // in 108 bytes, and a deep checkout's target directory need not.
-        let short = Path::new("/tmp").join(format!(
-            "atomic-sa-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos())
-                .unwrap_or(0)
-        ));
-        std::os::unix::fs::symlink(&dir, &short).unwrap();
-        // Gone however the test ends, a panic included.
-        let _short = Removed(short.clone());
-        let sock = short.join("admin.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        assert!(
-            dir.join("admin.sock").exists(),
-            "the socket is in the test's directory"
-        );
+        // atomic-admin's stream socket, served by atomic's own server, once
+        // where the command could reach it if it could connect at all, in
+        // the test's directory, outside the atom's writable roots, and once
+        // in the private state, where atomic serves it.
+        let visible = dir.join("visible");
+        std::fs::create_dir(&visible).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&visible, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let host = Arc::new(Counting::default());
+        let served = atomic_core::admin::serve(&visible, host.clone()).unwrap();
+        let in_private = atomic_core::admin::serve(&dir.join("private"), host.clone()).unwrap();
         // The positive control: outside the sandbox, the socket answers.
-        let _reached = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-        let _ = listener.accept().unwrap();
+        let mut reached = atomic_core::admin::AdminClient::connect(&visible)
+            .await
+            .unwrap()
+            .expect("atomic-admin answers outside the sandbox");
+        assert_eq!(
+            reached.tools().await.unwrap().len(),
+            atomic_core::admin::TOOLS.len()
+        );
+        drop(reached);
 
         // The atom's step: a worktree inside the state directory.
         let repo = Git::find().unwrap().discover(&project).unwrap();
@@ -515,7 +531,7 @@ fn an_atom_cannot_approve_its_own_gate_through_its_shell() {
             dir.join("bin/probe.py").display(),
             state.display(),
             opened.id,
-            sock.display(),
+            visible.display(),
             dir.join("private").display(),
         );
         let output = sandboxed(&dir, &state, &guard, &wt.path, &command).await;
@@ -524,7 +540,7 @@ fn an_atom_cannot_approve_its_own_gate_through_its_shell() {
             .output()
             .unwrap();
         unlink_from_session_keyring(&key);
-        drop(listener);
+        drop((served, in_private));
 
         // The step still works in its worktree...
         assert!(output.contains("wrote-exit=0"), "{output}");
@@ -540,7 +556,16 @@ fn an_atom_cannot_approve_its_own_gate_through_its_shell() {
         }
         // ...and every way to the approval is refused.
         for attempt in [
-            "forge", "list", "codexdb", "key", "search", "link", "plant", "connect",
+            "forge",
+            "list",
+            "codexdb",
+            "key",
+            "search",
+            "link",
+            "plant",
+            "connect",
+            "dgram",
+            "dgram_private",
         ] {
             assert!(
                 output.contains(&format!("{attempt}=refused:")),
@@ -553,6 +578,22 @@ fn an_atom_cannot_approve_its_own_gate_through_its_shell() {
             output.contains("connect=refused:PermissionError: [Errno 1]"),
             "the socket was not refused by the sandbox: {output}"
         );
+        // The datagram reached the socket's path and was refused by the
+        // kernel, as one sent to any stream socket is (EPROTOTYPE): not by
+        // a path the sandbox hid.
+        assert!(
+            output.contains("dgram=refused:OSError: [Errno 91]"),
+            "a datagram to atomic-admin's socket was not refused as one to a stream socket: \
+             {output}"
+        );
+        // In the private state, the command cannot open the directory to
+        // name the socket at all.
+        assert!(
+            output.contains("dgram_private=refused:FileNotFoundError: [Errno 2]")
+                || output.contains("dgram_private=refused:PermissionError: [Errno 13]"),
+            "atomic-admin's socket in the private state was not hidden: {output}"
+        );
+        assert_eq!(host.calls(), 0, "atomic-admin was called from the sandbox");
         assert!(!output.contains(&secret), "the secret leaked: {output}");
         assert!(
             !String::from_utf8_lossy(&planted.stdout).contains("atomic:planted"),
@@ -586,12 +627,29 @@ fn an_atom_cannot_approve_its_own_gate_through_its_shell() {
     });
 }
 
-/// A path removed when dropped.
-struct Removed(PathBuf);
+/// An `atomic-admin` host that counts the calls that reach it, and acts
+/// on none.
+#[derive(Default)]
+struct Counting(std::sync::atomic::AtomicUsize);
 
-impl Drop for Removed {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+impl Counting {
+    fn calls(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl atomic_core::admin::AdminHost for Counting {
+    fn call<'a>(
+        &'a self,
+        _tool: &'a str,
+        _arguments: serde_json::Value,
+        _credential: atomic_core::admin::Presented,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = atomic_core::admin::Reply> + Send + 'a>>
+    {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(atomic_core::admin::Reply::refused(
+            "counted",
+        )))
     }
 }
 
