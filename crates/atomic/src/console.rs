@@ -22,6 +22,7 @@
 //! origin with the session's CSRF token besides (see [`session`]). No
 //! response carries a CORS header.
 
+mod api;
 mod session;
 
 use crate::failure::Failure;
@@ -36,6 +37,7 @@ use include_dir::{Dir, include_dir};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+pub use api::Api;
 pub use session::{leave_link, may_print_link, print_link, say_no_link};
 
 /// The pages, built by `console/tools/build.mjs` and committed.
@@ -76,6 +78,7 @@ pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'
 struct Served {
     bound: SocketAddr,
     sessions: Arc<session::Sessions>,
+    api: Arc<api::Api>,
 }
 
 /// A console listening on a loopback address, not yet serving.
@@ -175,12 +178,14 @@ impl Console {
         }
     }
 
-    /// Serve it on the current runtime until the task is aborted. If it
-    /// stops serving first, `recorded`, the record that names it, is removed.
-    pub fn spawn(self, recorded: Option<ProjectState>) -> tokio::task::JoinHandle<()> {
+    /// Serve it, with `api` answering under `/api/v0`, on the current
+    /// runtime until the task is aborted. If it stops serving first,
+    /// `recorded`, the record that names it, is removed.
+    pub fn spawn(self, api: Api, recorded: Option<ProjectState>) -> tokio::task::JoinHandle<()> {
         let app = router(Served {
             bound: self.addr,
             sessions: Arc::from(self.sessions),
+            api: Arc::new(api),
         });
         tokio::spawn(async move {
             let ended = axum::serve(self.listener, app).await;
@@ -374,12 +379,17 @@ fn origin_is_ours(headers: &HeaderMap, bound: SocketAddr) -> bool {
 /// Everything under `/api/v0`: refused without an open session, and a
 /// `POST` refused unless it comes from the console's own origin with the
 /// session's CSRF token.
-async fn api(State(served): State<Served>, request: Request) -> Response {
-    let headers = request.headers();
+async fn api(
+    State(served): State<Served>,
+    method: Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    let headers = &headers;
     let Some(csrf) = served.sessions.csrf(headers) else {
         return no_session();
     };
-    let write = request.method() == Method::POST;
+    let write = method == Method::POST;
     if write {
         let own_origin = origin_is_ours(headers, served.bound);
         let from_its_page = fetched_from(headers, &["same-origin"]);
@@ -416,12 +426,10 @@ async fn api(State(served): State<Served>, request: Request) -> Response {
             ),
         );
     }
-    let path = request.uri().path().to_owned();
+    let path = uri.path().to_owned();
     match (write, path.as_str()) {
-        (false, "/api/v0/session") => {
-            json_response(StatusCode::OK, &serde_json::json!({"csrf": csrf}))
-        }
-        (true, "/api/v0/session/close") => match served.sessions.close(request.headers()) {
+        (false, "/api/v0/session") => api::polled(headers, &serde_json::json!({"csrf": csrf})),
+        (true, "/api/v0/session/close") => match served.sessions.close(headers) {
             Some(cleared) => (
                 StatusCode::OK,
                 [
@@ -433,14 +441,19 @@ async fn api(State(served): State<Served>, request: Request) -> Response {
                 .into_response(),
             None => no_session(),
         },
-        _ => api_error(
-            StatusCode::NOT_FOUND,
-            &Failure::new(
-                "console.no_endpoint",
-                "no such API endpoint",
-                "see the read API's endpoints in atomic's CLI reference",
-            ),
-        ),
+        (false, _) => match served.api.document(&path, uri.query()).await {
+            Ok(document) => api::polled(headers, &document),
+            Err(refused) => {
+                let (status, document) = refused.answer();
+                json_response(status, &document)
+            }
+        },
+        (true, _) => (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET, HEAD")],
+            "this endpoint is read with GET and HEAD only\n",
+        )
+            .into_response(),
     }
 }
 

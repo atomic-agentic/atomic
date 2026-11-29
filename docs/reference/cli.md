@@ -174,7 +174,7 @@ authentication](../getting-started/authentication.md).
 | `atomic gates reject <gate-id>` | Reject a recorded proposal as the local operator | v0.1 local |
 | `atomic gates answer <gate-id> <answer>` | Answer a question gate as the local operator | v0.1 local |
 | The prompt in `atomic run` and `atomic runs resume` | Decide or answer each gate the run reaches, at the terminal | v0.1 local |
-| `atomic parks list` | List the project's runs parked on a budget cap and not yet released; on a shared store, no other project's | v0.1 local |
+| `atomic parks list` | List the project's runs parked on a budget cap and not yet released; on a shared store, no other project's; global `--json` prints each park as the store records it | v0.1 local |
 | `atomic parks release <park-id>` | Release a parked run as the local operator, with your enrolled credential; `--tokens`, `--minutes` and `--cost-usd` raise the refusing allowance first (`--scope` names another of the run's own), `--comment` is recorded, `--command-id` makes a repeat safe | v0.1 local, Linux |
 | `atomic workflows show <name>` | Inspect a workflow definition and its steps | v0.5 |
 | `atomic graph` | Inspect work items, status and blocking dependencies | v0.5 |
@@ -306,9 +306,10 @@ the local web console, described next.
 `atomic serve` serves the local web console, embedded in the binary, at
 `http://127.0.0.1:7357/`, and names that URL once it has started. On a terminal
 it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see
-[opening the console](#opening-the-console)). In **v0.3** its pages still show
-sample records, marked "Sample data", while the decisions in the browser and
-the screens on the project's own records are built.
+[opening the console](#opening-the-console)). Its [read API](#the-read-api)
+answers the project's records in the CLI's JSON. In **v0.3** its pages still
+show sample records, marked "Sample data", while the decisions in the browser
+and the screens on the project's own records are built.
 
 | Flag | Effect |
 | --- | --- |
@@ -393,6 +394,39 @@ the project's private state, where a link file can be left, as they can its
 store. And a browser sends a cookie to every port of the
 host it was set for, so the session cookie also reaches another server you
 open in that browser at `127.0.0.1` on another port.
+
+#### The read API
+
+With a session, `GET` under `/api/v0/` answers what the project's store holds,
+in the JSON the matching `--json` command prints, made by the same code:
+
+| Request | The same as |
+| --- | --- |
+| `/api/v0/runs/<run-id>` | `atomic runs show <run-id> --json`, each step's `started_at` and `completed_at` included |
+| `/api/v0/gates`, `?all=true` | `atomic gates list --json`, `--all` |
+| `/api/v0/parks` | `atomic parks list --json` |
+| `/api/v0/graph/ready`, `?limit=<n>` | `atomic graph ready --json`, `--limit <n>` |
+| `/api/v0/graph/items/<id>` | `atomic graph show <id> --json` |
+| `/api/v0/graph/search?q=<phrase>`, `&status=<status>`, `&limit=<n>` | `atomic graph search <phrase> --json`, `--status`, `--limit` |
+| `/api/v0/goals` | `atomic goals list --json` |
+| `/api/v0/goals/<name>` | `atomic goals show <name> --json` |
+| `/api/v0/config` | `atomic config --json`, with the flags `atomic serve` was started with (bare `atomic` takes none): secrets masked and redacted |
+| `/api/v0/session` | `{"csrf": "<token>"}`, the session's CSRF token |
+
+An error the command would report is answered with the document its `--json`
+prints, `{"error": {"kind", "description", "action"}}`: status 404 for a run or
+a graph item that is not there, 400 for a `limit` the command refuses, and 500
+for any other. A parameter the endpoint does not take, one given twice, a value
+it cannot read or a path segment that is not percent-encoded UTF-8 gets 400
+(`console.bad_request`); a path it does not serve, 404 (`console.no_endpoint`);
+and a `POST` to any of them that passes the checks above, 405. Every answer carries an `ETag` of its body,
+and a request whose `If-None-Match` names it gets 304 with no body, so a page
+can poll. The API reads the store as `atomic runs show` does: it takes no lock
+and runs nothing. `/api/v0` is the first version of the HTTP API that `atomic
+serve` gets for teams in v0.5, which adds to it.
+
+There is no endpoint yet for a list of runs, the project's atoms and workflows,
+or eval reports: no `--json` command prints them today.
 
 Bare `atomic`, with no command, in a project is `atomic serve` with the console,
 on a shared store too, since it is the operator's own command on this machine

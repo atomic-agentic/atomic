@@ -1261,7 +1261,8 @@ pub async fn serve(
     let console = console.map(|console| {
         atomic_core::log_line!("atomic serve: console at {}", console.url());
         console.announce_link("atomic serve");
-        console.spawn(recorded.then(|| state.clone()))
+        let api = console::Api::new(state.clone(), args.engine.clone());
+        console.spawn(api, recorded.then(|| state.clone()))
     });
     // Recovery queues unfinished runs before the engine dispatches them. A
     // recorded parallel run from an earlier binary must not bypass the new
@@ -1528,7 +1529,9 @@ async fn console_only(
         .shown(&console.url())
         .log();
     console.announce_link("atomic");
-    let task = console.spawn(None);
+    // Bare `atomic` takes no flags: the settings' defaults.
+    let api = console::Api::new(state.clone(), crate::engine::EngineArgs::default());
+    let task = console.spawn(api, None);
     let signal = signals.next().await;
     task.abort();
     atomic_core::log_line!("atomic: {signal}");

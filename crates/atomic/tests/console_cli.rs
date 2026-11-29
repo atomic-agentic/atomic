@@ -1770,3 +1770,356 @@ fn bare_atomic_serving_the_console_alone_gives_its_own_link() {
     bare.stop();
     holder.stop();
 }
+
+/// A secret in the environment the configuration names: never in what
+/// `atomic config --json` prints, nor in what the API answers.
+const API_KEY: &str = "sk-consoleapitest0123456789abcdefSECRET";
+
+/// A password in the model endpoint's URL.
+const URL_PASSWORD: &str = "consoleapitestpassword";
+
+/// The account the API tests' operator runs as.
+const OPERATOR: &str = "console-api-test";
+
+/// `command` as the API tests' operator: credentials in the file store,
+/// and a model endpoint and key configured whose secrets must not show.
+fn as_operator(mut command: Command) -> Command {
+    command
+        .env("ATOMIC_CREDENTIAL_STORE", "file")
+        .env("USER", OPERATOR)
+        .env_remove("LOGNAME")
+        .env(
+            "ATOMIC_MODEL_BASE_URL",
+            format!("http://user:{URL_PASSWORD}@127.0.0.1:9/v1"),
+        )
+        .env("ATOMIC_MODEL", "fixture-model")
+        .env("ATOMIC_MODEL_API_KEY_ENV", "CONSOLE_API_TEST_KEY")
+        .env("CONSOLE_API_TEST_KEY", API_KEY);
+    command
+}
+
+/// What `atomic --json <args>` printed on stdout, and whether it succeeded.
+/// `gates list` takes a `--json` of its own, given after it; every other
+/// command the global one.
+fn cli_json(dir: &Path, project: &Path, args: &[&str]) -> (bool, serde_json::Value) {
+    let mut all = Vec::new();
+    if args.starts_with(&["gates"]) {
+        all.extend_from_slice(args);
+        all.push("--json");
+    } else {
+        all.push("--json");
+        all.extend_from_slice(args);
+    }
+    let out = finished(as_operator(command(dir, project, &all)));
+    let doc = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("atomic {args:?}: {e}: {}", text(&out)));
+    (out.status.success(), doc)
+}
+
+/// The project's store, with what the API tests read: a run waiting at a
+/// gate, a run parked, graph items, a goal, and the operator enrolled.
+fn api_fixture(dir: &Path, project: &Path) {
+    std::fs::create_dir_all(project.join("goals")).expect("goals");
+    std::fs::write(
+        project.join("goals/review.goal.yaml"),
+        "title: Review regressions\ndescription: Keep new failures visible\nmeasure:\n  kind: cel\n  \
+         expr: '1 + 1'\nbudget:\n  period: day\n  tokens: 100\n  runs: 3\n",
+    )
+    .expect("a goal");
+    let private = private_dir(dir, project);
+    let state_id = private
+        .file_name()
+        .expect("a project id")
+        .to_string_lossy()
+        .into_owned();
+    // The operator's credential, in the file store and the gate store, as
+    // `atomic gates enroll` leaves it.
+    let secret = "console API operator secret";
+    let secrets =
+        atomic_core::credential::FileSecrets::open(&dir.join("atomic-home/credentials"), project)
+            .expect("the credential store");
+    atomic_core::credential::SecretStore::save(
+        &secrets,
+        &format!("operator:{OPERATOR}@{state_id}"),
+        secret,
+    )
+    .expect("the credential");
+    std::fs::create_dir_all(&private).expect("the private state");
+    let database = private.join("atomic.db");
+    atomic_core::testing::on_codex_runtime(async move {
+        use atomic_durable::gate::{self, Deployment, GateSpec, OnTimeout, Principal, Tier};
+        use atomic_durable::{DurableRuntime, Durare, DurareContext};
+        let mut rt = Durare::sqlite(&database).await.expect("the store");
+        gate::enroll(
+            &rt,
+            &gate::HumanCredential::new(Principal::local(OPERATOR), secret),
+        )
+        .await
+        .expect("enrolled");
+        rt.register("gated", |ctx: DurareContext, (): ()| async move {
+            let spec = GateSpec {
+                workflow: "gated".into(),
+                title: "Ship <script>alert(1)</script>".into(),
+                show: serde_json::json!({"version": "1.2.3"}),
+                evidence: Vec::new(),
+                approvers: gate::resolve(
+                    "ship",
+                    None,
+                    &Deployment::Local {
+                        operator: Principal::local(OPERATOR),
+                    },
+                )
+                .map_err(|e| atomic_durable::DurableError::Failed(e.to_string()))?,
+                tier: Tier::High,
+                timeout: None,
+                on_timeout: OnTimeout::Reject,
+                question: None,
+            };
+            gate::gate(&ctx, "ship", spec).await.map(|_| ())
+        });
+        rt.register("parked", |ctx: DurareContext, (): ()| async move {
+            atomic_durable::publication::park_graph_pending(&ctx, "wait.turn", "bd-epic", 0)
+                .await
+                .map_err(|e| atomic_durable::DurableError::Failed(e.to_string()))
+        });
+        rt.launch().await.expect("launched");
+        rt.start("gated", "api-gated", ()).await.expect("started");
+        rt.start("parked", "api-parked", ()).await.expect("started");
+        let gate = gate::gate_id("api-gated", "ship");
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let gated = gate::find(&rt, &gate).await.expect("the gate").is_some();
+            let parked = !atomic_durable::publication::parks(&rt, "api-parked")
+                .await
+                .expect("the parks")
+                .is_empty();
+            if gated && parked {
+                break;
+            }
+            assert!(Instant::now() < until, "no gate and park within a minute");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        rt.shutdown(Duration::from_secs(5)).await.expect("stopped");
+    });
+    let jsonl = dir.join("items.jsonl");
+    std::fs::write(
+        &jsonl,
+        [
+            r#"{"_type":"issue","id":"bd-epic","title":"One epic","description":"Parent","status":"open","priority":1,"issue_type":"epic","created_at":"2026-01-01T00:00:00Z","labels":["v0.2"]}"#,
+            r#"{"id":"bd-open","title":"Clear blocker","description":"First body","status":"open","priority":1,"issue_type":"task","created_at":"2026-01-01T00:00:00Z"}"#,
+            r#"{"id":"bd-blocked","title":"Held item","description":"Implementation body","acceptance_criteria":"Acceptance text","status":"open","priority":2,"issue_type":"task","created_at":"2026-01-01T00:00:00Z","dependencies":[{"issue_id":"bd-blocked","depends_on_id":"bd-open","type":"blocks"}]}"#,
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .expect("the items");
+    for args in [
+        vec!["graph", "import", jsonl.to_str().expect("a path")],
+        vec!["goals", "add", "review"],
+    ] {
+        let (ok, doc) = cli_json(dir, project, &args);
+        assert!(ok, "{args:?}: {doc}");
+    }
+}
+
+/// `GET path` with `browser`'s session, as its page asks: its status, its
+/// `ETag` and its JSON.
+fn api_get(browser: &Browser, path: &str) -> (u16, Option<String>, serde_json::Value) {
+    let response = browser.get(path, &[("Sec-Fetch-Site", "same-origin")]);
+    assert_secure(&response, path);
+    assert_no_cors(&response, path);
+    assert_eq!(
+        response.header("content-type"),
+        "application/json",
+        "{path}"
+    );
+    let etag = response
+        .headers
+        .iter()
+        .find(|(n, _)| n == "etag")
+        .map(|(_, v)| v.clone());
+    let doc = serde_json::from_slice(&response.body).unwrap_or_else(|e| {
+        panic!(
+            "{path}: {e}: {} {}",
+            response.status,
+            String::from_utf8_lossy(&response.body)
+        )
+    });
+    (response.status, etag, doc)
+}
+
+#[cfg(unix)]
+#[test]
+fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
+    let dir = scratch("api");
+    let project = dir.join("project");
+    api_fixture(&dir, &project);
+    // The store as one process would hold it while the console reads it:
+    // this test holds the execution lock, so bare `atomic` executes
+    // nothing and serves the console alone, and nothing changes the store
+    // between what the API answers and what the commands print.
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(private_dir(&dir, &project).join("runtime.lock"))
+        .expect("the lock file");
+    lock.try_lock().expect("the execution lock");
+    let mut bare = Running::on_a_terminal(as_operator(command(&dir, &project, &[])));
+    let addr = bare.console("serving the console only, without executing runs, at http://");
+    let (_, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &link);
+
+    let gate = "api-gated";
+    let pairs: Vec<(String, Vec<&str>)> = vec![
+        (format!("/api/v0/runs/{gate}"), vec!["runs", "show", gate]),
+        (
+            "/api/v0/runs/api-parked".into(),
+            vec!["runs", "show", "api-parked"],
+        ),
+        ("/api/v0/gates".into(), vec!["gates", "list"]),
+        (
+            "/api/v0/gates?all=true".into(),
+            vec!["gates", "list", "--all"],
+        ),
+        ("/api/v0/gates?all=false".into(), vec!["gates", "list"]),
+        ("/api/v0/parks".into(), vec!["parks", "list"]),
+        ("/api/v0/graph/ready".into(), vec!["graph", "ready"]),
+        (
+            "/api/v0/graph/ready?limit=1".into(),
+            vec!["graph", "ready", "--limit", "1"],
+        ),
+        (
+            "/api/v0/graph/items/bd-blocked".into(),
+            vec!["graph", "show", "bd-blocked"],
+        ),
+        (
+            "/api/v0/graph/search?q=Held+item".into(),
+            vec!["graph", "search", "Held item"],
+        ),
+        (
+            "/api/v0/graph/search?q=item&status=open&limit=1".into(),
+            vec![
+                "graph", "search", "item", "--status", "open", "--limit", "1",
+            ],
+        ),
+        ("/api/v0/goals".into(), vec!["goals", "list"]),
+        (
+            "/api/v0/goals/review".into(),
+            vec!["goals", "show", "review"],
+        ),
+        ("/api/v0/config".into(), vec!["config"]),
+    ];
+    for (path, args) in &pairs {
+        let (ok, printed) = cli_json(&dir, &project, args);
+        assert!(ok, "{args:?}: {printed}");
+        let (status, etag, answered) = api_get(&browser, path);
+        assert_eq!(status, 200, "{path}: {answered}");
+        assert_eq!(answered, printed, "{path} and atomic {args:?}");
+        // Asked again with what the page has, nothing is sent.
+        let etag = etag.unwrap_or_else(|| panic!("{path} has no ETag"));
+        let again = browser.get(path, &[("If-None-Match", &etag)]);
+        assert_eq!(again.status, 304, "{path}");
+        assert!(again.body.is_empty(), "{path}");
+        assert_eq!(again.header("etag"), etag, "{path}");
+    }
+    // The documents hold what the fixture made, so the comparison above is
+    // of something.
+    let (_, _, run) = api_get(&browser, &format!("/api/v0/runs/{gate}"));
+    assert_eq!(run["status"], "unfinished", "{run}");
+    assert!(!run["steps"].as_array().expect("steps").is_empty(), "{run}");
+    assert!(run["steps"][0]["started_at"].is_i64(), "{run}");
+    let (_, _, gates) = api_get(&browser, "/api/v0/gates");
+    assert_eq!(
+        gates[0]["title"], "Ship <script>alert(1)</script>",
+        "{gates}"
+    );
+    let (_, _, parks) = api_get(&browser, "/api/v0/parks");
+    assert_eq!(parks[0]["run"], "api-parked", "{parks}");
+    let (_, _, ready) = api_get(&browser, "/api/v0/graph/ready");
+    assert!(
+        ready.as_array().is_some_and(|items| !items.is_empty()),
+        "{ready}"
+    );
+    let (_, _, goals) = api_get(&browser, "/api/v0/goals");
+    assert_eq!(goals[0]["id"], "goal-review", "{goals}");
+
+    // An error is the one its command prints, with a status of its own.
+    for (path, args, status) in [
+        ("/api/v0/runs/nothing", vec!["runs", "show", "nothing"], 404),
+        (
+            "/api/v0/graph/items/bd-nothing",
+            vec!["graph", "show", "bd-nothing"],
+            404,
+        ),
+        (
+            "/api/v0/goals/nothing",
+            vec!["goals", "show", "nothing"],
+            500,
+        ),
+        (
+            "/api/v0/graph/ready?limit=0",
+            vec!["graph", "ready", "--limit", "0"],
+            400,
+        ),
+    ] {
+        let (ok, printed) = cli_json(&dir, &project, &args);
+        assert!(!ok, "{args:?}: {printed}");
+        let (got, _, answered) = api_get(&browser, path);
+        assert_eq!(got, status, "{path}: {answered}");
+        assert_eq!(answered, printed, "{path} and atomic {args:?}");
+    }
+    // What the API cannot read is refused, as is a path it does not serve.
+    for (path, status, kind) in [
+        ("/api/v0/gates?all=yes", 400, "console.bad_request"),
+        ("/api/v0/gates?every=true", 400, "console.bad_request"),
+        (
+            "/api/v0/gates?all=true&all=true",
+            400,
+            "console.bad_request",
+        ),
+        ("/api/v0/parks?all=true", 400, "console.bad_request"),
+        ("/api/v0/graph/search", 400, "console.bad_request"),
+        ("/api/v0/graph/ready?limit=x", 400, "console.bad_request"),
+        ("/api/v0/runs/%ff", 400, "console.bad_request"),
+        ("/api/v0/runs", 404, "console.no_endpoint"),
+        ("/api/v0/runs/", 404, "console.no_endpoint"),
+        ("/api/v0/definitions", 404, "console.no_endpoint"),
+    ] {
+        let (got, _, answered) = api_get(&browser, path);
+        assert_eq!(got, status, "{path}: {answered}");
+        assert_eq!(answered["error"]["kind"], kind, "{path}: {answered}");
+    }
+    // A write to a read endpoint is no read.
+    let [origin, site, csrf] = browser.own_page();
+    let refused = browser.post(
+        "/api/v0/gates",
+        &[
+            (origin.0, origin.1.as_str()),
+            (site.0, site.1.as_str()),
+            (csrf.0, csrf.1.as_str()),
+        ],
+    );
+    assert_eq!(refused.status, 405);
+
+    // No credential the configuration names is in its answer.
+    let config = browser.get("/api/v0/config", &[]);
+    let body = String::from_utf8_lossy(&config.body);
+    for secret in [API_KEY, URL_PASSWORD] {
+        assert!(
+            !body.contains(secret),
+            "the configuration shows {secret}: {body}"
+        );
+    }
+    assert!(body.contains("CONSOLE_API_TEST_KEY"), "{body}");
+
+    // Without the session, every endpoint answers only the refusal.
+    let host = addr.to_string();
+    for (path, _) in &pairs {
+        let response = request_with(addr, "GET", path, &[("Host", &host)]);
+        assert_eq!(response.status, 401, "{path}");
+        assert_eq!(error_kind(&response), "console.no_session", "{path}");
+    }
+    bare.stop();
+    drop(lock);
+}

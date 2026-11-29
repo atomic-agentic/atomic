@@ -281,4 +281,7 @@ Every API request needs that session; a write also needs the console's own
 command included, can reach the port and still read nothing. A second `atomic`
 gives its terminal a link to the running holder's console by leaving only the
 SHA-256 of a fresh token in the project's private state, which the holder takes
-once. See [the local console](../reference/cli.md#opening-the-console).
+once. See [the local console](../reference/cli.md#opening-the-console). Its
+read API, `/api/v0`, answers in the shapes of the matching `--json` commands,
+made by the same code, and is the first version of the HTTP API that the team
+service extends.
