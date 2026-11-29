@@ -458,6 +458,9 @@ fn wildcards_and_empty_names_are_refused() {
             error.starts_with(&format!("the script declares the host {host:?}")),
             "{error}"
         );
+        if host.contains('*') {
+            assert!(error.ends_with("is a wildcard; name each host"), "{error}");
+        }
     }
     for name in ["", "*", "AWS_*", "A=B"] {
         let mut declaration = fixture.declaration.clone();
