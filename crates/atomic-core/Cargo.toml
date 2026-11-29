@@ -23,7 +23,7 @@ workspace = true
 # do nothing.
 failpoints = []
 # The scripted fake model (atomic_core::testing), for other crates' tests.
-fake-model = []
+fake-model = ["dep:tokio-rustls"]
 # ExecSandbox::reaching_loopback_for_tests, which lets a confined command
 # reach this machine's loopback interface on any port, for the sandbox suites
 # that serve on it. Never in a build that runs atoms.
@@ -59,7 +59,9 @@ ignore = { workspace = true }
 jsonschema = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
-hyper-util = { workspace = true }
+# client-proxy-system: the system matcher atomic asks whether Codex's MCP
+# client would use a proxy, as reqwest's own does (see src/codex/atomic_mcp.rs).
+hyper-util = { workspace = true, features = ["client-proxy-system", "tokio", "service", "server", "http1"] }
 http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -75,15 +77,32 @@ tokio = { workspace = true, features = ["net", "io-util", "macros", "rt", "rt-mu
 atomic-schema = { workspace = true }
 atomic-exec = { workspace = true }
 codex-app-server = { workspace = true }
+codex-app-server-protocol = { workspace = true }
+codex-uds = { workspace = true }
+codex-websocket-auth = { workspace = true }
+futures-util = "=0.3.34"
+tokio-tungstenite = "=0.28.0"
+# The fake model's HTTPS, for its tests and other crates'.
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring"], optional = true }
 codex-core-api = { workspace = true }
 codex-extension-api = { workspace = true }
 codex-protocol = { workspace = true }
 codex-network-proxy = { workspace = true }
-boa_engine = { workspace = true }
+deno_core = { workspace = true }
 ctor = { workspace = true, optional = true }
 codex-keyring-store = { workspace = true }
 codex-login = { workspace = true }
 codex-process-hardening = { workspace = true }
+# Codex's terminal client (codex_client), unforked.
+codex-tui = { workspace = true }
+codex-utils-cli = { workspace = true }
+codex-config = { workspace = true }
+# The `atomic` MCP server (src/codex/atomic_mcp.rs), on the versions Codex locks.
+rmcp = { workspace = true }
+axum = { version = "=0.8.8", default-features = false, features = ["tokio", "http1"] }
+tokio-util = "=0.7.18"
+hyper = { version = "=1.11.1", default-features = false, features = ["http1", "server"] }
+clap = { workspace = true }
 url = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -93,7 +112,6 @@ seccompiler = { workspace = true }
 # Package the service binary from the same locked Codex graph as atomic.exe.
 codex-windows-sandbox-service = { workspace = true }
 codex-windows-sandbox = { workspace = true }
-codex-config = { workspace = true }
 codex-core = { workspace = true }
 dunce = "1"
 windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
@@ -106,6 +124,8 @@ ctor = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util", "rt-multi-thread", "macros", "sync"] }
 codex-exec-server = { workspace = true }
 codex-http-client = { workspace = true }
-futures-util = "=0.3.34"
-tokio-tungstenite = "=0.28.0"
 tempfile = "=3.27.0"
+# Reads the licences of the syntaxes and themes Codex's terminal client
+# embeds through two-face, to check the copy release archives ship.
+two-face = { version = "0.5", default-features = false, features = ["syntect-onig"] }
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring"] }

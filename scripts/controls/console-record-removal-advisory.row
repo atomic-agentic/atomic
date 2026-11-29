@@ -1,0 +1,1 @@
+console-record-removal-advisory|crates/atomic-core/src/state.rs|        if let Err(e) = removed {|        if let Err(e) = removed { return Err(LockError::Io { path: record.clone(), source: e }); } if let Err(e) = Ok::<(), std::io::Error>(()) { // CONTROL_OFF|-p atomic-agentic-core --lib -- state::tests::the_lock_is_taken_whatever_the_files_beside_it_are

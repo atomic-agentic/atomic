@@ -1,0 +1,1 @@
+console-given-addr-hard|crates/atomic/src/runs.rs|        Plan::Bound(bind_given(addr)?)|        Plan::Bound(bind_or_free(addr)?) // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_given_console_address_that_is_busy_or_outside_stops_serve_clearly

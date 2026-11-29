@@ -1,0 +1,1 @@
+console-api-config-redacted|crates/atomic/src/settings.rs|    atomic_core::redact::value(&mut doc);|    let _ = &mut doc; // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_configurations_answer_is_redacted

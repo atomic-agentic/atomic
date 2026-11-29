@@ -1,0 +1,1 @@
+atomic-mcp-only-given|crates/atomic-core/src/codex.rs|    let tools = match &spec.native_tools {|    let tools = match &spec.native_tools.clone().or_else(atomic_mcp::every_thread_tools) { // CONTROL_OFF: every thread has the atomic server|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::only_the_thread_given_atomic_tools_is_offered_them

@@ -141,11 +141,41 @@ fn load_goal(root: &Path, name: &str) -> anyhow::Result<GoalDefinition> {
     Ok(definition)
 }
 
-pub async fn run(command: GoalsCommand, state: &ProjectState, json: bool) -> anyhow::Result<()> {
+/// Refused unless `state`'s store is one the goal commands read.
+fn sqlite_only(state: &ProjectState) -> anyhow::Result<()> {
     let database = crate::engine::database(state)?;
     if matches!(database, Database::Postgres { .. }) {
         bail!("goal commands currently require a SQLite project store");
     }
+    Ok(())
+}
+
+/// The goals' store, opened to inspect, as the commands that change
+/// nothing open it.
+pub(crate) async fn inspection_store(state: &ProjectState) -> anyhow::Result<SqliteStore> {
+    sqlite_only(state)?;
+    let opened = SqliteStore::open_for_inspection(&state.database()).await;
+    Ok(opened?)
+}
+
+/// What `atomic goals list --json` prints, and the console's API answers.
+pub(crate) async fn list_document(store: &SqliteStore) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::to_value(store.list_goals().await?)?)
+}
+
+/// What `atomic goals show <name> --json` prints, and the console's API
+/// answers.
+pub(crate) async fn show_document(
+    store: &SqliteStore,
+    name: &str,
+) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::to_value(
+        store.goal_brief(&goal_id(name)?).await?,
+    )?)
+}
+
+pub async fn run(command: GoalsCommand, state: &ProjectState, json: bool) -> anyhow::Result<()> {
+    sqlite_only(state)?;
     let privileged = matches!(
         command,
         GoalsCommand::Add { .. }
@@ -158,10 +188,10 @@ pub async fn run(command: GoalsCommand, state: &ProjectState, json: bool) -> any
             &state.database(),
             SystemTime::now,
             crate::gates::operator_credential(state)?,
-        )
+        )?
     } else {
-        SqliteStore::open_for_inspection(&state.database()).await
-    }?;
+        inspection_store(state).await?
+    };
     match command {
         GoalsCommand::Add { name } => {
             let id = goal_id(&name)?;
@@ -177,10 +207,12 @@ pub async fn run(command: GoalsCommand, state: &ProjectState, json: bool) -> any
             }
         }
         GoalsCommand::List => {
-            let goals = store.list_goals().await?;
             if json {
-                println!("{}", serde_json::to_string(&goals)?);
-            } else {
+                println!("{}", serde_json::to_string(&list_document(&store).await?)?);
+                return Ok(());
+            }
+            let goals = store.list_goals().await?;
+            {
                 for goal in goals {
                     println!(
                         "{}  {}  {}",
@@ -192,10 +224,15 @@ pub async fn run(command: GoalsCommand, state: &ProjectState, json: bool) -> any
             }
         }
         GoalsCommand::Show { name } => {
-            let brief = store.goal_brief(&goal_id(&name)?).await?;
             if json {
-                println!("{}", serde_json::to_string(&brief)?);
-            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string(&show_document(&store, &name).await?)?
+                );
+                return Ok(());
+            }
+            let brief = store.goal_brief(&goal_id(&name)?).await?;
+            {
                 println!(
                     "{}: {} ({})",
                     brief.id,

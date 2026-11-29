@@ -8,7 +8,8 @@ against it.
 | --- | --- |
 | [`codex.toml`](codex.toml) | [openai/codex](https://github.com/openai/codex), the `codex-rs` workspace, built from atomic's fork [atomic-agentic/codex](https://github.com/atomic-agentic/codex) |
 | [`lock-exceptions.toml`](lock-exceptions.toml) | Where `Cargo.lock` differs from Codex's lockfile at the pinned revision, each with its reason. `Cargo.lock` starts from Codex's, and `scripts/lock-check.sh` fails on any unlisted difference |
-| [`forks.toml`](forks.toml) | Every fork the build uses, with its pinned revision: the Codex fork, the durare fork and the sqlx fork. `scripts/forks-check.sh` checks it against `Cargo.lock` |
+| [`v8.toml`](v8.toml) | The prebuilt V8 archives atomic links, pinned by SHA-256 per target (`scripts/v8-archive.sh` verifies them), and V8 versions `Cargo.lock` holds but never builds, each with its reason. `scripts/lock-check.sh` fails when more than one other V8 version is locked; see [one V8](#one-v8) |
+| [`forks.toml`](forks.toml) | Every fork the build uses, with its pinned revision: atomic's Codex and durare forks, and the forks Codex uses (sqlx, rusty_v8, crossterm) or Astro's compiler uses (Oxc). `scripts/forks-check.sh` checks it against `Cargo.lock`, and `scripts/lock-check.sh` checks that every crate Codex's lockfile takes from git resolves to Codex's version and source |
 
 ## Codex
 
@@ -28,6 +29,9 @@ Codex's files from the fork at that commit.
 | --- | --- | --- | --- |
 | `a4b0cac` | `utils/pty`: the parent-death signal is best effort where `prctl` is refused (`EPERM`, `EACCES`, `ENOSYS`) | AWS Lambda's seccomp policy refuses every `prctl` call, so no command could start there in any sandbox mode. Found in atomic-deploy's AWS spikes | To offer |
 | `f8e52f3` | `utils/pty`: skip the parent-PID check when no parent-death signal was armed; `EINVAL` is also "unavailable" | On iSH (openai/codex#40454) `prctl` answers `EINVAL` and the check then kills every child; the check only closes the race for an armed signal | To offer, with the commit above |
+| `36233c0` | `app-server`: a test's model provider names `reject_redirects` | The field came with the redirect rejection commit and the crate's tests did not compile without it | With that commit |
+| `6e25704` | `app-server`: an embedding host (`AppServerRuntimeOptions::host`) may supply the server's configuration, authentication and command environments, the threads' extension registry and global instructions, and each thread's configuration, and sees every thread event in-process; without a host nothing changes | atomic hosts the app-server its atoms run on and must keep each thread as it builds it: its whole configuration, no host skills or instruction files, its own native tools, and usage read from the thread's own events, not from notifications | To offer |
+| `3ea8941` | `app-server`: the host is handed each thread `thread/start` starts (`on_thread_started`), and may keep its own logging (`installs_tracing`), so the server installs no subscriber, log database or feedback buffer; without a host nothing changes | atomic interrupts and shuts down a thread it stops waiting for, as it did before the server, and keeps the server's logs out of its own output and off disk | To offer, with the commit above |
 
 Keep the branch small and each commit something upstream could take: when a
 release includes a commit's change, drop the commit at the next bump, and when
@@ -55,11 +59,48 @@ when the pin moves.
 | `.git` is read-only under `workspace-write` | Added as a default read-only subpath of each project root, with `.agents`, `.codex` and `.aws` | `protocol/src/permissions.rs` |
 | V8 stays out of the core path | Only `code-mode-runtime` depends on `v8`, and only `code-mode-host` depends on it. `core`, `app-server` and `tools` depend on `codex-code-mode`, which does not | the crates' `Cargo.toml` files |
 | Crates atomic uses exist | `core-api`, `ext/extension-api`, `app-server`, `arg0`, `thread-manager-sample` | directory listing |
+| The terminal client's entry point | `codex_tui::run_main(Cli, Arg0DispatchPaths, LoaderOverrides, Option<RemoteAppServerEndpoint>)`, `codex_tui::resolve_remote_addr`, and `Cli::no_daemon`, which keeps the client off Codex's shared background daemon; `sqlite_home` and `log_dir` move its state databases and logs out of the Codex home | `tui/src/lib.rs`, `tui/src/cli.rs`, `core/src/config/mod.rs` |
 | The sample uses one Codex crate | `thread-manager-sample` depends only on `codex-core-api` | `thread-manager-sample/Cargo.toml` |
 
-## Embedded JavaScript engine
+### Adding a Codex crate
 
-Atomic uses Boa for the authoring worker and for one-shot captured helper calls. The lockfile and binary dependency checks reject V8 runtime crates. Cargo records the unused Codex rusty_v8 patch separately.
+A Codex crate atomic has not used before can bring dependencies `Cargo.lock`
+does not hold yet, and cargo resolves them to their newest releases rather
+than to Codex's. `scripts/lock-check.sh` lists each one ("is not in Codex's
+lockfile"); pin it to Codex's version with
+`cargo update -p <crate>@<version> --precise <Codex's version>`, dependents
+first where one requires the other's newer release. A bump needs none of
+this: `scripts/codex-bump.sh` reseeds `Cargo.lock` from Codex's lockfile,
+which already holds every crate Codex builds.
+
+## One V8
+
+Two V8 builds cannot be linked into one binary, so atomic builds at most one
+V8: one version of one V8 binding crate (`v8`, or deno_v8's alternative `v8x`).
+`scripts/lock-check.sh` fails when `Cargo.lock` holds a second version that
+[`v8.toml`](v8.toml) does not list as locked but unbuilt, and
+`scripts/dev.sh scripts/lock-check.sh v8-built` proves with `cargo tree`
+that each listed version stays out of the graph for every workspace feature
+and target.
+
+The one V8 is Codex's: its patch block points `v8` at Codex's rusty_v8 fork,
+152.2.0 plus one Rust-only commit. atomic's Astro compiler worker and
+captured helpers run on it through `deno_core`. The latest `deno_core`
+release (0.413.0) requires `v8` 150.4.0 through `deno_v8` 0.5.0, so atomic
+carries those two releases in [`third_party/deno`](../third_party/deno/README.md)
+with the upstream change that moves them to 152.2.0 (denoland/deno pull
+request 36665), and `scripts/codex-pin.sh` patches them in after Codex's
+entries. When Codex moves to another V8, that change has to be carried for
+the new version too, unless a `deno_core` release already reaches it; until
+then the bump fails `scripts/lock-check.sh`.
+
+The V8 that is built comes as a prebuilt static library from rusty_v8's
+releases; Codex's fork changes only Rust code, so upstream's archives for the
+same version link with it. Each target's archive and generated bindings are
+pinned in [`v8.toml`](v8.toml); moving to another V8 means pinning that
+version's archives here, for every release target and for the development
+container's Linux targets. [Developing atomic](../docs/development.md#the-prebuilt-v8)
+describes how builds read them.
 
 ## durare
 

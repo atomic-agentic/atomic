@@ -64,7 +64,12 @@ cp "${ROOT}/scripts/sbom.sh" "${repo}/scripts/"
 cp "${ROOT}/crates/atomic-core/assets/manifest.json" "${repo}/crates/atomic-core/assets/"
 cp "${ROOT}"/{LICENSE,NOTICE,THIRD-PARTY-NOTICES.md} "${repo}/"
 cp "${ROOT}"/crates/atomic-core/assets/*LICENSE* "${repo}/crates/atomic-core/assets/"
+mkdir -p "${repo}/crates/atomic/assets"
+cp "${ROOT}/crates/atomic/assets/console-manifest.json" "${repo}/crates/atomic/assets/"
+cp -R "${ROOT}/crates/atomic/assets/console-licenses" "${repo}/crates/atomic/assets/"
 touch "${repo}/deps/forks.toml"
+# A lockfile with no V8, so the SBOM lists no V8 archive.
+touch "${repo}/Cargo.lock"
 for program in atomic codex-command-runner codex-windows-sandbox-setup codex-windows-sandbox-service; do
     echo "fixture: ${program}" >"${release}/${program}.exe"
     chmod +x "${release}/${program}.exe"
@@ -102,5 +107,10 @@ with zipfile.ZipFile(dist / (prefix + ".zip")) as archive:
     for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"):
         assert archive.read(prefix + "/" + name)
     assert any(n.startswith(prefix + "/licenses/") for n in archive.namelist())
+    assert prefix + "/licenses/console/react-LICENSE.txt" in archive.namelist()
+npm = {c["name"]: c for c in doc["components"] if c.get("purl", "").startswith("pkg:npm/")}
+assert npm["react"]["licenses"] == [{"license": {"id": "MIT"}}], npm.get("react")
+assert npm["@fontsource-variable/funnel-sans"]["licenses"] == [{"license": {"id": "OFL-1.1"}}]
+assert any(c["name"] == "console/index.html" and c["hashes"] for c in doc["components"])
 PYZIP
 echo "release-package tests passed" >&2
