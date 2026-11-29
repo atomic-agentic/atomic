@@ -1,0 +1,1 @@
+admin-socket-private|crates/atomic-core/src/admin.rs|    match crate::state::existing_private_dir(private) {|    match Ok::<bool, crate::state::StateError>(true) { // CONTROL_OFF: any directory|-p atomic-agentic-core --lib --features fake-model -- admin::tests::the_socket_is_placed_only_in_a_private_directory

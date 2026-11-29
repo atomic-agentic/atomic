@@ -374,6 +374,35 @@ async fn only_the_enrolled_credential_decides<R: DurableRuntime>(mut rt: R) {
     rt.shutdown(Duration::from_secs(5)).await.expect("shutdown");
 }
 
+/// Only the credential a principal enrolled authenticates it, for a
+/// human-only action that decides nothing: none enrolled, a guess, and an
+/// old credential after rotation are each refused, naming why.
+async fn only_the_enrolled_credential_authenticates<R: DurableRuntime>(rt: R) {
+    let guess = HumanCredential::new(operator(), "a guess");
+    assert_eq!(
+        authenticate(&rt, &guess).await,
+        Err(DecideError::NotEnrolled(operator()))
+    );
+    let mine = me(&rt).await;
+    assert_eq!(authenticate(&rt, &mine).await, Ok(()));
+    assert_eq!(
+        authenticate(&rt, &guess).await,
+        Err(DecideError::BadCredential(operator()))
+    );
+    let rotated = HumanCredential::new(operator(), "the rotated secret");
+    replace_enrollment(&rt, &rotated).await.expect("rotate");
+    assert_eq!(
+        authenticate(&rt, &mine).await,
+        Err(DecideError::BadCredential(operator()))
+    );
+    assert_eq!(authenticate(&rt, &rotated).await, Ok(()));
+    let other = HumanCredential::new(Principal::local("eve"), "the operator's secret");
+    assert_eq!(
+        authenticate(&rt, &other).await,
+        Err(DecideError::NotEnrolled(Principal::local("eve")))
+    );
+}
+
 /// A question gate takes only an answer that fits its question, records
 /// it as the decision, and, asked to remember, keeps it in the feedback
 /// log; an approval gate takes no answer.
@@ -1486,6 +1515,7 @@ on_backend!(
     a_replayed_decision_returns_the_original_and_another_conflicts,
     only_an_approver_on_the_shown_proposal_decides,
     only_the_enrolled_credential_decides,
+    only_the_enrolled_credential_authenticates,
     a_question_gate_takes_only_an_answer_that_fits,
     silence_selects_a_questions_default,
     a_wake_up_the_store_does_not_back_passes_nothing,
@@ -1509,6 +1539,7 @@ on_backend!(
     a_replayed_decision_returns_the_original_and_another_conflicts,
     only_an_approver_on_the_shown_proposal_decides,
     only_the_enrolled_credential_decides,
+    only_the_enrolled_credential_authenticates,
     a_question_gate_takes_only_an_answer_that_fits,
     silence_selects_a_questions_default,
     a_wake_up_the_store_does_not_back_passes_nothing,

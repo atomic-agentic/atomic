@@ -1,0 +1,1 @@
+app-server-identified|crates/atomic-core/src/codex/app_server.rs|    text("userAgent") && text("codexHome")|    true // CONTROL_OFF: whatever answers initialize is taken for an app-server|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::only_an_app_servers_greeting_is_taken_for_one
