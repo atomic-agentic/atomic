@@ -343,6 +343,131 @@ fn the_renderer_package_runs_an_agent_in_the_child_against_a_scripted_host() {
 }
 
 #[test]
+fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
+    const ENTRY: &str = "atomic-renderer:///scope-keys.mjs";
+    const SOURCE: &str = include_str!("fixtures/renderer/scope_keys.mjs");
+    const JOURNAL: &str = "renderer-scopes";
+
+    let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
+    for (mode, output, scope, error) in [
+        (
+            "duplicate",
+            "refused",
+            json!({"name": "shared"}),
+            Some(
+                "two scopes with the key renderer-scopes/shared under one parent: give each its own name, id or key",
+            ),
+        ),
+        (
+            "missing-attempt",
+            "refused",
+            json!({"name": "triage"}),
+            Some(
+                "the scope renderer-scopes/triage already finished and left the tree; a retry needs a new attempt",
+            ),
+        ),
+        (
+            "new-attempt",
+            "second",
+            json!({"name": "triage", "attempt": 1}),
+            None,
+        ),
+    ] {
+        let mut modules = graph["modules"].as_object().expect("modules").clone();
+        modules.insert(
+            ENTRY.to_owned(),
+            json!(format!("const mode = {mode:?};\n{SOURCE}")),
+        );
+        let mut host = ScriptedHost::default();
+        let run = run_graph(ENTRY, modules, move |call| {
+            if call["method"] != "propose" {
+                return host.answer(call);
+            }
+            let params = &call["params"];
+            let operation = format!("scope-send-{}", host.entries.len() + 1);
+            host.record(
+                params,
+                json!({
+                    "key": params["key"],
+                    "kind": "outcome",
+                    "payload": {"status": "done", "outcomeId": operation, "value": params["input"]},
+                }),
+            );
+            Ok(json!({"status": "new", "stage": "done", "operationId": operation}))
+        });
+
+        let shown = format!("{mode}: {:?}\n{}\n{:#?}", run.report, run.stderr, run.calls);
+        assert!(run.status.success(), "{shown}");
+        let report = run.report.as_ref().unwrap_or_else(|| panic!("{shown}"));
+        assert_eq!(
+            report["settled"],
+            json!({"status": "done", "output": output}),
+            "{shown}"
+        );
+        for field in ["uncaught", "storeErrors", "issues"] {
+            assert_eq!(report[field], json!([]), "{shown}");
+        }
+
+        let proposals: Vec<_> = run
+            .calls
+            .iter()
+            .filter(|call| call["method"] == "propose")
+            .map(|call| {
+                let params = &call["params"];
+                json!({"key": params["key"], "input": params["input"]})
+            })
+            .collect();
+        let mut expected = vec![json!({
+            "key": [{"name": JOURNAL}, scope, {"name": "send"}], "input": "first",
+        })];
+        if mode == "new-attempt" {
+            expected.push(json!({
+                "key": [{"name": JOURNAL}, {"name": "triage", "attempt": 2}, {"name": "send"}],
+                "input": "second",
+            }));
+        }
+        assert_eq!(proposals, expected, "{shown}");
+
+        let appends: Vec<_> = run
+            .calls
+            .iter()
+            .filter(|call| call["method"] == "append")
+            .flat_map(|call| {
+                call["params"]["entries"]
+                    .as_array()
+                    .expect("append entries")
+            })
+            .collect();
+        let errors: Vec<_> = appends
+            .iter()
+            .copied()
+            .filter(|entry| entry["kind"] == "error")
+            .collect();
+        if let Some(message) = error {
+            assert_eq!(
+                errors,
+                [&json!({
+                    "key": [{"name": JOURNAL}, {"name": "$error"}],
+                    "kind": "error",
+                    "payload": {"name": "DuplicateKey", "message": message},
+                })],
+                "{shown}"
+            );
+        } else {
+            assert!(errors.is_empty(), "{shown}");
+        }
+        if mode != "duplicate" {
+            let retirement = json!({
+                "key": [{"name": JOURNAL}, scope, {"name": "$retired"}],
+                "kind": "admission",
+                "payload": {"retired": true},
+            });
+            assert!(appends.contains(&&retirement), "{shown}");
+        }
+    }
+}
+
+#[test]
 fn the_native_renderer_serializes_and_settles_a_scripted_codex_turn() {
     let mut host = ScriptedHost::default();
     assert_completed_codex_fixture(&run_codex_fixture(move |call| host.answer(call)));
