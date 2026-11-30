@@ -29,6 +29,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use sys_traits::impls::RealSys;
 use url::Url;
 
@@ -112,6 +113,9 @@ fn start() -> Result<i32, Stop> {
     )
     .map_err(failed)?;
     keep_only_declared_env(&checked);
+    // Only now, once the environment is set: from here the child has
+    // threads.
+    end_at_cpu_limit(request.cpu_seconds).map_err(failed)?;
     // Relative paths are the project's, wherever the child was started.
     std::env::set_current_dir(&checked.project).map_err(|e| {
         failed(format!(
@@ -263,6 +267,45 @@ pub(crate) fn undeclared<'a>(
         }
     }
     dropped
+}
+
+/// Ends this process once it has used `cpu_seconds` of CPU time, counted
+/// over all its threads. `RLIMIT_CPU` (see [`limit_self`]) sends `SIGXCPU`
+/// at its soft limit, which a script can catch, and Linux kills the process
+/// at the hard limit a second later; macOS does not kill at the hard limit,
+/// so a script that caught the signal ran on. A thread of the runtime's own,
+/// which no script can stop, ends it instead, and the parent names the
+/// limit from the CPU time the kernel counted for the child.
+fn end_at_cpu_limit(cpu_seconds: u64) -> Result<(), String> {
+    let limit = Duration::from_secs(cpu_seconds);
+    std::thread::Builder::new()
+        .name("atomic-cpu-limit".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                // SAFETY: `usage` is zeroed plain data that getrusage writes.
+                let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+                // SAFETY: a valid pointer to a local that outlives the call.
+                if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+                    crate::log_line!(
+                        "atomic: cannot read the script's CPU time: {}",
+                        std::io::Error::last_os_error()
+                    );
+                    // SAFETY: _exit ends the process from any thread.
+                    unsafe { libc::_exit(1) };
+                }
+                let time = |t: libc::timeval| {
+                    Duration::from_secs(u64::try_from(t.tv_sec).unwrap_or(u64::MAX))
+                        + Duration::from_micros(u64::try_from(t.tv_usec).unwrap_or(0))
+                };
+                if time(usage.ru_utime) + time(usage.ru_stime) >= limit {
+                    // SAFETY: as above.
+                    unsafe { libc::_exit(1) };
+                }
+            }
+        })
+        .map(drop)
+        .map_err(|e| format!("atomic: cannot watch the script's CPU time: {e}"))
 }
 
 /// Limits this process's writable memory (except on macOS, where the parent

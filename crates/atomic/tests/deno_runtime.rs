@@ -124,6 +124,64 @@ fn the_atomic_binary_runs_a_script_under_its_declaration() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+// node:net is held to the declaration as Deno.connect is, on the atomic
+// binary itself: one address, and a name with two (Node's connect-multiple
+// path, which `localhost` takes where it resolves to ::1 and 127.0.0.1), are
+// each refused by name, and the refusal is the socket's error, which the
+// script can catch, not one thrown past it.
+#[test]
+fn node_net_connections_are_refused_by_name() {
+    let (root, mut declaration) = fixture("node-net");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("address").port();
+    std::fs::write(
+        root.join("project/main.ts"),
+        format!(
+            r#"import net from "node:net";
+const refusal = (e: Error) => e instanceof AggregateError
+  ? `${{e.name}}: ${{e.errors.map((x: Error) => `${{x.name}}: ${{x.message}}`).join(" | ")}}`
+  : `${{e.name}}: ${{e.message}}`;
+const attempt = (options: net.NetConnectOpts) => new Promise((res) => {{
+  try {{
+    const s = net.connect(options, () => {{ s.destroy(); res("connected"); }});
+    s.on("error", (e) => res(refusal(e)));
+  }} catch (e) {{ res(`thrown ${{refusal(e as Error)}}`); }}
+}});
+const lookup = (_h: string, _o: unknown, cb: (e: null, a: {{ address: string, family: number }}[]) => void) =>
+  cb(null, [{{ address: "127.0.0.1", family: 4 }}, {{ address: "::1", family: 6 }}]);
+console.log(JSON.stringify({{
+  one: await attempt({{ host: "127.0.0.1", port: {port} }}),
+  two: await attempt({{ host: "localhost", port: {port}, autoSelectFamily: true, lookup }}),
+}}));
+"#
+        ),
+    )
+    .expect("script");
+    declaration.network = vec![format!("localhost:{port}")];
+    let answer = answer(&run_binary(&declaration, &[]));
+    let refused = |address: &str| {
+        format!(
+            "NotCapable: Requires net access to \"{address}:{port}\", which the atom does not declare (network.allow)"
+        )
+    };
+    assert_eq!(answer["one"], refused("127.0.0.1"), "{answer}");
+    assert_eq!(
+        answer["two"],
+        format!(
+            "AggregateError: {} | {}",
+            refused("127.0.0.1"),
+            refused("[::1]")
+        ),
+        "{answer}"
+    );
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the server was reached: {answer}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // The binary carries its runtime's JavaScript: with the source trees its
 // Deno crates were built from hidden, it still runs the script. Needs
 // bubblewrap, as the sandbox suites do.

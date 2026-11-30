@@ -903,10 +903,19 @@ function _internalConnectMultiple(context, canceled?: boolean) {
     `${address}:${port}`,
   );
 
-  if (addressType === 4) {
-    err = self._handle.connect(req, address, port);
-  } else {
-    err = self._handle.connect6(req, address, port);
+  // atomic: a connect the permissions refuse throws; as in _internalConnect,
+  // the refusal is this attempt's error, not one thrown past the socket.
+  try {
+    if (addressType === 4) {
+      err = self._handle.connect(req, address, port);
+    } else {
+      err = self._handle.connect6(req, address, port);
+    }
+  } catch (e) {
+    ArrayPrototypePush(context.errors, e);
+    self.emit("connectionAttemptFailed", address, port, addressType, e);
+    _internalConnectMultiple(context);
+    return;
   }
 
   if (err) {

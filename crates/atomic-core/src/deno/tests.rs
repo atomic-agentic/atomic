@@ -1719,6 +1719,9 @@ console.log(JSON.stringify({{
   connect: await attempt(async () => (await Deno.connect({{ hostname: H, port: P }})).close()),
   connect_tls: await attempt(async () => (await Deno.connectTls({{ hostname: H, port: P }})).close()),
   node_net: await attempt(() => new Promise((res, rej) => {{ const s = net.connect(P, H, () => {{ s.destroy(); res("connected"); }}); s.on("error", rej); }})),
+  // A name with two addresses goes through Node's connect-multiple path,
+  // as `localhost` does where it resolves to ::1 and 127.0.0.1 (macOS).
+  node_net_multiple: await attempt(() => new Promise((res, rej) => {{ const s = net.connect({{ port: P, host: H, autoSelectFamily: true, lookup: (_h, _o, cb) => cb(null, [{{ address: "127.0.0.1", family: 4 }}, {{ address: "::1", family: 6 }}]) }}, () => {{ s.destroy(); res("connected"); }}); s.on("error", rej); }})),
   node_http: await attempt(() => new Promise((res, rej) => {{ http.get(`http://${{H}}:${{P}}/`, (r) => res(r.statusCode)).on("error", rej); }})),
 }}));
 "#
@@ -1736,6 +1739,7 @@ console.log(JSON.stringify({{
         "connect",
         "connect_tls",
         "node_net",
+        "node_net_multiple",
         "node_http",
     ] {
         assert!(
@@ -1743,6 +1747,11 @@ console.log(JSON.stringify({{
             "{path} reached the server: {answer}"
         );
     }
+    // The node: paths' refusals by name are asserted on the atomic binary
+    // (tests/deno_runtime.rs): in this test binary the script's child runs
+    // inside a constructor, before the ones that register Node's handle
+    // classes on Linux, so there a node:net socket fails its own type check
+    // first ("expected AsyncWrap").
     assert!(
         matches!(other.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "the server was reached: {answer}"
