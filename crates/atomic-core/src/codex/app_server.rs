@@ -518,6 +518,10 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
     {
         bail!("its sandbox would deny nothing");
     }
+    // The configuration is final here, its commands under the sandbox above,
+    // which hides Codex's socket directory from them.
+    // `scripts/controls/session-commands-sandboxed.row` replaces the final
+    // permissions here with an unsandboxed profile.
     plan.temps
         .lock()
         .expect("session temporary directories")

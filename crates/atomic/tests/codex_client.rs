@@ -1453,6 +1453,150 @@ fn the_persons_session_in_bare_atomic_is_denied_what_atoms_are() {
     assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
 }
 
+/// Says, for each path given, whether a command can look up what it names
+/// and whether it connects to it, reached from the path's own directory so
+/// that no path is too long for a socket address.
+#[cfg(feature = "sandbox-tests")]
+const SOCKET_PROBE: &str = "import os, socket, sys
+for path in sys.argv[1:]:
+    try:
+        os.stat(path)
+        print('seen', path)
+    except OSError as e:
+        print('unseen', path, e.errno)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        os.chdir(os.path.dirname(path))
+        s.connect(os.path.basename(path))
+        print('connected', path)
+    except OSError as e:
+        print('refused', path, e.errno)
+";
+
+/// A command the model runs in the person's own session in bare atomic's
+/// terminal client, under the session's sandbox, reaches no app-server
+/// socket in Codex's socket directory, `/tmp/codex-daemon-<uid>`: neither
+/// the project's server, by the project's link or by its real path, nor
+/// another socket there. Each answers outside the sandbox.
+// needs_sandbox
+#[cfg(feature = "sandbox-tests")]
+#[test]
+fn a_command_in_the_persons_session_cannot_reach_the_app_server_sockets() {
+    support::require_sandbox();
+    const PROMPT: &str = "Probe the sockets for me.";
+    let rt = runtime();
+    let p = Project::new("bare-sockets");
+    std::fs::write(p.root().join("probe.py"), SOCKET_PROBE).unwrap();
+    let daemon = support::codex_daemon_socket("codex-client-session");
+    // The project's link and the socket it leads to, as the responder finds
+    // them once the server runs, outside the sandbox.
+    let probed: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>> = Default::default();
+    let link: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>> = Default::default();
+    let model = rt
+        .block_on(FakeModel::respond({
+            let probed = std::sync::Arc::clone(&probed);
+            let link = std::sync::Arc::clone(&link);
+            let other = daemon.path().to_owned();
+            move |request| {
+                let text = request.to_string();
+                if !text.contains(PROMPT) || text.contains("Generate a concise") {
+                    return Reply::Text("A title".into());
+                }
+                if text.contains("\"type\":\"function_call_output\"") {
+                    return Reply::Text("Done probing.".into());
+                }
+                let link = link.lock().unwrap().clone().expect("the link is known");
+                let real = link
+                    .parent()
+                    .unwrap()
+                    .join(std::fs::read_link(&link).unwrap());
+                let paths = vec![link, real, other.clone()];
+                let cmd = format!(
+                    "python3 probe.py {}",
+                    paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                *probed.lock().unwrap() = paths;
+                shell_call(request, &cmd)
+            }
+        }))
+        .unwrap();
+    *link.lock().unwrap() = Some(p.state(&model).join(atomic_core::codex::APP_SERVER_LINK));
+
+    let mut session = Session::start(p.atomic(&model, &[]));
+    let opening = "atomic: opening Codex's terminal client on this project's app-server";
+    let prompted = session.prompt(opening, PROMPT);
+    let probed_all = prompted
+        && session.wait_until(Duration::from_secs(90), |text| {
+            text.contains("Done probing.")
+        });
+    // Outside the sandbox, the project's server answers where its link
+    // leads (the link's own path is too long for a socket address).
+    let reached = link.lock().unwrap().as_ref().map(|link| {
+        let real = link
+            .parent()
+            .unwrap()
+            .join(std::fs::read_link(link).unwrap());
+        std::os::unix::net::UnixStream::connect(real)
+    });
+    let status = session.quit(Duration::from_secs(60));
+    session.keep(&p.dir.join("screen.txt"));
+    let text = session.text();
+    assert!(
+        probed_all,
+        "the model's command ran and it answered: {text}"
+    );
+    assert!(
+        matches!(reached, Some(Ok(_))),
+        "the project's server answered outside the sandbox: {reached:?}"
+    );
+    let outcome: String = model
+        .requests()
+        .iter()
+        .map(|r| r.to_string())
+        .filter(|r| r.contains("function_call_output"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let probed = probed.lock().unwrap().clone();
+    assert_eq!(probed.len(), 3, "{outcome}");
+    for path in &probed {
+        for said in ["unseen", "refused"] {
+            let line = format!("{said} {} ", path.display());
+            assert!(outcome.contains(&line), "{line}: {outcome}");
+        }
+        for reach in ["seen", "connected"] {
+            let line = format!("\\n{reach} {}", path.display());
+            assert!(
+                !outcome.contains(&line)
+                    && !outcome.contains(&format!("\"{reach} {}", path.display())),
+                "a command in the session {reach} {}: {outcome}",
+                path.display()
+            );
+        }
+    }
+    // Codex's own socket directory hides what is in it: the real paths
+    // cannot even be looked up, a refusal of the directory's search.
+    for path in &probed[1..] {
+        let unseen = format!("unseen {} {}", path.display(), libc::EACCES);
+        assert!(outcome.contains(&unseen), "{unseen}: {outcome}");
+        let refused = format!("refused {} {}", path.display(), libc::EACCES);
+        assert!(outcome.contains(&refused), "{refused}: {outcome}");
+    }
+    // The link is looked up into that same directory, and refused the same
+    // way. Connecting through it is refused before the path is even walked:
+    // a session's restricted network denies `connect` itself (Codex's
+    // seccomp filter), so this pins that layer too.
+    let link = &probed[0];
+    let unseen = format!("unseen {} {}", link.display(), libc::EACCES);
+    assert!(outcome.contains(&unseen), "{unseen}: {outcome}");
+    let refused = format!("refused {} {}", link.display(), libc::EPERM);
+    assert!(outcome.contains(&refused), "{refused}: {outcome}");
+    assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
+}
+
 /// What Codex's client would fail to start with, here a project
 /// configuration of its own that does not parse, is found before the
 /// runtime recovers any run, and said on the terminal: bare `atomic` exits 1
