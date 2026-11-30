@@ -185,6 +185,12 @@ def manifest_config(deno: dict) -> dict:
     return {"atomic": 1, "name": "lock-boundary", "runtime": {"deno": deno}}
 
 
+def make_dirs(root: Path) -> Path:
+    """`root`, made, for a case that writes only a manifest."""
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
 def check_manifest_only(root: Path, deno: dict) -> None:
     """The manifest check on its own, on a project with no atom and no script in it.
 
@@ -290,6 +296,11 @@ def run_cases(root: Path) -> None:
     link("vendor", dir_loop / "atoms/demo/vendor")  # a directory that is a link to itself
     case("a lockfile under a directory that is a link to itself is refused as a loop",
          lambda: check_atom(dir_loop, "vendor/deno.lock"), "symlink loop")
+
+    # There is no Deno binary to choose: the runtime is built into atomic.
+    case("runtime.deno.binary is refused as no setting",
+         lambda: check_manifest_only(make_dirs(root / "binary"), {"binary": "system"}),
+         "runtime.deno.binary is not a setting")
 
     # The lockfile the manifest names. The manifest is checked as it is read, so
     # these are refused in a project that holds no atom to use the lock.
