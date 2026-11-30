@@ -1,5 +1,8 @@
 import { assert, assertEquals, assertExists } from "@std/assert";
-import { TEN_MINUTES_MS } from "./agents/live_liveness.tsx";
+import { createElement } from "react";
+import { type AtomalRoot, openRoot } from "../src/renderer/root.ts";
+import { settleKey } from "../src/renderer/runtime.ts";
+import { ShellSiblings, TEN_MINUTES_MS, TEST_COMMAND, TEST_TIMEOUT_MS } from "./agents/live_liveness.tsx";
 import { spike, startWorker, tempDb, type TestDb, type Worker } from "./harness.ts";
 import { runMultiRootWorker } from "./testing/multi_root_worker.ts";
 
@@ -116,6 +119,75 @@ spike(3, "a ten-minute sleep leaves another bead in the same process free to com
   }
 });
 
-spike(3, "a long test run leaves another scope or bead free to commit", async () => {}, {
-  blocked: "the reference host serves no read connectors",
+spike(3, "a pending test run leaves a sibling scope free to commit", async () => {
+  const journal = "shell-siblings";
+  const db = await tempDb();
+  let root: AtomalRoot | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const started = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  const errors: unknown[] = [];
+  const output = { code: 0, stdout: "tests passed", stderr: "" };
+  const waiting = settleKey([{ name: journal }, { name: "test" }]);
+  const working = settleKey([{ name: journal }, { name: "working" }]);
+  let calls = 0;
+  let phase = "the shell connector did not start";
+
+  try {
+    await db.host.createBead({ journal, effects: {} });
+    const claim = await db.host.claim({ journal, worker: "shell-test", ttlMs: 60_000 });
+    assert(claim.status === "held");
+    root = await openRoot(
+      {
+        ...db.host,
+        async read(request) {
+          assertEquals(request, {
+            connector: "shell",
+            journal,
+            args: TEST_COMMAND,
+            timeoutMs: TEST_TIMEOUT_MS,
+          });
+          calls++;
+          started.resolve();
+          await finished.promise;
+          return { connector: "shell", ...output };
+        },
+      },
+      journal,
+      claim.epoch,
+      { onUncaughtError: (error) => errors.push(error) },
+    );
+
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(phase)), COMMIT_LIMIT_MS);
+    });
+    root.render(createElement(ShellSiblings, { startSibling: false }));
+    await Promise.race([started.promise, timeout]);
+    phase = "the sibling did not settle while the shell connector was pending";
+    root.render(createElement(ShellSiblings, { startSibling: true }));
+    const sibling = await Promise.race([root.store.waitFor(working, "settle"), timeout]);
+    assertEquals(sibling.payload, { status: "done", output: 3 });
+    assertEquals(root.store.first(waiting, "settle"), undefined);
+    assertEquals(
+      root.store.first([{ name: journal }, { name: "test" }, { name: "test-run" }], "read"),
+      undefined,
+    );
+
+    finished.resolve();
+    phase = "the test scope did not settle after the shell connector returned";
+    const test = await Promise.race([root.store.waitFor(waiting, "settle"), timeout]);
+    assertEquals(test.payload, { status: "done", output });
+    assert(test.seq > sibling.seq);
+    assertEquals(calls, 1);
+    assertEquals([...errors, ...root.store.errors, ...root.issues], []);
+  } finally {
+    clearTimeout(timer);
+    finished.resolve();
+    try {
+      root?.unmount();
+      await root?.idle();
+    } finally {
+      await db.close();
+    }
+  }
 });
