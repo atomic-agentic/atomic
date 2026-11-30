@@ -902,8 +902,27 @@ When the client closes it prints the session's token usage, and no hint to
 
 What the client records, its state databases, is in the project's private
 state, `codex-client/`; it writes no log of its own, its tracing being set to
-go nowhere, and its prompt history stays in the project's Codex home, as any
-Codex client's there would. While the client is open, whatever the process
+go nowhere. The files you attach or paste, a plan you approve and the
+feedback logs it stages go to the app-server's own home, which on atomic's
+server is the project's private state too. The rest stays in the project's
+Codex home, as any Codex client's there would, since Codex has no setting that
+moves it: the prompts you type (`history.jsonl`, readable by you alone; past
+1 MiB, or your own `history.max_bytes`, set with `-c` or in the Codex home's
+`config.toml`, if that is less, Codex drops the oldest prompts down to four
+fifths of it, keeping the newest whatever its size), how often you used each
+mention (`mention_usage.json`, and the lock it takes to rewrite it,
+`mention_usage.lock`), a marker for each session
+the client opens (`tui-thread-reference-capabilities/`), a cache of the model
+a session returns to (`tui-luna-reserve/`) and the viewers of inline
+visualizations (`visualization-viewers/`). atomic makes each of these, empty
+and private, before any atom's thread starts, with `attachments/` and
+`sessions/` for a client on an app-server of its own, and atoms' commands are
+denied every entry of the Codex home but its `tmp/`, and the temporary files
+(`.tmp*`) the client writes there before renaming one over `mention_usage.json`.
+On Linux these file denials take effect when each command starts. A command
+already running when the client creates a temporary mention-history file can
+read the new file, including after the client renames it to `mention_usage.json`. One already there as something else, such as a link, refuses the atom's
+turn. A session's transcript is kept by atomic's app-server in memory, never on disk. While the client is open, whatever the process
 writes to standard error, atomic's own lines included, goes to
 `terminal-client-<pid>.log` in the project's private state, each line
 redacted, instead of drawing over the client: a line longer than 64 KiB is
