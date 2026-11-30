@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The Work graph and Goals screens' records, as the console's read API gives
+// them: `GET /api/v0/graph/ready`, `/graph/items/<id>` and `/graph/search`,
+// in the shapes `atomic graph ready|show|search --json` print, and
+// `GET /api/v0/goals` and `/goals/<name>`, in the shapes `atomic goals
+// list|show --json` print. Everything here is text the page shows as text.
+
+import { clock } from './format.ts';
+
+/** A ready item: an imported item keeps its own fields, a native one has atomic's. */
+export interface ReadyItem {
+  id: string;
+  title: string;
+  status: string;
+  priority: number;
+  issue_type?: string;
+  kind?: string;
+}
+
+export interface GraphItem {
+  id: string;
+  title: string;
+  body: string;
+  kind: string;
+  priority: number;
+  status: string;
+  parent: string | null;
+  trust: string;
+  created_by: string;
+  acceptance_criteria: string | null;
+  blocked_by: string[];
+  edges: { kind: string; to: string }[];
+  notes: { text: string; author: string; trust: string }[];
+  holder: { claimant: string; epoch: number } | null;
+}
+
+export interface SearchHit {
+  id: string;
+  title: string;
+  status: string;
+  excerpt: string;
+}
+
+export interface GoalListed {
+  id: string;
+  title: string;
+  active: boolean;
+}
+
+export interface GoalBrief {
+  id: string;
+  definition: {
+    title: string;
+    description: string;
+    measure: { kind: 'cel'; expr: string } | { kind: 'tools'; names: string[] } | null;
+    budget: { period: 'day' | 'week'; tokens: number; runs: number };
+    atoms: string[];
+    toolsets: string[];
+    approvers: string[];
+    wake: unknown[];
+  };
+  active: boolean;
+  revision: number;
+  measure: { wake_id: string; sampled_at: number; value: unknown } | null;
+  feedback: { kind: string; text: string; principal: string; written_at: number }[];
+  ignores: unknown[];
+  wakes: { wake_id: string; happened_at: number; outcome: 'act' | 'no_action'; reason: string; spent_tokens: number }[];
+  open_children: { id: string; status: string }[];
+  closed_children: { id: string; status: string }[];
+  total_children: number;
+  children_truncated: boolean;
+  tokens_remaining: number;
+  runs_remaining: number;
+}
+
+/** An item's kind, from either shape. */
+export function kindOf(item: ReadyItem): string {
+  return item.issue_type ?? item.kind ?? 'item';
+}
+
+/** The counts the Work graph screen shows of an item. */
+export function itemCounts(item: GraphItem): { blockers: number; edges: number; handoffs: number } {
+  return { blockers: item.blocked_by.length, edges: item.edges.length, handoffs: item.notes.length };
+}
+
+/** Who holds an item's lease, for a person. */
+export function holderText(item: GraphItem): string {
+  return item.holder === null ? 'Not claimed' : `Claimed by ${item.holder.claimant} (lease ${item.holder.epoch})`;
+}
+
+/** A goal's name, as `atomic goals show` takes it: its id without `goal-`. */
+export function goalName(id: string): string {
+  return id.startsWith('goal-') ? id.slice('goal-'.length) : id;
+}
+
+/** What a goal has left this period, for a person. */
+export function limitsText(goal: GoalBrief): string {
+  const { period, tokens, runs } = goal.definition.budget;
+  return `${goal.tokens_remaining} of ${tokens} tokens and ${goal.runs_remaining} of ${runs} wakes left this ${period}`;
+}
+
+/** A goal's measure, for a person. */
+export function measureText(goal: GoalBrief): string {
+  const declared = goal.definition.measure;
+  const how = declared === null ? 'no measure' : declared.kind === 'cel' ? `CEL ${declared.expr}` : `tools ${declared.names.join(', ')}`;
+  if (goal.measure === null) return `${how}; not sampled yet`;
+  return `${how}; last ${JSON.stringify(goal.measure.value)} at ${clock(goal.measure.sampled_at)} UTC`;
+}
+
+/** The counts and states the Goals screen shows of a goal. */
+export function goalCounts(goal: GoalBrief): { wakes: number; acted: number; open: number; closed: number; feedback: number } {
+  return {
+    wakes: goal.wakes.length,
+    acted: goal.wakes.filter((w) => w.outcome === 'act').length,
+    open: goal.open_children.length,
+    closed: goal.closed_children.length,
+    feedback: goal.feedback.length,
+  };
+}

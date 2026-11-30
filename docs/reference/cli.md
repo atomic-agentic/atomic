@@ -546,7 +546,12 @@ steps with what each step's calls used, its gates and its recorded turns) and
 its Timeline (`/timeline/?run=<id>`: the run's span, each step's and each
 turn's from its recorded start to its finish, each execution's start, and the
 steps a recovered execution reused from checkpoints, each drawn once, where
-the execution that ran it ran it; no link to a trace backend yet)
+the execution that ran it ran it; no link to a trace backend yet), its Work
+graph (`/graph/`: the items ready to claim, a search, and one item at
+`/graph/?item=<id>` with its body, acceptance criteria, blockers, edges,
+handoffs and notes, and who holds its lease) and its Goals (`/goals/`, one goal
+at `/goals/?goal=<name>` with its limits left this period, its measure and
+last sample, its wakes, its work items and its feedback)
 show the project's own records; the Decisions screen its gates,
 questions and parked runs, read from that API in the tab that opened a link:
 for each gate its proposal digest, evidence digests, approvers, tier, deadline
