@@ -52,6 +52,10 @@ Work graph's and Goals' counts and states (its tests read
 `tests/fixtures/graph.json` and `goals.json`),
 and recovery points, and `tests/fixtures/run.json` holds a run in the
 shape `atomic runs show --json` prints.
+Each island's screens are views exported beside it, drawn from the records
+they are given, so `tests/escaping.test.mjs` can render every one of them
+from the fixtures with markup in each string and show that none of it comes
+out as markup (`tests/escaping/pages.tsx` lists the views).
 `src/lib/session.ts` keeps the tab's page key and asks the API with it;
 `src/lib/decision-view.ts` turns what the API answers into the Decisions
 screen's queue and history, and `tests/fixtures/decisions.json` holds records

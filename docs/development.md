@@ -1037,9 +1037,13 @@ refuses an output that still holds an inline script or style, a style or
 event-handler attribute, a stylesheet `data:` URL, or any absolute URL but the
 few `console/tools/strict.mjs` lists exactly, each in its own file and with
 why nothing fetches it (XML namespace names and React's error link in the React
-DOM chunk, the icon's namespace, and a sample loopback endpoint shown as text):
-the console is served under a Content-Security-Policy without
-`'unsafe-inline'`, and contacts no outside host. CI's Console job mounts only
+DOM chunk, and the icon's namespace): the console is served under a
+Content-Security-Policy without `'unsafe-inline'`, and contacts no outside
+host. `npm test` includes `console/tests/escaping.test.mjs`, which bundles
+every screen's view with rolldown, renders each from the test fixtures with
+markup added to every string they hold, and fails when any of it comes out as
+an element, a handler or a link off the console, or when a console source
+writes HTML from a string. CI's Console job mounts only
 `console/` and `crates/atomic/assets` into the Node container, with no
 credential left in the checkout, and compares the result with git's diff
 drivers, text conversion and hooks off. It writes `crates/atomic/assets/console-manifest.json`, the

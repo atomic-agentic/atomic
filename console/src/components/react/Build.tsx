@@ -76,7 +76,11 @@ function Atoms() {
   const loaded = usePolled(['/api/v0/definitions'], POLL);
   if (loaded.state !== 'ready') return <Blocked loaded={loaded} what="atoms and workflows" />;
   const [defs] = loaded.value as [Definitions];
-  const [atom, workflow] = [param('atom'), param('workflow')];
+  return <AtomsView defs={defs} atom={param('atom')} workflow={param('workflow')} />;
+}
+
+/** The project's workflows and atoms, and the one the address names. */
+export function AtomsView({ defs, atom, workflow }: { defs: Definitions; atom: string | null; workflow: string | null }) {
   const shownWorkflow = workflow === null ? undefined : defs.workflows.find((w) => w.name === workflow);
   const shownAtom = atom === null ? undefined : defs.atoms.find((a) => a.name === atom);
   return (
@@ -142,8 +146,12 @@ function Evals() {
   const loaded = usePolled(['/api/v0/evals'], POLL);
   if (loaded.state !== 'ready') return <Blocked loaded={loaded} what="eval reports" />;
   const [kept] = loaded.value as [KeptReports];
+  return <EvalsView kept={kept} chosen={param('atom')} />;
+}
+
+/** Each atom's newest kept report, and the chosen atom's cases. */
+export function EvalsView({ kept, chosen }: { kept: KeptReports; chosen: string | null }) {
   const atoms = latestByAtom(kept);
-  const chosen = param('atom');
   const shown = chosen === null ? undefined : atoms.find((a) => a.latest.atom === chosen);
   return (
     <div className="decision-workspace" data-subpage={chosen !== null || undefined}>
@@ -169,13 +177,27 @@ function Config() {
   const loaded = usePolled([configPath(profile)], POLL);
   if (loaded.state !== 'ready') return <Blocked loaded={loaded} what="configuration" />;
   const [config] = loaded.value as [Configuration];
-  const shown = matching(config.settings, query);
   const choose = (value: string) => {
     const next = value === '' ? null : value;
     setProfile(next);
     // The choice is the page's: only the address changes, and nothing runs.
     window.history.replaceState(null, '', next === null ? '/config/' : link('config', 'profile', next));
   };
+  return <ConfigView config={config} profile={profile} query={query} choose={choose} search={setQuery} />;
+}
+
+interface ConfigProps {
+  config: Configuration;
+  /** The profile picked, or null for the process's own. */
+  profile: string | null;
+  query: string;
+  choose: (profile: string) => void;
+  search: (query: string) => void;
+}
+
+/** The resolved settings of the picked profile, those matching `query`. */
+export function ConfigView({ config, profile, query, choose, search }: ConfigProps) {
+  const shown = matching(config.settings, query);
   return (
     <>
       <div className="settings-tools">
@@ -190,7 +212,7 @@ function Config() {
       <section className="console-panel" aria-labelledby="settings-title">
         <div className="panel-bar settings-tools">
           <h2 id="settings-title">Resolved settings</h2>
-          <label className="setting-search"><span className="visually-hidden">Search settings</span><input type="search" className="console-input" placeholder="Search settings" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+          <label className="setting-search"><span className="visually-hidden">Search settings</span><input type="search" className="console-input" placeholder="Search settings" value={query} onChange={(event) => search(event.target.value)} /></label>
         </div>
         <div className="setting-main list-labels" aria-hidden="true"><span>Setting</span><span>Value</span><span>Source</span><span></span></div>
         {shown.map((s) => (
