@@ -4142,7 +4142,11 @@ mod tests {
         }
 
         fn all_held(self) {
-            assert!(self.0.is_empty(), "checks that failed:\n{}", self.0.join("\n"));
+            assert!(
+                self.0.is_empty(),
+                "checks that failed:\n{}",
+                self.0.join("\n")
+            );
         }
     }
 
@@ -4275,7 +4279,10 @@ mod tests {
     /// reply as text.
     async fn turns_of(client: &Client, thread: &str) -> (Vec<String>, String) {
         let read = client
-            .request("thread/read", json!({ "threadId": thread, "includeTurns": true }))
+            .request(
+                "thread/read",
+                json!({ "threadId": thread, "includeTurns": true }),
+            )
             .await
             .expect("thread/read");
         let ids = read["thread"]["turns"]
@@ -4430,7 +4437,10 @@ mod tests {
                 && !turns.contains(&two),
             "the fork's history holds nothing of turn two",
         );
-        checks.check(turns.contains(&retry), "the fork's history holds its own turn");
+        checks.check(
+            turns.contains(&retry),
+            "the fork's history holds its own turn",
+        );
 
         // A turn left midway: its model call never answers.
         let calls = model.calls();
@@ -4447,7 +4457,10 @@ mod tests {
             .expect("turn/start");
         let until = std::time::Instant::now() + TURN_PATIENCE;
         while call_of(&model, calls, "stalled").is_none() {
-            assert!(std::time::Instant::now() < until, "the stalled turn calls the model");
+            assert!(
+                std::time::Instant::now() < until,
+                "the stalled turn calls the model"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         eprintln!("fork-probe: {store:?}: turn {stalled} waits on the model");
@@ -4492,7 +4505,10 @@ mod tests {
             .expect("a fork at turn two");
         let (retry, answer) = run_turn_on(&resumed, &client, &fork, "retry-two").await;
         let answered = answer == Some(answer_of("retry-two"));
-        checks.check(answered, format!("the second fork's turn answers: {answer:?}"));
+        checks.check(
+            answered,
+            format!("the second fork's turn answers: {answer:?}"),
+        );
         match call_of(&model, calls, "retry-two") {
             None => checks.check(false, "the second fork's turn calls the model"),
             Some(call) => {
