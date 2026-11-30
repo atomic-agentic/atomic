@@ -526,10 +526,16 @@ fn session_dir(project: &Path, asked: Option<&str>) -> anyhow::Result<PathBuf> {
     let Some(asked) = asked.map(Path::new).filter(|p| p.is_absolute()) else {
         return Ok(root);
     };
-    // `scripts/controls/session-dir-in-project.row` switches this off.
-    match std::fs::canonicalize(asked) {
-        Ok(dir) if dir.starts_with(&root) && dir.is_dir() => Ok(dir),
-        Ok(_) => Ok(root),
+    let directory = std::fs::canonicalize(asked).and_then(|dir| {
+        // `scripts/controls/session-dir-in-project.row` switches this off.
+        if !dir.starts_with(&root) {
+            return Ok(None);
+        }
+        let metadata = std::fs::metadata(&dir)?;
+        Ok(metadata.is_dir().then_some(dir))
+    });
+    match directory {
+        Ok(dir) => Ok(dir.unwrap_or(root)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(root),
         // `scripts/controls/session-dir-unresolved.row` switches this off.
         Err(e) => Err(anyhow::Error::new(e).context(format!(
