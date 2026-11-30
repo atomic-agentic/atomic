@@ -3,6 +3,7 @@
   "specifiers": {
     "jsr:@std/assert@1.0.14": "1.0.14",
     "jsr:@std/internal@^1.0.10": "1.0.14",
+    "npm:@noble/hashes@2.0.1": "2.0.1",
     "npm:@types/react@19.2.2": "19.2.2",
     "npm:react-reconciler@0.33.0": "0.33.0_react@19.2.0",
     "npm:react@19.2.0": "19.2.0",
@@ -20,6 +21,9 @@
     }
   },
   "npm": {
+    "@noble/hashes@2.0.1": {
+      "integrity": "sha512-XlOlEbQcE9fmuXxrVTXCTlG2nlRXa9Rj3rr5Ue/+tX+nmkgbX720YHh0VR3hBF9xDvwnb8D2shVGOwNx+ulArw=="
+    },
     "@types/react@19.2.2": {
       "integrity": "sha512-6mDvHUFSjyT2B2yeNx2nUgMxh9LtOWvkhIU3uePn2I2oyNymUAX1NIsdgviM4CH+JSrp2D2hsMvJOkxY+0wNRA==",
       "dependencies": [
@@ -49,6 +53,7 @@
   "workspace": {
     "dependencies": [
       "jsr:@std/assert@1.0.14",
+      "npm:@noble/hashes@2.0.1",
       "npm:@types/react@19.2.2",
       "npm:react-reconciler@0.33.0",
       "npm:react@19.2.0",
