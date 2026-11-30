@@ -1,0 +1,1 @@
+codex-exec-no-codex-sign-in|crates/atomic-core/src/codex_client/exec.rs|        if signed_in {|        if false { // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_a_codex_sign_in_in_its_codex_home

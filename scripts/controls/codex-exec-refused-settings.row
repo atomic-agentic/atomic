@@ -1,0 +1,1 @@
+codex-exec-refused-settings|crates/atomic-core/src/codex_client/exec.rs|        if !ALLOWED_SETTINGS.contains(&key) {|        if false { // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- codex_client::exec::tests::exec_settings_outside_the_allowed_ones_are_refused
