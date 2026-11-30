@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type {
   CodexAgentSpec,
   JournalEntry,
@@ -9,6 +8,7 @@ import type {
   TurnRequest,
 } from "../host.ts";
 import { keyEquals } from "../keys.ts";
+import { sha256Text } from "../digest.ts";
 
 export interface AgentInputs {
   /** Already serialized by the caller. */
@@ -54,7 +54,7 @@ export type Plan =
 /** Field order is fixed independently of how the caller constructed the spec. */
 export function specHash(spec: CodexAgentSpec): string {
   const fields = [spec.model, spec.worktree, spec.sandbox, spec.instructions, spec.allowHosts ?? []];
-  return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+  return sha256Text(JSON.stringify(fields));
 }
 
 export function planNext(state: AgentPlanState): Plan {

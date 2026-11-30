@@ -10,20 +10,25 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = "crates/atomic/tests/fixtures/renderer"
 SCHEME = "atomic-renderer:///"
-ENTRY = f"{FIXTURE}/agent.tsx"
+ENTRIES = {
+    "entry": f"{FIXTURE}/agent.tsx",
+    "codexEntry": f"{FIXTURE}/codex_agent.tsx",
+}
 
 
 def check():
     manifest = json.loads((ROOT / FIXTURE / "renderer-manifest.json").read_text())
     graph = json.loads((ROOT / FIXTURE / "renderer-graph.json").read_text())
-    if graph["entry"] != SCHEME + ENTRY or SCHEME + ENTRY not in graph["modules"]:
-        raise ValueError("missing renderer entry point")
+    entry_urls = {SCHEME + name for name in ENTRIES.values()}
+    for field, name in ENTRIES.items():
+        if graph[field] != SCHEME + name or SCHEME + name not in graph["modules"]:
+            raise ValueError(f"missing renderer entry point {name}")
 
     sources = {"atomal/deno.json", "atomal/deno.lock", f"{FIXTURE}/bundle.ts"}
     for url in graph["modules"]:
         if url.startswith(SCHEME + "npm/"):
             continue
-        if not (url == SCHEME + ENTRY or url.startswith(SCHEME + "atomal/src/")):
+        if not (url in entry_urls or url.startswith(SCHEME + "atomal/src/")):
             raise ValueError(f"unexpected renderer module {url}")
         sources.add(url.removeprefix(SCHEME))
 

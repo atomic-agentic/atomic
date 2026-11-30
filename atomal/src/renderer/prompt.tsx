@@ -20,7 +20,6 @@
 // no frozen history, no live marking), and `Untrusted` boxes (values are plain JSON; `<Section>`
 // cannot refuse a box that does not exist yet).
 
-import { createHash } from "node:crypto";
 import {
   type ComponentType,
   createContext,
@@ -32,6 +31,7 @@ import {
 } from "react";
 import { z } from "zod";
 import type { Json } from "../host.ts";
+import { sha256Text } from "../digest.ts";
 import { type Child, PROMPT, type PromptInstance } from "./host_config.ts";
 import { NotAllowed } from "./runtime.ts";
 
@@ -249,7 +249,7 @@ export function serializePrompt(root: PromptInstance, journal: string): Serializ
 /** A fence suffix derived from the run and the source, and checked not to occur in the value. */
 export function fenceFor(journal: string, source: string, value: string): string {
   for (let i = 0;; i++) {
-    const suffix = createHash("sha256").update(`${journal}\0${source}\0${i}`).digest("hex").slice(0, 16);
+    const suffix = sha256Text(`${journal}\0${source}\0${i}`).slice(0, 16);
     if (!value.includes(suffix)) return suffix;
   }
 }

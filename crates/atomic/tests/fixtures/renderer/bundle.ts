@@ -5,19 +5,20 @@
 // - react.mjs, one pre-bundled module of react 19.2.0 (with its JSX runtime), react-reconciler
 //   0.33.0 and scheduler 0.27.0, the versions the renderer's lockfile pins, from the extracted npm
 //   packages in a Deno cache;
-// - renderer-graph.json, the renderer package (atomal/src) and agent.tsx as separate modules,
+// - renderer-graph.json, the renderer package and its two fixtures as separate modules,
 //   transpiled from TypeScript and TSX, with facades that give its bare imports (`react`,
 //   `react/jsx-runtime`, `react-reconciler`, `react-reconciler/constants`) as ES modules over
-//   react.mjs. The transpile here stands in for the host's check-time transpile.
+//   react.mjs, plus the pinned Zod and SHA-256 ESM modules. The transpile stands in for
+//   the host's check-time transpile.
 //
 // Regenerate both and the CI freshness manifest from the repository root with
 //
-//   DENO_DIR=<a Deno cache holding the three packages> \
+//   DENO_DIR=<a Deno cache holding the pinned packages> \
 //     deno run --allow-env --allow-read --allow-write --allow-run \
 //     crates/atomic/tests/fixtures/renderer/bundle.ts
 //
-// (`deno cache npm:react@19.2.0 npm:react-reconciler@0.33.0` fills a cache). The output depends only
-// on the packages' bytes and the sources, and the transpile is `deno transpile` with atomal/deno.json.
+// Fill the cache with the dependencies in atomal/deno.json. The output depends only on the pinned
+// packages and the sources, transpiled with atomal/deno.json.
 //
 // Each CommonJS file is wrapped, unchanged, in a factory over `module`, `exports` and a
 // module-local `require` that resolves only the edges listed here. The package entry points read
@@ -67,8 +68,22 @@ const FACADES: Record<string, string> = {
   "react-reconciler/constants": "ReconcilerConstants",
 };
 
+interface PackageModule {
+  name: string;
+  version: string;
+  file: string;
+  hasDefault?: boolean;
+}
+
+const PACKAGE_MODULES: Record<string, PackageModule> = {
+  zod: { name: "zod", version: "4.1.12", file: "index.js", hasDefault: true },
+  "@noble/hashes/sha2.js": { name: "@noble/hashes", version: "2.0.1", file: "sha2.js" },
+  "@noble/hashes/utils.js": { name: "@noble/hashes", version: "2.0.1", file: "utils.js" },
+};
+
 const FIXTURE = "crates/atomic/tests/fixtures/renderer";
 const ENTRY = `${FIXTURE}/agent.tsx`;
+const CODEX_ENTRY = `${FIXTURE}/codex_agent.tsx`;
 const SOURCES = "atomal/src";
 
 const cache = Deno.env.get("DENO_DIR");
@@ -95,7 +110,9 @@ for (const [file, edges] of Object.entries(FILES)) {
   const source = await Deno.readTextFile(path);
   header.push(`// ${file} sha256 ${await sha256(source)}`);
   factories.push(
-    `  ${JSON.stringify(file)}: [${JSON.stringify(edges)}, function (module, exports, require) {\n${source}\n}],`,
+    `  ${JSON.stringify(file)}: [${
+      JSON.stringify(edges)
+    }, function (module, exports, require) {\n${source}\n}],`,
   );
 }
 
@@ -132,6 +149,42 @@ console.log(`wrote react.mjs (${bundle.length} characters)`);
 
 // renderer-graph.json
 
+// Static imports and re-exports in emitted JavaScript.
+const IMPORT =
+  /(^[ \t]*(?:\/\*[^\r\n]*?\*\/[ \t]*)*(?:import[ \t]+(?:[\w$*{},\s]+?\bfrom[ \t]+)?|export[ \t]+(?:\*(?:[ \t]+as[ \t]+[\w$]+)?|\{[\w$,\s]*\})[ \t]+from[ \t]+))(["'])([^"'\r\n]+)\2/gm;
+
+async function capturePackage(
+  specifier: string,
+  dependency: PackageModule,
+  modules: Record<string, string>,
+): Promise<void> {
+  const { name, version, file } = dependency;
+  const root = `${SCHEME}npm/${name}@${version}/`;
+  const directory = `${cache}/npm/registry.npmjs.org/${name}/${version}`;
+  const entry = root + file;
+  const pending = [entry];
+  while (pending.length > 0) {
+    const url = pending.pop()!;
+    if (url in modules) continue;
+    const source = await Deno.readTextFile(`${directory}/${url.slice(root.length)}`);
+    if (/\bimport\s*\(/.test(source)) throw new Error(`dynamic import in pinned module ${url}`);
+    for (const [, , , imported] of source.matchAll(IMPORT)) {
+      const target = new URL(imported, url).href;
+      if (!imported.startsWith(".") || !target.startsWith(root) || !target.endsWith(".js")) {
+        throw new Error(`unsupported import ${imported} in pinned module ${url}`);
+      }
+      pending.push(target);
+    }
+    modules[url] = source;
+  }
+
+  const license = await Deno.readTextFile(`${directory}/LICENSE`);
+  modules[`${SCHEME}npm/${specifier}.mjs`] =
+    license.trimEnd().split("\n").map((line) => `// ${line}\n`).join("") +
+    `export * from ${JSON.stringify(entry)};\n` +
+    (dependency.hasDefault ? `export { default } from ${JSON.stringify(entry)};\n` : "");
+}
+
 async function walk(dir: string, out: string[]): Promise<void> {
   for await (const entry of Deno.readDir(dir)) {
     const path = `${dir}/${entry.name}`;
@@ -139,23 +192,31 @@ async function walk(dir: string, out: string[]): Promise<void> {
     else if (/\.tsx?$/.test(entry.name) && !/_test\.tsx?$/.test(entry.name)) out.push(path);
   }
 }
-const sources = [ENTRY];
+const sources = [ENTRY, CODEX_ENTRY];
 await walk(SOURCES, sources);
 sources.sort();
 const outdir = await Deno.makeTempDir();
 try {
   const transpile = await new Deno.Command(Deno.execPath(), {
-    args: ["transpile", "--quiet", "--no-check", "--config", "atomal/deno.json", "--outdir", outdir, ...sources],
+    args: [
+      "transpile",
+      "--quiet",
+      "--no-check",
+      "--config",
+      "atomal/deno.json",
+      "--outdir",
+      outdir,
+      ...sources,
+    ],
     stdout: "inherit",
     stderr: "inherit",
   }).output();
   if (!transpile.success) throw new Error("deno transpile failed");
 
-  // Every static import in emitted JavaScript: `import ... from "x"`, `import "x"`, `export ... from "x"`.
-  const IMPORT = /(\bfrom\s*|^\s*import\s*)(["'])([^"']+)\2/gm;
   const modules: Record<string, string> = {};
+  const packages = new Set<string>();
   const used = new Map<string, Set<string>>();
-  const pending = [ENTRY];
+  const pending = [ENTRY, CODEX_ENTRY];
   while (pending.length > 0) {
     const path = pending.pop()!;
     const url = SCHEME + path;
@@ -166,10 +227,15 @@ try {
         pending.push(new URL(specifier, `file:///${path}`).pathname.slice(1));
         return whole;
       }
-      if (!(specifier in FACADES)) throw new Error(`${path} imports ${specifier}, which the graph does not provide`);
+      if (Object.hasOwn(PACKAGE_MODULES, specifier)) {
+        packages.add(specifier);
+      } else if (!Object.hasOwn(FACADES, specifier)) {
+        throw new Error(`${path} imports ${specifier}, which the graph does not provide`);
+      }
       return `${lead}${quote}${SCHEME}npm/${specifier}.mjs${quote}`;
     });
-    const NAMED = /import\s*(\w+)?\s*,?\s*(?:\{([^}]*)\})?\s*from\s*"atomic-renderer:\/\/\/npm\/([^"]+)\.mjs"/g;
+    const NAMED =
+      /import\s*(\w+)?\s*,?\s*(?:\{([^}]*)\})?\s*from\s*"atomic-renderer:\/\/\/npm\/([^"]+)\.mjs"/g;
     for (const match of code.matchAll(NAMED)) {
       const names = used.get(match[3]) ?? new Set();
       for (const part of (match[2] ?? "").split(",")) {
@@ -192,11 +258,19 @@ try {
   }
   for (const [specifier, exported] of Object.entries(FACADES)) {
     const names = [...(used.get(specifier) ?? [])].filter((name) => name !== "default").sort();
-    modules[`${SCHEME}npm/${specifier}.mjs`] = `import { ${exported} as module } from ${JSON.stringify(BUNDLE)};\n` +
+    modules[`${SCHEME}npm/${specifier}.mjs`] =
+      `import { ${exported} as module } from ${JSON.stringify(BUNDLE)};\n` +
       `export default module;\n` +
       (names.length > 0 ? `export const { ${names.join(", ")} } = module;\n` : "");
   }
-  const graph = { entry: SCHEME + ENTRY, modules: Object.fromEntries(Object.entries(modules).sort()) };
+  for (const specifier of [...packages].sort()) {
+    await capturePackage(specifier, PACKAGE_MODULES[specifier], modules);
+  }
+  const graph = {
+    entry: SCHEME + ENTRY,
+    codexEntry: SCHEME + CODEX_ENTRY,
+    modules: Object.fromEntries(Object.entries(modules).sort()),
+  };
   const graphText = JSON.stringify(graph, null, 1) + "\n";
   await Deno.writeTextFile(new URL("./renderer-graph.json", here), graphText);
   const outputs = {
