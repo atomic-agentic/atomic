@@ -5827,6 +5827,19 @@ where
     }
 }
 
+/// The `skills` table that turns off the skills bundled with Codex.
+fn no_bundled_skills() -> codex_config::TomlValue {
+    use codex_config::TomlValue;
+    let table = |key: &str, value: TomlValue| {
+        let mut table = TomlValue::Table(Default::default());
+        if let TomlValue::Table(entries) = &mut table {
+            entries.insert(key.to_owned(), value);
+        }
+        table
+    };
+    table("bundled", table("enabled", TomlValue::Boolean(false)))
+}
+
 /// Codex finds repository instructions on its own: it walks up from a
 /// thread's working directory to the project root and, in each directory on
 /// the way, reads the first file it finds named `AGENTS.override.md` or
@@ -5843,18 +5856,6 @@ where
 /// on the answer in [`ATOMIC_NEEDS_HOST_SKILLS`], and [`NoHostInstructions`]
 /// replaces Codex's host provider. With nothing read, a step's repair and
 /// resume turns see the same instructions as its first.
-fn no_bundled_skills() -> codex_config::TomlValue {
-    use codex_config::TomlValue;
-    let table = |key: &str, value: TomlValue| {
-        let mut table = TomlValue::Table(Default::default());
-        if let TomlValue::Table(entries) = &mut table {
-            entries.insert(key.to_owned(), value);
-        }
-        table
-    };
-    table("bundled", table("enabled", TomlValue::Boolean(false)))
-}
-
 fn no_repository_instructions() -> (usize, Option<TrustLevel>) {
     (0, Some(TrustLevel::Untrusted))
 }

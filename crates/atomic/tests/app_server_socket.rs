@@ -795,39 +795,82 @@ async fn request_with(model: &FakeModel, marker: &str) -> String {
     }
 }
 
-/// On one server, a session a stock client starts in the project is sent the
-/// project's `AGENTS.md`, as Codex sends it, and an atom's thread working in
-/// the same directory is not.
+/// On one server, a session a stock client starts in the project is sent
+/// the repository's `AGENTS.md` files, as Codex sends them, from the project
+/// root down to its directory and none above the root; an atom's thread
+/// working in the project is sent none.
+///
+/// The project sits inside a larger checkout (a `.git` above it, whose own
+/// `AGENTS.md` a session must not see), and its `src` is a repository of
+/// its own (a nested `.git`, below which a session still sees the project
+/// root's file). Left to find the root by `.git`, Codex here finds none
+/// from either directory and reads the session's own directory alone, so
+/// the session in `src` misses the root's file; where its probe for `.git`
+/// succeeds, it would read the checkout's file above the project instead.
 #[test]
 fn a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not() {
     support::require_sandbox();
     on_codex_runtime(async {
-        const CANARY: &str = "SESSION-AGENTS-MD-CANARY";
+        const ABOVE: &str = "ABOVE-THE-PROJECT-CANARY";
+        const ROOT: &str = "PROJECT-ROOT-CANARY";
+        const SRC: &str = "PROJECT-SRC-CANARY";
         let model = FakeModel::respond(|_| Reply::Text("Ready.".into()))
             .await
             .unwrap();
         let (dir, state, runtime) = sandboxed("agents-md", &model);
         let project = dir.join("project");
-        std::fs::write(project.join("AGENTS.md"), CANARY).unwrap();
+        let src = project.join("src");
+        std::fs::create_dir_all(src.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), ABOVE).unwrap();
+        std::fs::write(project.join("atomic.yaml"), "atomic: 1\nname: notes\n").unwrap();
+        std::fs::write(project.join("AGENTS.md"), ROOT).unwrap();
+        std::fs::write(src.join("AGENTS.md"), SRC).unwrap();
         atomic_core::runtime::host_app_server(&runtime, &[])
             .await
             .unwrap();
         let link = state.join(atomic_core::codex::APP_SERVER_LINK);
         let client = stock::StockClient::attach(&link).await;
-        let started = client
-            .request("thread/start", json!({ "cwd": project, "ephemeral": true }))
-            .await;
-        let id = started["thread"]["id"].as_str().unwrap().to_owned();
-        client
-            .request(
-                "turn/start",
-                json!({ "threadId": id, "input": [{ "type": "text", "text": "Session ping." }] }),
-            )
-            .await;
-        let session = request_with(&model, "Session ping.").await;
+        // What a session working in `cwd` is sent for `prompt`.
+        let session = |cwd: PathBuf, prompt: &'static str| {
+            let client = &client;
+            let model = &model;
+            async move {
+                let started = client
+                    .request("thread/start", json!({ "cwd": cwd, "ephemeral": true }))
+                    .await;
+                let id = started["thread"]["id"].as_str().unwrap().to_owned();
+                client
+                    .request(
+                        "turn/start",
+                        json!({ "threadId": id, "input": [{ "type": "text", "text": prompt }] }),
+                    )
+                    .await;
+                request_with(model, prompt).await
+            }
+        };
+        let at_root = session(project.clone(), "Root ping.").await;
         assert!(
-            session.contains(CANARY),
-            "the session was not sent the project's AGENTS.md: {session}"
+            at_root.contains(ROOT),
+            "the session at the root was not sent the root's AGENTS.md: {at_root}"
+        );
+        assert!(
+            !at_root.contains(ABOVE),
+            "the session at the root was sent an AGENTS.md above the project: {at_root}"
+        );
+        assert!(!at_root.contains(SRC), "{at_root}");
+        let in_src = session(src.clone(), "Src ping.").await;
+        assert!(
+            in_src.contains(ROOT),
+            "the session in src was not sent the root's AGENTS.md: {in_src}"
+        );
+        assert!(
+            in_src.contains(SRC),
+            "the session in src was not sent its own AGENTS.md: {in_src}"
+        );
+        assert!(
+            !in_src.contains(ABOVE),
+            "the session in src was sent an AGENTS.md above the project: {in_src}"
         );
         let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
             dir.join("scratch-root"),
@@ -843,10 +886,12 @@ fn a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not() {
             .unwrap();
         assert_eq!(answer, "Ready.");
         let atom = request_with(&model, "Atom ping.").await;
-        assert!(
-            !atom.contains(CANARY),
-            "the atom's thread was sent the project's AGENTS.md: {atom}"
-        );
+        for canary in [ABOVE, ROOT, SRC] {
+            assert!(
+                !atom.contains(canary),
+                "the atom's thread was sent an AGENTS.md ({canary}): {atom}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

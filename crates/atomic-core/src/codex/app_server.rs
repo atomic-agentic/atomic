@@ -377,14 +377,36 @@ fn sessions(plan: &ServerPlan<'_>) -> Sessions {
 /// atom's thread reads none ([`no_repository_instructions`]): Codex's own
 /// default budget, and the project's trust left unset, as Codex has it for a
 /// project its configuration does not name. Codex then reads, in each
-/// directory from the project root down to the session's directory, the first
-/// of `AGENTS.override.md` and `AGENTS.md` it finds there. The person works in
-/// their own checkout, whose instructions are theirs.
+/// directory from the root it finds down to the session's directory, the
+/// first of `AGENTS.override.md` and `AGENTS.md` there; where that walk starts
+/// is [`session_root_markers`]'s. The person works in their own checkout,
+/// whose instructions are theirs.
 fn session_repository_instructions() -> (usize, Option<TrustLevel>) {
     (
         codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES,
         None,
     )
+}
+
+/// The manifest names a project root holds one of.
+const MANIFESTS: [&str; 2] = ["atomic.yaml", ".atomic/atomic.yaml"];
+
+/// What Codex starts its walk for instruction files at: the nearest directory
+/// at or above the session's that holds one of these names
+/// (`project_root_markers`; without them Codex looks for `.git`, without
+/// bound, so a project inside a larger checkout would read that checkout's
+/// files, and a session in a nested repository none of the project root's).
+/// atomic names its manifest, which the project root holds, so the walk
+/// starts there and never above it; a directory between holding a manifest
+/// of its own, another project, starts it there instead. A root holding none
+/// (or one atomic cannot tell it holds) names nothing, and Codex then reads
+/// the session's own directory alone.
+fn session_root_markers(project: &Path) -> Vec<String> {
+    if MANIFESTS.iter().any(|name| project.join(name).is_file()) {
+        MANIFESTS.iter().map(|name| (*name).to_owned()).collect()
+    } else {
+        Vec::new()
+    }
 }
 
 /// The directory a session works in: the one its `thread/start` names, when
@@ -481,6 +503,25 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
     let (project_doc_max_bytes, project_trust) = session_repository_instructions();
     config.project_doc_max_bytes = project_doc_max_bytes;
     config.active_project.trust_level = project_trust;
+    // `scripts/controls/session-instructions-bounded.row` switches this off.
+    let markers = session_root_markers(&plan.project);
+    let mut layer = codex_config::TomlValue::Table(Default::default());
+    if let codex_config::TomlValue::Table(table) = &mut layer {
+        table.insert(
+            "project_root_markers".to_owned(),
+            codex_config::TomlValue::Array(
+                markers
+                    .into_iter()
+                    .map(codex_config::TomlValue::String)
+                    .collect(),
+            ),
+        );
+    }
+    config.config_layer_stack = config
+        .config_layer_stack
+        .clone()
+        .with_session_config(layer)
+        .context("bound the walk for instruction files to the project")?;
     let writable = vec![cwd.clone()];
     // `scripts/controls/session-denials.row` switches this off.
     let denying = &plan.guard;
@@ -2953,6 +2994,38 @@ mod tests {
         ] {
             assert_eq!(session_dir(&project, asked.as_deref()), root, "{asked:?}");
         }
+    }
+
+    /// Codex's walk for a session's instruction files starts at atomic's
+    /// manifest, where the project root holds one, dedicated or embedded;
+    /// a root holding none, or one whose manifest atomic cannot tell is a
+    /// file (a directory by that name, a link to itself), names nothing, so
+    /// Codex reads the session's own directory alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_sessions_walk_for_instruction_files_starts_at_the_projects_manifest() {
+        let dir = scratch("session-markers");
+        let names = MANIFESTS.map(str::to_owned).to_vec();
+        let project = |tag: &str| {
+            let p = dir.join(tag);
+            std::fs::create_dir_all(p.join(".atomic")).expect("a project");
+            p
+        };
+        let dedicated = project("dedicated");
+        std::fs::write(dedicated.join("atomic.yaml"), "atomic: 1\n").expect("a manifest");
+        assert_eq!(session_root_markers(&dedicated), names);
+        let embedded = project("embedded");
+        std::fs::write(embedded.join(".atomic/atomic.yaml"), "atomic: 1\n").expect("a manifest");
+        assert_eq!(session_root_markers(&embedded), names);
+        assert_eq!(session_root_markers(&project("none")), Vec::<String>::new());
+        let named_dir = project("named-dir");
+        std::fs::create_dir(named_dir.join("atomic.yaml")).expect("a directory");
+        assert_eq!(session_root_markers(&named_dir), Vec::<String>::new());
+        let looped = project("looped");
+        std::os::unix::fs::symlink("atomic.yaml", looped.join("atomic.yaml")).expect("a link");
+        let err = std::fs::metadata(looped.join("atomic.yaml")).expect_err("a link loop");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        assert_eq!(session_root_markers(&looped), Vec::<String>::new());
     }
 
     /// A session's configuration, as atomic builds it for a thread another
