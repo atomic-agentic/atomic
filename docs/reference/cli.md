@@ -881,8 +881,9 @@ on Windows yet; serving this project with no client`.
 
 The client opens a new session in the directory atomic was started in, or the
 project's root when that is outside the project, as `codex` does in a
-directory, on the project's model; Codex asks once whether to trust the
-folder. The session is configured by atomic, not by the client (see [attach a
+directory, on the project's model. The hosted server reports the project
+root as trusted. Bare `atomic` also reports the client's starting directory
+as trusted when it starts the server from inside the project. The session is configured by atomic, not by the client (see [attach a
 Codex client](#attach-a-codex-client)): what it can read and write, and what it
 cannot, is what that section lists. The atoms' threads are in the client's
 session list (`/resume`), but none is opened for you, and the client does not
@@ -893,18 +894,16 @@ client's settings happen to be that atom's own. One that has finished is not
 loaded again.
 
 The same holds for the session itself, whose approval policy atomic sets to
-`on-request`. Answering "no" when Codex asks whether to trust the folder, or
-picking another policy with `/approvals`, makes the client ask for another
-policy with every turn, and every turn is then refused with
+`on-request`. Choosing a different policy with `/approvals` makes the client
+request that policy with every turn. The server then refuses each turn with
 
 ```text
 invalid thread settings override: invalid value for `approval_policy`: `UnlessTrusted` is not in the allowed set [OnRequest], which atomic gives this thread (set by <unspecified>)
 ```
 
 (naming the policy asked for) until you choose the default preset in
-`/approvals`, which asks for `on-request`. A trusted project whose
-`.codex/config.toml` sets `approvals_reviewer = "auto_review"` has every turn
-refused the same way, naming `approvals_reviewer` and `AutoReview`.
+`/approvals`, which asks for `on-request`. The hosted server ignores the
+project's `.codex/config.toml` when configuring sessions.
 When the client closes it prints the session's token usage, and no hint to
 `codex resume`, which does not reach atomic's server.
 
