@@ -478,6 +478,7 @@ time rather than passing unchecked.
 | `evals` | The eval-case directory relative to the atom file, or `{dir, pass_rate}`; see [eval cases](eval-cases.md#pass-rate-and-threshold) |
 | `context` | The atom's public execution-context schema, or a local schema reference; the usual `…context.schema.*` sidecar beside the atom stands in for it, and a schema written in the field wins over the sidecar. Writing no `context`, or writing `context: null`, leaves the sidecar in charge. An atom that ends up with no context schema has no `context` to read anywhere in it and is run with no snapshot; one that has a schema — even a schema with no properties — is run only with a snapshot of it. An [exec atom](#exec-atoms) is the exception named under [Prompt and execution context](#prompt-and-execution-context). See [context schemas](#context-schemas) |
 | `exec`, `effects`, `env` | An exec atom's command, what it does outside Atomic, and its environment. See [exec atoms](#exec-atoms). A codex atom may declare `env` too, for its turn's commands (see [exec atoms](#exec-atoms) for what it cannot set) |
+| `tools` | The atomic tools a codex atom's turn is offered: `tools: { atomic: [names] }`. See [atomic tools](#atomic-tools) |
 
 A Codex atom's shell inherits only the platform's core variables, such as
 `PATH`, `HOME`, `USER` and the locale, without any whose name holds `KEY`,
@@ -736,6 +737,36 @@ Some integrations shown in the catalog remain staged. Unavailable permissions,
 remote atoms, credentials, skills and runtime declarations fail explicitly in the
 production loader. See [availability](availability.md); metadata does not grant a
 capability.
+
+### Atomic tools
+
+A codex atom's turn reaches atomic's tools through atomic's `atomic` MCP
+server. `tools.atomic` chooses them, by name, from the server's model-safe
+tools: `graph_ready`, `graph_show`, `graph_create`, `graph_close`,
+`graph_dep_add` and `graph_remember`.
+
+```ts
+export const config: AtomConfig<Input, Output> = {
+  kind: 'codex',
+  sandbox: 'workspace-write',
+  tools: { atomic: ['graph_show', 'graph_create'] },
+};
+```
+
+- **No `tools.atomic`:** the turn gets what atomic gives every codex atom's
+  turn. A step that claims a graph item in its own worktree is offered all
+  six graph tools; any other turn is offered none.
+- **A list:** the turn is offered exactly the listed tools, and a call to any
+  other is refused. An empty list offers none, even to a step that claims a
+  graph item. A step that would not be given a listed tool fails before its
+  turn starts, naming the tool. The graph tools are given only to a codex
+  step that claims a graph item in its own worktree.
+- **Refused when the atom loads**, naming the entry: a name that is not one
+  of these six (a human-only action of `atomic-admin`, such as
+  `gate_approve`, is named as such), a name listed twice, an entry that is not
+  a name, an `atomic` that is not a list, a `tools` that is not a map,
+  `tools.atomic` on a lite or exec atom, and any other kind of tools, such as
+  OpenAPI or MCP tools, which this version does not offer yet.
 
 ## Typed validation
 

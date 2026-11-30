@@ -59,7 +59,7 @@ pub(super) const SERVER_NAME: &str = "atomic";
 /// Every tool the `atomic` server may list: model-safe reads and proposals
 /// only. A tool host that offers any other name is refused when its thread
 /// starts, so no admin action can be listed here by mistake.
-pub(super) const MODEL_SAFE_TOOLS: &[&str] = &[
+pub const MODEL_SAFE_TOOLS: &[&str] = &[
     "graph_ready",
     "graph_show",
     "graph_create",

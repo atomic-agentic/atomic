@@ -251,6 +251,95 @@ fn approvals_are_attended_or_unattended_and_attended_only_for_codex_atoms() {
     }
 }
 
+/// `tools.atomic` names the atomic server's model-safe tools a codex atom
+/// is given; no block, or an empty list, asks for none of its own.
+#[test]
+fn tools_atomic_names_model_safe_tools() {
+    for (config, chosen) in [
+        ("{kind:'codex'}", None),
+        ("{kind:'codex',tools:{atomic:[]}}", Some(vec![])),
+        (
+            "{kind:'codex',tools:{atomic:['graph_show','graph_create']}}",
+            Some(vec!["graph_show".to_owned(), "graph_create".to_owned()]),
+        ),
+        ("{kind:'codex',tools:{atomic:[],openapi:[]}}", Some(vec![])),
+        ("{tools:[]}", None),
+    ] {
+        let root = untyped(config);
+        let atom = load(&root.join("test.atom.astro"), &mut Registry::new()).expect(config);
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(atom.atomic_tools(), chosen, "{config}");
+    }
+}
+
+/// Anything else in a `tools` block fails `atomic check`, naming the entry.
+#[test]
+fn tools_blocks_atomic_does_not_offer_fail_naming_the_entry() {
+    for (config, pointer, said) in [
+        (
+            "{kind:'codex',tools:{atomic:['graph_delete']}}",
+            "/tools/atomic/0",
+            "`tools.atomic` names `graph_delete`, which is not one of atomic's tools: graph_ready, \
+             graph_show, graph_create, graph_close, graph_dep_add, graph_remember",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:['graph_show','gate_approve']}}",
+            "/tools/atomic/1",
+            "`tools.atomic` names `gate_approve`, a human-only action of atomic-admin, which no \
+             model is offered",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:['gates_list']}}",
+            "/tools/atomic/0",
+            "`tools.atomic` names `gates_list`, a human-only action of atomic-admin, which no \
+             model is offered",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:['graph_show','graph_show']}}",
+            "/tools/atomic/1",
+            "`tools.atomic` names `graph_show` twice",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:[3]}}",
+            "/tools/atomic/0",
+            "`tools.atomic` is a list of tool names, such as `['graph_show']`",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:'graph_show'}}",
+            "/tools/atomic",
+            "`tools.atomic` is a list of tool names, such as `['graph_show']`",
+        ),
+        (
+            "{kind:'codex',tools:['graph_show']}",
+            "/tools",
+            "`tools` is a map, such as `{ atomic: ['graph_show'] }`",
+        ),
+        (
+            "{kind:'codex',tools:'graph_show'}",
+            "/tools",
+            "`tools` is a map, such as `{ atomic: ['graph_show'] }`",
+        ),
+        (
+            "{kind:'codex',tools:{openapi:['pets']}}",
+            "/tools/openapi",
+            "`tools.openapi`: only atomic's own tools (`tools.atomic`) can be given to an atom at \
+             this version of atomic; OpenAPI and MCP tools are not supported yet",
+        ),
+        (
+            "{kind:'lite',tools:{atomic:['graph_show']}}",
+            "/tools/atomic",
+            "`tools.atomic` is for codex atoms: a lite atom has no thread to offer atomic's tools \
+             to",
+        ),
+    ] {
+        let root = untyped(config);
+        let error = load(&root.join("test.atom.astro"), &mut Registry::new()).expect_err(config);
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(error.path, pointer, "{config}: {error}");
+        assert_eq!(error.message, said, "{config}");
+    }
+}
+
 #[test]
 fn unknown_fields_and_unavailable_permissions_fail_closed() {
     for config in [

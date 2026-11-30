@@ -242,7 +242,8 @@ Codex's sandbox, cannot reach it, nor on Linux can an exec atom's commands,
 which run under the same sandbox helper; on macOS an exec atom's commands run
 unconfined and can.
 A Codex atom given atomic's graph tools (a step that claims a graph item and
-runs in a worktree) reaches them through atomic's `atomic` MCP server, not as
+runs in a worktree, narrowed to the ones its file's `tools.atomic` names when
+it names any; see [atomic tools](atom-files.md#atomic-tools)) reaches them through atomic's `atomic` MCP server, not as
 tools of its own thread: one server for each hosted app-server, on a loopback
 port, speaking MCP's Streamable HTTP with rmcp at Codex's pinned revision. The
 thread's configuration names the server with a bearer token

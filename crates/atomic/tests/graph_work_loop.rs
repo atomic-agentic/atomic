@@ -7608,3 +7608,80 @@ fn reference_coding_lane_offline_repairs_after_request_changes() {
         rt.shutdown(Duration::from_secs(5)).await.expect("shutdown");
     });
 }
+
+/// Every tool a model request offers in the `atomic` server's namespace.
+fn atomic_tools_offered(request: &Value) -> Vec<String> {
+    let mut offered = Vec::new();
+    for tool in request["tools"].as_array().expect("a tool list") {
+        if tool["type"] == "namespace" && tool["name"] == "mcp__atomic" {
+            for inner in tool["tools"].as_array().expect("the namespace's tools") {
+                offered.push(inner["name"].as_str().expect("a tool name").to_owned());
+            }
+        }
+    }
+    offered.sort();
+    offered
+}
+
+/// An atom whose file declares `tools: { atomic: ['graph_show'] }` is
+/// offered graph_show alone on the atomic server when its step claims a
+/// graph item, where an atom that declares nothing is offered every graph
+/// tool.
+#[test]
+fn an_atoms_tools_atomic_declaration_chooses_its_graph_tools() {
+    on_codex_runtime(async {
+        for (declared, expected) in [
+            (
+                "",
+                vec![
+                    "graph_close",
+                    "graph_create",
+                    "graph_dep_add",
+                    "graph_ready",
+                    "graph_remember",
+                    "graph_show",
+                ],
+            ),
+            (", tools: { atomic: ['graph_show'] }", vec!["graph_show"]),
+        ] {
+            let model = FakeModel::start(vec![Reply::Text(r#"{"done":true}"#.into())])
+                .await
+                .expect("scripted answer");
+            let root = scratch(if declared.is_empty() {
+                "graph-tools-undeclared"
+            } else {
+                "graph-tools-declared"
+            });
+            let _ = seed(&root).await;
+            leave_one_work_child(&root).await;
+            let project = root.join("project");
+            let atom = project.join("atoms/fix-item.atom.astro");
+            let source = std::fs::read_to_string(&atom).expect("atom");
+            std::fs::write(
+                &atom,
+                source.replace(
+                    "sandbox: 'workspace-write' }",
+                    &format!("sandbox: 'workspace-write'{declared} }}"),
+                ),
+            )
+            .expect("declaring atom");
+            if !declared.is_empty() {
+                git(&project, &["add", "."]);
+                git(&project, &["commit", "-q", "-m", "declared tools"]);
+            }
+            let base = git(&project, &["rev-parse", "HEAD"]);
+            let (r, u, b) = (root.clone(), model.base_url(), base);
+            let finished = tokio::task::spawn_blocking(move || child(&r, &u, &b, "start", None))
+                .await
+                .expect("graph child");
+            assert!(finished.success(), "graph child status: {finished}");
+            let requests = model.requests();
+            assert!(!requests.is_empty(), "the author's turn reached the model");
+            assert_eq!(
+                atomic_tools_offered(&requests[0]),
+                expected,
+                "declared {declared:?}"
+            );
+        }
+    });
+}
