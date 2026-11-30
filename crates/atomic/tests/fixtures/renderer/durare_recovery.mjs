@@ -28,6 +28,7 @@ function Read({ name }) {
 
 function Agent() {
   const [values, setValues] = useAgentState("values", {});
+  const [zDone, setZDone] = useAgentState("z-done-count", 0);
   // On the first mount, z gets its durable position before a exists.
   // The replacement tree renders a first, even before z's callback has run.
   const names = recovered || values.z !== undefined ? ["a", "z"] : ["z"];
@@ -43,12 +44,13 @@ function Agent() {
           onDone(value) {
             callbacks.push(name);
             setValues((previous) => ({ ...previous, [name]: value }));
+            if (name === "z") setZDone((previous) => previous + 1);
           },
         },
         h(Read, { name }),
       )
     ),
-    values.a !== undefined && values.z !== undefined
+    values.a !== undefined && values.z !== undefined && zDone > 0
       ? h(Result, { value: values })
       : null,
   );
@@ -61,6 +63,9 @@ const failure = new Promise((resolve) => {
 await host.hello({ protocol: 1, worker: "renderer-recovery" });
 const root = await openRoot(host, journal, epoch, {
   retry: false,
+  onIssue(issue) {
+    if (issue.kind === "failed") resolveError(undefined);
+  },
   onUncaughtError(error) {
     errors.push(String(error));
     resolveError(undefined);
