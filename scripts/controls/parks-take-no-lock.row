@@ -1,0 +1,1 @@
+parks-take-no-lock|crates/atomic-durable/src/publication.rs|    rt.read_transaction(body)|    rt.control_transaction(body) // CONTROL_OFF: parks and releases are read under the write lock|-p atomic-agentic-durable --lib -- release::tests::parks_and_releases_are_read_while_a_writer_holds_the_lock_on_sqlite

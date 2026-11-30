@@ -520,6 +520,15 @@ pub(crate) fn search_is_valid(query: &str, status: Option<&str>, limit: usize) -
     phrase && known && (1..=100).contains(&limit)
 }
 
+/// Refused, as `atomic graph show` refuses it, unless item `id` is in the
+/// graph: what an item's criteria and close policy are read for.
+pub(crate) async fn require_item(store: &SqliteStore, id: &str) -> anyhow::Result<()> {
+    if show_document(store, id).await?.is_none() {
+        return Err(not_found(id));
+    }
+    Ok(())
+}
+
 /// The error of an item `id` that is not in the graph.
 pub(crate) fn not_found(id: &str) -> anyhow::Error {
     anyhow::anyhow!("graph item {id} not found")
@@ -963,7 +972,10 @@ pub async fn run(command: GraphCommand, state: &ProjectState, as_json: bool) -> 
                         .await?;
                     id
                 }
-                GraphPolicyCommand::Show { id } => id,
+                GraphPolicyCommand::Show { id } => {
+                    require_item(&store, &id).await?;
+                    id
+                }
                 GraphPolicyCommand::Clear { id } => {
                     store
                         .set_item_close_policy(actor, id.clone(), Vec::new(), None)
@@ -981,7 +993,10 @@ pub async fn run(command: GraphCommand, state: &ProjectState, as_json: bool) -> 
                     store.set_item_criteria(actor, id.clone(), criteria).await?;
                     id
                 }
-                GraphCriteriaCommand::Show { id } => id,
+                GraphCriteriaCommand::Show { id } => {
+                    require_item(&store, &id).await?;
+                    id
+                }
                 GraphCriteriaCommand::Clear { id } => {
                     store
                         .set_item_criteria(actor, id.clone(), Vec::new())

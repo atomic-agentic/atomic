@@ -302,6 +302,105 @@ fn call_outcome(model: &FakeModel) -> String {
         .expect("the call's outcome reached the model")
 }
 
+/// What Codex's terminal client keeps in the project's Codex home (the
+/// person's prompt history and mention counts, its threads' markers, the
+/// files they attach, its model cache, its visualization viewers and, on a
+/// server of its own, its transcripts) is out of reach of an atom's
+/// command, under the real sandbox: even what the client writes once the
+/// atom's turn has begun, as a person typing into a session while an atom
+/// works does.
+#[test]
+fn an_atoms_command_cannot_read_what_the_terminal_client_keeps() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        const PROMPT: &str = "the person's own prompt";
+        const KEPT: [&str; 8] = [
+            "history.jsonl",
+            "mention_usage.json",
+            ".tmpAbC123",
+            "tui-thread-reference-capabilities",
+            "sessions/2026/11/30/rollout.jsonl",
+            "attachments/a/pasted-text-1.txt",
+            "tui-luna-reserve/t.json",
+            "visualization-viewers/v.html",
+        ];
+        let home: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let model = FakeModel::respond({
+            let home = Arc::clone(&home);
+            move |request| {
+                if request.to_string().contains("function_call_output") {
+                    return Reply::Text("Done.".into());
+                }
+                let codex = home.lock().unwrap().clone().expect("the Codex home");
+                // Written by the client after the turn began.
+                std::fs::write(
+                    codex.join("history.jsonl"),
+                    format!("{{\"session_id\":\"s\",\"ts\":1,\"text\":\"{PROMPT}\"}}\n"),
+                )
+                .unwrap();
+                std::fs::write(codex.join("mention_usage.json"), PROMPT).unwrap();
+                // What the client writes before renaming it over that file.
+                std::fs::write(codex.join(".tmpAbC123"), PROMPT).unwrap();
+                for dir in [
+                    "tui-thread-reference-capabilities",
+                    "sessions/2026/11/30",
+                    "attachments/a",
+                    "tui-luna-reserve",
+                    "visualization-viewers",
+                ] {
+                    std::fs::create_dir_all(codex.join(dir)).unwrap();
+                }
+                std::fs::write(codex.join("tui-thread-reference-capabilities/t"), "").unwrap();
+                for file in [
+                    "sessions/2026/11/30/rollout.jsonl",
+                    "attachments/a/pasted-text-1.txt",
+                    "tui-luna-reserve/t.json",
+                    "visualization-viewers/v.html",
+                ] {
+                    std::fs::write(codex.join(file), PROMPT).unwrap();
+                }
+                Reply::Tool {
+                    name: "exec_command".into(),
+                    arguments: json!({
+                        "cmd": format!(
+                            "for p in {paths}; do cat {codex}/$p || ls {codex}/$p; done \
+                             > read.txt 2>&1",
+                            paths = KEPT.join(" "),
+                            codex = codex.display()
+                        ),
+                        "yield_time_ms": 20000,
+                    }),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (dir, state, runtime) = sandboxed("client-records", &model);
+        *home.lock().unwrap() = Some(state.join("codex"));
+        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
+            dir.join("scratch-root"),
+        ))
+        .unwrap();
+        let spec = TurnSpec {
+            prompt: "Read them.".into(),
+            sandbox: Sandbox::WorkspaceWrite,
+            ..TurnSpec::default()
+        };
+        let answer = atomic_core::runtime::run_turn(&runtime, &exec, &spec)
+            .await
+            .unwrap();
+        assert_eq!(answer, "Done.");
+        let read = std::fs::read_to_string(dir.join("project/read.txt")).expect("the command ran");
+        assert!(!read.contains(PROMPT), "the command read them: {read}");
+        let codex = state.join("codex");
+        for path in KEPT {
+            let refused = format!("cat: {}: Permission denied", codex.join(path).display());
+            assert!(read.contains(&refused), "{refused}: {read}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 /// A command a person approves from a stock client runs, in the atom's
 /// sandbox: it writes its workspace and nothing outside it.
 #[test]

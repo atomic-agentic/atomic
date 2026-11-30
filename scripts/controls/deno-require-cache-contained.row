@@ -1,0 +1,1 @@
+deno-require-cache-contained|crates/atomic-core/src/deno/child.rs|            && resolved.starts_with(&self.packages)|            && !resolved.as_os_str().is_empty() // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_package_cache_file_that_leads_outside_the_cache_is_refused

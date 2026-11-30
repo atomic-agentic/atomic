@@ -1,0 +1,1 @@
+deno-sys-declared|crates/atomic-core/src/deno/child.rs|        allow_sys: list(checked.sys.clone()),|        allow_sys: Some(Vec::new()), // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::machine_facts_subprocesses_and_workers_are_refused

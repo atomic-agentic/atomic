@@ -1,0 +1,1 @@
+codex-meter-until-stopped|crates/atomic-core/src/codex.rs|            progress.observe(msg);|            let _ = msg; // CONTROL_OFF: a turn is settled with only what it said before atomic gave up|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_turn_running_on_after_its_cut_off_is_charged_each_call_it_completed

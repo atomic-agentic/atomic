@@ -3,7 +3,8 @@
 #
 # Tests for the armed-binary check in scripts/release-package.sh: a binary
 # with the crash tests' failpoints, or the test-only compiler dispatch,
-# compiled in is refused before anything is packaged, and one without them
+# compiled in, or one holding the checkout's path, is
+# refused before anything is packaged, and one without them
 # gets past the check. A stand-in for cargo
 # stops the script right after it; no toolchain is needed.
 #
@@ -44,7 +45,14 @@ if [ "${code}" -eq 0 ] || ! grep -q "has the compiler-in-tests feature compiled 
     failures=$((failures + 1))
 fi
 
-package $'\x7fELF...an ordinary release binary...'
+package "ELF...${WORK}/repo/third_party/deno/deno_fetch/22_body.js..."
+if [ "${code}" -eq 0 ] || ! grep -q "holds the checkout's path ${WORK}/repo;" <<<"${out}" ||
+    grep -q "stand-in cargo was reached" <<<"${out}"; then
+    echo "FAIL a binary holding the checkout's path was not refused first: exit ${code}: ${out}" >&2
+    failures=$((failures + 1))
+fi
+
+package $'\x7fELF...an ordinary release binary.../atomic/crates/x.rs.../cargo/registry/src/y.rs...'
 if grep -q "compiled in" <<<"${out}" || ! grep -q "stand-in cargo was reached" <<<"${out}"; then
     echo "FAIL an unarmed binary did not get past the check: exit ${code}: ${out}" >&2
     failures=$((failures + 1))
