@@ -445,8 +445,10 @@ a command, or another program atomic starts. On Linux, atomic uses
 `close_range`, or, on a kernel before 5.11, the list in `/proc/self/fd`; where
 it has neither, atomic does not start, and the helper does not start the
 command. Codex's process launcher also marks, as far as it can, what a turn's
-commands would inherit close-on-exec. On macOS atomic relies on
-the list in `/dev/fd`, which is not verified. Windows, where a process
+commands would inherit close-on-exec. On macOS atomic marks them from
+the list in `/dev/fd`. Tests on macOS show that an exec atom's command
+holds none of them, run on atomic's own backend or through a runner. That a
+turn's commands hold none on macOS is not yet tested. Windows, where a process
 inherits handles rather than descriptors, is not covered. A turn's commands run with no
 login shell; a `workspace-write` turn's `HOME` (and `ZDOTDIR`) is a private
 scratch directory of the attempt's own, a `read-only` turn's `HOME` is
@@ -562,8 +564,11 @@ the run goes on once the sandbox starts. A sandbox that fails in a way that may 
 on a full disk, makes the step wait, as a backend with no room does. Atoms that run no commands run as usual. When atomic
 stops with commands still running, on Linux it ends every process they
 started, inside their sandboxes too, before it exits and frees the project's
-execution lock. On macOS it kills each command's process group and does not wait, so a
-process that left its group may outlive atomic and the lock. On macOS a
+execution lock. On macOS it does the same for every process that still
+descends from atomic, one in another process group or session included, and
+waits for each to end. macOS has no process namespace and no subreaper, so a
+process whose parent ended before atomic stopped has gone to launchd, and it
+may outlive atomic and the lock. On macOS a
 standalone exec command runs under Seatbelt, the macOS sandbox, with the
 policy Codex writes for the same permissions as on Linux. The macOS sandbox
 suite shows such a command cannot read a project's database or write a gate
