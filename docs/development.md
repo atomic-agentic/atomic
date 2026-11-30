@@ -987,7 +987,10 @@ Selecting `windows_only` on a manual run builds, tests and signs just the Window
 ZIP and its SBOM. The Windows test extracts the ZIP and runs a coding atom
 twice against a local scripted Responses endpoint. Each time, the sandboxed
 `cmd.exe` must copy a fixture file in its worktree, hash the copy and receive
-access denied when reading private Atomic state.
+access denied when reading private Atomic state. A full release also tests the
+Apple Silicon archive on a fresh macOS runner before signing. It verifies the
+extracted binary against the SBOM, checks and renders a fixture project, reuses
+a frozen context snapshot, and renders the helper catalog with an empty PATH.
 
 To package a build locally, build it as `release.yml` does, with the
 checkout's and cargo's home's paths remapped; `scripts/release-package.sh`
