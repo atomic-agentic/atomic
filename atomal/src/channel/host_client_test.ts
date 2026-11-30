@@ -99,6 +99,28 @@ for (const mode of ["stdio", "native"] as const) {
     assertEquals((await pending).code, "protocol");
   });
 
+  Deno.test(`${mode} classifies an oversized UTF-8 call without closing the channel`, async () => {
+    const { host, calls, sent, reply, eof } = fixture(mode, 1);
+    const reject = await Promise.race([
+      assertRejects(
+        () => host.fold({ journal: "🧪".repeat(2_100_000) }),
+        HostError,
+        "Renderer channel frame exceeds 8 MiB",
+      ),
+      sent.then(() => {
+        throw new Error("An oversized call crossed the transport");
+      }),
+    ]);
+    assertEquals(reject.code, "invalid");
+    assertEquals(calls, []);
+    const pending = host.fold({ journal: "healthy" });
+    await sent;
+    const result = { journal: "healthy", epoch: 1, head: 0, entries: [] };
+    reply({ id: calls[0].id, result });
+    assertEquals(await pending, result);
+    eof();
+  });
+
   Deno.test(`${mode} rejects pending and future calls when the host closes`, async () => {
     const { host, calls, sent, eof } = fixture(mode, 2);
     const reject = (journal: string) =>

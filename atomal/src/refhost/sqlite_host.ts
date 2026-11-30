@@ -2,14 +2,19 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   type CreateBeadRequest,
+  type FoldPage,
+  type FoldResult,
   HOST_PROTOCOL,
   HostError,
   type HostKind,
   type JournalEntry,
   type Json,
   type Key,
+  MAX_FOLD_PAGE_ENTRIES,
   type ReadyBead,
+  RENDERER_CHECKPOINT_FORMAT,
 } from "../host.ts";
+import { MAX_FRAME_BYTES } from "../channel/wire.ts";
 import { checkKey, decodeKey, encodeKey as encodeCanonicalKey, KeyError } from "../keys.ts";
 import type {
   HostContext,
@@ -89,7 +94,7 @@ interface SnapshotRow {
   state: string;
 }
 
-const rendererSnapshotFormat = "atomal.entries/2";
+const encoder = new TextEncoder();
 const rendererKinds = new Set(["read", "state", "delivery", "settle", "error", "admission"]);
 const uniqueKeyKinds = "kind IN ('read', 'settle', 'error', 'admission')";
 
@@ -298,6 +303,10 @@ export function openReferenceHost(
       VALUES (?, ?, ?, ?, ?, ?) RETURNING *
     `);
     const getSnapshot = db.prepare("SELECT up_to, state FROM snapshots WHERE journal = ?");
+    const getSnapshotBoundary = db.prepare("SELECT up_to FROM snapshots WHERE journal = ?");
+    const getEntryPage = db.prepare(
+      "SELECT * FROM entries WHERE journal = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
+    );
     const putSnapshot = db.prepare(`
       INSERT INTO snapshots (journal, up_to, state) VALUES (?, ?, ?)
       ON CONFLICT(journal) DO UPDATE SET up_to = excluded.up_to, state = excluded.state
@@ -324,13 +333,59 @@ export function openReferenceHost(
     function snapshotState(journal: string, upTo: number, state: Json): Json {
       if (
         state === null || typeof state !== "object" || Array.isArray(state) ||
-        state.format !== rendererSnapshotFormat
+        state.format !== RENDERER_CHECKPOINT_FORMAT
       ) {
         return state;
       }
       const rows = getEntryPrefix.all(journal, upTo) as unknown as EntryRow[];
-      return { format: rendererSnapshotFormat, entries: rows.map(decodeEntry) } as unknown as Json;
+      return { format: RENDERER_CHECKPOINT_FORMAT, entries: rows.map(decodeEntry) } as unknown as Json;
     }
+
+    const boundedFold = (
+      journal: string,
+      epoch: number,
+      head: number,
+      after: number,
+      through: number,
+      includeCheckpoint: boolean,
+    ): FoldResult => {
+      if (through < after || through > head) {
+        throw new HostError("invalid", "Fold page is outside the journal range");
+      }
+      const checkpoint = includeCheckpoint
+        ? getSnapshotBoundary.get(journal) as Pick<SnapshotRow, "up_to"> | undefined
+        : undefined;
+      const page: FoldPage = {
+        through,
+        nextAfter: Number.MAX_SAFE_INTEGER,
+        ...(checkpoint ? { snapshotUpTo: checkpoint.up_to } : {}),
+      };
+      const result: FoldResult = { journal, epoch, head, page, entries: [] };
+      // Reserve the largest legal call ID and cursor, plus the newline. Each encoded
+      // entry and its optional comma are measured once.
+      let bytes = encoder.encode(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, result }) + "\n").byteLength;
+      for (
+        const row of getEntryPage.iterate(journal, after, through, MAX_FOLD_PAGE_ENTRIES + 1) as Iterable<
+          EntryRow
+        >
+      ) {
+        if (result.entries.length === MAX_FOLD_PAGE_ENTRIES) {
+          page.nextAfter = result.entries.at(-1)!.seq;
+          return result;
+        }
+        const entry = decodeEntry(row);
+        bytes += encoder.encode(JSON.stringify(entry)).byteLength + Number(result.entries.length > 0);
+        if (bytes > MAX_FRAME_BYTES) {
+          const previous = result.entries.at(-1);
+          if (!previous) throw new HostError("invalid", "Journal entry exceeds the fold frame limit");
+          page.nextAfter = previous.seq;
+          return result;
+        }
+        result.entries.push(entry);
+      }
+      page.nextAfter = through;
+      return result;
+    };
 
     function leaseDeadline(at: number, ttlMs: number): number {
       const until = at + ttlMs;
@@ -513,12 +568,31 @@ export function openReferenceHost(
         });
       },
 
-      async fold({ journal, after, waitMs }) {
+      async fold({ journal, after, waitMs, page }) {
+        if (
+          page !== undefined && (
+            !page || typeof page !== "object" || Array.isArray(page) ||
+            (after !== undefined && (!Number.isSafeInteger(after) || after < 0)) ||
+            (page.through !== undefined &&
+              (!Number.isSafeInteger(page.through) || page.through < (after ?? 0) || waitMs !== undefined))
+          )
+        ) throw new HostError("invalid", "Invalid fold page cursor");
         const deadline = performance.now() + (waitMs ?? 0);
         while (true) {
           await tick();
           const result = transact(db, "BEGIN", () => {
             const { epoch } = loadJournal(journal);
+            const latest = head(journal);
+            if (page) {
+              return boundedFold(
+                journal,
+                epoch,
+                latest,
+                after ?? 0,
+                page.through ?? latest,
+                (after === undefined || after === 0) && page.through === undefined && waitMs === undefined,
+              );
+            }
             const snapshot = after === undefined
               ? getSnapshot.get(journal) as SnapshotRow | undefined
               : undefined;
@@ -526,7 +600,7 @@ export function openReferenceHost(
             return {
               journal,
               epoch,
-              head: head(journal),
+              head: latest,
               ...(snapshot
                 ? {
                   snapshot: {
@@ -550,7 +624,13 @@ export function openReferenceHost(
           if (!Number.isSafeInteger(upTo) || upTo < 0 || upTo > head(journal)) {
             throw new HostError("invalid", `Snapshot sequence ${upTo} is outside the journal range`);
           }
-          putSnapshot.run(journal, upTo, JSON.stringify(snapshotState(journal, upTo, state)));
+          const isMarker = state !== null && typeof state === "object" && !Array.isArray(state) &&
+            state.format === RENDERER_CHECKPOINT_FORMAT && !Object.hasOwn(state, "entries");
+          putSnapshot.run(
+            journal,
+            upTo,
+            JSON.stringify(isMarker ? state : snapshotState(journal, upTo, state)),
+          );
         });
       },
 

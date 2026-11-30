@@ -11,12 +11,17 @@ mod process;
 
 use atomic_core::{
     git::{Git, Signature},
+    renderer_child::CHANNEL_MESSAGE_LIMIT,
     worktree::{StepCommit, Worktree, Worktrees},
 };
 use atomic_durable::{
     DurableError, DurableRuntime, Durare, RunStatus, StepRecord, WorkflowContext,
+    renderer_journal::{
+        FoldPage, Projection, SNAPSHOT_FORMAT, SNAPSHOT_OPERATION, entry_fits_fold,
+    },
 };
 use atomic_graph::{
+    renderer_lifecycle::{self, TurnState},
     sqlite::SqliteStore,
     store::{Actor, Draft, GraphStore, Lease},
     transactional_claim,
@@ -34,6 +39,7 @@ use std::time::{Duration, SystemTime};
 const RUN: &str = "renderer-recovery";
 const TOPIC: &str = "renderer-append-input";
 const ADMIT: &str = "renderer-append";
+const TURN_CHECK: &str = "renderer-turn-check";
 const CHECKPOINT: &str = "checkpoint:after:renderer-append";
 const RECOVERY_ENTRY: &str = "atomic-renderer:///durare-recovery.mjs";
 const SIGNAL_ENTRY: &str = "atomic-renderer:///durare-signal.mjs";
@@ -45,12 +51,49 @@ const SUBSCRIBED: &str = "renderer-subscribed";
 const RELEASE: &str = "renderer-release";
 const WAIT: Duration = Duration::from_secs(30);
 const LEASE_TTL: Duration = Duration::from_secs(30);
+static NEXT_RENDERER_SESSION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Request {
     receipt: String,
     lease: Lease,
     entries: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_up_to: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_key: Option<Value>,
+}
+
+impl Request {
+    fn append(receipt: String, lease: Lease, entries: Vec<Value>) -> Self {
+        Self {
+            receipt,
+            lease,
+            entries,
+            snapshot_up_to: None,
+            turn_key: None,
+        }
+    }
+
+    fn snapshot(receipt: String, lease: Lease, up_to: u64) -> Self {
+        Self {
+            receipt,
+            lease,
+            entries: Vec::new(),
+            snapshot_up_to: Some(up_to),
+            turn_key: None,
+        }
+    }
+
+    fn turn(receipt: String, lease: Lease, key: Value) -> Self {
+        Self {
+            receipt,
+            lease,
+            entries: Vec::new(),
+            snapshot_up_to: None,
+            turn_key: Some(key),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -64,6 +107,12 @@ struct Admission {
     receipt: String,
     // A refused write has a replayable reply but no journal entries.
     entries: Option<Vec<Recorded>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_up_to: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_state: Option<TurnState>,
+    #[serde(default)]
+    entry_too_large: bool,
 }
 
 impl Admission {
@@ -100,6 +149,10 @@ struct Worker(Option<Child>);
 
 impl Worker {
     fn start(path: &Path, scenario: Scenario, crash: bool) -> Self {
+        Self::with_failpoint(path, scenario, crash.then_some(CHECKPOINT))
+    }
+
+    fn with_failpoint(path: &Path, scenario: Scenario, failpoint: Option<&str>) -> Self {
         let mut command = Command::new(std::env::current_exe().expect("this test executable"));
         command
             .args([
@@ -131,8 +184,8 @@ impl Worker {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if crash {
-            command.env("ATOMIC_FAILPOINT", CHECKPOINT);
+        if let Some(failpoint) = failpoint {
+            command.env("ATOMIC_FAILPOINT", failpoint);
         }
         Self(Some(command.spawn().expect("start Durare worker")))
     }
@@ -161,7 +214,7 @@ impl Drop for Worker {
 
 fn admissions(steps: &[StepRecord]) -> impl Iterator<Item = Admission> + '_ {
     steps.iter().filter_map(|step| {
-        if step.name != ADMIT {
+        if step.name != ADMIT && step.name != SNAPSHOT_OPERATION && step.name != TURN_CHECK {
             return None;
         }
         assert_eq!(step.error, None);
@@ -197,11 +250,23 @@ async fn send(runtime: &Durare, request: Request) -> Admission {
     .await
 }
 
-fn checkpoint_append(journal: &[Value], lease: &Lease, entries: Vec<Value>) -> Vec<Recorded> {
+fn journal_head(journal: &[Value]) -> u64 {
+    journal
+        .last()
+        .map_or(0, |entry| entry["seq"].as_u64().expect("journal sequence"))
+}
+
+fn checkpoint_append(
+    journal: &[Value],
+    lease: &Lease,
+    entries: Vec<Value>,
+) -> Option<Vec<Recorded>> {
     let mut recorded: Vec<Recorded> = Vec::new();
+    let mut head = journal_head(journal);
     for mut entry in entries {
         let same_entry = |prior: &&Value| {
             prior["kind"] == entry["kind"]
+                && entry["kind"] != "command"
                 && if entry["kind"] == "delivery" {
                     prior["answers"] == entry["answers"]
                 } else {
@@ -218,17 +283,20 @@ fn checkpoint_append(journal: &[Value], lease: &Lease, entries: Vec<Value>) -> V
                 existing: true,
             });
         } else {
-            let added = recorded.iter().filter(|record| !record.existing).count();
-            entry["seq"] = json!(journal.len() + added + 1);
+            head += 1;
+            entry["seq"] = json!(head);
             entry["journal"] = json!(RUN);
             entry["epoch"] = json!(lease.epoch);
+            if !entry_fits_fold(&entry, CHANNEL_MESSAGE_LIMIT) {
+                return None;
+            }
             recorded.push(Recorded {
                 entry,
                 existing: false,
             });
         }
     }
-    recorded
+    Some(recorded)
 }
 
 async fn wait_for_signal(ctx: impl WorkflowContext) -> Result<SignalDelivery, DurableError> {
@@ -256,22 +324,61 @@ async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, 
             .await?
             .ok_or_else(|| DurableError::Failed("timed out waiting for renderer append".into()))?;
         let history = journal.clone();
+        let operation = if request.turn_key.is_some() {
+            TURN_CHECK
+        } else if request.snapshot_up_to.is_some() {
+            SNAPSHOT_OPERATION
+        } else {
+            ADMIT
+        };
         let reply = ctx
-            .transaction(ADMIT, move |mut tx| {
+            .transaction(operation, move |mut tx| {
                 let Request {
                     receipt,
                     lease,
                     entries,
+                    snapshot_up_to,
+                    turn_key,
                 } = request.clone();
                 let history = history.clone();
                 Box::pin(async move {
-                    // Validation and the journal append's durable checkpoint commit together.
-                    let entries = match transactional_claim::validate(&mut tx, &lease).await {
-                        Ok(()) => Some(checkpoint_append(&history, &lease, entries)),
-                        Err(DurableError::Parked { .. }) => None,
-                        Err(error) => return Err(error),
+                    let mut reply = Admission {
+                        receipt,
+                        entries: None,
+                        snapshot_up_to: None,
+                        turn_state: None,
+                        entry_too_large: false,
                     };
-                    Ok(Admission { receipt, entries })
+                    if let Some(key) = turn_key {
+                        reply.turn_state =
+                            match renderer_lifecycle::turn_state(&mut tx, &lease, &history, &key)
+                                .await
+                            {
+                                Ok(state) => Some(state),
+                                Err(DurableError::Parked { .. }) => None,
+                                Err(error) => return Err(error),
+                            };
+                        return Ok(reply);
+                    }
+                    // The same full graph lease fences appends and snapshot watermarks.
+                    match transactional_claim::validate(&mut tx, &lease).await {
+                        Ok(()) => {
+                            if let Some(up_to) = snapshot_up_to {
+                                if up_to > journal_head(&history) {
+                                    return Err(DurableError::Failed(
+                                        "snapshot beyond journal head".into(),
+                                    ));
+                                }
+                                reply.snapshot_up_to = Some(up_to);
+                            } else {
+                                reply.entries = checkpoint_append(&history, &lease, entries);
+                                reply.entry_too_large = reply.entries.is_none();
+                            }
+                        }
+                        Err(DurableError::Parked { .. }) => {}
+                        Err(error) => return Err(error),
+                    }
+                    Ok(reply)
                 })
             })
             .await?;
@@ -283,6 +390,38 @@ async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, 
         }) {
             return Ok(journal);
         }
+    }
+}
+
+async fn durable_projection(runtime: &Durare) -> Projection {
+    let steps = runtime.steps(RUN).await.expect("recover durable journal");
+    Projection::from_steps(RUN, &steps, ADMIT).expect("project committed renderer history")
+}
+
+async fn record_snapshot(
+    runtime: &Durare,
+    lease: &Lease,
+    receipt: String,
+    params: &Value,
+) -> Result<Value, (&'static str, &'static str)> {
+    assert_eq!(params["journal"], RUN);
+    assert_eq!(params["epoch"], lease.epoch);
+    if params["state"]["format"] != SNAPSHOT_FORMAT {
+        return Err(("invalid", "Unsupported renderer snapshot format"));
+    }
+    let up_to = params["upTo"]
+        .as_u64()
+        .ok_or(("invalid", "Invalid renderer snapshot watermark"))?;
+    if up_to > durable_projection(runtime).await.head() {
+        return Err(("invalid", "Snapshot exceeds the journal head"));
+    }
+    // The worker authors the checkpoint after fencing the lease. It stores only
+    // the watermark, so every fold reads the exact prefix of committed entries.
+    let reply = send(runtime, Request::snapshot(receipt, lease.clone(), up_to)).await;
+    if reply.snapshot_up_to == Some(up_to) {
+        Ok(Value::Null)
+    } else {
+        Err(("stale-epoch", "bead lease has been replaced"))
     }
 }
 
@@ -326,80 +465,152 @@ async fn render(
             "RECOVER": recover.to_string(),
         });
         let mut signal_published = false;
-        process::run_graph(entry, modules, env, move |call| handle.block_on(async {
-            let params = &call["params"];
-            match call["method"].as_str() {
-                Some("hello") => Ok(json!({ "protocol": 1, "host": "durare-test" })),
-                Some("fold") => {
-                    assert_eq!(params["journal"], RUN);
-                    if signal && !signal_published {
-                        signal_published = publish_signal(&runtime, &lease).await;
+        let mut paused_first_turn = false;
+        let session = NEXT_RENDERER_SESSION.fetch_add(1, Ordering::Relaxed);
+        process::run_graph(entry, modules, env, move |call| {
+            handle.block_on(async {
+                let params = &call["params"];
+                match call["method"].as_str() {
+                    Some("hello") => Ok(json!({ "protocol": 1, "host": "durare-test" })),
+                    Some("fold") => {
+                        assert_eq!(params["journal"], RUN);
+                        if signal && !signal_published {
+                            signal_published = publish_signal(&runtime, &lease).await;
+                        }
+                        if let Some(wait) = params["waitMs"].as_u64() {
+                            // The test transport handles one host call at a time.
+                            tokio::time::sleep(Duration::from_millis(wait.min(20))).await;
+                        }
+                        let after = params
+                            .get("after")
+                            .map(|after| {
+                                after
+                                    .as_u64()
+                                    .ok_or(("invalid", "Invalid renderer fold cursor"))
+                            })
+                            .transpose()?;
+                        let page = params
+                            .get("page")
+                            .map(|page| {
+                                serde_json::from_value::<FoldPage>(page.clone())
+                                    .map_err(|_| ("invalid", "Invalid renderer fold page"))
+                            })
+                            .transpose()?;
+                        durable_projection(&runtime).await.fold(
+                            lease.epoch,
+                            after,
+                            page,
+                            CHANNEL_MESSAGE_LIMIT,
+                        )
                     }
-                    if let Some(wait) = params["waitMs"].as_u64() {
-                        // The test transport handles one host call at a time.
-                        tokio::time::sleep(Duration::from_millis(wait.min(20))).await;
+                    Some("snapshot") => {
+                        let receipt = format!("{}:{}", lease.epoch, call["id"]);
+                        record_snapshot(&runtime, &lease, receipt, params).await
                     }
-                    let steps = runtime.steps(RUN).await.expect("recover durable journal");
-                    let entries: Vec<_> = admissions(&steps).flat_map(Admission::into_entries).collect();
-                    let after = params["after"].as_u64().unwrap_or(0);
-                    Ok(json!({
-                        "journal": RUN,
-                        "epoch": lease.epoch,
-                        "head": entries.len(),
-                        "entries": entries.into_iter().filter(|entry| entry["seq"].as_u64().expect("journal sequence") > after).collect::<Vec<_>>(),
-                    }))
-                }
-                Some("readSignals") if signal => {
-                    assert_eq!(params["journal"], RUN);
-                    assert_eq!(params["epoch"], lease.epoch);
-                    assert_eq!(params["channel"], RELEASE);
-                    wait_for(async || {
-                        runtime.status(SIGNAL_RUN).await.expect("signal workflow started")
-                    }).await;
-                    runtime.send(SIGNAL_RUN, SUBSCRIBE, &params["key"], "subscribe").await
-                        .expect("record the renderer's signal subscription");
-                    wait_for(async || {
-                        let steps = runtime.steps(SIGNAL_RUN).await.expect("signal wait checkpoints");
-                        steps.iter().any(|step| step.name == SUBSCRIBED && step.output.is_some()).then_some(())
-                    }).await;
-                    Ok(json!({"recorded": null}))
-                }
-                Some("turn") if codex.is_some() => {
-                    let (worktrees, old_checkout) = codex.as_ref().expect("Codex fixture");
-                    finish_scripted_turn(&runtime, &lease, params, worktrees, old_checkout).await
-                }
-                Some("append") => {
-                    assert_eq!(params["journal"], RUN);
-                    assert_eq!(params["epoch"], lease.epoch);
-                    let receipt = format!("{}:{}", lease.epoch, call["id"]);
-                    let entries = params["entries"].as_array().expect("renderer entries");
-                    assert!(entries.iter().all(|entry| matches!(
-                        entry["kind"].as_str(),
-                        Some("read" | "settle" | "delivery")
-                    )));
-                    let request = Request {
-                        receipt,
-                        lease: lease.clone(),
-                        entries: entries.clone(),
-                    };
-                    if let Some(worker) = crashed.take() {
-                        let receipt = request.receipt.clone();
+                    Some("readSignals") if signal => {
+                        assert_eq!(params["journal"], RUN);
+                        assert_eq!(params["epoch"], lease.epoch);
+                        assert_eq!(params["channel"], RELEASE);
+                        wait_for(async || {
+                            runtime
+                                .status(SIGNAL_RUN)
+                                .await
+                                .expect("signal workflow started")
+                        })
+                        .await;
                         runtime
-                            .send(RUN, TOPIC, request, &receipt)
+                            .send(SIGNAL_RUN, SUBSCRIBE, &params["key"], "subscribe")
                             .await
-                            .expect("send read to the worker that will die");
-                        assert_checkpoint_crash(worker.output().await);
-                        return Err(("unavailable", "Durare worker died before acknowledgement"));
+                            .expect("record the renderer's signal subscription");
+                        wait_for(async || {
+                            let steps = runtime
+                                .steps(SIGNAL_RUN)
+                                .await
+                                .expect("signal wait checkpoints");
+                            steps
+                                .iter()
+                                .any(|step| step.name == SUBSCRIBED && step.output.is_some())
+                                .then_some(())
+                        })
+                        .await;
+                        Ok(json!({"recorded": null}))
                     }
-                    let reply = send(&runtime, request).await;
-                    match reply.entries {
-                        Some(entries) => Ok(json!({ "entries": entries })),
-                        None => Err(("stale-epoch", "bead lease has been replaced")),
+                    Some("turn") if codex.is_some() => {
+                        let (worktrees, old_checkout) = codex.as_ref().expect("Codex fixture");
+                        let receipt =
+                            format!("turn-check:{}:{session}:{}", lease.epoch, call["id"]);
+                        if !paused_first_turn {
+                            paused_first_turn = true;
+                            // The child has sent its first request, but the host has yet to check
+                            // admission. Order an operator pause before that check.
+                            let pause = record_operator_command(&runtime, &lease, "pause").await;
+                            let result = finish_scripted_turn(
+                                &runtime,
+                                &lease,
+                                receipt,
+                                params,
+                                worktrees,
+                                old_checkout,
+                            )
+                            .await?;
+                            assert_eq!(
+                                result,
+                                json!({ "status": "paused", "commandSeq": pause["seq"] })
+                            );
+                            assert!(
+                                !worktrees
+                                    .path(RUN, &checkout_for(lease.epoch))
+                                    .try_exists()
+                                    .expect("check whether a paused turn obtained a checkout")
+                            );
+                            record_operator_command(&runtime, &lease, "resume").await;
+                            return Ok(result);
+                        }
+                        finish_scripted_turn(
+                            &runtime,
+                            &lease,
+                            receipt,
+                            params,
+                            worktrees,
+                            old_checkout,
+                        )
+                        .await
                     }
+                    Some("append") => {
+                        assert_eq!(params["journal"], RUN);
+                        assert_eq!(params["epoch"], lease.epoch);
+                        let receipt = format!("{}:{}", lease.epoch, call["id"]);
+                        let entries = params["entries"].as_array().expect("renderer entries");
+                        assert!(entries.iter().all(|entry| matches!(
+                            entry["kind"].as_str(),
+                            Some("read" | "settle" | "delivery")
+                        )));
+                        let request = Request::append(receipt, lease.clone(), entries.clone());
+                        if let Some(worker) = crashed.take() {
+                            let receipt = request.receipt.clone();
+                            runtime
+                                .send(RUN, TOPIC, request, &receipt)
+                                .await
+                                .expect("send read to the worker that will die");
+                            assert_checkpoint_crash(worker.output().await);
+                            return Err((
+                                "unavailable",
+                                "Durare worker died before acknowledgement",
+                            ));
+                        }
+                        let reply = send(&runtime, request).await;
+                        if reply.entry_too_large {
+                            return Err(("invalid", "Journal entry exceeds the fold frame limit"));
+                        }
+                        match reply.entries {
+                            Some(entries) => Ok(json!({ "entries": entries })),
+                            None => Err(("stale-epoch", "bead lease has been replaced")),
+                        }
+                    }
+                    _ => Err(("invalid", "recovery test host does not serve this method")),
                 }
-                _ => Err(("invalid", "recovery test host does not serve this method")),
-            }
-        }))
+            })
+        })
     })
     .await
     .expect("join native renderer")
@@ -420,6 +631,8 @@ async fn publish_signal(runtime: &Durare, lease: &Lease) -> bool {
         Request {
             receipt: "received-release".into(),
             lease: lease.clone(),
+            snapshot_up_to: None,
+            turn_key: None,
             entries: vec![json!({
                 "key": key,
                 "kind": "signal",
@@ -496,9 +709,13 @@ fn report(run: process::Run) -> Value {
 }
 
 fn assert_checkpoint_crash(output: Output) {
+    assert_crash_at(output, CHECKPOINT);
+}
+
+fn assert_crash_at(output: Output, checkpoint: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{stderr}");
-    let expected = format!("failpoint {CHECKPOINT}: killing the process");
+    let expected = format!("failpoint {checkpoint}: killing the process");
     assert!(stderr.lines().any(|line| line == expected), "{stderr}");
 }
 
@@ -567,6 +784,8 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
         Request {
             receipt: "old-epoch-retry".into(),
             lease: old_lease,
+            snapshot_up_to: None,
+            turn_key: None,
             entries: vec![old_read],
         },
     )
@@ -614,6 +833,150 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
         "{uninterrupted}"
     );
     assert_eq!(recovered["settled"], uninterrupted["settled"]);
+}
+
+async fn seed_large_history(runtime: &Durare, lease: &Lease) {
+    let mut entries = vec![json!({
+        "key": [{"name": RUN}, {"name": "z"}, {"name": "value"}],
+        "kind": "read", "payload": {"value": 11},
+    })];
+    for index in 0..3 {
+        entries.push(json!({
+            "key": [{"name": RUN}, {"name": "padding"}, {"name": format!("read-{index}")}],
+            "kind": "read",
+            "payload": {"value": "x".repeat(3 * 1024 * 1024)},
+        }));
+    }
+    // This command is host-owned and outside the scopes mounted by the renderer.
+    entries.push(json!({
+        "key": [{"name": RUN}, {"name": "padding"}],
+        "kind": "command",
+        "payload": {"command": "pause", "from": "operator"},
+    }));
+    let seeded = send(
+        runtime,
+        Request::append("seed-history".into(), lease.clone(), entries),
+    )
+    .await;
+    assert_eq!(seeded.entries.expect("seeded journal").len(), 5);
+}
+
+#[tokio::test]
+async fn native_renderer_pages_large_history_without_a_snapshot() {
+    let (scratch, graph, _, runtime) = setup().await;
+    let lease = claim(&graph, "without-snapshot").await;
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
+    running(&runtime).await;
+    seed_large_history(&runtime, &lease).await;
+
+    let durable = durable_projection(&runtime).await;
+    assert_eq!(durable.snapshot_up_to(), None);
+    assert!(
+        durable
+            .fold(lease.epoch, None, None, CHANNEL_MESSAGE_LIMIT)
+            .is_err()
+    );
+
+    let run = render(runtime, lease, Scenario::Recover, None).await;
+    assert_initial_recovery_pages(&run);
+    let recovered = report(run);
+    assert_worker_finished(worker.output().await);
+    assert_large_history_recovered(&recovered);
+}
+
+fn assert_initial_recovery_pages(run: &process::Run) {
+    let fold: Vec<_> = run
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "fold")
+        .collect();
+    assert!(fold.len() >= 2);
+    assert_eq!(fold[0]["params"]["page"], json!({}));
+    assert_eq!(fold[1]["params"]["after"], 3);
+    assert_eq!(fold[1]["params"]["page"], json!({"through": 5}));
+}
+
+fn assert_large_history_recovered(recovered: &Value) {
+    assert_eq!(recovered["evaluations"], json!(["a"]), "{recovered}");
+    assert_eq!(recovered["errors"], json!([]), "{recovered}");
+    assert_eq!(recovered["storeErrors"], json!([]), "{recovered}");
+    assert_eq!(
+        recovered["settled"],
+        json!({"status": "done", "output": {"a": 29, "z": 11}}),
+        "{recovered}"
+    );
+}
+
+#[tokio::test]
+async fn native_renderer_pages_checkpointed_history_after_worker_death() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let old_lease = claim(&graph, "before-snapshot").await;
+    let checkpoint = format!("checkpoint:after:{SNAPSHOT_OPERATION}");
+    let first = Worker::with_failpoint(&scratch.0, Scenario::Baseline, Some(&checkpoint));
+    running(&runtime).await;
+
+    seed_large_history(&runtime, &old_lease).await;
+
+    let params = json!({
+        "journal": RUN, "epoch": old_lease.epoch, "upTo": 5,
+        "state": {"format": SNAPSHOT_FORMAT, "entries": []},
+    });
+    assert_eq!(
+        record_snapshot(&runtime, &old_lease, "interrupted-snapshot".into(), &params).await,
+        Ok(Value::Null)
+    );
+    assert_crash_at(first.output().await, &checkpoint);
+
+    let durable = durable_projection(&runtime).await;
+    assert_eq!(durable.snapshot_up_to(), Some(5));
+    assert_eq!(durable.entries()[4]["payload"]["command"], "pause");
+    assert!(
+        durable
+            .fold(old_lease.epoch, None, None, CHANNEL_MESSAGE_LIMIT)
+            .is_err()
+    );
+    let initial = durable
+        .fold(
+            old_lease.epoch,
+            None,
+            Some(FoldPage::default()),
+            CHANNEL_MESSAGE_LIMIT,
+        )
+        .unwrap();
+    assert_eq!(
+        initial["page"],
+        json!({"through": 5, "nextAfter": 3, "snapshotUpTo": 5})
+    );
+    assert!(initial.get("snapshot").is_none());
+    let resumed = durable
+        .fold(
+            old_lease.epoch,
+            Some(3),
+            Some(FoldPage { through: Some(5) }),
+            CHANNEL_MESSAGE_LIMIT,
+        )
+        .unwrap();
+    assert_eq!(resumed["entries"][1]["kind"], "command");
+    assert_eq!(resumed["page"], json!({"through": 5, "nextAfter": 5}));
+
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let new_lease = claim(&graph, "after-snapshot").await;
+    assert!(new_lease.epoch > old_lease.epoch);
+    let second = Worker::start(&scratch.0, Scenario::Recover, false);
+    let mut stale = params;
+    stale["upTo"] = json!(0);
+    assert_eq!(
+        record_snapshot(&runtime, &old_lease, "stale-snapshot".into(), &stale).await,
+        Err(("stale-epoch", "bead lease has been replaced"))
+    );
+    let run = render(runtime.clone(), new_lease, Scenario::Recover, None).await;
+    assert_initial_recovery_pages(&run);
+    let recovered = report(run);
+    assert_worker_finished(second.output().await);
+    assert_large_history_recovered(&recovered);
+    let durable = durable_projection(&runtime).await;
+    assert_eq!(durable.snapshot_up_to(), Some(5));
+    assert_eq!(durable.entries()[4]["kind"], "command");
 }
 
 fn settle_for(name: &str, entry: &Value) -> bool {
@@ -745,6 +1108,25 @@ fn codex_worktree(scratch: &Path, epoch: i64) -> (Worktrees, PathBuf, StepCommit
 
 type HostError = (&'static str, &'static str);
 
+async fn record_operator_command(runtime: &Durare, lease: &Lease, action: &str) -> Value {
+    let reply = send(
+        runtime,
+        Request::append(
+            format!("operator-{action}:{}", lease.epoch),
+            lease.clone(),
+            vec![json!({
+                "kind": "command", "key": [{ "name": RUN }],
+                "payload": { "command": action, "from": "operator" },
+            })],
+        ),
+    )
+    .await;
+    reply
+        .into_entries()
+        .next()
+        .expect("operator command was committed")
+}
+
 /// This is the precondition of the scripted test host. It reads the ordered Durare
 /// projection; a renderer request cannot substitute a different anchor or policy.
 async fn prepare_scripted_follow_up(
@@ -815,10 +1197,27 @@ async fn prepare_scripted_follow_up(
 async fn finish_scripted_turn(
     runtime: &Durare,
     lease: &Lease,
+    receipt: String,
     params: &Value,
     worktrees: &Worktrees,
     old_checkout: &Path,
 ) -> Result<Value, HostError> {
+    if params["journal"] != RUN
+        || params["epoch"] != lease.epoch
+        || params["key"] != codex_key("$turn", "2")
+    {
+        return Err(("invalid", "invalid scripted turn request"));
+    }
+    let lifecycle = send(
+        runtime,
+        Request::turn(receipt, lease.clone(), params["key"].clone()),
+    )
+    .await;
+    match lifecycle.turn_state {
+        Some(TurnState::Ready) => {}
+        Some(state) => return Ok(json!(state)),
+        None => return Err(("stale-epoch", "bead lease has been replaced")),
+    }
     let restored = prepare_scripted_follow_up(runtime, lease, params, worktrees).await?;
     assert_ne!(restored.path.as_path(), old_checkout);
     assert_eq!(
@@ -852,6 +1251,8 @@ async fn finish_scripted_turn(
         Request {
             receipt: "scripted-follow-up".into(),
             lease: lease.clone(),
+            snapshot_up_to: None,
+            turn_key: None,
             entries: vec![json!({
                 "kind": "turn",
                 "key": params["key"],
@@ -910,6 +1311,8 @@ async fn renderer_reuses_the_checkpointed_codex_anchor_through_graph_reclaim() {
             Request {
                 receipt: receipt.into(),
                 lease: lease.clone(),
+                snapshot_up_to: None,
+                turn_key: None,
                 entries: vec![thread.clone(), input, turn.clone()],
             },
             receipt,
@@ -944,6 +1347,8 @@ async fn renderer_reuses_the_checkpointed_codex_anchor_through_graph_reclaim() {
         Request {
             receipt: "stale-anchor-write".into(),
             lease: lease.clone(),
+            snapshot_up_to: None,
+            turn_key: None,
             entries: vec![replacement, replaced_turn, forged_turn],
         },
     )
@@ -1012,8 +1417,10 @@ async fn renderer_reuses_the_checkpointed_codex_anchor_through_graph_reclaim() {
         .iter()
         .filter(|call| call["method"] == "turn")
         .collect();
-    assert_eq!(turns.len(), 1, "{:?}", run.calls);
-    assert_eq!(turns[0]["params"], expected);
+    assert_eq!(turns.len(), 2, "{:?}", run.calls);
+    for attempt in turns {
+        assert_eq!(attempt["params"], expected);
+    }
     let seen = report(run);
     assert_worker_finished(second.output().await);
     assert_eq!(seen["errors"], json!([]), "{seen}");

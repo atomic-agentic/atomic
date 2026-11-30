@@ -2,7 +2,13 @@
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type ReactNode, useLayoutEffect } from "react";
-import type { DeliveryPayload, FoldRequest, Json, SnapshotRequest } from "../host.ts";
+import {
+  type DeliveryPayload,
+  type FoldRequest,
+  HostError,
+  type Json,
+  type SnapshotRequest,
+} from "../host.ts";
 import { createClaimedJournal, withHost } from "../refhost/testing/fixture.ts";
 import { createDeliverer } from "./delivery.ts";
 import { Result } from "./elements.tsx";
@@ -374,4 +380,61 @@ Deno.test("a root provides its runtime and scope, and readers re-render when the
   host.shutdown();
   await tick(10);
   assert(seen.includes(0) && seen.includes(1), `renders saw ${JSON.stringify(seen)}`);
+});
+
+Deno.test("paged recovery refuses a non-progressing continuation instead of looping", async () => {
+  const host = new FakeHost();
+  const journal = "j";
+  const entry = { journal, epoch: 1, seq: 1, key: [{ name: journal }], kind: "state" as const, payload: 1 };
+  let calls = 0;
+  host.fold = (request) => {
+    calls++;
+    if (calls === 2) assertEquals(request, { journal, after: 1, page: { through: 2 } });
+    return Promise.resolve({
+      journal,
+      epoch: 1,
+      head: 2,
+      entries: calls === 1 ? [entry] : [],
+      page: { through: 2, nextAfter: 1 },
+    });
+  };
+  const store = new JournalStore(host, journal, 1);
+  const error = await assertRejects(() => store.load(), HostError, "Invalid journal fold page");
+  assertEquals(error.code, "protocol");
+  assertEquals(calls, 2);
+});
+
+Deno.test("paged recovery refuses a terminal frame that omits the pinned head", async () => {
+  const host = new FakeHost();
+  const journal = "j";
+  const entry = { journal, epoch: 1, seq: 1, key: [{ name: journal }], kind: "state" as const, payload: 1 };
+  let calls = 0;
+  host.fold = (request) => {
+    calls++;
+    if (calls === 1) {
+      return Promise.resolve({
+        journal,
+        epoch: 1,
+        head: 3,
+        entries: [entry],
+        page: { through: 3, nextAfter: 1 },
+      });
+    }
+    assertEquals(request, { journal, after: 1, page: { through: 3 } });
+    return Promise.resolve({
+      journal,
+      epoch: 1,
+      head: 4,
+      entries: [],
+      page: { through: 3, nextAfter: 3 },
+    });
+  };
+  const store = new JournalStore(host, journal, 1);
+  const error = await assertRejects(
+    () => store.load(),
+    HostError,
+    "Journal fold page omitted the recovery boundary",
+  );
+  assertEquals(error.code, "protocol");
+  assertEquals(calls, 2);
 });

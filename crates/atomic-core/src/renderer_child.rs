@@ -49,7 +49,7 @@ const HEAP_LIMIT: usize = 512 * 1024 * 1024;
 const BOOTSTRAP_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The largest message on the channel, in bytes, without its newline.
-const MESSAGE_LIMIT: usize = 8 * 1024 * 1024;
+pub const CHANNEL_MESSAGE_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Lines read from stdin and not yet received.
 const INBOUND_LINES: usize = 16;
@@ -206,7 +206,7 @@ fn read_lines(mut stdin: Input, lines: tokio::sync::mpsc::Sender<Result<String, 
     loop {
         let mut line = Vec::new();
         let read = (&mut stdin)
-            .take(MESSAGE_LIMIT as u64 + 1)
+            .take(CHANNEL_MESSAGE_LIMIT as u64 + 1)
             .read_until(b'\n', &mut line);
         let message = match read {
             Ok(0) => return,
@@ -214,7 +214,7 @@ fn read_lines(mut stdin: Input, lines: tokio::sync::mpsc::Sender<Result<String, 
                 if line.last() == Some(&b'\n') {
                     line.pop();
                 }
-                if line.len() > MESSAGE_LIMIT {
+                if line.len() > CHANNEL_MESSAGE_LIMIT {
                     Err("a message from the host is larger than its limit".to_owned())
                 } else {
                     String::from_utf8(line)
@@ -255,7 +255,7 @@ async fn op_renderer_recv(
 /// Writes one line to the host and flushes it.
 #[op2(fast)]
 fn op_renderer_send(#[string] line: &str) -> Result<(), ModuleLoaderError> {
-    if line.len() > MESSAGE_LIMIT {
+    if line.len() > CHANNEL_MESSAGE_LIMIT {
         return Err(ModuleLoaderError::generic(
             "a message to the host is larger than its limit",
         ));

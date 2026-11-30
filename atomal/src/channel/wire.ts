@@ -5,7 +5,15 @@
 // writes one `HostReply` line per call. stdout belongs to the channel, so nothing else may print
 // there: the child sends console output to stderr.
 
-import type { Epoch, HostCall, HostReply, JournalId, Json, WorkerId } from "../host.ts";
+import {
+  type Epoch,
+  type HostCall,
+  HostError,
+  type HostReply,
+  type JournalId,
+  type Json,
+  type WorkerId,
+} from "../host.ts";
 
 /** How one attempt at a forbidden operation ended. */
 export type Attempt =
@@ -71,10 +79,17 @@ export const AGENT_LOADER = "__atomalAgentLoader";
 export type AgentLoader = { url: string; load(): Promise<Record<string, unknown>> };
 
 const encoder = new TextEncoder();
+export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+
+function checkFrameLength(bytes: number): void {
+  if (bytes > MAX_FRAME_BYTES) throw new HostError("invalid", "Renderer channel frame exceeds 8 MiB");
+}
 
 /** One message as a line. */
 export function line(message: FromChild | HostReply | RendererMessage): Uint8Array {
-  return encoder.encode(`${JSON.stringify(message)}\n`);
+  const bytes = encoder.encode(`${JSON.stringify(message)}\n`);
+  checkFrameLength(bytes.byteLength);
+  return bytes;
 }
 
 /** The lines of a byte stream, without their newlines. A last line with no newline is kept. */
@@ -82,26 +97,42 @@ export async function* lines(
   stream: ReadableStream<Uint8Array>,
   signal?: AbortSignal,
 ): AsyncGenerator<string> {
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   const reader = stream.getReader();
   const cancel = () => reader.cancel().catch(() => {});
   signal?.addEventListener("abort", cancel, { once: true });
-  let pending = "";
+  let buffer = new Uint8Array(0);
+  let size = 0;
   let done = false;
+
   try {
     while (!signal?.aborted) {
       const next = await reader.read();
       if (next.done) {
         done = true;
-        pending += decoder.decode();
-        if (pending !== "" && !signal?.aborted) yield pending;
+        if (size > 0 && !signal?.aborted) yield decoder.decode(buffer.subarray(0, size));
         return;
       }
-      pending += decoder.decode(next.value, { stream: true });
-      let end;
-      while (!signal?.aborted && (end = pending.indexOf("\n")) >= 0) {
-        yield pending.slice(0, end);
-        pending = pending.slice(end + 1);
+      let offset = 0;
+      while (offset < next.value.length && !signal?.aborted) {
+        const end = next.value.indexOf(10, offset);
+        const chunk = next.value.subarray(offset, end === -1 ? next.value.length : end);
+        const nextSize = size + chunk.byteLength;
+        checkFrameLength(nextSize + Number(end !== -1));
+        if (nextSize > buffer.length) {
+          const grown = new Uint8Array(
+            Math.min(MAX_FRAME_BYTES, Math.max(4096, buffer.length * 2, nextSize)),
+          );
+          grown.set(buffer.subarray(0, size));
+          buffer = grown;
+        }
+        buffer.set(chunk, size);
+        size = nextSize;
+        if (end === -1) break;
+        const text = decoder.decode(buffer.subarray(0, size));
+        size = 0;
+        offset = end + 1;
+        yield text;
       }
     }
   } finally {

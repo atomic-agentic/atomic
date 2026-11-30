@@ -2,10 +2,12 @@ import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/
 import { settledOutput, startWorker, tempDb } from "../../spike/harness.ts";
 import type { HostModule } from "../refhost/context.ts";
 import { defaultModules, openReferenceHost, type ReferenceHost } from "../refhost/sqlite_host.ts";
-import { HOST_PROTOCOL, HostError, type Json, type ReadResult } from "../host.ts";
+import { type FoldRequest, HOST_PROTOCOL, HostError, type Json, type ReadResult } from "../host.ts";
+import { JournalStore, SNAPSHOT_FORMAT } from "../renderer/journal_store.ts";
 import { connectHost } from "./host_client.ts";
 import { type RendererRun, serveHost, startRenderer } from "./host_server.ts";
 import { childFlags, denoDir } from "./parent.ts";
+import { MAX_FRAME_BYTES } from "./wire.ts";
 
 type Held = Extract<RendererRun, { status: "held" }>;
 const fixture = new URL("./testing/agents.tsx", import.meta.url).href;
@@ -406,4 +408,127 @@ Deno.test("the client rejects all pending calls and subsequent calls when the re
   await host.closed;
   for (const error of await pending) assertEquals(error.code, "unavailable");
   await accept(host.fold({ journal }));
+});
+
+Deno.test("NDJSON recovers a large checkpoint in bounded UTF-8 pages and then tails newer entries", async () => {
+  const db = await tempDb();
+  try {
+    const { host } = db;
+    const journal = "paged";
+    await host.createBead({ journal, effects: {} });
+    await host.createBead({ journal: "gap", effects: {} });
+    const claim = await host.claim({ journal, worker: "reader", ttlMs: 30_000 });
+    assert(claim.status === "held");
+    const gap = await host.claim({ journal: "gap", worker: "reader", ttlMs: 30_000 });
+    assert(gap.status === "held");
+    const { epoch } = claim;
+    const large = "🧪".repeat(1_050_000);
+    const fromClient = new TransformStream<Uint8Array, Uint8Array>();
+    let largestFrame = 0;
+    const fromHost = new TransformStream<Uint8Array, Uint8Array>({
+      transform(frame, controller) {
+        largestFrame = Math.max(largestFrame, frame.byteLength);
+        assert(frame.byteLength <= MAX_FRAME_BYTES, "the encoded response must fit in the frame");
+        controller.enqueue(frame);
+      },
+    });
+    const folds: FoldRequest[] = [];
+    const later = [{ name: journal }, { name: "later" }];
+    const laterSeqs: number[] = [];
+    let injected = false;
+    const serving = serveHost(
+      {
+        ...host,
+        async fold(request) {
+          folds.push(request);
+          const page = await host.fold(request);
+          if (!injected && request.after === undefined && request.page) {
+            injected = true;
+            for (const key of [[{ name: journal }, { name: "injected" }], later]) {
+              const inserted = await host.append({
+                journal,
+                epoch,
+                entries: [{ key, kind: "state", payload: large }],
+              });
+              laterSeqs.push(inserted.entries[0].entry.seq);
+            }
+          }
+          return page;
+        },
+      },
+      fromClient.readable,
+      fromHost.writable,
+    );
+    const client = connectHost(fromHost.readable, fromClient.writable);
+    try {
+      await client.hello({ protocol: HOST_PROTOCOL, worker: "reader" });
+      const stored = [];
+      for (const index of [1, 2, 3]) {
+        const appended = await client.append({
+          journal,
+          epoch,
+          entries: [{ key: [{ name: journal }, { name: String(index) }], kind: "state", payload: large }],
+        });
+        stored.push(appended.entries[0].entry);
+        await host.append({
+          journal: "gap",
+          epoch: gap.epoch,
+          entries: [{ key: [{ name: "gap" }], kind: "state", payload: index }],
+        });
+      }
+      const through = stored[2].seq;
+      const store = new JournalStore(client, journal, epoch);
+      await store.checkpoint(through);
+      assertEquals(
+        JSON.parse(
+          String(db.sql.prepare("SELECT state FROM snapshots WHERE journal = ?").get(journal)?.state),
+        ),
+        {
+          format: SNAPSHOT_FORMAT,
+        },
+      );
+
+      // Older callers may still construct the full state. The transport sends only its marker.
+      await client.snapshot({
+        journal,
+        epoch,
+        upTo: through,
+        state: { format: SNAPSHOT_FORMAT, entries: stored } as unknown as Json,
+      });
+
+      await store.load();
+      assertEquals(store.all(), stored);
+      assertEquals(store.snapshot?.upTo, through);
+      assertEquals(folds, [
+        { journal, page: {} },
+        { journal, after: stored[0].seq, page: { through } },
+        { journal, after: stored[1].seq, page: { through } },
+      ]);
+      assert(
+        largestFrame > MAX_FRAME_BYTES / 2,
+        "byte budget splits the results even though the entry count is small",
+      );
+
+      const stop = store.watch(10);
+      try {
+        assertEquals(
+          (await deadline(store.waitFor(later, "state"), "tail must catch the next entry")).payload,
+          large,
+        );
+      } finally {
+        stop();
+      }
+      assertEquals(store.errors, []);
+      assertEquals(store.all().map(({ seq }) => seq), [...stored.map(({ seq }) => seq), ...laterSeqs]);
+      assertEquals(folds.slice(3, 5), [
+        { journal, after: through, page: {}, waitMs: 10 },
+        { journal, after: laterSeqs[0], page: { through: laterSeqs[1] } },
+      ]);
+    } finally {
+      await client.finish({ status: "done", output: null });
+      await serving;
+    }
+  } finally {
+    await db.close();
+  }
 });

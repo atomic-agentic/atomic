@@ -9,9 +9,12 @@ import {
   HostError,
   type JournalEntry,
   type Json,
+  type Key,
+  type LifecycleCommand,
   type ReadRequest,
   type ReadResult,
   type TurnPayload,
+  type TurnResult,
 } from "../host.ts";
 import { encodeKey } from "../keys.ts";
 import { type AgentOutput, CodexAgent, inputKey, threadKey, untilScope, useBudget } from "./codex_agent.tsx";
@@ -332,6 +335,189 @@ for (const originalBudget of [120, undefined]) {
     }
   });
 }
+
+function PausableAgent({ input, maxTokens }: { input: string; maxTokens: number }): ReactNode {
+  return (
+    <CodexAgent name="coder" model="gpt-5" maxTurns={4} maxTokens={maxTokens}>
+      <Session>
+        <Untrusted source="task">{input}</Untrusted>
+      </Session>
+    </CodexAgent>
+  );
+}
+
+function operatorCommand(host: ScriptedTurns, key: Key, command: LifecycleCommand): JournalEntry {
+  return host.hostAppend(journal, { key, kind: "command", payload: { command, from: "operator" } });
+}
+
+function seenCommand(root: AtomalRoot, entry: JournalEntry): boolean {
+  return root.store.entries(entry.key, "command").some(({ seq }) => seq === entry.seq);
+}
+
+for (const stoppedBy of ["pause", "cancel"] as const) {
+  Deno.test(`an ancestor ${stoppedBy} folded before the input acknowledgement prevents a turn`, async () => {
+    const host = new CoderHost([{ status: "completed", output: "finished", commit: "passing" }]);
+    const root = createRoot(host, journal, 1, { watchMs: 5 });
+    const releaseInputReply = Promise.withResolvers<void>();
+    const parent = agent.slice(0, -1);
+    const key = turnKey(agent, 1);
+    const append = host.append.bind(host);
+    let held = false;
+    host.append = async (req) => {
+      const result = await append(req);
+      if (!held && req.entries.some((entry) => encodeKey(entry.key) === encodeKey(inputKey(key)))) {
+        held = true;
+        await releaseInputReply.promise;
+      }
+      return result;
+    };
+
+    try {
+      root.render(<PausableAgent input="original task" maxTokens={61} />);
+      await waitFor(() => held, "the input append to commit without its acknowledgement");
+      const [storedInput] = entriesNamed(host, "$input");
+      assert(storedInput, "the request input was persisted before the acknowledgement");
+      const stopped = operatorCommand(host, parent, stoppedBy);
+      await waitFor(() => seenCommand(root, stopped), `the ancestor ${stoppedBy} to fold`);
+      root.render(<PausableAgent input="changed task" maxTokens={102} />);
+      releaseInputReply.resolve();
+      await tick(30);
+      assertEquals(
+        host.requests("turn"),
+        [],
+        "the acknowledgement cannot dispatch while an ancestor is stopped",
+      );
+
+      const resumedChild = operatorCommand(host, agent, "resume");
+      await waitFor(() => seenCommand(root, resumedChild), "the child resume to fold");
+      await tick(30);
+      assertEquals(host.requests("turn"), [], "a child resume cannot release an ancestor stop");
+
+      const resumedParent = operatorCommand(host, parent, "resume");
+      await waitFor(() => seenCommand(root, resumedParent), "the ancestor resume to fold");
+      if (stoppedBy === "pause") {
+        await waitFor(() => rootResult(host) !== undefined, "the re-armed turn to settle");
+        const { value } = storedInput.payload as { value: { input: string; reserveTokens: number } };
+        const [{ input, reserveTokens, key: sentKey }] = host.requests("turn");
+        assertEquals({ input, reserveTokens, key: sentKey }, {
+          input: value.input,
+          reserveTokens: 61,
+          key,
+        });
+        assertEquals(host.requests("turn").length, 1);
+        assertEquals(entriesNamed(host, "$turn").length, 1);
+      } else {
+        await tick(30);
+        assertEquals(host.requests("turn"), [], "a later resume cannot undo a cancel");
+        assertEquals(entriesNamed(host, "$turn"), []);
+      }
+      assertEquals(entriesNamed(host, "$input"), [storedInput]);
+      assertEquals(root.issues, []);
+    } finally {
+      releaseInputReply.resolve();
+      root.unmount();
+      await root.idle();
+      host.shutdown();
+    }
+  });
+}
+
+for (const replyAfterResume of [false, true]) {
+  Deno.test(
+    `a paused turn reply ${replyAfterResume ? "after" : "before"} resume folds re-arms the recorded key once`,
+    async () => {
+      const host = new CoderHost([{ status: "completed", output: "finished", commit: "passing" }]);
+      const uncaught: unknown[] = [];
+      const root = createRoot(host, journal, 1, { onUncaughtError: (error) => uncaught.push(error) });
+      const reply = Promise.withResolvers<TurnResult>();
+      const parent = agent.slice(0, -1);
+      const turn = host.turn;
+      host.turn = (request) => {
+        if (host.requests("turn").length > 0) return turn(request);
+        host.record("turn", request);
+        return reply.promise;
+      };
+
+      try {
+        root.render(<PausableAgent input="original task" maxTokens={61} />);
+        await waitFor(() => host.requests("turn").length === 1, "the first request to reach the host");
+        const [first] = host.requests("turn");
+        const storedInputs = entriesNamed(host, "$input");
+        assertEquals(storedInputs.length, 1);
+        const pause = operatorCommand(host, parent, "pause");
+        if (!replyAfterResume) {
+          reply.resolve({ status: "paused", commandSeq: pause.seq });
+          await tick(30);
+          root.render(<PausableAgent input="changed task" maxTokens={102} />);
+          await tick(30);
+          assert(!seenCommand(root, pause), "the renderer has not started polling the journal");
+          assertEquals(host.requests("turn"), [first], "a render before folding the pause cannot retry");
+        }
+
+        root.watch(5);
+        await waitFor(() => seenCommand(root, pause), "the host's blocking pause to fold");
+        root.render(<PausableAgent input="changed task" maxTokens={102} />);
+        await tick(30);
+        assertEquals(host.requests("turn"), [first], "the ancestor remains paused");
+
+        const resume = operatorCommand(host, parent, "resume");
+        await waitFor(() => seenCommand(root, resume), "the ancestor resume to fold");
+        if (replyAfterResume) {
+          await tick(30);
+          assertEquals(host.requests("turn"), [first], "the first acknowledgement is still pending");
+          reply.resolve({ status: "paused", commandSeq: pause.seq });
+        }
+
+        await waitFor(() => rootResult(host) !== undefined, "the admitted turn to settle");
+        assertEquals(host.requests("turn"), [first, first], "retry reuses the frozen turn request");
+        assertEquals(entriesNamed(host, "$input"), storedInputs);
+        assertEquals(entriesNamed(host, "$turn").length, 1);
+        assertEquals(root.issues, []);
+        assertEquals(uncaught, []);
+      } finally {
+        reply.resolve({ status: "cancelled" });
+        root.unmount();
+        await root.idle();
+        host.shutdown();
+      }
+    },
+  );
+}
+
+Deno.test("a cancelled turn reply remains terminal while the command is missing and after a resume", async () => {
+  const host = new CoderHost([{ status: "completed", output: "finished", commit: "passing" }]);
+  const uncaught: unknown[] = [];
+  const root = createRoot(host, journal, 1, { onUncaughtError: (error) => uncaught.push(error) });
+  const parent = agent.slice(0, -1);
+  const cancelled = operatorCommand(host, parent, "cancel");
+  host.turn = (request) => {
+    host.record("turn", request);
+    return Promise.resolve({ status: "cancelled" });
+  };
+  try {
+    root.render(<PausableAgent input="original task" maxTokens={61} />);
+    await waitFor(() => host.requests("turn").length === 1, "the cancelled request to reach the host");
+    root.render(<PausableAgent input="changed task" maxTokens={102} />);
+    await tick(30);
+    assert(!seenCommand(root, cancelled), "the renderer has not started polling the journal");
+    assertEquals(host.requests("turn").length, 1);
+
+    const resumed = operatorCommand(host, parent, "resume");
+    root.watch(5);
+    await waitFor(() => seenCommand(root, resumed), "the resume after cancellation to fold");
+    await tick(30);
+    assert(seenCommand(root, cancelled));
+    assertEquals(host.requests("turn").length, 1);
+    assertEquals(entriesNamed(host, "$input").length, 1);
+    assertEquals(entriesNamed(host, "$turn"), []);
+    assertEquals(root.issues, []);
+    assertEquals(uncaught, []);
+  } finally {
+    root.unmount();
+    await root.idle();
+    host.shutdown();
+  }
+});
 
 const turnReplyFailures = [
   {

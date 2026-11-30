@@ -267,6 +267,19 @@ export interface FoldRequest {
   after?: Seq;
   /** With `after`: if nothing is newer yet, wait up to this long for an entry before resolving. */
   waitMs?: number;
+  /** Bounded replay of canonical rows. Omit through on the first page to capture the current head. */
+  page?: { through?: Seq };
+}
+
+export const MAX_FOLD_PAGE_ENTRIES = 256;
+
+export interface FoldPage {
+  /** Stable inclusive high-water mark. */
+  through: Seq;
+  /** Continue after this sequence. Equal to through when the range is exhausted. */
+  nextAfter: Seq;
+  /** Checkpoint metadata only. The page replays the retained entries, including the prefix. */
+  snapshotUpTo?: Seq;
 }
 
 export interface FoldResult {
@@ -276,15 +289,20 @@ export interface FoldResult {
   /** The highest seq in the journal, whether or not it is in `entries`. */
   head: Seq;
   snapshot?: { upTo: Seq; state: Json };
+  /** Present for bounded replay. A page never carries a snapshot body. */
+  page?: FoldPage;
   /** In seq order. */
   entries: JournalEntry[];
 }
+
+export const RENDERER_CHECKPOINT_FORMAT = "atomal.entries/2";
 
 export interface SnapshotRequest {
   journal: JournalId;
   epoch: Epoch;
   /** The folded state covers every entry up to and including this seq. */
   upTo: Seq;
+  /** A renderer checkpoint sends the format marker; the host already owns its canonical prefix. */
   state: Json;
 }
 
@@ -533,7 +551,11 @@ export type TurnResult =
   /** The turn is running, or already finished; its `turn` entry arrives through `fold`. */
   | { status: "started" | "existing" }
   /** The bead's own budget cap was reached. The bead is parked; only a person or policy can raise it. */
-  | { status: "parked"; reason: string };
+  | { status: "parked"; reason: string }
+  /** No turn was admitted. The sequence names an effective pause on the agent or an ancestor. */
+  | { status: "paused"; commandSeq: Seq }
+  /** No turn was admitted. A cancellation on the agent or an ancestor prevents this request permanently. */
+  | { status: "cancelled" };
 
 // ---------------------------------------------------------------------------------------------------
 // The interface

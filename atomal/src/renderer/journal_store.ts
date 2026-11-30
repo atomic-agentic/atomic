@@ -1,6 +1,6 @@
 // The renderer's view of one journal: every entry folded so far, indexed by key and kind.
 //
-// Entries reach the store three ways: `load` (recovery from a fold, including its snapshot),
+// Entries reach the store three ways: `load` (recovery through a fixed fold boundary),
 // `append` (the entry the host recorded, which on a repeat is the first entry), and `watch`
 // (host-written entries, by long-polling `fold`). The store keeps one copy of each seq however it
 // arrived, and tells subscribers after each batch.
@@ -8,21 +8,24 @@
 // The fold cursor only advances on what `fold` returned, never on an append's seq, so a host entry
 // with a lower seq than an append that came back first is still fetched.
 
-import type {
-  AppendEntry,
-  EntryKind,
-  Epoch,
-  Host,
-  JournalEntry,
-  JournalId,
-  Json,
-  Key,
-  Seq,
+import {
+  type AppendEntry,
+  type EntryKind,
+  type Epoch,
+  type FoldResult,
+  type Host,
+  HostError,
+  type JournalEntry,
+  type JournalId,
+  type Json,
+  type Key,
+  RENDERER_CHECKPOINT_FORMAT,
+  type Seq,
 } from "../host.ts";
 import { checkKey, encodeKey } from "../keys.ts";
 
 const LEGACY_SNAPSHOT_FORMAT = "atomal.entries/1";
-export const SNAPSHOT_FORMAT = "atomal.entries/2";
+export const SNAPSHOT_FORMAT = RENDERER_CHECKPOINT_FORMAT;
 
 export interface RendererSnapshot {
   format: typeof SNAPSHOT_FORMAT;
@@ -111,6 +114,7 @@ export class JournalStore {
   #cursor: Seq = 0;
   #version = 0;
   #snapshot: { upTo: Seq; state: Json } | undefined;
+  #checkpoint: Seq | undefined;
   /** Errors from the watch loop, in order. The loop stops at the first one. */
   readonly errors: unknown[] = [];
 
@@ -128,7 +132,10 @@ export class JournalStore {
 
   /** The snapshot recovery started from, if the host had one. */
   get snapshot(): { upTo: Seq; state: Json } | undefined {
-    return this.#snapshot;
+    if (this.#checkpoint === undefined) return this.#snapshot;
+    const upTo = this.#checkpoint;
+    const state = { format: SNAPSHOT_FORMAT, entries: this.#entries.filter((entry) => entry.seq <= upTo) };
+    return { upTo, state: state as unknown as Json };
   }
 
   /** Every entry, in seq order. */
@@ -136,9 +143,16 @@ export class JournalStore {
     return this.#entries;
   }
 
-  /** Recovery: folds the whole journal (from the latest snapshot, if any) into the store. */
+  /** Recovery: replay canonical pages up to the first response's journal head. */
   async load(): Promise<void> {
-    const folded = await this.host.fold({ journal: this.journal });
+    const folded = await this.host.fold({ journal: this.journal, page: {} });
+    if (folded.page) {
+      await this.#applyPages(folded, 0);
+      this.#checkpoint = folded.page.snapshotUpTo;
+      return;
+    }
+
+    // Compatibility with hosts that return the older unpaged fold on this request.
     const snapshot = folded.snapshot;
     let entries = folded.entries;
     if (snapshot) {
@@ -160,14 +174,24 @@ export class JournalStore {
   async snapshotState(upTo: Seq): Promise<RendererSnapshot> {
     if (!Number.isSafeInteger(upTo) || upTo < 0) throw new RangeError(`Invalid snapshot cursor: ${upTo}`);
     if (upTo > this.#cursor) {
-      const folded = await this.host.fold({ journal: this.journal, after: this.#cursor });
-      this.#advance(folded.entries);
-      this.apply(folded.entries);
+      const after = this.#cursor;
+      const folded = await this.host.fold({ journal: this.journal, after, page: {} });
+      await this.#applyPages(folded, after);
       if (upTo > this.#cursor) {
         throw new RangeError(`Snapshot cursor ${upTo} is beyond the confirmed journal`);
       }
     }
     return { format: SNAPSHOT_FORMAT, entries: this.#entries.filter((entry) => entry.seq <= upTo) };
+  }
+
+  /** Records a checkpoint without serializing the journal prefix back to its host. */
+  async checkpoint(upTo: Seq): Promise<void> {
+    await this.host.snapshot({
+      journal: this.journal,
+      epoch: this.epoch,
+      upTo,
+      state: { format: SNAPSHOT_FORMAT },
+    });
   }
 
   /** Adds entries the store does not hold yet, then tells subscribers once. */
@@ -251,10 +275,9 @@ export class JournalStore {
     const loop = async () => {
       while (!stopped) {
         try {
-          const folded = await this.host.fold({ journal: this.journal, after: this.#cursor, waitMs });
-          if (stopped) return;
-          this.#advance(folded.entries);
-          this.apply(folded.entries);
+          const after = this.#cursor;
+          const folded = await this.host.fold({ journal: this.journal, after, page: {}, waitMs });
+          await this.#applyPages(folded, after, () => stopped);
         } catch (error) {
           if (!stopped) this.errors.push(error);
           return;
@@ -265,6 +288,55 @@ export class JournalStore {
     return () => {
       stopped = true;
     };
+  }
+
+  async #applyPages(first: FoldResult, after: Seq, stopped = () => false): Promise<void> {
+    if (stopped()) return;
+    if (first.page === undefined) {
+      this.#advance(first.entries);
+      this.apply(first.entries);
+      return;
+    }
+
+    const through = first.page.through;
+    const checkpoint = first.page.snapshotUpTo;
+    if (
+      through !== first.head || (checkpoint !== undefined &&
+        (!Number.isSafeInteger(checkpoint) || checkpoint < 0 || checkpoint > through))
+    ) {
+      throw new HostError("protocol", "Invalid journal recovery boundary");
+    }
+    let folded = first;
+    while (!stopped()) {
+      const page = folded.page;
+      if (
+        !page || folded.snapshot !== undefined || folded.journal !== this.journal ||
+        page.through !== through || !Number.isSafeInteger(through) || folded.head < through ||
+        !Number.isSafeInteger(page.nextAfter) || page.nextAfter < after || page.nextAfter > through ||
+        (page.nextAfter !== through &&
+          (page.nextAfter === after || folded.entries.at(-1)?.seq !== page.nextAfter))
+      ) throw new HostError("protocol", "Invalid journal fold page");
+
+      let previous = after;
+      for (const { seq, journal } of folded.entries) {
+        if (
+          journal !== this.journal || !Number.isSafeInteger(seq) || seq <= previous || seq > page.nextAfter
+        ) {
+          throw new HostError("protocol", "Journal fold page has an out-of-range entry");
+        }
+        previous = seq;
+      }
+      // The first page pinned a known journal entry (the actual head). Even
+      // if later appends advance the live head, that entry must be in this range.
+      if (page.nextAfter === through && previous !== through) {
+        throw new HostError("protocol", "Journal fold page omitted the recovery boundary");
+      }
+      this.#cursor = Math.max(this.#cursor, page.nextAfter);
+      this.apply(folded.entries);
+      if (page.nextAfter === through || stopped()) return;
+      after = page.nextAfter;
+      folded = await this.host.fold({ journal: this.journal, after, page: { through } });
+    }
   }
 
   #advance(entries: readonly JournalEntry[]): void {
