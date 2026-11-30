@@ -59,11 +59,13 @@ with tempfile.TemporaryDirectory(prefix="atomic synthetic login ", dir=Path.home
     password = secrets.token_hex(24)
     security("create-keychain", "-p", password, str(keychain))
     try:
-        security("list-keychains", "-d", "user", "-s", str(keychain))
         security("default-keychain", "-d", "user", "-s", str(keychain))
         security("unlock-keychain", "-p", password, str(keychain))
-        assert shlex.split(security("list-keychains", "-d", "user")) == [str(keychain)]
-        assert shlex.split(security("default-keychain", "-d", "user")) == [str(keychain)]
+        security("list-keychains", "-d", "user", "-s", str(keychain))
+        for selector in ("list-keychains","default-keychain"):
+            selected = [Path(p) for p in shlex.split(security(selector,"-d","user"))]
+            if len(selected) != 1 or not selected[0].exists() or not selected[0].samefile(keychain):
+                raise RuntimeError(f"isolated {selector} guard: {len(selected)} entries {[p.name for p in selected]}")
         print("Verified isolated runner user search list and default keychain", flush=True)
         def atomic(*args, store="file"):
             return subprocess.run([binary, *args], cwd=project, env={**env,"ATOMIC_CREDENTIAL_STORE":store},
