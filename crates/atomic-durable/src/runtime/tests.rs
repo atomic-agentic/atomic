@@ -1167,3 +1167,113 @@ async fn only_a_projects_own_runs_are_stranded_on_postgres() {
     })
     .await
 }
+
+/// A child started under a chosen id is its parent's project's: the
+/// project's run reader sees it, another project's sharing the store does
+/// not, and an id another project already holds is refused and never
+/// started.
+async fn a_child_started_under_an_id_is_its_projects(database: Database) {
+    let open = |project: &'static str| {
+        let database = database.clone();
+        async move {
+            let mut rt = Durare::open(&database, Some("shared-executor"), DEFAULT_VERSION, project)
+                .await
+                .expect("engine");
+            rt.register(
+                "child",
+                |_ctx: DurareContext, (): ()| async move { Ok(7_u32) },
+            );
+            rt.register("parent", |ctx: DurareContext, child: String| async move {
+                ctx.start_child_as::<_, u32>("child", &child, ())
+                    .await?
+                    .result()
+                    .await
+            });
+            rt.launch().await.expect("launch");
+            rt
+        }
+    };
+    let mine = open("project-a").await;
+    let theirs = open("project-b").await;
+    let child = unique("child");
+    let parent = unique("parent");
+    mine.start("parent", &parent, child.clone())
+        .await
+        .expect("start");
+    assert_eq!(mine.result::<u32>(&parent).await.expect("finished"), 7);
+    assert_eq!(
+        mine.runs().status(&child).await.expect("status"),
+        Some(RunStatus::Succeeded),
+        "the project's reader sees its child"
+    );
+    assert_eq!(
+        theirs.runs().status(&child).await.expect("status"),
+        None,
+        "another project's reader does not"
+    );
+    assert_eq!(
+        theirs.runs().status(&parent).await.expect("status"),
+        None,
+        "nor the parent"
+    );
+    // An id project B holds: A's parent fails, and starts no run under it.
+    let taken = unique("taken");
+    let (id, project) = (taken.clone(), "project-b".to_owned());
+    theirs
+        .control_transaction(move |mut tx| {
+            let (id, project) = (id.clone(), project.clone());
+            Box::pin(async move {
+                tx.execute(
+                    "INSERT INTO atomic_run_projects (run_id, project) VALUES (?, ?)",
+                    &[Param::Text(id), Param::Text(project)],
+                )
+                .await
+                .map(|_| ())
+            })
+        })
+        .await
+        .expect("held by B");
+    let refused = unique("refused");
+    mine.start("parent", &refused, taken.clone())
+        .await
+        .expect("start");
+    let error = mine
+        .result::<u32>(&refused)
+        .await
+        .expect_err("an id another project holds is refused");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("run id {taken} is another project's")),
+        "{error}"
+    );
+    let found = mine
+        .provider
+        .list_workflows(&durare::ListFilter {
+            workflow_ids: vec![taken.clone()],
+            ..durare::ListFilter::default()
+        })
+        .await
+        .expect("list");
+    assert!(found.is_empty(), "no run was started under {taken}");
+    for rt in [mine, theirs] {
+        rt.shutdown(Duration::from_secs(5)).await.expect("shutdown");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_started_under_an_id_is_its_projects_on_sqlite() {
+    let path = std::env::temp_dir().join(format!("{}.db", unique("atomic_child_project")));
+    a_child_started_under_an_id_is_its_projects(Database::Sqlite(path)).await
+}
+
+#[cfg(feature = "postgres-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_started_under_an_id_is_its_projects_on_postgres() {
+    let schema = crate::testing::schema("child_project").await;
+    a_child_started_under_an_id_is_its_projects(Database::Postgres {
+        url: schema.url().to_owned(),
+        schema: schema.name().to_owned(),
+    })
+    .await
+}

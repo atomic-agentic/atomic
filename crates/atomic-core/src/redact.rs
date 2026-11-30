@@ -4005,6 +4005,30 @@ fn hook_line(redacting: bool, message: impl FnOnce() -> String) -> Option<String
     (!redacting).then(message)
 }
 
+/// Make atomic's redacting panic hook the process's, in place of whatever
+/// hook is: one that is not atomic's, as Codex's terminal client sets
+/// (`color_eyre::install`), one that wraps atomic's and so could write or
+/// trace a panic's message before calling it, or atomic's own. It is one
+/// swap: there is no moment when another hook, or the standard one, is the
+/// process's because of it.
+pub fn keep_panic_hook() {
+    // `scripts/controls/panic-hook-replaced.row` switches this off.
+    install_panic_hook();
+}
+
+std::thread_local! {
+    /// Whether this thread's panics are written nowhere, for a thread whose
+    /// standard error leads back to itself.
+    static PANICS_UNWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Write nothing for a panic on this thread: for a thread that reads what
+/// this process writes to its standard error, which would wait on itself to
+/// write it.
+pub fn write_no_panics_on_this_thread() {
+    PANICS_UNWRITTEN.with(|p| p.set(true));
+}
+
 /// Where this thread's last panic happened (`file:line:column`), once, if
 /// the hook [`install_panic_hook`] installs saw it: for code that catches
 /// the panic and reports it.
@@ -4019,11 +4043,18 @@ pub fn take_panic_location() -> Option<String> {
 /// hook's unredacted text. Redaction runs on a thread of its own: if it
 /// panics, or does not finish, a fixed message is written once instead,
 /// and that panic is not redacted again. It also notes where the panic
-/// happened, for [`take_panic_location`]. Call it first thing in `main`.
+/// happened, for [`take_panic_location`]. Call it first thing in `main`,
+/// and again whenever something else replaced it (see [`keep_panic_hook`]).
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         if let Some(at) = info.location() {
             let _ = PANICKED_AT.try_with(|p| *p.borrow_mut() = Some(at.to_string()));
+        }
+        if PANICS_UNWRITTEN
+            .try_with(std::cell::Cell::get)
+            .unwrap_or(false)
+        {
+            return;
         }
         if let Some(line) = hook_line(REDACTING_A_PANIC.with(std::cell::Cell::get), || {
             redact_panic(panic_text(info), logged)

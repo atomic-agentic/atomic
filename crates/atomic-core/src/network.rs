@@ -1543,6 +1543,142 @@ mod tests {
         drop(room);
     }
 
+    /// What `request`, sent raw through the relay at `addr` with `token`'s
+    /// attribution frame, gets back: `<status> <reason>`, the reason from
+    /// the JSON body, or the proxy's `x-proxy-error` header and its text,
+    /// or what went wrong. Read to the end of the answer's body, since a connection the
+    /// proxy answered may stay open.
+    fn send(addr: &str, token: &str, request: &str) -> String {
+        use std::io::{Read, Write};
+        let attempt = || -> std::io::Result<String> {
+            let mut stream = std::net::TcpStream::connect(addr)?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+            codex_network_proxy::write_attribution_frame(&mut stream, token)?;
+            stream.write_all(request.as_bytes())?;
+            let mut response = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                response.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&response);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            let (name, value) = l.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+            }
+            let response = String::from_utf8_lossy(&response).into_owned();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+            let status = head.split(' ').nth(1).unwrap_or("none").to_owned();
+            let header = head.lines().find_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                name.eq_ignore_ascii_case("x-proxy-error")
+                    .then(|| value.trim().to_owned())
+            });
+            let reason = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["reason"].as_str().map(str::to_owned))
+                .or_else(|| header.map(|h| format!("{h} {}", body.trim())))
+                .unwrap_or_default();
+            Ok(format!("{status} {reason}").trim().to_owned())
+        };
+        attempt().unwrap_or_else(|e| format!("{:?}", e.kind()))
+    }
+
+    /// The proxy dials what it admitted, and nothing a request names besides:
+    /// a request for a declared host whose `Host` names another place, one
+    /// that names that place in `Host` alone, one that tries to have `Host`
+    /// dropped as a hop-by-hop header, a CONNECT to that place carrying a
+    /// declared host's `Host`, and a CONNECT to a declared name that
+    /// resolves to this machine are each refused, and a listener at that
+    /// place, on this machine's loopback address, is never reached.
+    #[test]
+    fn the_proxy_dials_only_the_host_it_admitted() {
+        use std::sync::atomic::AtomicUsize;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener B");
+        let b = listener.local_addr().expect("address").port();
+        let reached = Arc::new(AtomicUsize::new(0));
+        {
+            let reached = Arc::clone(&reached);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    reached.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+        }
+        let proxies = Proxies::default();
+        // `allowed.invalid` never resolves; `localhost` resolves to this
+        // machine.
+        let hosts = ["allowed.invalid".to_owned(), "localhost".to_owned()];
+        let (prepared, lease) = proxies
+            .prepare(&hosts, &[], HashMap::new())
+            .expect("starts");
+        let addr = prepared.env["HTTP_PROXY"]
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        let token = prepared.env[codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY].clone();
+        let got: Vec<(&str, String)> = [
+            (
+                "absolute-form for a declared host, Host naming B",
+                format!(
+                    "GET http://allowed.invalid/ HTTP/1.1\r\nHost: 127.0.0.1:{b}\r\n\
+                     Connection: close\r\n\r\n"
+                ),
+            ),
+            (
+                "origin-form, Host naming B",
+                format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{b}\r\nConnection: close\r\n\r\n"),
+            ),
+            (
+                "origin-form for a declared host, Host named hop-by-hop",
+                "GET / HTTP/1.1\r\nHost: allowed.invalid\r\nConnection: host\r\n\r\n".to_owned(),
+            ),
+            (
+                "CONNECT to B, Host naming a declared host",
+                format!("CONNECT 127.0.0.1:{b} HTTP/1.1\r\nHost: allowed.invalid:443\r\n\r\n"),
+            ),
+            (
+                "CONNECT to a declared name on this machine",
+                "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .map(|(what, request)| (what, send(&addr, &token, &request)))
+        .collect();
+        let expected = [
+            // A Host that is not the request-URI's authority.
+            "400",
+            // B is this machine's: on the deny list, before any decider.
+            "403 denied",
+            // Admitted by its name, which resolves nowhere public.
+            "403 not_allowed_local",
+            "403 blocked-by-denylist Domain denied by the sandbox policy.",
+            // Admitted by name and port, and refused at each address it
+            // resolves to.
+            "403 blocked-by-allowlist Sandbox policy blocks local/private network addresses.",
+        ];
+        for ((what, answer), expected) in got.iter().zip(expected) {
+            assert_eq!(answer, expected, "{what}");
+        }
+        // Long enough for B to have accepted, had any request got there.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "B was reached: {got:?}");
+        drop(lease);
+    }
+
     /// The variables that name the proxy name the relay instead, the
     /// relay's token replaces the proxy's, and the relay's port is the only
     /// one routed. A proxy that names itself any other way, or routes

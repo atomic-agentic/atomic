@@ -219,7 +219,21 @@ pub fn load(
         Found::Workflow(file) => {
             let atoms = load_atoms(&files, &mut registry)?;
             let loaded = workflow::load(&file, &atoms, &mut registry)?;
-            prepare(&loaded, &atoms, deployment)?
+            let mut pipeline = prepare(&loaded, &atoms, deployment)?;
+            // The workflows its atoms may start, pinned with it.
+            atomic_app::pipeline::pin_startable(&mut pipeline, |name| {
+                let Some(file) = files["workflows"].iter().find(|f| f.name == name) else {
+                    return Ok(None);
+                };
+                let loaded = workflow::load(&file.path, &atoms, &mut registry).map_err(|e| {
+                    atomic_app::pipeline::PrepareError {
+                        workflow: name.to_owned(),
+                        message: e.to_string(),
+                    }
+                })?;
+                prepare(&loaded, &atoms, deployment).map(Some)
+            })?;
+            pipeline
         }
     };
     refuse_writes_outside_a_worktree(&pipeline)?;
@@ -311,6 +325,7 @@ fn atom_pipeline(atom: Atom, input: &Value) -> anyhow::Result<Pipeline> {
         // Resolved, and recorded, by the run's first step.
         budgets: None,
         fixture: None,
+        startable: BTreeMap::new(),
     })
 }
 

@@ -1,0 +1,1 @@
+locked-profile-writes|crates/atomic-core/src/codex.rs|    if writes_more(&given_files, &files) {|    if false { // CONTROL_OFF: another place may be made writable|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_session_keeps_what_atomic_gave_it an_atoms_thread_keeps_what_atomic_gave_it

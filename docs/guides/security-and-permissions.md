@@ -21,9 +21,12 @@ provider, repository or tool does not authorize it.
 
 ## Tool and network access
 
-An omitted `tools` block grants no optional Atomic, OpenAPI or MCP tools. Codex's
-built-in tools remain constrained by session/atom policy. A tool allowlist selects
-from permitted capabilities; it cannot grant access that managed policy denies.
+An omitted `tools` block grants no OpenAPI or MCP tools, and of atomic's own
+tools only the graph tools a codex step is given when it claims a graph item in
+its own worktree; `tools.atomic` narrows that to the tools it names (see
+[atomic tools](../reference/atom-files.md#atomic-tools)). Codex's built-in tools
+remain constrained by session/atom policy. A tool allowlist selects from
+permitted capabilities; it cannot grant access that managed policy denies.
 
 | Channel | Permission boundary |
 | --- | --- |

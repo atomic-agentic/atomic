@@ -27,6 +27,13 @@
 //!
 //! Checks read `/proc` and run `git`, and must not run concurrently in one
 //! process: a check's own `git` child would be seen by another check's scan.
+//!
+//! The process and exec-server checks read the sandbox's own `/proc`, as a
+//! Linux sandbox has it: they count every process it lists, which only a
+//! sandbox's own process namespace bounds to the attempt. A suspending
+//! backend runs Linux sandboxes. On a host with no `/proc`, macOS among
+//! them, those checks cannot be made, so there a sandbox is always
+//! [`State::Busy`], never quiescent or lost.
 
 use crate::process::{self, Limits};
 use serde::{Deserialize, Serialize};
@@ -424,8 +431,16 @@ pub fn attempt_processes(
     proc_root: &Path,
     exclude: &BTreeSet<u32>,
 ) -> Result<Vec<Process>, String> {
-    let entries = std::fs::read_dir(proc_root)
-        .map_err(|e| format!("reading {}: {e}", proc_root.display()))?;
+    let entries = std::fs::read_dir(proc_root).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "there is no {}: the attempt's processes are read from a Linux sandbox's /proc",
+                proc_root.display()
+            )
+        } else {
+            format!("reading {}: {e}", proc_root.display())
+        }
+    })?;
     let mut out = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("listing {}: {e}", proc_root.display()))?;

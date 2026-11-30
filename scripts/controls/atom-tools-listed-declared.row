@@ -1,0 +1,1 @@
+atom-tools-listed-declared|crates/atomic-core/src/codex.rs|            if self.declares(spec.name) {|            if true { // CONTROL_OFF|-p atomic-agentic --test graph_work_loop -- an_atoms_tools_atomic_declaration_chooses_its_graph_tools
