@@ -62,6 +62,7 @@ use crate::graph_claim::{
 };
 use crate::metering::{BudgetPlan, RunBudget};
 use crate::model_policy::{LaneChoice, LanePolicySource};
+use crate::workflow_tools::{StartIntent, Tools as WorkflowAndGraphTools, WorkflowTools};
 use crate::workflows::propose_at;
 use atomic_core::artifact::{ArtifactError, ArtifactRef, ArtifactStore, LocalStore, Provenance};
 use atomic_core::astro::StepClock;
@@ -104,6 +105,9 @@ pub const PIPELINE: &str = "atomic.pipeline";
 pub const GRAPH_PIPELINE: &str = "atomic.graph.pipeline.v1";
 /// One concurrently running graph item, with its own durable step sequence.
 pub const GRAPH_LANE: &str = "atomic.graph.lane.v1";
+/// A run a model's `workflow_start` asked for, once the step that asked was
+/// accepted (see [`crate::workflow_tools`]).
+pub const STARTED_PIPELINE: &str = "atomic.pipeline.started.v1";
 
 /// The layout of the durable steps `run_pipeline` records, stamped on every
 /// run as its version. The engine recovers and dequeues only runs of its own
@@ -547,6 +551,124 @@ pub struct Pipeline {
     /// run that changes no code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixture: Option<atomic_core::fixture::FixtureBinding>,
+    /// The workflows its atoms may start with `workflow_start`, by name, as
+    /// they were prepared when the run was (see [`pin_startable`]): a run
+    /// starts only what it began with.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub startable: BTreeMap<String, Pipeline>,
+}
+
+/// Start the workflows an accepted step's turn asked to start with
+/// `workflow_start`, recorded in its candidate's `metadata` as
+/// `workflow_starts`, each under the id the tool gave it, as a child of this
+/// run, charged to this run's caps `caps` as well as its own. The tool
+/// checked each against the workflows this run pinned and their input
+/// schemas; a start whose workflow is not pinned fails the run.
+async fn start_workflows<C: WorkflowContext>(
+    ctx: &C,
+    pipeline: &Pipeline,
+    caps: &atomic_core::budget::Resolved,
+    step: &str,
+    metadata: &Value,
+) -> Result<()> {
+    let Some(starts) = metadata.get("workflow_starts") else {
+        return Ok(());
+    };
+    let starts: Vec<StartIntent> = serde_json::from_value(starts.clone())
+        .map_err(|error| failed(format!("step `{step}`: its workflow starts: {error}")))?;
+    for start in starts {
+        let pinned = pipeline.startable.get(&start.workflow).ok_or_else(|| {
+            failed(format!(
+                "step `{step}` asked to start `{}`, which this run did not pin",
+                start.workflow
+            ))
+        })?;
+        ctx.start_child_as::<_, Value>(
+            STARTED_PIPELINE,
+            &start.id,
+            StartedRun {
+                run: PipelineRun {
+                    pipeline: pinned.clone(),
+                    input: start.input,
+                },
+                started_by: StartedBy {
+                    run: ctx.workflow_id().to_owned(),
+                    caps: caps.clone(),
+                },
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Who started a run with `workflow_start`: the run, and its run budget's
+/// caps, which the started run's model calls are charged to as well.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StartedBy {
+    /// The starting run.
+    pub run: String,
+    /// Its run caps, as it pinned them.
+    pub caps: atomic_core::budget::Resolved,
+}
+
+/// A run `workflow_start` asked for: the workflow and its input, and who
+/// started it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StartedRun {
+    /// What to run.
+    #[serde(flatten)]
+    pub run: PipelineRun,
+    /// Who started it.
+    pub started_by: StartedBy,
+}
+
+/// Pin, into `pipeline`, every workflow its atoms list under
+/// `tools.atomic`'s `workflow_start`, prepared from `workflows` (by name)
+/// with `prepare_one`. Refused: a listed workflow `workflows` does not
+/// have, or one whose own atoms list workflows to start, which a started
+/// run may not do at this version of atomic.
+pub fn pin_startable(
+    pipeline: &mut Pipeline,
+    mut prepare_one: impl FnMut(&str) -> std::result::Result<Option<Pipeline>, PrepareError>,
+) -> std::result::Result<(), PrepareError> {
+    let fail = |message: String| PrepareError {
+        workflow: pipeline.name.clone(),
+        message,
+    };
+    let mut listed: Vec<(String, String)> = Vec::new();
+    for atom in pipeline.atoms.values() {
+        for name in atom.startable_workflows() {
+            listed.push((atom.name.clone(), name));
+        }
+    }
+    let mut startable = BTreeMap::new();
+    for (atom, name) in listed {
+        if startable.contains_key(&name) {
+            continue;
+        }
+        // `scripts/controls/workflow-start-pinned.row` switches this off.
+        let Some(prepared) = prepare_one(&name)? else {
+            return Err(fail(format!(
+                "atom `{atom}` may start the workflow `{name}`, which the project does not have"
+            )));
+        };
+        let nested = prepared
+            .atoms
+            .values()
+            .find(|a| !a.startable_workflows().is_empty());
+        // `scripts/controls/workflow-start-not-nested.row` switches this off.
+        if let Some(nested) = nested {
+            return Err(fail(format!(
+                "atom `{atom}` may start the workflow `{name}`, whose atom `{}` may start \
+                 workflows too: a started run cannot start runs at this version of atomic",
+                nested.name
+            )));
+        }
+        startable.insert(name, prepared);
+    }
+    pipeline.startable = startable;
+    Ok(())
 }
 
 /// Operator-selected, local Cargo inputs for a trial check. The registry is
@@ -1477,6 +1599,7 @@ pub fn prepare(
         budgets: None,
         pins,
         fixture: None,
+        startable: BTreeMap::new(),
     })
 }
 
@@ -1744,6 +1867,7 @@ async fn run_pipeline<C: WorkflowContext>(
     review_routing: bool,
     graph_lanes: usize,
     preclaimed: Option<GraphLaneClaim>,
+    started_by: Option<StartedBy>,
 ) -> Result<Value> {
     let id = ctx.workflow_id().to_owned();
     let mut caches = None;
@@ -1760,6 +1884,7 @@ async fn run_pipeline<C: WorkflowContext>(
         review_routing,
         graph_lanes,
         preclaimed,
+        started_by,
     )
     .await;
     if let Some(caches) = caches {
@@ -1819,11 +1944,29 @@ async fn run_pipeline_in<C: WorkflowContext>(
     review_routing: bool,
     graph_lanes: usize,
     preclaimed: Option<GraphLaneClaim>,
+    started_by: Option<StartedBy>,
 ) -> Result<Value> {
     if !(1..=16).contains(&graph_lanes) || (graph_lanes > 1 && graph_epic.is_none()) {
         return Err(failed(
             "graph lanes require an epic and a count from 1 to 16".into(),
         ));
+    }
+    // A graph run publishes through its own transaction, which starts no
+    // workflow: one whose atoms may start workflows is refused rather than
+    // run with their starts dropped.
+    let starts = run
+        .pipeline
+        .atoms
+        .values()
+        .find(|a| !a.startable_workflows().is_empty());
+    let graph = graph_epic.is_some() || preclaimed.is_some();
+    // `scripts/controls/workflow-start-not-graph.row` switches this off.
+    if graph && let Some(atom) = starts {
+        return Err(failed(format!(
+            "atom `{}` may start workflows, which a graph run does not offer at this version of \
+             atomic",
+            atom.name
+        )));
     }
     let PipelineRun {
         mut pipeline,
@@ -2088,10 +2231,15 @@ async fn run_pipeline_in<C: WorkflowContext>(
             )
             .log();
     }
-    let budget = match &preclaimed {
-        Some(claim) => RunBudget::pinned(ledger, &plan).under_parent_run(&claim.parent, &plan),
-        None => RunBudget::pinned(ledger, &plan),
+    // A started run's model calls are charged to the run that started it
+    // as well, so it spends no more than that run has left.
+    // `scripts/controls/workflow-start-budget.row` switches this off.
+    let budget = match (&preclaimed, &started_by) {
+        (Some(claim), _) => RunBudget::pinned(ledger, &plan).under_parent_run(&claim.parent, &plan),
+        (None, Some(by)) => RunBudget::pinned(ledger, &plan).under_run(&by.run, &by.caps),
+        (None, None) => RunBudget::pinned(ledger, &plan),
     };
+    let run_caps = plan.run.clone();
     let (caps, models, exec_caps) = (plan.atoms, plan.models, plan.exec);
     let mut steps = Map::new();
     // What each finished step's output is typed by, for CEL.
@@ -3047,6 +3195,13 @@ async fn run_pipeline_in<C: WorkflowContext>(
             output,
             metadata: candidate.proposal.metadata,
         };
+        // What its accepted turn asked to start, now that it is accepted. A
+        // replay starts nothing.
+        // `scripts/controls/workflow-start-replay.row` switches this off.
+        if replay.is_none() {
+            // `scripts/controls/workflow-start-accepted.row` switches this off.
+            start_workflows(&ctx, &pipeline, &run_caps, &step.id, &published.metadata).await?;
+        }
         if admitted_base.is_none() {
             admitted_base = first_worktree_base;
         }
@@ -3873,6 +4028,13 @@ async fn turn<C: WorkflowContext>(
     } else {
         None
     };
+    // The input schemas of the workflows the run pinned for `workflow_start`.
+    let startable_inputs: BTreeMap<String, Value> = pipeline
+        .startable
+        .iter()
+        .map(|(name, pinned)| (name.clone(), pinned.input.clone()))
+        .collect();
+    let runs = services.runs.clone();
     // What an exec step's command hands over is held until the turn has
     // recorded the output that references it, then let go; and let go too
     // when the turn is dropped or panics before that.
@@ -3899,6 +4061,8 @@ async fn turn<C: WorkflowContext>(
         let trial_head = trial_head.clone();
         let lane_endpoint = lane_endpoint.clone();
         let graph_database = graph_database.clone();
+        let startable_inputs = startable_inputs.clone();
+        let runs = runs.clone();
         let place = place.clone();
         // In a replay, the step's recorded result, with no model call
         // and no command run; a step with none fails rather than run
@@ -4011,6 +4175,32 @@ async fn turn<C: WorkflowContext>(
             } else {
                 None
             };
+            // The workflow tools its file lists, for this attempt.
+            let attempt = u32::try_from(position.step_id)
+                .ok()
+                .and_then(|position| position.checked_add(1))
+                .ok_or_else(|| failed("the turn's position is invalid".into()))?;
+            let workflow_tools = atom.atomic_tools().and_then(|declared| {
+                WorkflowTools::new(
+                    &run_id,
+                    &id,
+                    attempt,
+                    &declared,
+                    &atom.startable_workflows(),
+                    &startable_inputs,
+                    runs.clone(),
+                )
+                .map(Arc::new)
+            });
+            let native_tools: Option<Arc<dyn atomic_core::codex::NativeToolHost>> =
+                match (graph_tools.clone(), workflow_tools.clone()) {
+                    (None, None) => None,
+                    (Some(graph), None) => Some(graph),
+                    (None, Some(workflow)) => Some(workflow),
+                    (Some(graph), Some(workflow)) => {
+                        Some(Arc::new(WorkflowAndGraphTools(vec![graph, workflow])))
+                    }
+                };
             let graph_attempt_step = id.clone();
             let proposal = match (tree, guard) {
                 (_, Some((_, _, opened, identity))) => {
@@ -4077,7 +4267,7 @@ async fn turn<C: WorkflowContext>(
                             snapshot.as_ref(),
                             repair.as_ref(),
                             &runtimes,
-                            None,
+                            native_tools.clone(),
                             host_brief.as_deref(),
                         )
                         .await
@@ -4095,7 +4285,7 @@ async fn turn<C: WorkflowContext>(
                         repair,
                         host_brief,
                         coding: t.coding,
-                        graph_tools: graph_tools.clone(),
+                        native_tools: native_tools.clone(),
                     };
                     in_worktree(worktrees, caches, request, call, runtimes, &place, bound).await
                 }
@@ -4112,6 +4302,16 @@ async fn turn<C: WorkflowContext>(
                     "graph_operations".into(),
                     serde_json::to_value(operations)
                         .map_err(|error| failed(format!("encode graph proposals: {error}")))?,
+                );
+            }
+            if let Some(workflow_tools) = &workflow_tools {
+                let Value::Object(metadata) = &mut proposal.metadata else {
+                    return Err(failed("an atom step's metadata is not an object".into()));
+                };
+                metadata.insert(
+                    "workflow_starts".into(),
+                    serde_json::to_value(workflow_tools.intents())
+                        .map_err(|error| failed(format!("encode workflow starts: {error}")))?,
                 );
             }
             let Value::Object(metadata) = &mut proposal.metadata else {
@@ -7153,7 +7353,7 @@ struct StepCall {
     repair: Option<Value>,
     host_brief: Option<String>,
     coding: bool,
-    graph_tools: Option<Arc<GraphTurnTools>>,
+    native_tools: Option<Arc<dyn atomic_core::codex::NativeToolHost>>,
 }
 
 /// Run a step's atom in its worktree, reset to the step's base, and commit
@@ -7178,7 +7378,7 @@ async fn in_worktree(
         repair,
         host_brief,
         coding,
-        graph_tools,
+        native_tools,
     } = call;
     let step = request.step.clone();
     let finished = contained(async move {
@@ -7209,9 +7409,7 @@ async fn in_worktree(
                     snapshot.as_ref(),
                     repair.as_ref(),
                     &here,
-                    graph_tools
-                        .clone()
-                        .map(|tools| tools as Arc<dyn atomic_core::codex::NativeToolHost>),
+                    native_tools.clone(),
                     host_brief.as_deref(),
                 )
                 .await
@@ -7390,16 +7588,50 @@ pub struct Services {
     /// The public context settings a step whose atom declares a context is
     /// resolved from, once per run and step; `None` refuses such a step.
     pub context: Option<atomic_core::context::DispatchSettings>,
+    /// Where `workflow_status` reads runs' status from: the runtime's own
+    /// store, which [`register_pipeline`] sets.
+    pub runs: Option<atomic_durable::RunReader>,
 }
 
 /// Register `run_pipeline` on `rt`, metering model calls against `rt`'s
 /// usage ledger.
 pub fn register_pipeline<R: DurableRuntime>(rt: &mut R, services: Services) {
+    let mut services = services;
+    services.runs = Some(rt.runs());
     let services = Arc::new(services);
     let ledger = rt.ledger();
     let (graph_services, graph_ledger) = (services.clone(), ledger.clone());
     let (lane_services, lane_ledger) = (services.clone(), ledger.clone());
     let (replaying, replay_ledger) = (services.clone(), ledger.clone());
+    let (started_services, started_ledger) = (services.clone(), ledger.clone());
+    rt.register(
+        STARTED_PIPELINE,
+        move |ctx: R::Context, started: StartedRun| {
+            let StartedRun { run, started_by } = started;
+            let span = crate::telemetry::workflow_span(&run.pipeline.name, ctx.workflow_id());
+            let id = ctx.workflow_id().to_owned();
+            let why = atomic_core::usage::Why::default();
+            let traced = crate::telemetry::traced(
+                span,
+                why.clone(),
+                run_pipeline(
+                    ctx,
+                    run,
+                    started_services.clone(),
+                    started_ledger.clone(),
+                    None,
+                    why,
+                    None,
+                    None,
+                    false,
+                    1,
+                    None,
+                    Some(started_by),
+                ),
+            );
+            crate::panics::caught(id, traced)
+        },
+    );
     rt.register(PIPELINE, move |ctx: R::Context, run: PipelineRun| {
         let span = crate::telemetry::workflow_span(&run.pipeline.name, ctx.workflow_id());
         let id = ctx.workflow_id().to_owned();
@@ -7420,6 +7652,7 @@ pub fn register_pipeline<R: DurableRuntime>(rt: &mut R, services: Services) {
                 None,
                 false,
                 1,
+                None,
                 None,
             ),
         );
@@ -7444,6 +7677,7 @@ pub fn register_pipeline<R: DurableRuntime>(rt: &mut R, services: Services) {
                 None,
                 false,
                 1,
+                None,
                 None,
             ),
         );
@@ -7476,6 +7710,7 @@ pub fn register_pipeline<R: DurableRuntime>(rt: &mut R, services: Services) {
                     model_source,
                     review_routing,
                     lanes,
+                    None,
                     None,
                 ),
             );
@@ -7518,6 +7753,7 @@ pub fn register_pipeline<R: DurableRuntime>(rt: &mut R, services: Services) {
                 review_routing,
                 1,
                 Some(claim),
+                None,
             )
             .await
         });

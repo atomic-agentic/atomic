@@ -742,29 +742,49 @@ capability.
 
 A codex atom's turn reaches atomic's tools through atomic's `atomic` MCP
 server. `tools.atomic` chooses them, by name, from the server's model-safe
-tools: `graph_ready`, `graph_show`, `graph_create`, `graph_close`,
-`graph_dep_add` and `graph_remember`.
+tools: the graph tools `graph_ready`, `graph_show`, `graph_create`,
+`graph_close`, `graph_dep_add` and `graph_remember`, and the workflow tools
+`workflow_status` and `{ workflow_start: [workflows] }`.
 
 ```ts
 export const config: AtomConfig<Input, Output> = {
   kind: 'codex',
   sandbox: 'workspace-write',
-  tools: { atomic: ['graph_show', 'graph_create'] },
+  tools: { atomic: ['graph_show', 'workflow_status', { workflow_start: ['triage'] }] },
 };
 ```
 
 - **No `tools.atomic`:** the turn gets what atomic gives every codex atom's
   turn. A step that claims a graph item in its own worktree is offered all
-  six graph tools; any other turn is offered none.
+  six graph tools; any other turn is offered none, and never a workflow tool.
 - **A list:** the turn is offered exactly the listed tools, and a call to any
   other is refused. An empty list offers none, even to a step that claims a
   graph item. A step that would not be given a listed tool fails before its
   turn starts, naming the tool. The graph tools are given only to a codex
   step that claims a graph item in its own worktree.
+- **`workflow_start`** names the workflows the turn may start. Calling it
+  with one of them and an input that fits that workflow's input schema starts
+  nothing yet: it answers with the run's id, `<run>+start.<step>.<attempt>.<n>`,
+  and the run starts once the step's result is accepted, after its review and
+  any repair round, at most eight per attempt. A repeated or recovered step
+  starts nothing twice; an attempt that is sent back or fails, and a run that
+  stops before its step is accepted, start nothing. The started run's input is
+  `external` data, as every workflow's input is, and each model call it makes
+  is charged to the run that started it as well as to its own budget, so it
+  cannot spend more than that run has left; when that run has nothing left,
+  the started run parks. The listed workflows are pinned with the run when it
+  starts. `atomic check` refuses a listed workflow the project does not have;
+  a run is refused when a listed workflow's own atoms list workflows to start
+  (a started run cannot start runs at this version), and so is a graph run
+  whose atoms list workflows to start.
+- **`workflow_status`** reads where the turn's own run, or a run it started,
+  is: `running`, `not started`, `succeeded`, `failed` with its error, or
+  `stopped`. Any other run's id is refused.
 - **Refused when the atom loads**, naming the entry: a name that is not one
-  of these six (a human-only action of `atomic-admin`, such as
-  `gate_approve`, is named as such), a name listed twice, an entry that is not
-  a name, an `atomic` that is not a list, a `tools` that is not a map,
+  of these (a human-only action of `atomic-admin`, such as `gate_approve`,
+  is named as such), a name listed twice, `workflow_start` without its
+  workflows, an empty or repeated workflow list, an entry that is not a name
+  or that map, an `atomic` that is not a list, a `tools` that is not a map,
   `tools.atomic` on a lite or exec atom, and any other kind of tools, such as
   OpenAPI or MCP tools, which this version does not offer yet.
 

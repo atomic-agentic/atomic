@@ -630,6 +630,7 @@ async fn engine_at_with_endpoint(
                 trial_denied: Vec::new(),
                 budgets: Arc::new(BudgetSettings::default()),
                 context: None,
+                runs: None,
             },
         );
     }
@@ -7683,5 +7684,47 @@ fn an_atoms_tools_atomic_declaration_chooses_its_graph_tools() {
                 "declared {declared:?}"
             );
         }
+    });
+}
+
+/// A graph run publishes through its own transaction, which starts no
+/// workflow: a graph run whose atom may start workflows is refused before
+/// any model call, rather than run with its starts dropped.
+#[test]
+fn a_graph_run_refuses_an_atom_that_may_start_workflows() {
+    on_codex_runtime(async {
+        let model = FakeModel::start(vec![Reply::Text(r#"{"done":true}"#.into())])
+            .await
+            .expect("scripted answer");
+        let root = scratch("graph-workflow-start");
+        let _ = seed(&root).await;
+        leave_one_work_child(&root).await;
+        let project = root.join("project");
+        let atom = project.join("atoms/fix-item.atom.astro");
+        let source = std::fs::read_to_string(&atom).expect("atom");
+        std::fs::write(
+            &atom,
+            source.replace(
+                "sandbox: 'workspace-write' }",
+                "sandbox: 'workspace-write', tools: { atomic: [{ workflow_start: ['fix'] }] } }",
+            ),
+        )
+        .expect("declaring atom");
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-q", "-m", "workflow start"]);
+        let base = git(&project, &["rev-parse", "HEAD"]);
+        let (r, u, b) = (root.clone(), model.base_url(), base);
+        let _finished = tokio::task::spawn_blocking(move || child(&r, &u, &b, "start", None))
+            .await
+            .expect("graph child");
+        let result = std::fs::read_to_string(root.join("result.txt")).expect("run result");
+        assert!(
+            result.contains(
+                "atom `fix-item` may start workflows, which a graph run does not offer at this \
+                 version of atomic"
+            ),
+            "{result}"
+        );
+        assert_eq!(model.calls(), 0, "nothing reached the model");
     });
 }

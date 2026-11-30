@@ -29,7 +29,7 @@
 
 use atomic_app::pipeline::{
     PIPELINE, Pinned, Pipeline, PipelineRun, ProjectWorktrees, REPLAY, SNAPSHOT_MEDIA_TYPE,
-    Services, Step, pin_budgets, prepare, register_pipeline, replay_of,
+    Services, Step, pin_budgets, pin_startable, prepare, register_pipeline, replay_of,
 };
 use atomic_core::artifact::{ArtifactRef, ArtifactStore, LocalStore};
 use atomic_core::budget::{BudgetSettings, CallBound, Price};
@@ -606,6 +606,7 @@ async fn engine_built_with_trial(
                     project: json!({"id": "notes-1", "name": "notes"}),
                 }
             }),
+            runs: None,
         },
     );
     rt.launch().await.expect("launch");
@@ -1134,6 +1135,10 @@ fn pipeline_child() {
                 "start" => PipelineRun {
                     pipeline: load(&project, "triage.workflow.yaml", TRIAGE),
                     input: json!({"text": "Exporting a file named café.txt crashes the app."}),
+                },
+                "start-asks" => PipelineRun {
+                    pipeline: asks_pipeline(&project, ""),
+                    input: json!({"text": "Accents crash the export."}),
                 },
                 "start-legacy-context" => {
                     let mut pipeline = load(&project, "triage.workflow.yaml", TRIAGE);
@@ -13695,4 +13700,625 @@ fn an_exec_step_whose_store_is_held_while_its_inputs_are_given_is_run_again() {
             .await
             .expect("shutdown");
     });
+}
+
+/// The note project with `ask-followup`, a codex atom whose file lets it
+/// start the workflow `follow-up` and read where runs are, and `follow-up`
+/// itself, which reads a note.
+fn asks_project(dir: &Path) -> PathBuf {
+    let project = project(dir);
+    write_atom(
+        &project,
+        "ask-followup",
+        "Ask for a follow-up on the note.\nNote: {input.text}",
+        object(json!({"text": {"type": "string"}})),
+        object(json!({"done": {"type": "boolean"}})),
+    );
+    let file = project.join("atoms/ask-followup.atom.astro");
+    let source = std::fs::read_to_string(&file).expect("atom");
+    std::fs::write(
+        &file,
+        source.replace(
+            "{ description: 'ask-followup' }",
+            "{ description: 'ask-followup', kind: 'codex', tools: { atomic: ['workflow_status', \
+             { workflow_start: ['follow-up'] }] } }",
+        ),
+    )
+    .expect("declaring atom");
+    project
+}
+
+const FOLLOW_UP: &str = "\
+atomic: 1
+name: follow-up
+input: { $ref: ../atoms/read-note.input.schema.json }
+output: { $ref: ../atoms/read-note.output.schema.json }
+steps:
+  read:
+    atom: read-note
+    with: { text: input.text }
+returns: steps.read.output
+";
+
+/// The workflow `asks`, whose one step `ask` runs `ask-followup`, with
+/// `extra` after its steps, prepared with `follow-up` pinned as atomic run
+/// pins it.
+fn asks_pipeline(project: &Path, extra: &str) -> Pipeline {
+    let mut pipeline = load(
+        project,
+        "asks.workflow.yaml",
+        &format!(
+            "atomic: 1
+name: asks
+input: {{ $ref: ../atoms/ask-followup.input.schema.json }}
+output: {{ $ref: ../atoms/ask-followup.output.schema.json }}
+steps:
+  ask:
+    atom: ask-followup
+    with: {{ text: input.text }}
+{extra}returns: steps.ask.output
+"
+        ),
+    );
+    pin_startable(&mut pipeline, |name| {
+        Ok((name == "follow-up").then(|| load(project, "follow-up.workflow.yaml", FOLLOW_UP)))
+    })
+    .expect("pins follow-up");
+    pipeline
+}
+
+/// What the last tool call a model request answers returned, as JSON, or
+/// as its text when it is not JSON.
+fn last_tool_output(request: &Value) -> Option<Value> {
+    let output = request["input"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|entry| entry["type"] == "function_call_output")?
+        .get("output")?
+        .clone();
+    // A string, or a list of text parts.
+    let output = match output {
+        Value::String(text) => text,
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let output = output
+        .split_once("\nOutput:\n")
+        .map_or(output.as_str(), |(_, o)| o)
+        .to_owned();
+    Some(serde_json::from_str(&output).unwrap_or(Value::String(output)))
+}
+
+/// The run a `workflow_start` receipt names.
+fn started_id(request: &Value) -> String {
+    let receipt = last_tool_output(request).expect("a tool's output");
+    receipt["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run id in {receipt}"))
+        .to_owned()
+}
+
+/// The runs `run` started as children, by id, from its recorded steps.
+async fn children_of(rt: &Durare, run: &str) -> Vec<String> {
+    rt.steps(run)
+        .await
+        .expect("steps")
+        .into_iter()
+        .filter_map(|s| s.child_workflow_id)
+        .collect()
+}
+
+/// A model's `workflow_start` asks for a listed workflow; it starts once the
+/// step is accepted, under the id the tool named, as a child of the run,
+/// with its input as external data. Until then `workflow_status` says it has
+/// not started.
+#[test]
+fn a_listed_workflow_starts_once_its_step_is_accepted() {
+    on_codex_runtime(async {
+        let dir = scratch("workflow-start");
+        let project = asks_project(&dir);
+        let pipeline = asks_pipeline(&project, "");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let model = FakeModel::respond(move |request| {
+            match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Reply::McpTool {
+                    server: "atomic".into(),
+                    name: "workflow_start".into(),
+                    arguments: json!({"workflow": "follow-up",
+                        "input": {"text": "Accents crash the export."}}),
+                },
+                1 => Reply::McpTool {
+                    server: "atomic".into(),
+                    name: "workflow_status".into(),
+                    arguments: json!({"run_id": started_id(request)}),
+                },
+                2 => Reply::Text(r#"{"done": true}"#.into()),
+                3 => Reply::Text(READ.into()),
+                _ => Reply::Text("unexpected extra model call".into()),
+            }
+        })
+        .await
+        .expect("fake model");
+        let rt = engine(&dir, &model.base_url()).await;
+        let run = PipelineRun {
+            pipeline,
+            input: json!({"text": "Accents crash the export."}),
+        };
+        rt.start(PIPELINE, "asks-1", run).await.expect("start");
+        let out: Value = rt.result("asks-1").await.expect("finishes");
+        assert_eq!(out, json!({"done": true}));
+        let requests = model.requests();
+        let child = started_id(&requests[1]);
+        assert!(child.starts_with("asks-1+start.ask."), "{child}");
+        assert_eq!(
+            last_tool_output(&requests[2]).expect("status"),
+            json!({"run_id": child, "status": "not started"}),
+            "nothing starts before the step is accepted"
+        );
+        let started: Value = rt.result(&child).await.expect("the started run finishes");
+        assert_eq!(started, serde_json::from_str::<Value>(READ).expect("json"));
+        assert_eq!(
+            children_of(&rt, "asks-1").await,
+            std::slice::from_ref(&child)
+        );
+        assert_eq!(model.calls(), 4, "the step's turn, then the started run's");
+        let started_request = model.requests()[3].to_string();
+        assert!(
+            started_request.contains("Accents crash the export."),
+            "{started_request}"
+        );
+        assert!(
+            started_request.contains("external"),
+            "the started run's input is external data: {started_request}"
+        );
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A workflow the atom's file does not list cannot be started: the tool
+/// refuses it, and nothing starts.
+#[test]
+fn an_unlisted_workflow_is_refused_and_starts_nothing() {
+    on_codex_runtime(async {
+        let dir = scratch("workflow-start-unlisted");
+        let project = asks_project(&dir);
+        let pipeline = asks_pipeline(&project, "");
+        let model = FakeModel::start(vec![
+            Reply::McpTool {
+                server: "atomic".into(),
+                name: "workflow_start".into(),
+                arguments: json!({"workflow": "triage-note", "input": {"text": "x"}}),
+            },
+            Reply::McpTool {
+                server: "atomic".into(),
+                name: "workflow_status".into(),
+                arguments: json!({"run_id": "someone-elses-run"}),
+            },
+            Reply::Text(r#"{"done": true}"#.into()),
+        ])
+        .await
+        .expect("fake model");
+        let rt = engine(&dir, &model.base_url()).await;
+        let run = PipelineRun {
+            pipeline,
+            input: json!({"text": "x"}),
+        };
+        rt.start(PIPELINE, "asks-unlisted", run)
+            .await
+            .expect("start");
+        let out: Value = rt.result("asks-unlisted").await.expect("finishes");
+        assert_eq!(out, json!({"done": true}));
+        let requests = model.requests();
+        // The server checks the argument against the tool's schema, which
+        // lists only the workflows the atom may start, before the tool runs.
+        let refused = last_tool_output(&requests[1]).expect("refusal").to_string();
+        assert!(
+            refused.contains(r#"invalid tool argument at `/workflow`: \"triage-note\" is not one of \"follow-up\""#),
+            "{refused}"
+        );
+        let unread = last_tool_output(&requests[2]).expect("refusal").to_string();
+        assert!(
+            unread.contains("workflow_status reads only this run and the runs it started"),
+            "{unread}"
+        );
+        assert_eq!(
+            children_of(&rt, "asks-unlisted").await,
+            Vec::<String>::new()
+        );
+        assert_eq!(model.calls(), 3);
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A started run's model calls are charged to the run that started it: when
+/// that run has spent what its budget allows, the started run parks before
+/// its first call, naming the starting run's cap.
+#[test]
+fn a_started_run_cannot_spend_more_than_its_starting_run_has_left() {
+    on_codex_runtime(async {
+        let dir = scratch("workflow-start-budget");
+        let project = asks_project(&dir);
+        // Room for the asking turn's bound, and no more once it has spent.
+        let pipeline = asks_pipeline(&project, "budget:\n  tokens: 150\n");
+        let model = FakeModel::start(vec![
+            Reply::McpTool {
+                server: "atomic".into(),
+                name: "workflow_start".into(),
+                arguments: json!({"workflow": "follow-up", "input": {"text": "x"}}),
+            },
+            Reply::Text(r#"{"done": true}"#.into()),
+            Reply::Text(READ.into()),
+        ])
+        .await
+        .expect("fake model");
+        let rt = engine_with(&dir, &model.base_url(), small_calls()).await;
+        let run = PipelineRun {
+            pipeline,
+            input: json!({"text": "x"}),
+        };
+        rt.start(PIPELINE, "asks-tight", run).await.expect("start");
+        let out: Value = rt.result("asks-tight").await.expect("finishes");
+        assert_eq!(out, json!({"done": true}));
+        let child = started_id(&model.requests()[1]);
+        let park = nth_park(&rt, &child, 1).await;
+        assert!(park.reason.contains("run:asks-tight"), "{}", park.reason);
+        assert_eq!(model.calls(), 2, "the started run made no model call");
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// What an attempt its review sent back asked to start never starts; what
+/// the repair round that was accepted asked to start does.
+#[test]
+fn only_the_accepted_attempts_starts_run() {
+    on_codex_runtime(async {
+        let dir = scratch("workflow-start-repair");
+        let project = asks_project(&dir);
+        write_atom(
+            &project,
+            "check-ask",
+            "Approve only a second attempt.\nNote: {input.text}",
+            object(json!({"text": {"type": "string"}})),
+            object(json!({
+                "verdict": {"type": "string", "enum": ["approve", "request_changes", "reject"]},
+                "findings": {"type": "array", "items": object(json!({
+                    "file": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["blocker", "major", "minor", "nit"]},
+                    "message": {"type": "string"},
+                }))},
+            })),
+        );
+        let pipeline = asks_pipeline(&project, "").clone();
+        // The same workflow, its step reviewed once.
+        let reviewed = load(
+            &project,
+            "asks.workflow.yaml",
+            "atomic: 1
+name: asks
+input: { $ref: ../atoms/ask-followup.input.schema.json }
+output: { $ref: ../atoms/ask-followup.output.schema.json }
+steps:
+  ask:
+    atom: ask-followup
+    with: { text: input.text }
+    review:
+      reviewer: check-ask
+      with: { text: input.text }
+      rounds: 1
+returns: steps.ask.output
+",
+        );
+        let mut reviewed = reviewed;
+        reviewed.startable = pipeline.startable;
+        let start = |text: &str| Reply::McpTool {
+            server: "atomic".into(),
+            name: "workflow_start".into(),
+            arguments: json!({"workflow": "follow-up", "input": {"text": text}}),
+        };
+        let model = FakeModel::start(vec![
+            start("first attempt"),
+            Reply::Text(r#"{"done": true}"#.into()),
+            Reply::Text(
+                r#"{"verdict": "request_changes", "findings": [{"file": "note", "severity": "major", "message": "again"}]}"#
+                    .into(),
+            ),
+            start("second attempt"),
+            Reply::Text(r#"{"done": true}"#.into()),
+            Reply::Text(r#"{"verdict": "approve", "findings": []}"#.into()),
+            Reply::Text(READ.into()),
+        ])
+        .await
+        .expect("fake model");
+        let rt = engine(&dir, &model.base_url()).await;
+        let run = PipelineRun {
+            pipeline: reviewed,
+            input: json!({"text": "x"}),
+        };
+        rt.start(PIPELINE, "asks-repaired", run)
+            .await
+            .expect("start");
+        let out: Value = rt.result("asks-repaired").await.expect("finishes");
+        assert_eq!(out, json!({"done": true}));
+        let requests = model.requests();
+        let (first, second) = (started_id(&requests[1]), started_id(&requests[4]));
+        assert_ne!(first, second);
+        let started: Value = rt.result(&second).await.expect("the accepted start runs");
+        assert_eq!(started, serde_json::from_str::<Value>(READ).expect("json"));
+        assert_eq!(
+            rt.status(&first).await.expect("status"),
+            None,
+            "the sent-back attempt's start never ran"
+        );
+        assert_eq!(children_of(&rt, "asks-repaired").await, [second]);
+        assert!(model.requests()[6].to_string().contains("second attempt"));
+        assert_eq!(model.calls(), 7);
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A process killed after the step is accepted and its workflow started
+/// starts nothing again when its run is recovered: the start is keyed by the
+/// step's position, and the step's turn is not run again.
+#[test]
+fn a_recovered_run_starts_its_workflow_once() {
+    on_codex_runtime(async {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let model = FakeModel::respond(move |request| {
+            let text = request.to_string();
+            if text.contains("Ask for a follow-up") {
+                match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => Reply::McpTool {
+                        server: "atomic".into(),
+                        name: "workflow_start".into(),
+                        arguments: json!({"workflow": "follow-up",
+                            "input": {"text": "Accents crash the export."}}),
+                    },
+                    _ => Reply::Text(r#"{"done": true}"#.into()),
+                }
+            } else {
+                Reply::Text(READ.into())
+            }
+        })
+        .await
+        .expect("fake model");
+        let dir = scratch("workflow-start-killed");
+        asks_project(&dir);
+        let url = model.base_url();
+        let (d, u) = (dir.clone(), url.clone());
+        let status = tokio::task::spawn_blocking(move || {
+            child(
+                &d,
+                &u,
+                "start-asks",
+                "asks-killed",
+                Some("pipeline:after:ask"),
+            )
+        })
+        .await
+        .expect("child");
+        assert!(!status.success(), "the first process was killed: {status}");
+        let (d, u) = (dir.clone(), url.clone());
+        let status =
+            tokio::task::spawn_blocking(move || child(&d, &u, "recover", "asks-killed", None))
+                .await
+                .expect("child");
+        assert!(status.success(), "the second process finished: {status}");
+        let rt = engine(&dir, &url).await;
+        let children = children_of(&rt, "asks-killed").await;
+        assert_eq!(children.len(), 1, "{children:?}");
+        assert!(
+            children[0].starts_with("asks-killed+start.ask."),
+            "{children:?}"
+        );
+        let asked = model
+            .requests()
+            .iter()
+            .filter(|r| r.to_string().contains("Ask for a follow-up"))
+            .count();
+        assert_eq!(
+            asked, 2,
+            "the asking turn ran once: its tool call and its answer"
+        );
+        let started: Value = rt
+            .result(&children[0])
+            .await
+            .expect("the started run finishes");
+        assert_eq!(started, serde_json::from_str::<Value>(READ).expect("json"));
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A run stopped after its step's turn ran but before the step was
+/// accepted has started nothing: the turn's start is only an intent until
+/// the step is accepted.
+#[test]
+fn a_run_stopped_before_its_step_is_accepted_starts_nothing() {
+    on_codex_runtime(async {
+        let model = FakeModel::start(vec![
+            Reply::McpTool {
+                server: "atomic".into(),
+                name: "workflow_start".into(),
+                arguments: json!({"workflow": "follow-up",
+                    "input": {"text": "Accents crash the export."}}),
+            },
+            Reply::Text(r#"{"done": true}"#.into()),
+        ])
+        .await
+        .expect("fake model");
+        let dir = scratch("workflow-start-stopped");
+        asks_project(&dir);
+        let url = model.base_url();
+        let (d, u) = (dir.clone(), url.clone());
+        let status = tokio::task::spawn_blocking(move || {
+            child(
+                &d,
+                &u,
+                "start-asks",
+                "asks-stopped",
+                Some("pipeline:ran:ask"),
+            )
+        })
+        .await
+        .expect("child");
+        assert!(!status.success(), "the process stopped: {status}");
+        let child_id = started_id(&model.requests()[1]);
+        let rt = engine(&dir, &url).await;
+        assert_eq!(rt.status(&child_id).await.expect("status"), None);
+        assert_eq!(children_of(&rt, "asks-stopped").await, Vec::<String>::new());
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A replay of a run whose step started a workflow starts nothing: it
+/// serves the step's recorded result.
+#[test]
+fn a_replay_starts_no_workflow() {
+    on_codex_runtime(async {
+        let dir = scratch("workflow-start-replay");
+        let project = asks_project(&dir);
+        let model = FakeModel::start(vec![
+            Reply::McpTool {
+                server: "atomic".into(),
+                name: "workflow_start".into(),
+                arguments: json!({"workflow": "follow-up", "input": {"text": "x"}}),
+            },
+            Reply::Text(r#"{"done": true}"#.into()),
+            Reply::Text(READ.into()),
+        ])
+        .await
+        .expect("fake model");
+        let rt = engine(&dir, &model.base_url()).await;
+        let run = PipelineRun {
+            pipeline: asks_pipeline(&project, ""),
+            input: json!({"text": "x"}),
+        };
+        rt.start(PIPELINE, "recorded", run).await.expect("start");
+        let _: Value = rt.result("recorded").await.expect("finishes");
+        let child = started_id(&model.requests()[1]);
+        let _: Value = rt.result(&child).await.expect("the started run finishes");
+        let replay = replay_of(&rt, "recorded").await.expect("a replay");
+        rt.start(REPLAY, "replayed", replay).await.expect("start");
+        let _: Value = rt.result("replayed").await.expect("the replay finishes");
+        assert_eq!(children_of(&rt, "replayed").await, Vec::<String>::new());
+        assert_eq!(model.calls(), 3, "the replay called no model");
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A workflow an atom lists is pinned with its run; one the project does
+/// not have, or one whose own atoms may start workflows, is refused when
+/// the run is prepared.
+#[test]
+fn workflows_to_start_are_pinned_and_never_nest() {
+    let dir = scratch("workflow-start-pinned");
+    let project = asks_project(&dir);
+    let mut pipeline = load(
+        &project,
+        "asks.workflow.yaml",
+        "atomic: 1
+name: asks
+input: { $ref: ../atoms/ask-followup.input.schema.json }
+output: { $ref: ../atoms/ask-followup.output.schema.json }
+steps:
+  ask:
+    atom: ask-followup
+    with: { text: input.text }
+returns: steps.ask.output
+",
+    );
+    let missing = pin_startable(&mut pipeline.clone(), |_| Ok(None)).expect_err("missing");
+    assert_eq!(
+        missing.message,
+        "atom `ask-followup` may start the workflow `follow-up`, which the project does not have"
+    );
+    // A started workflow that would start workflows itself.
+    let nesting = pin_startable(&mut pipeline.clone(), |_| {
+        Ok(Some(load(
+            &project,
+            "nesting.workflow.yaml",
+            "atomic: 1
+name: follow-up
+input: { $ref: ../atoms/ask-followup.input.schema.json }
+output: { $ref: ../atoms/ask-followup.output.schema.json }
+steps:
+  ask:
+    atom: ask-followup
+    with: { text: input.text }
+returns: steps.ask.output
+",
+        )))
+    })
+    .expect_err("nesting");
+    assert_eq!(
+        nesting.message,
+        "atom `ask-followup` may start the workflow `follow-up`, whose atom `ask-followup` may \
+         start workflows too: a started run cannot start runs at this version of atomic"
+    );
+    pin_startable(&mut pipeline, |name| {
+        Ok((name == "follow-up").then(|| load(&project, "follow-up.workflow.yaml", FOLLOW_UP)))
+    })
+    .expect("pins");
+    assert_eq!(pipeline.startable.keys().collect::<Vec<_>>(), ["follow-up"]);
+}
+
+/// `atomic check` refuses an atom that may start a workflow the project
+/// does not have, naming it.
+#[test]
+fn atomic_check_refuses_a_workflow_to_start_the_project_does_not_have() {
+    // Outside the system's temporary directory, where atomic keeps no state.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pipeline-workflow-start-check");
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["project/atoms", "project/workflows"] {
+        std::fs::create_dir_all(dir.join(sub)).expect("scratch");
+    }
+    let project = asks_project(&dir);
+    std::fs::write(project.join("workflows/follow-up.workflow.yaml"), FOLLOW_UP).expect("wf");
+    let check = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_atomic"))
+            .arg("check")
+            .current_dir(&project)
+            .env("ATOMIC_HOME", dir.join("state"))
+            .env("ATOMIC_DETECT_OLLAMA_ADDR", "127.0.0.1:9")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("OPENAI_BASE_URL")
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .output()
+            .expect("atomic check")
+    };
+    let checked = check();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    std::fs::remove_file(project.join("workflows/follow-up.workflow.yaml")).expect("remove");
+    let refused = check();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "`tools.atomic` lets the atom start the workflow `follow-up`, which the project does \
+             not have"
+        ),
+        "{stderr}"
+    );
 }

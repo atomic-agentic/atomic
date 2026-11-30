@@ -684,6 +684,7 @@ pub async fn open(
             // No context settings yet: a step whose atom declares a public
             // context is refused rather than resolved from nothing.
             context: None,
+            runs: None,
         },
     );
     crate::delivery::register_delivery(&mut rt, state.clone());

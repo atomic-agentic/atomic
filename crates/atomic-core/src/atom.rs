@@ -117,10 +117,30 @@ impl Atom {
         Some(
             names
                 .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
+                .filter_map(|entry| match entry {
+                    Value::String(name) => Some(name.clone()),
+                    Value::Object(o) if o.contains_key("workflow_start") => {
+                        Some("workflow_start".to_owned())
+                    }
+                    _ => None,
+                })
                 .collect(),
         )
+    }
+
+    /// The workflows its `tools.atomic` lets it start (`{ workflow_start:
+    /// [names] }`), as loading checked them; none when it lists none.
+    pub fn startable_workflows(&self) -> Vec<String> {
+        self.frontmatter
+            .pointer("/tools/atomic")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("workflow_start")?.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Its `effects.external` declaration, if it makes one.
@@ -226,11 +246,31 @@ fn check_tools(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (S
         let mut seen = Vec::new();
         for (i, entry) in names.iter().enumerate() {
             let pointer = format!("/tools/atomic/{i}");
-            let Some(name) = entry.as_str() else {
-                return Err((
-                    pointer,
-                    "`tools.atomic` is a list of tool names, such as `['graph_show']`".into(),
-                ));
+            let name = match entry {
+                Value::String(name) => {
+                    // `scripts/controls/atom-tools-start-lists.row` switches this off.
+                    if name == "workflow_start" {
+                        return Err((
+                            pointer,
+                            "`tools.atomic` names `workflow_start` without the workflows it may \
+                             start: write `{ workflow_start: ['name'] }`"
+                                .into(),
+                        ));
+                    }
+                    name.as_str()
+                }
+                Value::Object(o) if o.len() == 1 && o.contains_key("workflow_start") => {
+                    check_startable(&o["workflow_start"], &format!("{pointer}/workflow_start"))?;
+                    "workflow_start"
+                }
+                _ => {
+                    return Err((
+                        pointer,
+                        "`tools.atomic` is a list of tool names, such as `['graph_show']`, and \
+                         `{ workflow_start: [workflows] }`"
+                            .into(),
+                    ));
+                }
             };
             let human_only = crate::admin::TOOLS.iter().any(|t| t.name == name);
             // `scripts/controls/atom-tools-admin.row` switches this off.
@@ -259,6 +299,33 @@ fn check_tools(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (S
             }
             seen.push(name);
         }
+    }
+    Ok(())
+}
+
+/// Check `workflow_start`'s list at `pointer`: one or more workflow names,
+/// each listed once.
+fn check_startable(list: &Value, pointer: &str) -> Result<(), (String, String)> {
+    let names = match list.as_array() {
+        Some(names) if !names.is_empty() => names,
+        _ => {
+            return Err((
+                pointer.to_owned(),
+                "`workflow_start` lists the workflows it may start, such as `['triage']`".into(),
+            ));
+        }
+    };
+    let mut listed = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let pointer = format!("{pointer}/{i}");
+        let Some(name) = name.as_str().filter(|n| !n.is_empty()) else {
+            return Err((pointer, "a workflow's name is a non-empty string".into()));
+        };
+        // `scripts/controls/atom-tools-start-once.row` switches this off.
+        if listed.contains(&name) {
+            return Err((pointer, format!("`workflow_start` names `{name}` twice")));
+        }
+        listed.push(name);
     }
     Ok(())
 }

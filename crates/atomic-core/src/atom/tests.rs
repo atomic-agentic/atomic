@@ -269,7 +269,21 @@ fn tools_atomic_names_model_safe_tools() {
         let atom = load(&root.join("test.atom.astro"), &mut Registry::new()).expect(config);
         let _ = std::fs::remove_dir_all(root);
         assert_eq!(atom.atomic_tools(), chosen, "{config}");
+        assert_eq!(atom.startable_workflows(), Vec::<String>::new(), "{config}");
     }
+    let root = untyped(
+        "{kind:'codex',tools:{atomic:['workflow_status',{workflow_start:['triage','fix']}]}}",
+    );
+    let atom = load(&root.join("test.atom.astro"), &mut Registry::new()).expect("workflow tools");
+    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(
+        atom.atomic_tools(),
+        Some(vec![
+            "workflow_status".to_owned(),
+            "workflow_start".to_owned()
+        ])
+    );
+    assert_eq!(atom.startable_workflows(), ["triage", "fix"]);
 }
 
 /// Anything else in a `tools` block fails `atomic check`, naming the entry.
@@ -280,7 +294,8 @@ fn tools_blocks_atomic_does_not_offer_fail_naming_the_entry() {
             "{kind:'codex',tools:{atomic:['graph_delete']}}",
             "/tools/atomic/0",
             "`tools.atomic` names `graph_delete`, which is not one of atomic's tools: graph_ready, \
-             graph_show, graph_create, graph_close, graph_dep_add, graph_remember",
+             graph_show, graph_create, graph_close, graph_dep_add, graph_remember, \
+             workflow_start, workflow_status",
         ),
         (
             "{kind:'codex',tools:{atomic:['graph_show','gate_approve']}}",
@@ -302,7 +317,40 @@ fn tools_blocks_atomic_does_not_offer_fail_naming_the_entry() {
         (
             "{kind:'codex',tools:{atomic:[3]}}",
             "/tools/atomic/0",
-            "`tools.atomic` is a list of tool names, such as `['graph_show']`",
+            "`tools.atomic` is a list of tool names, such as `['graph_show']`, and \
+             `{ workflow_start: [workflows] }`",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:['workflow_start']}}",
+            "/tools/atomic/0",
+            "`tools.atomic` names `workflow_start` without the workflows it may start: write \
+             `{ workflow_start: ['name'] }`",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:[{workflow_start:[]}]}}",
+            "/tools/atomic/0/workflow_start",
+            "`workflow_start` lists the workflows it may start, such as `['triage']`",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:[{workflow_start:['triage','triage']}]}}",
+            "/tools/atomic/0/workflow_start/1",
+            "`workflow_start` names `triage` twice",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:[{workflow_start:[3]}]}}",
+            "/tools/atomic/0/workflow_start/0",
+            "a workflow's name is a non-empty string",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:[{workflow_start:['triage'],deploy:true}]}}",
+            "/tools/atomic/0",
+            "`tools.atomic` is a list of tool names, such as `['graph_show']`, and \
+             `{ workflow_start: [workflows] }`",
+        ),
+        (
+            "{kind:'codex',tools:{atomic:['workflow_status',{workflow_start:['a']},'workflow_status']}}",
+            "/tools/atomic/2",
+            "`tools.atomic` names `workflow_status` twice",
         ),
         (
             "{kind:'codex',tools:{atomic:'graph_show'}}",

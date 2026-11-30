@@ -20,7 +20,9 @@
 //!
 //! The server lists only tools in [`MODEL_SAFE_TOOLS`]: graph reads and
 //! graph proposals, whose writes land in the attempt's private candidate
-//! batch and are never committed by the call. A thread whose tools offer any
+//! batch and are never committed by the call, and the workflow tools, whose
+//! starts are recorded with the attempt and made only once its step is
+//! accepted. A thread whose tools offer any
 //! other name does not start. Gate decisions, run control, taking an atom
 //! over and settling an `outcome_unknown` effect are human-only actions; they
 //! belong to a separate `atomic-admin` server behind a human credential, and
@@ -66,6 +68,8 @@ pub const MODEL_SAFE_TOOLS: &[&str] = &[
     "graph_close",
     "graph_dep_add",
     "graph_remember",
+    "workflow_start",
+    "workflow_status",
 ];
 
 /// The largest tool argument accepted, serialized.
