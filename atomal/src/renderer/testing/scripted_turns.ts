@@ -16,6 +16,8 @@ export interface ScriptedTurn {
   usage?: TurnPayload["usage"];
   /** Simulate an interruption after producing partial output and edits. */
   killedMidway?: boolean;
+  /** How long the turn runs before its entry is recorded. Default 5 ms. */
+  delayMs?: number;
 }
 
 // FakeHost infers Promise<never> for its rejecting turn stub. Widen it to the host method's type.
@@ -58,7 +60,7 @@ export class ScriptedTurns extends TurnHost {
       this.#timers.delete(timer);
       if (killed) this.discardedPartialWork.push(key);
       this.hostAppend(journal, { key, kind: "turn", payload, epoch });
-    }, 5);
+    }, step.delayMs ?? 5);
     this.#timers.add(timer);
     return { status: "started" };
   };
