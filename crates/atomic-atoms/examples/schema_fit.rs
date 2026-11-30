@@ -106,6 +106,7 @@ fn main() {
                         artifacts: Artifacts::none(),
                         meter: atomic_core::usage::Metering::none(),
                         caches: None,
+                        sessions: None,
                     };
                     let input = ChangeRequest {
                         request: (*request).to_owned(),

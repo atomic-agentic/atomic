@@ -276,6 +276,7 @@ fn a_turns_command_cannot_reach_the_keychain() {
             meter: atomic_core::usage::Metering::none(),
             guard: StateGuard::deny_state_dir(&state).unwrap(),
             caches: None,
+            sessions: None,
         };
         let backend =
             atomic_exec::Backend::connect(LocalBackend::in_dir(dir.join("scratch"))).unwrap();

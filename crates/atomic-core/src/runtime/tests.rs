@@ -119,6 +119,7 @@ fn runtime(model: &FakeModel, tag: &str) -> CodexRuntime {
         artifacts: Artifacts::none(),
         meter: crate::usage::Metering::none(),
         caches: None,
+        sessions: None,
     }
 }
 

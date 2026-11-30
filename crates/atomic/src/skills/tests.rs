@@ -614,6 +614,7 @@ async fn eval_the_example(
             artifacts: Artifacts::none(),
             meter: atomic_core::usage::Metering::none(),
             caches: None,
+            sessions: None,
         },
         lite,
         backend: atomic_core::testing::denying_nothing(Default::default()),

@@ -86,6 +86,7 @@ async fn run_on<A: Atom>(
                 artifacts: atomic_core::runtime::Artifacts::none(),
                 meter: atomic_core::usage::Metering::none(),
                 caches: None,
+                sessions: None,
             };
             // Its turns run without Codex's sandbox helper, so nothing may be
             // denied to them: see `denying_nothing`.

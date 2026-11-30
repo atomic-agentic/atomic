@@ -79,6 +79,7 @@ fn a_workspace_that_opens_after_its_run_was_cancelled_is_closed() {
             artifacts: Artifacts::none(),
             meter: Metering::none(),
             caches: None,
+            sessions: None,
         };
         let turn =
             tokio::spawn(async move { run_turn(&runtime, &backend, &TurnSpec::default()).await });

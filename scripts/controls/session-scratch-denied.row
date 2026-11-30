@@ -1,0 +1,1 @@
+session-scratch-denied|crates/atomic-core/src/codex.rs|        denied: sessions.map_or(&[][..], crate::runtime::SessionRoot::scratch),|        denied: &[], // CONTROL_OFF: sessions are denied no scratch|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_session_on_a_server_an_atoms_turn_started_is_built_as_on_serve

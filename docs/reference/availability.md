@@ -323,8 +323,10 @@ without atomic's key, the person's own session among them, is configured by
 atomic as an atom's thread is, each time one starts: workspace-write in the
 project, no network, approvals asked of the person, and everything atoms'
 commands are denied denied (private state, credential places, scratch
-directories, the Codex home's files); such threads are refused on Windows and
-on a server an atom's turn started. `thread/fork`, and `thread/resume` of a
+directories, the Codex home's files), in the project's root,
+whichever started the project's server first, `atomic serve`, bare `atomic` or
+an atom's turn (one in a step's worktree included); such threads are
+refused on Windows. `thread/fork`, and `thread/resume` of a
 thread that is not running, are refused there. Codex's client fetches an
 announcement as it starts. It would also ask the model for each session's
 title and for recaps of it; atomic's server refuses the hidden threads it

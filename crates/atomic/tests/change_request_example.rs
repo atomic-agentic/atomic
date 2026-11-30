@@ -194,6 +194,7 @@ async fn engine(dir: &Path, project: &Path, base_url: &str) -> Durare {
             artifacts: Artifacts::none(),
             meter: atomic_core::usage::Metering::none(),
             caches: None,
+            sessions: None,
         },
         lite: LiteRuntime::new(endpoint, AtomConfig::default()),
         backend: Default::default(),
