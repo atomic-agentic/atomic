@@ -393,8 +393,13 @@ fn an_atoms_command_cannot_read_what_the_terminal_client_keeps() {
         let read = std::fs::read_to_string(dir.join("project/read.txt")).expect("the command ran");
         assert!(!read.contains(PROMPT), "the command read them: {read}");
         let codex = state.join("codex");
+        let reason = if cfg!(target_os = "macos") {
+            "Operation not permitted"
+        } else {
+            "Permission denied"
+        };
         for path in KEPT {
-            let refused = format!("cat: {}: Permission denied", codex.join(path).display());
+            let refused = format!("cat: {}: {reason}", codex.join(path).display());
             assert!(read.contains(&refused), "{refused}: {read}");
         }
         let _ = std::fs::remove_dir_all(&dir);
