@@ -143,6 +143,8 @@ pub struct Command {
     /// the footprint of each process of the command it finds), inherited by
     /// children. This is not an aggregate process-tree quota.
     pub data_bytes: Option<u64>,
+    /// Whether stderr also carries the worker lifetime channel from its supervisor.
+    pub supervise_worker: bool,
     /// The directories it may write, such as its workspace's scratch
     /// directory, when its backend confines it (see [`Confine`]). A backend
     /// that does not confine its commands ignores it.
@@ -907,6 +909,7 @@ impl LocalBackend {
                 stderr: process::STDERR_LIMIT,
                 cpu_seconds: command.cpu_seconds,
                 data_bytes: command.data_bytes,
+                supervise_worker: command.supervise_worker,
             },
             &|group, started| {
                 if let Some(held) = held {

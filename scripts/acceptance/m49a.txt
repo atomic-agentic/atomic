@@ -6,8 +6,9 @@
 # What a browser does with the pages (draws them, runs their scripts, shows a
 # record's text) has no cargo test: the console's own tests (console/tests,
 # run by CI's Console job in the pinned Node container) check the screens'
-# logic, and a person checks the rest by hand with the recipe each pending
-# clause gives.
+# logic, and a person checks the rest by hand with the walk in
+# docs/development.md § M49a by hand, which needs no model and takes a few
+# minutes.
 
 ## With atomic started in a project and the network disabled, every console page renders from the binary alone.
 # atomic serves every file the console's build wrote (the manifest's list), each
@@ -19,11 +20,10 @@
 # outside URL.
 console_cli every_console_page_and_what_it_loads_comes_from_the_binary
 console_cli serve_serves_the_console_with_its_security_headers
-# By hand: in a project, with the machine's network turned off, run bare
-# `atomic`, open the link it prints in a browser, and visit each screen in the
-# navigation: each draws, and the browser's network panel lists requests to
-# the console's own loopback address only.
-pending: a browser drawing the pages with the network off is checked by hand, by the recipe above
+# By hand: step 1 of the walk, with the network off: every screen in the
+# navigation draws, and the browser's network panel lists requests to the
+# console's own loopback address only.
+pending: a browser drawing the pages with the network off is checked by hand, by step 1 of docs/development.md § M49a by hand
 
 ## A killed and resumed run shows its checkpointed steps, both executions and usage equal to `atomic runs show --json`.
 # A child process runs a workflow's first step, which makes one metered call,
@@ -56,12 +56,19 @@ console_cli a_write_needs_its_session_its_own_origin_and_its_csrf_token
 ## A prompt, title or output containing `<script>` is shown as text.
 # The API gives a gate's title holding `<script>` back as the characters it
 # holds, in JSON a browser does not sniff as a page, under a policy that runs
-# no inline script. How a screen shows it is the page's doing: the console's
-# tests in CI's Console job check that the text the Runs and Decisions screens
-# show of such a record keeps the markup as characters.
+# no inline script; a graph search finds a closed item by a handoff holding
+# `<img onerror>` and `<b>`, and its excerpt is that text with nothing added.
+# How a screen shows it is the page's doing: the console's tests in CI's
+# Console job check that the text the Runs, Decisions and Work graph screens
+# show of such a record keeps the markup as characters, and that no console
+# source hands a string to the DOM as markup.
 console_cli the_read_api_answers_what_each_json_command_prints_on_the_same_store
 console_cli serve_serves_the_console_with_its_security_headers
-# By hand: with a run whose gate title, a recorded turn's prompt and the run's
-# output each hold `<script>alert(1)</script>`, open the Runs, Decisions and
-# Timeline screens; each shows the characters, and no alert opens.
-pending: how each screen shows a record is checked by the console's tests and by hand, by the recipe above; a cargo test cannot draw a page
+console_cli the_console_finds_a_closed_item_by_its_handoff_and_its_state_filter_hides_it
+# By hand: steps 2 and 3 of the walk: a gate title, a gate's note, a graph
+# item's title and body, an atom's description and a run's input and output,
+# each holding markup, are shown as characters on the Overview, Decisions, Work
+# graph, Atoms and workflows and Runs screens, and no alert opens. No screen
+# shows a prompt's text in v0.3: a run's recorded turns are listed by their
+# step and thread id.
+pending: how each screen shows a record is checked by the console's tests and by hand, by steps 2 and 3 of docs/development.md § M49a by hand; a cargo test cannot draw a page

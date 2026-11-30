@@ -618,6 +618,85 @@ and the verdict names it. The Postgres and sandbox tests it lists need their
 backends, as in the test jobs, hence `ATOMIC_DEV_SANDBOX=on`.
 `scripts/acceptance-test.sh` (in CI) tests the check itself.
 
+### M49a by hand
+
+Two of M49a's clauses need a browser: that every console page draws with the
+network off, and that markup in a record is shown as text. This walk checks
+both in a few minutes, on Linux, with an
+atomic build on `PATH`, `python3` and a browser on the same machine. It needs
+no model.
+
+Make a project whose one workflow runs a model-free exec atom and then waits at
+a gate titled with what it was given:
+
+```sh
+mkdir -p console-check/atoms console-check/tools console-check/workflows
+cd console-check
+printf 'atomic: 1\nname: console-check\n' > atomic.yaml
+cat > atoms/echo.atom.astro <<'EOF'
+---
+export const config = {
+  description: 'Hand the note back <b>as it came</b>.',
+  kind: 'exec',
+  exec: {command: ['python3', 'tools/echo.py']},
+};
+---
+EOF
+echo '{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}' > atoms/echo.input.schema.json
+cp atoms/echo.input.schema.json atoms/echo.output.schema.json
+printf 'import json, sys\njson.dump({"text": json.load(sys.stdin)["text"]}, sys.stdout)\n' > tools/echo.py
+cat > workflows/check.workflow.yaml <<'EOF'
+atomic: 1
+input: { $ref: ../atoms/echo.input.schema.json }
+output: { $ref: ../atoms/echo.output.schema.json }
+steps:
+  echo:
+    atom: echo
+    with: { text: input.text }
+  ship:
+    after: [echo]
+    gate:
+      title: steps.echo.output.text
+      show: "{'note': steps.echo.output.text}"
+returns: steps.echo.output
+EOF
+echo '{"id":"cc-1","title":"Fix <script>alert(1)</script> in titles","description":"Body <b>bold</b>","status":"open","priority":1,"issue_type":"task","created_at":"2026-01-01T00:00:00Z"}' > items.jsonl
+atomic check                  # checked 1 Astro atoms, 1 workflows and 0 toolset operations
+atomic gates enroll           # enrolled local:<you>
+atomic graph import items.jsonl
+```
+
+In a first terminal, start a run that waits at its gate:
+
+```sh
+atomic run check --data '{"text":"<script>alert(1)</script>"}' < /dev/null
+```
+
+It prints `run <id> waits at gate <id>:ship: decide it from a terminal with …`
+and waits. Now turn the machine's network off (Wi-Fi and any cable), and in a
+second terminal, in the project, run `atomic < /dev/null`. This keeps the
+terminal client closed while standard error is still a terminal for the
+one-time console link. It prints the loopback address and the link. Open the link in the browser. In its developer tools, open the network panel and preserve the log.
+
+1. Visit each entry of the navigation in turn: Overview, Runs, Decisions, Work
+   graph, Goals, Atoms and workflows, Evals, Configuration and Timeline. On Decisions, also open Decision history.
+   All ten pages draw. Check that every request succeeded at the loopback
+   address and port atomic printed. This is the first clause.
+2. On the Overview, "Needs attention" lists `<script>alert(1)</script>` as
+   those characters. On Decisions, the gate's title and its note show the same
+   characters. On the Work graph, the ready item reads
+   `Fix <script>alert(1)</script> in titles`, and opening it shows the body
+   `Body <b>bold</b>` with its tags as characters. On Atoms and workflows, open the
+   `echo` atom. Its description reads `Hand the note back <b>as it came</b>.` with
+   its tags as characters. No alert opens at any point.
+3. Approve the gate on Decisions with a comment. The first terminal's run goes
+   on and ends. On Runs, open that run and expand "Input and output". The
+   input and output each hold `"text": "<script>alert(1)</script>"` as characters,
+   and its Timeline draws both steps. This is the second clause, for titles and outputs.
+
+Turn the network back on when done. Record the date, the atomic commit and the
+browser on the milestone's acceptance bead.
+
 ### The v0.1 scenario
 
 `scripts/v01-gate.py` runs the v0.1 release's own scenario on a built binary
