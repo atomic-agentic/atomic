@@ -208,9 +208,11 @@ cookie and the page key the console's own tab holds, and a write also the
 console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (one at a time), gates, parks,
 the work graph (ready, show, search), goals and the resolved configuration in
 the matching `--json` commands' shapes, with conditional GET; there is no
-endpoint yet for a list of runs, definitions or eval reports. Its decisions
-in the browser, and its screens other than Decisions on the project's own
-records, are not built yet.
+endpoint yet for a list of runs, definitions or eval reports. On Linux, with
+the operator's credential enrolled, its Decisions screen approves, rejects,
+answers and releases through the same path as `atomic gates` and `atomic parks
+release`; elsewhere its controls are shown disabled with the reason. Its
+screens other than Decisions on the project's own records are not built yet.
 For v0.3, `atomic exec` is built on Linux and macOS: Codex's non-interactive
 mode, linked unmodified, on one prompt in the working directory under session
 permissions, with Codex's flags, `--json` event stream and exit codes

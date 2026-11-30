@@ -454,6 +454,11 @@ fn request_with(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &s
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).expect("send");
+    read_response(stream)
+}
+
+/// The response `stream` carries, read to its end.
+fn read_response(mut stream: TcpStream) -> Response {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).expect("read the response");
     let split = raw
@@ -1586,6 +1591,32 @@ impl Browser {
         request_with(self.addr, "POST", path, &headers)
     }
 
+    /// `POST path` with the session, exactly `extra` headers besides, and
+    /// `body` as JSON.
+    fn post_json(&self, path: &str, extra: &[(&str, &str)], body: &serde_json::Value) -> Response {
+        let host = self.host();
+        let text = body.to_string();
+        let mut stream =
+            TcpStream::connect_timeout(&self.addr, Duration::from_secs(10)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("timeout");
+        let mut head = format!(
+            "POST {path} HTTP/1.1\r\nConnection: close\r\nHost: {host}\r\nCookie: {}\r\n\
+             X-Atomic-Key: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            self.cookie,
+            self.key,
+            text.len()
+        );
+        for (name, value) in extra {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        head.push_str(&text);
+        stream.write_all(head.as_bytes()).expect("send");
+        read_response(stream)
+    }
+
     /// The headers the console's own page sends with a write.
     fn own_page(&self) -> [(&'static str, String); 3] {
         [
@@ -2559,5 +2590,472 @@ fn the_configurations_answer_is_redacted() {
     let printed = finished(with(command(&dir, &project, &["--json", "config"])));
     let printed: serde_json::Value = serde_json::from_slice(&printed.stdout).expect("JSON");
     assert_eq!(answered, printed);
+    serve.stop();
+}
+
+/// Enroll the API tests' operator in the file store and in the gate store
+/// at `database`, as `atomic gates enroll` leaves them.
+#[cfg(target_os = "linux")]
+fn enroll_operator(dir: &Path, project: &Path, rt: &tokio::runtime::Runtime, database: &Path) {
+    let private = private_dir(dir, project);
+    let state_id = private
+        .file_name()
+        .expect("a project id")
+        .to_string_lossy()
+        .into_owned();
+    let secret = "console decisions operator secret";
+    let secrets =
+        atomic_core::credential::FileSecrets::open(&dir.join("atomic-home/credentials"), project)
+            .expect("the credential store");
+    atomic_core::credential::SecretStore::save(
+        &secrets,
+        &format!("operator:{OPERATOR}@{state_id}"),
+        secret,
+    )
+    .expect("the credential");
+    rt.block_on(async {
+        let store = atomic_durable::Durare::sqlite(database)
+            .await
+            .expect("the store");
+        atomic_durable::gate::enroll(
+            &store,
+            &atomic_durable::gate::HumanCredential::new(
+                atomic_durable::gate::Principal::local(OPERATOR),
+                secret,
+            ),
+        )
+        .await
+        .expect("enrolled");
+    });
+}
+
+/// The record of gate `id` in `atomic gates list --json --all`.
+#[cfg(target_os = "linux")]
+fn listed_gate(dir: &Path, project: &Path, id: &str) -> serde_json::Value {
+    let (ok, gates) = cli_json(dir, project, &["gates", "list", "--all"]);
+    assert!(ok, "{gates}");
+    gates
+        .as_array()
+        .and_then(|gates| gates.iter().find(|g| g["id"] == id))
+        .cloned()
+        .unwrap_or_else(|| panic!("no gate {id} in {gates}"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_console_decides_and_releases_as_the_cli_does() {
+    use atomic_durable::gate::{self, Deployment, GateSpec, OnTimeout, Principal, Question, Tier};
+    use atomic_durable::usage::{Caps, Charge, Request, Scope};
+    use atomic_durable::{DurableRuntime, Durare, DurareContext};
+
+    let dir = scratch("decide");
+    let project = dir.join("project");
+    let private = private_dir(&dir, &project);
+    std::fs::create_dir_all(&private).expect("the private state");
+    let database = private.join("atomic.db");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    enroll_operator(&dir, &project, &runtime, &database);
+    // The runs, waiting in this process, at gates and parked, as a holder
+    // of the project would run them.
+    let spec = |question: Option<Question>| -> Result<GateSpec, atomic_durable::DurableError> {
+        Ok(GateSpec {
+            workflow: "decided".into(),
+            title: "Ship it".into(),
+            show: serde_json::json!({"version": "1.2.3"}),
+            evidence: vec![format!("sha256:{}", "1".repeat(64))],
+            approvers: gate::resolve(
+                "ship",
+                None,
+                &Deployment::Local {
+                    operator: Principal::local(OPERATOR),
+                },
+            )
+            .map_err(|e| atomic_durable::DurableError::Failed(e.to_string()))?,
+            tier: Tier::High,
+            timeout: None,
+            on_timeout: OnTimeout::Reject,
+            question,
+        })
+    };
+    let store = runtime.block_on(async {
+        let mut store = Durare::sqlite(&database).await.expect("the store");
+        store.register("gated", move |ctx: DurareContext, (): ()| async move {
+            gate::gate(&ctx, "ship", spec(None)?).await
+        });
+        store.register("asked", move |ctx: DurareContext, (): ()| async move {
+            let question = Question {
+                answer: serde_json::json!({"enum": ["warm", "plain"]}),
+                remember: false,
+                default: None,
+            };
+            gate::gate(&ctx, "ship", spec(Some(question))?).await
+        });
+        store.register("parked", |ctx: DurareContext, (): ()| async move {
+            atomic_durable::publication::park_graph_pending(&ctx, "wait.turn", "bd-epic", 0)
+                .await
+                .map_err(|e| atomic_durable::DurableError::Failed(e.to_string()))?;
+            Ok("released".to_owned())
+        });
+        // Each parked run's own allowance, which a release raises.
+        for run in ["console-park", "cli-park"] {
+            store
+                .ledger()
+                .admit(Request {
+                    id: format!("{run}:0:0"),
+                    run: run.into(),
+                    model: "fixture-model".into(),
+                    chain: vec![Scope::run(
+                        run,
+                        Caps {
+                            tokens: 1000,
+                            millis: 600_000,
+                            micro_usd: None,
+                        },
+                    )],
+                    reserve: Charge {
+                        tokens: 10,
+                        millis: 1,
+                        micro_usd: 0,
+                    },
+                    maximum: Charge {
+                        tokens: 10,
+                        millis: 1,
+                        micro_usd: 0,
+                    },
+                    turn: false,
+                    longest: None,
+                })
+                .await
+                .expect("admitted");
+        }
+        store.launch().await.expect("launched");
+        for (workflow, run) in [
+            ("gated", "console-ship"),
+            ("gated", "cli-ship"),
+            ("asked", "console-ask"),
+            ("parked", "console-park"),
+            ("parked", "cli-park"),
+        ] {
+            store.start(workflow, run, ()).await.expect("started");
+        }
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut ready = true;
+            for run in ["console-ship", "cli-ship", "console-ask"] {
+                ready &= gate::find(&store, &gate::gate_id(run, "ship"))
+                    .await
+                    .expect("the gate")
+                    .is_some();
+            }
+            for run in ["console-park", "cli-park"] {
+                ready &= !atomic_durable::publication::parks(&store, run)
+                    .await
+                    .expect("the parks")
+                    .is_empty();
+            }
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "the runs did not wait within a minute"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        store
+    });
+    // This test holds the execution lock, as the runs' process would, so
+    // bare `atomic` serves the console alone.
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(private.join("runtime.lock"))
+        .expect("the lock file");
+    lock.try_lock().expect("the execution lock");
+    let mut bare = Running::on_a_terminal(as_operator(command(&dir, &project, &[])));
+    let addr = bare.console("serving the console only, without executing runs, at http://");
+    let (_, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &link);
+    let (status, _, session) = api_get(&browser, "/api/v0/session");
+    assert_eq!(status, 200);
+    assert_eq!(session["decisions"], serde_json::json!({"available": true}));
+    let page = browser.own_page();
+    let headers: Vec<(&str, &str)> = page.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    let post = |path: &str, body: serde_json::Value| -> (u16, serde_json::Value) {
+        let response = browser.post_json(path, &headers, &body);
+        assert_secure(&response, path);
+        assert_no_cors(&response, path);
+        let doc = serde_json::from_slice(&response.body)
+            .unwrap_or_else(|e| panic!("{path}: {e}: {}", String::from_utf8_lossy(&response.body)));
+        (response.status, doc)
+    };
+
+    // A gate approved in the browser, with the proposal the page showed.
+    let ship = gate::gate_id("console-ship", "ship");
+    let proposal = listed_gate(&dir, &project, &ship)["proposal"].clone();
+    let decide = format!("/api/v0/gates/{ship}/approve");
+    let body =
+        serde_json::json!({"command_id": "console-1", "proposal": proposal, "comment": "go"});
+    let (status, first) = post(&decide, body.clone());
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["decided"]["by"], format!("local:{OPERATOR}"));
+    assert_eq!(first["decided"]["verdict"], "approve");
+    assert_eq!(first["decided"]["command"], "console-1");
+    // The same request again decides nothing more: the same decision.
+    let (status, again) = post(&decide, body);
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again, first);
+    // The run waiting at the gate goes on.
+    let resolved: gate::Resolution = runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), store.result("console-ship")).await
+        })
+        .expect("the run went on within 30 seconds")
+        .expect("its result");
+    assert!(resolved.approved(), "{resolved:?}");
+
+    // A stale proposal, or a different decision under a used command id,
+    // changes nothing.
+    let other = gate::gate_id("cli-ship", "ship");
+    let stale = format!("sha256:{}", "0".repeat(64));
+    let (status, refused) = post(
+        &format!("/api/v0/gates/{other}/approve"),
+        serde_json::json!({"command_id": "console-2", "proposal": stale}),
+    );
+    assert_eq!(status, 409, "{refused}");
+    assert!(
+        refused["error"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("look at it again")),
+        "{refused}"
+    );
+    assert_eq!(
+        listed_gate(&dir, &project, &other)["resolution"],
+        serde_json::Value::Null
+    );
+    let (status, refused) = post(
+        &format!("/api/v0/gates/{ship}/reject"),
+        serde_json::json!({"command_id": "console-1", "proposal": proposal}),
+    );
+    assert_eq!(status, 409, "{refused}");
+    // The CLI's decision on the other gate is recorded alike.
+    let cli = finished(as_operator(command(
+        &dir,
+        &project,
+        &[
+            "gates",
+            "approve",
+            &other,
+            "--comment",
+            "go",
+            "--command-id",
+            "cli-1",
+        ],
+    )));
+    assert!(cli.status.success(), "{}", text(&cli));
+    let by_console = &listed_gate(&dir, &project, &ship)["resolution"]["decided"];
+    let by_cli = &listed_gate(&dir, &project, &other)["resolution"]["decided"];
+    for field in ["verdict", "by", "comment"] {
+        assert_eq!(by_console[field], by_cli[field], "{field}");
+    }
+    assert_eq!(by_console["command"], "console-1");
+
+    // A question answered in the browser.
+    let ask = gate::gate_id("console-ask", "ship");
+    let asked = listed_gate(&dir, &project, &ask)["proposal"].clone();
+    let answer = format!("/api/v0/gates/{ask}/answer");
+    let (status, refused) = post(
+        &answer,
+        serde_json::json!({"command_id": "console-3", "proposal": asked, "answer": "loud"}),
+    );
+    assert_eq!(status, 400, "an answer outside the choices: {refused}");
+    let (status, refused) = post(
+        &format!("/api/v0/gates/{ask}/approve"),
+        serde_json::json!({"command_id": "console-4", "proposal": asked, "answer": "warm"}),
+    );
+    assert_eq!(status, 400, "an approval with an answer: {refused}");
+    let (status, refused) = post(
+        &format!("/api/v0/gates/{ask}/approve"),
+        serde_json::json!({"command_id": "console-8", "proposal": asked}),
+    );
+    assert_eq!(status, 400, "an approval of a question: {refused}");
+    let (status, answered) = post(
+        &answer,
+        serde_json::json!({"command_id": "console-5", "proposal": asked, "answer": "warm"}),
+    );
+    assert_eq!(status, 200, "{answered}");
+    assert_eq!(answered["decided"]["answer"], "warm");
+    let resolved: gate::Resolution = runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), store.result("console-ask")).await
+        })
+        .expect("the run went on within 30 seconds")
+        .expect("its result");
+    assert!(resolved.approved(), "{resolved:?}");
+
+    // A park released in the browser, its run's allowance raised, as the
+    // CLI releases another.
+    // Each park's id, as the workflow names it: the store this test opened
+    // for no project no longer lists them once the console's store, opened
+    // for the project, has taken its runs in.
+    let park = |run: &str| format!("{run}:graph-pending:bd-epic:0");
+    let (console_park, cli_park) = (park("console-park"), park("cli-park"));
+    let release = format!("/api/v0/parks/{console_park}/release");
+    let body =
+        serde_json::json!({"command_id": "console-6", "scope": "run:console-park", "tokens": 5000});
+    let (status, released) = post(&release, body.clone());
+    assert_eq!(status, 200, "{released}");
+    assert_eq!(released["command_id"], "console-6");
+    assert_eq!(released["released"]["by"], format!("local:{OPERATOR}"));
+    let (status, again) = post(&release, body);
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["released"], released["released"]);
+    let (status, refused) = post(&release, serde_json::json!({"command_id": "console-7"}));
+    assert_eq!(status, 409, "{refused}");
+    let cli = finished(as_operator(command(
+        &dir,
+        &project,
+        &[
+            "parks",
+            "release",
+            &cli_park,
+            "--scope",
+            "run:cli-park",
+            "--tokens",
+            "5000",
+            "--command-id",
+            "cli-2",
+        ],
+    )));
+    assert!(cli.status.success(), "{}", text(&cli));
+    let caps = |scope: &str| {
+        runtime
+            .block_on(store.ledger().allowance(scope))
+            .expect("the ledger")
+            .unwrap_or_else(|| panic!("no allowance {scope}"))
+            .caps
+    };
+    assert_eq!(caps("run:console-park"), caps("run:cli-park"));
+    assert_eq!(caps("run:console-park").tokens, 5000);
+    let went_on: String = runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), store.result("console-park")).await
+        })
+        .expect("the run went on within 30 seconds")
+        .expect("its result");
+    assert_eq!(went_on, "released");
+
+    // What takes no decision is refused before anything is decided.
+    let (status, refused) = post(
+        &decide,
+        serde_json::json!({"command_id": "x", "proposal": proposal, "extra": 1}),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(refused["error"]["kind"], "console.bad_request");
+    let (status, refused) = post(
+        "/api/v0/gates/nothing:here/approve",
+        serde_json::json!({"command_id": "x", "proposal": proposal}),
+    );
+    assert_eq!(status, 404, "{refused}");
+    let (status, refused) = post(
+        &release,
+        serde_json::json!({"command_id": "x", "tokens": 1, "raise": "all"}),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(refused["error"]["kind"], "console.bad_request");
+    // Nothing past what a decision takes is read.
+    let big = "x".repeat(200 * 1024);
+    let response = browser.post_json(
+        &decide,
+        &headers,
+        &serde_json::json!({"command_id": "y", "proposal": proposal, "comment": big}),
+    );
+    assert_eq!(
+        response.status,
+        413,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    bare.stop();
+    drop(lock);
+    runtime.block_on(async {
+        let _ = store.shutdown(Duration::from_secs(5)).await;
+    });
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn the_console_shows_decisions_unavailable_where_credentials_are_not_kept() {
+    let dir = scratch("no-decide");
+    let project = dir.join("project");
+    let (serve, browser) = serving_with_a_session(as_operator(command(
+        &dir,
+        &project,
+        &["serve", "--console-addr", "127.0.0.1:0"],
+    )));
+    let (status, _, session) = api_get(&browser, "/api/v0/session");
+    assert_eq!(status, 200);
+    assert_eq!(session["decisions"]["available"], false, "{session}");
+    assert!(
+        session["decisions"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("operator credentials are kept only on Linux")),
+        "{session}"
+    );
+    let page = browser.own_page();
+    let headers: Vec<(&str, &str)> = page.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    let refused = browser.post_json(
+        "/api/v0/gates/run:ship/approve",
+        &headers,
+        &serde_json::json!({"command_id": "x", "proposal": "sha256:0"}),
+    );
+    assert_eq!(refused.status, 403);
+    assert_eq!(error_kind(&refused), "console.decisions_unavailable");
+    serve.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_console_without_an_enrolled_operator_decides_nothing() {
+    let dir = scratch("unenrolled");
+    let project = dir.join("project");
+    let (serve, browser) = serving_with_a_session(as_operator(command(
+        &dir,
+        &project,
+        &["serve", "--console-addr", "127.0.0.1:0"],
+    )));
+    let (status, _, session) = api_get(&browser, "/api/v0/session");
+    assert_eq!(status, 200);
+    assert_eq!(session["decisions"]["available"], false, "{session}");
+    assert!(
+        session["decisions"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("has no operator credential here; run atomic gates enroll")),
+        "{session}"
+    );
+    let page = browser.own_page();
+    let headers: Vec<(&str, &str)> = page.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    for path in [
+        "/api/v0/gates/run:ship/approve",
+        "/api/v0/parks/run:1/release",
+    ] {
+        let refused = browser.post_json(
+            path,
+            &headers,
+            &serde_json::json!({"command_id": "x", "proposal": "sha256:0"}),
+        );
+        assert_eq!(refused.status, 403, "{path}");
+        assert_eq!(
+            error_kind(&refused),
+            "console.decisions_unavailable",
+            "{path}"
+        );
+    }
     serve.stop();
 }

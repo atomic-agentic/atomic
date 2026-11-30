@@ -3,7 +3,9 @@
 The local web console `atomic serve` serves on loopback: an Astro static site
 with React islands, built ahead of time and embedded in the atomic binary.
 The Decisions screen shows the project's own gates, questions and parked runs,
-read in the browser from the console's API with the tab's session; every other
+read in the browser from the console's API with the tab's session, and decides
+them there through the API where the console can (see the CLI reference,
+"Deciding in the console"); every other
 page still shows sample records, and the sidebar says so ("Sample data").
 
 ## Building

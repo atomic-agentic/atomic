@@ -262,6 +262,8 @@ fn router(served: Served) -> Router {
         .route("/api/v0/", axum::routing::any(api))
         .route("/api/v0/{*rest}", axum::routing::any(api))
         .fallback(page)
+        // No request is read past what a decision takes.
+        .layer(axum::extract::DefaultBodyLimit::max(api::MAX_BODY))
         .layer(middleware::from_fn_with_state(served.clone(), guard))
         .layer(middleware::from_fn(secure))
         .with_state(served)
@@ -401,6 +403,7 @@ async fn api(
     method: Method,
     uri: axum::http::Uri,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let headers = &headers;
     let Some(csrf) = served.sessions.csrf(headers) else {
@@ -446,7 +449,21 @@ async fn api(
     let path = uri.path().to_owned();
     match (write, path.as_str()) {
         (false, "/api/v0/session") => match api::parameters(uri.query(), &[]) {
-            Ok(_) => api::polled(headers, &serde_json::json!({"csrf": csrf})),
+            Ok(_) => {
+                // Whether this process can decide, and if not why, so the
+                // page shows its controls disabled with the reason.
+                let decisions = match api::decisions(served.api.state()) {
+                    Ok(()) => serde_json::json!({"available": true}),
+                    Err(why) => serde_json::json!({
+                        "available": false,
+                        "reason": atomic_core::redact::text(&why),
+                    }),
+                };
+                api::polled(
+                    headers,
+                    &serde_json::json!({"csrf": csrf, "decisions": decisions}),
+                )
+            }
             Err(refused) => {
                 let (status, document) = refused.answer();
                 json_response(status, &document)
@@ -471,12 +488,25 @@ async fn api(
                 json_response(status, &document)
             }
         },
-        (true, _) => (
-            StatusCode::METHOD_NOT_ALLOWED,
-            [(header::ALLOW, "GET, HEAD")],
-            "this endpoint is read with GET and HEAD only\n",
-        )
-            .into_response(),
+        (true, _) => match api::decision_target(&path) {
+            Ok(Some(target)) => match served.api.decide(target, &body).await {
+                Ok(done) => json_response(StatusCode::OK, &done),
+                Err(refused) => {
+                    let (status, document) = refused.answer();
+                    json_response(status, &document)
+                }
+            },
+            Ok(None) => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, "GET, HEAD")],
+                "this endpoint is read with GET and HEAD only\n",
+            )
+                .into_response(),
+            Err(refused) => {
+                let (status, document) = refused.answer();
+                json_response(status, &document)
+            }
+        },
     }
 }
 

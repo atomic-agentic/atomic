@@ -1,0 +1,1 @@
+console-body-limit|crates/atomic/src/console.rs|        .layer(axum::extract::DefaultBodyLimit::max(api::MAX_BODY))|        .layer(axum::extract::DefaultBodyLimit::max(usize::MAX)) // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_console_decides_and_releases_as_the_cli_does

@@ -636,6 +636,42 @@ serve` gets for teams in v0.5, which adds to it.
 There is no endpoint yet for a list of runs, the project's atoms and workflows,
 or eval reports: no `--json` command prints them today.
 
+#### Deciding in the console
+
+On the Decisions screen the operator approves or rejects a gate, with a
+comment, answers a question, and releases a parked run, optionally raising
+its token cap. Each goes through the same code as `atomic gates approve`,
+`reject` and `answer` and `atomic parks release`: the serving process loads
+the operator credential that `atomic gates enroll` kept for the account it
+runs as, and the decision is recorded under that operator (`local:<user>`),
+as the CLI records it, and wakes the run. The page sends:
+
+| Request | Body |
+| --- | --- |
+| `POST /api/v0/gates/<id>/approve`, `…/reject` | `command_id`, `proposal`, and optionally `comment` |
+| `POST /api/v0/gates/<id>/answer` | `command_id`, `proposal`, `answer`, and optionally `comment` |
+| `POST /api/v0/parks/<id>/release` | `command_id`, and optionally `scope`, `tokens`, `minutes`, `cost_usd` and `comment`, as `atomic parks release` takes them |
+
+Each needs the session, its page key, the console's own `Origin` and the
+session's CSRF token, as every write does. `proposal` is the digest the page
+showed: a gate whose proposal has changed refuses the decision with 409. The
+page makes one `command_id` per decision and keeps it while it retries, so a
+request sent twice decides once and answers with the same decision; a
+different decision under a used command id, or one on a gate already
+resolved or a park already released, gets 409. An answer that does not fit
+the question, an answer on an approval, an approval of a question, or a field
+the request does not take gets 400; a body larger than 80 KiB, 413. An answer
+is 200 with `{"decided": <the decision>}`, or for a park
+`{"released": …, "command_id": …, "raised_nothing": …}`; a refusal is the
+command's error document.
+
+`GET /api/v0/session` also says whether this process can decide:
+`{"csrf": …, "decisions": {"available": true}}`, or `available: false` with a
+`reason`, where credentialed decisions are not kept (outside Linux) or no
+operator credential is enrolled here. Then the screen shows its controls
+disabled with that reason, and every decision request gets 403
+(`console.decisions_unavailable`) before anything is read.
+
 Bare `atomic`, with no command, in a project is `atomic serve` with the console,
 on a shared store too, since it is the operator's own command on this machine
 (it says so there). It looks for the running control plane first: whether
