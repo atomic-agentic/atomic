@@ -12,6 +12,7 @@ import { ConcurrentRoot } from "react-reconciler/constants";
 import type { Epoch, Host, JournalEntry, JournalId, Key, Seq } from "../host.ts";
 import { createDeliverer } from "./delivery.ts";
 import { Container, hostConfig, type Issue } from "./host_config.ts";
+import { retryingHost } from "./host_retry.ts";
 import { JournalStore } from "./journal_store.ts";
 import {
   type ChaosHooks,
@@ -49,10 +50,14 @@ const reconciler = (Reconciler as (config: unknown) => ReconcilerApi)(hostConfig
  */
 export function deliverOncePerProcess(): Deliver {
   const delivered = new Set<Seq>();
-  return (entry: JournalEntry, callback: () => void) => {
+  return async (entry: JournalEntry, callback: () => void) => {
     if (delivered.has(entry.seq)) return;
     delivered.add(entry.seq);
-    callback();
+    try {
+      callback();
+    } catch (error) {
+      console.error("Agent callback threw", error);
+    }
   };
 }
 
@@ -88,6 +93,8 @@ export interface RootOptions {
   strict?: boolean;
   /** Long-poll the host for entries it writes, waiting up to this long per call. Default: no polling. */
   watchMs?: number;
+  /** Retry unavailable host calls. Default: true. */
+  retry?: boolean;
 }
 
 export interface AtomalRoot {
@@ -116,6 +123,7 @@ export function createRoot(
   epoch: Epoch,
   options: RootOptions = {},
 ): AtomalRoot {
+  if (options.retry !== false) host = retryingHost(host);
   const store = new JournalStore(host, journalId, epoch);
   const container = new Container(host, journalId, epoch, options.onIssue);
   const runtime: Runtime = {

@@ -12,8 +12,8 @@
 // enclosing scope: its children are scopes there, and what it settles is the enclosing scope. Two
 // unnamed containers in one scope are refused, as they would share their progress.
 //
-// Nothing about progress lives in React state. Which child a sequence is on is the first child with
-// no `settle` entry. Which children a parallel admitted are the `admission` entries under
+// Nothing about progress lives in React state. A sequence waits for each child's settlement and
+// any associated `onDone` delivery. Which children a parallel admitted are the `admission` entries under
 // `admissionKey(scope, key)`. A recovered tree reads both back from the journal and starts where the
 // last run stopped.
 
@@ -157,8 +157,9 @@ export interface SequenceProps extends ContainerProps {
 }
 
 /**
- * Renders its keyed children one after another, each in its own scope. A child starts when the one
- * before it has a `settle` entry, and the sequence settles with its last child's settlement. Settled
+ * Renders its keyed children one after another, each in its own scope. A child starts after the
+ * previous child's settlement and any `onDone` delivery are recorded. The sequence settles with
+ * its last child's settlement once any `onDone` delivery for that child is recorded. Settled
  * children stay mounted and hidden, so what they committed stays in force; on recovery they mount
  * hidden and their content never renders again.
  *
@@ -188,15 +189,17 @@ function SequenceBody(
   const registered = useRegistration(slotsOf(place));
   const [fail, rethrow] = useFailure();
 
-  const current = kids.findIndex((child) =>
-    settlementOf(runtime, childScope(place.scope, child)) === undefined
-  );
+  const current = kids.findIndex((child) => {
+    const settled = settlementOf(runtime, childScope(place.scope, child));
+    return settled === undefined ||
+      (child.element.props.onDone !== undefined && runtime.store.deliveryFor(settled.seq) === undefined);
+  });
   const last = kids.length > 0 && current === -1
     ? settlementOf(runtime, childScope(place.scope, kids[kids.length - 1]))
     : undefined;
   const own = settlementOf(runtime, place.scope);
 
-  // Every child settled: the sequence settles with the last child's settlement.
+  // Every child settled and its callback was delivered if present.
   useEffect(() => {
     if (!registered || last === undefined || own !== undefined) return;
     settle(runtime, place.scope, passedOn(last)).catch(fail);
@@ -207,7 +210,7 @@ function SequenceBody(
     if (!registered || !place.named || own === undefined) return;
     if (onDone !== undefined) {
       const output = (own.payload as unknown as SettlePayload).output;
-      runtime.deliver(own, () => onDone(output));
+      runtime.deliver(own, () => onDone(output)).catch(fail);
     } else {
       settle(runtime, place.parent, passedOn(own)).catch(fail);
     }

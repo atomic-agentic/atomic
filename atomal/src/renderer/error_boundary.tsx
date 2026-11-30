@@ -12,14 +12,16 @@
 // that handled it finds its own entry first and renders its fallback without rendering the inner
 // boundaries at all.
 //
+// Host errors pass through to the root without being recorded or delivered.
+//
 // The error key is `errorKey(scope)` of the scope the boundary sits in, so a scope holds one boundary.
 // A second boundary in the same scope takes an `id`, which goes on the key's last segment; two
 // boundaries with one key are refused at run time.
 
 import { Component, createElement, type ReactNode, useEffect } from "react";
-import type { ErrorPayload, Key } from "../host.ts";
+import { type ErrorPayload, HostError, type Key } from "../host.ts";
 import type { JournalStore } from "./journal_store.ts";
-import { currentRuntime, currentScope, errorKey, journalVersion } from "./runtime.ts";
+import { currentRuntime, currentScope, errorKey, journalVersion, useFailure } from "./runtime.ts";
 import { useRegistration } from "./scope_registry.ts";
 
 /** An error a boundary recorded and passed up because it had no `onError` and no `fallback`. */
@@ -58,7 +60,7 @@ export interface ErrorBoundaryProps {
 }
 
 /**
- * Catches errors from its subtree and records them in the journal. With an `onError` or a
+ * Catches agent errors from its subtree and records them in the journal. With an `onError` or a
  * `fallback`, it renders the fallback (default: nothing) from then on, also after recovery. With
  * neither, it records the error and passes it to the next boundary up.
  */
@@ -89,12 +91,14 @@ export interface BoundaryProps {
 export function Boundary({ errorKey: key, fallback, onError, handles, children }: BoundaryProps): ReactNode {
   const runtime = currentRuntime();
   journalVersion();
+  const [fail, rethrow] = useFailure();
   const recorded = runtime.store.first(key, "error");
   useEffect(() => {
     if (recorded === undefined || onError === undefined) return;
     const payload = recorded.payload as unknown as ErrorPayload;
-    runtime.deliver(recorded, () => onError(payload));
+    runtime.deliver(recorded, () => onError(payload)).catch(fail);
   }, [runtime, recorded, onError]);
+  rethrow();
   if (recorded !== undefined) {
     const payload = recorded.payload as unknown as ErrorPayload;
     if (!handles) throw new RecordedError(key, payload);
@@ -127,6 +131,10 @@ class Catcher extends Component<CatcherProps, CatcherState> {
   }
 
   override componentDidCatch(error: unknown): void {
+    if (error instanceof HostError) {
+      this.setState({ failed: { error } });
+      return;
+    }
     // One `error` per key: a second catch before the first entry lands gets the first one back.
     this.props.store.append([{
       key: this.props.errorKey,
@@ -137,7 +145,7 @@ class Catcher extends Component<CatcherProps, CatcherState> {
   }
 
   override render(): ReactNode {
-    // The error could not be recorded: the boundary cannot hold it, so the next one up must.
+    // Pass host errors and failures to record an error to the next boundary.
     if (this.state.failed !== null) throw this.state.failed.error;
     return this.state.caught ? null : this.props.children;
   }

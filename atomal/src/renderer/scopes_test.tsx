@@ -7,14 +7,15 @@
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { type ReactNode, useEffect, useState } from "react";
-import type { ErrorPayload, JournalEntry, Json, Key, ToolRef } from "../host.ts";
-import { Effect } from "./elements.tsx";
+import type { AppendRequest, ErrorPayload, JournalEntry, Json, Key, ToolRef } from "../host.ts";
+import { Effect, Result } from "./elements.tsx";
 import { ErrorBoundary } from "./error_boundary.tsx";
 import type { RequestInstance } from "./host_config.ts";
 import { type AtomalRoot, createRoot, openRoot, type RootOptions } from "./root.ts";
 import { currentRuntime, currentScope, type Deliver, settleKey } from "./runtime.ts";
 import { Parallel, Sequence } from "./containers.tsx";
 import { Scope } from "./scope.tsx";
+import { useAgentState } from "./state.ts";
 import { FakeHost, keyName } from "./testing/fake_host.ts";
 
 const sink: ToolRef = { name: "sink", binding: { channel: "test" } };
@@ -61,7 +62,7 @@ function committedEffects(root: AtomalRoot): RequestInstance[] {
 function sharedDelivery(): { asked: number[]; deliver: RootOptions["deliver"] } {
   const asked: number[] = [];
   const ran = new Set<number>();
-  const deliver: Deliver = (entry, callback) => {
+  const deliver: Deliver = async (entry, callback) => {
     asked.push(entry.seq);
     if (ran.has(entry.seq)) return;
     ran.add(entry.seq);
@@ -358,6 +359,68 @@ Deno.test("a sequence starts each child when the one before settles, and settles
   assertEquals(uncaught, []);
   root.unmount();
   await root.idle();
+});
+
+Deno.test("a sequence's second child first renders with the state from the first child's delivery", async () => {
+  const pending: string[] = [];
+  const firstDelivery = Promise.withResolvers<void>();
+  const secondDelivery = Promise.withResolvers<void>();
+  class SlowDeliveryHost extends FakeHost {
+    override async append(req: AppendRequest) {
+      const delivery = req.entries.find((entry) => entry.kind === "delivery");
+      if (delivery !== undefined) {
+        const child = delivery.key.at(-2)!.name;
+        pending.push(child);
+        await (child === "first" ? firstDelivery.promise : secondDelivery.promise);
+      }
+      return super.append(req);
+    }
+  }
+  const host = new SlowDeliveryHost();
+  const uncaught: unknown[] = [];
+  const root = createRoot(host, "j", 1, options(uncaught));
+  const seen: number[] = [];
+  function First(_props: { onDone?: (output: Json) => void }) {
+    return <Result value={42} />;
+  }
+  function Second({ value }: { value: number; onDone?: () => void }) {
+    seen.push(value);
+    return <Result value={value} />;
+  }
+  function Agent() {
+    const [value, setValue] = useAgentState<number>("value", 0);
+    return (
+      <Sequence>
+        <First key="first" onDone={(output) => setValue(output as number)} />
+        <Second key="second" value={value} onDone={() => {}} />
+      </Sequence>
+    );
+  }
+  try {
+    root.render(<Agent />);
+    await settle(root);
+    assertEquals(seen, [], "the second child must wait while the first delivery is in flight");
+    assertEquals(pending, ["first"], "the first child's delivery append must be in flight");
+    firstDelivery.resolve();
+    await settle(root);
+    assertEquals(seen[0], 42, "the first render already sees the callback's state");
+    assertEquals(pending, ["first", "second"]);
+    assertEquals(
+      keysOf(host, "settle"),
+      ["first/$settle", "second/$settle"],
+      "the sequence must wait for the final child's delivery before settling",
+    );
+    secondDelivery.resolve();
+    await settle(root);
+    assertEquals(keysOf(host, "settle"), ["first/$settle", "second/$settle", "$settle"]);
+    assertEquals(entries(host, "settle").at(-1)?.payload, { status: "done", output: 42 });
+    assertEquals(uncaught, []);
+  } finally {
+    firstDelivery.resolve();
+    secondDelivery.resolve();
+    root.unmount();
+    await root.idle();
+  }
 });
 
 Deno.test("a recovered sequence starts at the first child with no settlement and never renders the settled ones", async () => {

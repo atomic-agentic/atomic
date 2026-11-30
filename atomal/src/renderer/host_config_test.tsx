@@ -29,9 +29,9 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   return { promise, resolve };
 }
 
-function setup(): { host: FakeHost; root: AtomalRoot } {
+function setup(retry = true): { host: FakeHost; root: AtomalRoot } {
   const host = new FakeHost();
-  return { host, root: createRoot(host, "bead-1", 1) };
+  return { host, root: createRoot(host, "bead-1", 1, { retry }) };
 }
 
 /** Every effect instance in the committed tree, in order. */
@@ -440,7 +440,7 @@ Deno.test("a changed input under the same key is proposed again and the conflict
 });
 
 Deno.test("a host call that rejects is recorded, and the commit is not affected", async () => {
-  const { host, root } = setup();
+  const { host, root } = setup(false);
   host.failNext("propose");
   root.render(
     <>
