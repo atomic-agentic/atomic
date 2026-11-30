@@ -89,10 +89,12 @@ pub const INITIALIZE_DEADLINE: Duration = if cfg!(test) {
 };
 
 /// How long a connection may send nothing before it is closed (shorter in
-/// this crate's own tests). A client waiting for an answer sends nothing, so
-/// this is well past the client's own patience for one.
+/// this crate's own tests, though longer than a stop's grace and its time
+/// for late calls, so a stop, not the limit, ends a connection held through
+/// one). A client waiting for an answer sends nothing, so this is well past
+/// the client's own patience for one.
 pub const IDLE_LIMIT: Duration = if cfg!(test) {
-    Duration::from_secs(3)
+    Duration::from_secs(6)
 } else {
     Duration::from_secs(120)
 };
@@ -816,10 +818,12 @@ impl ServerHandler for Handler {
             return Ok(Reply::refused(NO_CREDENTIAL).into_result().into());
         };
         let arguments = Value::Object(request.arguments.unwrap_or_default());
+        // The stop first: once it closes, the host's call is polled no more.
         let reply = tokio::select! {
-            reply = call(self.host.as_ref(), tool, arguments, credential) => reply,
+            biased;
             // `scripts/controls/admin-stop-mid-call.row` switches this off.
             () = self.shared.closing.cancelled() => Reply::refused(STOPPED_MID_CALL),
+            reply = call(self.host.as_ref(), tool, arguments, credential) => reply,
         };
         Ok(reply.into_result().into())
     }
@@ -1282,6 +1286,10 @@ mod tests {
         });
     }
 
+    // A connection held through a stop is ended by the stop, never by the
+    // idle limit, in this crate's tests too.
+    const _: () = assert!(IDLE_LIMIT.as_millis() > STOP_GRACE.as_millis() + STOP_CLOSE.as_millis());
+
     /// A host whose calls each wait for a permit of `release`, saying when
     /// one has begun, and record what they were.
     struct Held {
@@ -1383,10 +1391,11 @@ mod tests {
                 .await
                 .expect("stopped in time")
                 .expect("stopped");
-            assert_eq!(
-                *host.calls.lock().expect("calls"),
-                ["gate_approve", "gate_reject"]
-            );
+            // Both calls ran; the held one can finish after the one sent
+            // while stopping, so the order they were recorded in is not fixed.
+            let mut calls = host.calls.lock().expect("calls").clone();
+            calls.sort_unstable();
+            assert_eq!(calls, ["gate_approve", "gate_reject"]);
             assert!(
                 std::fs::symlink_metadata(private.join(SOCKET_NAME)).is_err(),
                 "a stopped server left its socket"

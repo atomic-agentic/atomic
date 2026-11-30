@@ -1,0 +1,1 @@
+console-api-definitions-cache-fresh|crates/atomic/src/definitions.rs|        print.push((path.clone(), meta.len(), meta.modified().ok()));|        let _ = (path, meta); // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_read_api_answers_what_each_json_command_prints_on_the_same_store

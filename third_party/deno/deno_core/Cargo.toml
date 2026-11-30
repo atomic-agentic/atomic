@@ -39,6 +39,9 @@ quickjs = [
 ]
 reactor-tokio = []
 snapshot_flags_eager_parse = []
+# atomic: record extension source paths, for a build that makes a startup
+# snapshot (deno_runtime's `snapshot` feature turns it on).
+snapshot_sources = []
 unsafe_runtime_options = []
 unsafe_use_unprotected_platform = []
 uv_compat_export = []
