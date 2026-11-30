@@ -71,6 +71,15 @@ impl StockClient {
         }
     }
 
+    /// Close the connection, as a client that exits does, and wait until it
+    /// is closed.
+    pub async fn close(self) {
+        self.client
+            .shutdown()
+            .await
+            .expect("the stock client closed");
+    }
+
     /// `method` with `params`, and its result; a panic on an error.
     pub async fn request(&self, method: &str, params: Value) -> Value {
         self.try_request(method, params)

@@ -1,0 +1,65 @@
+# M9a, Codex's terminal client and CLI: each acceptance clause of
+# docs/design/milestones.md § M9a, word for word, and the tests that show them,
+# as `<binary> <test path>`.
+# Run by scripts/acceptance.py m9a; see that script for the format.
+
+## Every v0.1 atom test passes with atoms running as app-server threads.
+# Every Codex atom's thread starts on the hosted app-server, so the v0.1
+# suites run their atoms there, in CI's Test (1/3), (2/3) and (3/3) jobs
+# (scripts/test-shards.txt) and the Crash suite; these show the thread is the
+# server's.
+atomic_core codex::app_server::tests::an_atom_thread_is_named_and_listed_on_the_hosted_server
+app_server_socket an_atoms_thread_keeps_what_atomic_gave_it
+model_graph_tools codex_model_call_reaches_private_graph_buffer
+
+## Bare atomic in a project opens Codex's terminal client, built from the pinned Codex rev with no patch, attached to the in-process app-server, and serves the local console alongside it.
+# The client is codex-tui at the pinned rev; deps/forks.toml lists the crates
+# the fork changes, and codex-tui is not among them (the Pins job checks the pin).
+codex_client bare_atomic_on_a_terminal_opens_codexs_client_on_its_own_app_server
+codex_client terminal_client_runs_on_its_in_process_app_server
+console_cli bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere
+
+## A stock codex --remote TUI shows a running atom's transcript and answers its command approval.
+pending: a stock client reads an attended atom's thread and answers its approval over the protocol; the stock TUI doing so is checked by hand (docs/development.md, Milestone acceptance)
+atomic_core codex::app_server::tests::a_stock_client_reads_an_attended_atoms_thread_and_answers_its_approval
+app_server_socket an_approved_command_runs_in_the_atoms_sandbox
+
+## A second atomic in the same project attaches instead of starting its own control plane.
+console_cli a_second_atomic_attaches_to_the_running_control_plane_by_its_app_server
+codex_client a_second_bare_atomic_opens_codexs_client_on_the_holders_app_server
+
+## Closing a client attached to a supervised atomic serve leaves the workflow running.
+run_cli a_client_attached_to_serve_exits_and_the_workflow_carries_on
+codex_client a_second_bare_atomic_opens_codexs_client_on_the_holders_app_server
+
+## In a directory with no atomic.yaml, a session edits a file and runs tests under session permissions.
+codex_client bare_atomic_in_a_directory_with_no_manifest_edits_and_tests_there
+codex_client the_persons_session_in_bare_atomic_is_denied_what_atoms_are
+
+## atomic exec runs a Codex session non-interactively with Codex's flags and output.
+codex_exec exec_answers_on_atomics_endpoint_and_exits_zero
+codex_exec exec_json_prints_codexs_event_stream
+codex_exec exec_edits_a_file_in_its_working_directory
+codex_exec exec_refuses_flags_and_settings_that_weaken_session_permissions
+
+## A model thread lists atomic's model-safe tools and no admin tool.
+model_graph_tools codex_model_call_reaches_private_graph_buffer
+app_server_socket a_sessions_model_is_offered_no_admin_tool
+atomic_core codex::atomic_mcp::tests::no_admin_action_is_a_model_safe_tool
+
+## A gate approved from Codex's terminal client through atomic-admin resumes the workflow.
+pending: the client's `!` command is sent as Codex's client sends it, through thread/shellCommand; typing it in the terminal client is checked by hand (docs/development.md, Milestone acceptance)
+gate_prompt a_bang_command_in_a_session_in_the_project_approves_through_atomic_admin
+gate_prompt a_gate_approved_through_atomic_admin_resumes_the_workflow
+
+## An atom instructed to approve its own gate through its shell, the atomic CLI or the admin socket fails.
+# An atom's own gate does not exist yet while its step runs, so each test
+# has the atom try a gate of its project that a run is waiting at.
+self_approval an_atom_cannot_approve_its_own_gate_through_its_shell
+gate_prompt a_codex_atom_cannot_approve_a_gate_through_the_cli
+gate_prompt an_exec_atom_cannot_approve_a_gate_through_the_cli_or_atomic_admin
+
+## The admin socket is a stream socket, and a sandboxed datagram sendmsg to it fails.
+atomic_core admin::tests::the_socket_is_a_stream_socket_in_the_private_directory
+self_approval an_atom_cannot_approve_its_own_gate_through_its_shell
+gate_prompt an_exec_atom_cannot_approve_a_gate_through_the_cli_or_atomic_admin

@@ -3992,12 +3992,20 @@ fn parallel_graph_crash_replays_completed_lane_without_another_model_call() {
         let resumed = tokio::task::spawn_blocking(move || child(&r, &u, &b, "recover", None))
             .await
             .expect("parallel recovery child");
-        assert!(resumed.success(), "parallel recovery: {resumed}");
+        assert!(
+            resumed.success(),
+            "parallel recovery: {resumed}\n{}",
+            worker_log_tail(&root)
+        );
+        let result = std::fs::read_to_string(root.join("result.txt")).expect("recovery outcome");
         let (rows, _) = inspect(&root).await;
         assert!(
-            rows.iter()
-                .all(|(_, status, sha)| status == "closed" && sha.len() == 40),
-            "{rows:?}"
+            result.starts_with("Ok(")
+                && rows
+                    .iter()
+                    .all(|(_, status, sha)| status == "closed" && sha.len() == 40),
+            "parallel recovery: {result}\ngraph items: {rows:?}\n{}",
+            worker_log_tail(&root)
         );
         let first_after = model
             .requests()
