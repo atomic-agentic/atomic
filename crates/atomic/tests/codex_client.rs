@@ -1120,6 +1120,41 @@ fn bare_atomic_on_a_terminal_opens_codexs_client_on_its_own_app_server() {
     );
 }
 
+/// A session in bare `atomic`'s terminal client makes no model call of its
+/// own to title itself: atomic's server refuses the hidden thread Codex's
+/// client starts for that, so the only model call is the session's turn.
+#[test]
+fn a_session_makes_no_title_call() {
+    let rt = runtime();
+    let model = rt
+        .block_on(FakeModel::respond(|_| Reply::Text(ANSWER.into())))
+        .unwrap();
+    let p = Project::new("bare-no-title");
+    let mut session = Session::start(p.atomic(&model, &[]));
+    let opening = "atomic: opening Codex's terminal client on this project's app-server";
+    let prompted = session.prompt(opening, "Say hello without a title.");
+    let answered =
+        prompted && session.wait_until(Duration::from_secs(60), |text| text.contains(ANSWER));
+    // Long enough for the client to have asked for a title, had it been let.
+    session.wait_until(Duration::from_secs(5), |_| false);
+    let status = session.quit(Duration::from_secs(60));
+    session.keep(&p.dir.join("screen.txt"));
+    let text = session.text();
+    assert!(answered, "the fake model's answer was drawn: {text}");
+    let requests: Vec<String> = model.requests().iter().map(|r| r.to_string()).collect();
+    let titles = requests
+        .iter()
+        .filter(|r| r.contains("Generate a concise, single-line task title"))
+        .count();
+    assert_eq!(titles, 0, "a title was asked of the model: {requests:?}");
+    assert_eq!(
+        model.calls(),
+        1,
+        "the session's turn is the only model call: {requests:?}"
+    );
+    assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
+}
+
 /// A second bare `atomic` on a terminal, while a supervised `atomic serve`
 /// runs the project, attaches: it opens Codex's terminal client on that
 /// serve's app-server, at the project's link, and the prompt typed there is

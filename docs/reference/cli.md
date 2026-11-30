@@ -859,9 +859,11 @@ is said before anything runs rather than ending the process once it does.
 Codex's client makes two calls of its own. As it starts it fetches an
 announcement from `raw.githubusercontent.com`, through the machine's proxy
 settings, which no setting turns off; with no network it waits at most two
-seconds and opens without one. Each new session also asks the model for a
-title, a second model call on the project's endpoint that atomic does not yet
-count in its usage records.
+seconds and opens without one. Each new session would also ask the model for
+a title, on a hidden thread of its own: a second model call on the project's
+endpoint that no budget or usage record of atomic's counts, so atomic's
+server refuses that thread, no title call is made, and the session keeps its
+first prompt as its name; asked to rename it, the client suggests none.
 
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,

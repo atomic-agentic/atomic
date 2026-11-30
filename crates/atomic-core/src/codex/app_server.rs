@@ -387,6 +387,16 @@ fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
     }
 }
 
+/// The feature Codex's terminal client names the hidden thread it starts to
+/// give a session a title.
+const TITLE_FEATURE: &str = "thread_title";
+
+/// Why that thread is refused: its turn would be a model call on the
+/// project's endpoint that no budget or usage record counts. The client
+/// then keeps the session's first prompt as its name.
+pub const TITLE_REFUSED: &str = "atomic does not run Codex's title generation: its turn would be \
+     a model call that no budget or usage record of atomic's counts";
+
 /// The configuration of a thread another client starts, built by atomic as
 /// it builds an atom's (see `converse_async`), every time one starts, from
 /// the same inputs: atomic decides the session's policy, and takes from the
@@ -406,8 +416,19 @@ fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
 ///   reasoning effort, service tier, personality, base and developer
 ///   instructions and whether it is ephemeral. A request naming a model
 ///   provider other than the project's endpoint is refused.
+/// - The hidden thread Codex's terminal client starts to title a session
+///   is refused ([`TITLE_REFUSED`]), so that model call is never made.
 async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyhow::Result<Config> {
     use crate::typed::Sandbox;
+    let titling = matches!(
+        &params.thread_source,
+        Some(codex_app_server_protocol::ThreadSource::Feature(feature)) if feature == TITLE_FEATURE
+    );
+    // `scripts/controls/session-title-refused.row` and
+    // `scripts/controls/session-title-call-made.row` switch this off.
+    if titling {
+        bail!(TITLE_REFUSED);
+    }
     if let Some(provider) = params.model_provider.as_deref()
         && provider != ENDPOINT_PROVIDER_ID
     {
@@ -3039,6 +3060,64 @@ mod tests {
                 format!("{refused:#}").contains("not on \"openai\""),
                 "{refused:#}"
             );
+        });
+    }
+
+    /// The hidden thread Codex's terminal client starts to title a session is
+    /// refused, so its model call is never made; the session's own threads
+    /// start as before.
+    #[test]
+    fn a_title_thread_is_refused() {
+        crate::testing::on_codex_runtime(async {
+            let dir = scratch("session-title");
+            for sub in ["state/codex", "state/records", "private", "project"] {
+                std::fs::create_dir_all(dir.join(sub)).expect("a directory");
+            }
+            let dir = std::fs::canonicalize(&dir).expect("the scratch directory");
+            let plan = SessionPlan {
+                paths: CodexPaths::without_helpers(),
+                codex_home: dir.join("state/codex"),
+                records: Some(dir.join("state/records")),
+                endpoint: ModelEndpoint {
+                    base_url: "http://127.0.0.1:9/v1".into(),
+                    model: "synthetic".into(),
+                    api_key_env: None,
+                    sign_in: None,
+                },
+                guard: StateGuard::Deny(PrivateState {
+                    state_dir: dir.join("state"),
+                    private: dir.join("private"),
+                    also: Vec::new(),
+                }),
+                project: dir.join("project"),
+                denied: Vec::new(),
+                temps: Mutex::new(Vec::new()),
+            };
+            let titling = ThreadStartParams {
+                thread_source: Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "thread_title".into(),
+                )),
+                ..ThreadStartParams::default()
+            };
+            let refused = session_config(&plan, &titling)
+                .await
+                .expect_err("a title thread");
+            assert_eq!(format!("{refused:#}"), TITLE_REFUSED);
+            for source in [
+                None,
+                Some(codex_app_server_protocol::ThreadSource::User),
+                Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "other".into(),
+                )),
+            ] {
+                let session = ThreadStartParams {
+                    thread_source: source.clone(),
+                    ..ThreadStartParams::default()
+                };
+                session_config(&plan, &session)
+                    .await
+                    .unwrap_or_else(|e| panic!("{source:?}: {e:#}"));
+            }
         });
     }
 
