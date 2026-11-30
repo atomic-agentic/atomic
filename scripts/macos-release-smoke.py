@@ -7,12 +7,48 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def coding_turn(binary, project, repository, env):
+    """The packaged atom must copy a known fixture file inside its assigned worktree."""
+    workflow = project / "workflows" / "archive-write.workflow.yaml"
+    workflow.write_text("""atomic: 1
+input:
+  $ref: ../atoms/implement-step.input.schema.yaml
+output:
+  $ref: ../atoms/implement-step.output.schema.yaml
+steps:
+  implement:
+    atom: implement-step
+    worktree: true
+    with:
+      task: input.task
+      plan: input.plan
+      base: input.base
+returns: steps.implement.output
+""")
+    command = "cp pricing.py archive-copy.py && /usr/bin/shasum -a 256 archive-copy.py"
+    answer = (project / "fixtures/implement-step/quantity.output.json").read_text()
+    expected = hashlib.sha256((repository / "pricing.py").read_bytes()).hexdigest()
+    smoke = runpy.run_path(str(ROOT / "scripts/release-exec-smoke.py"))
+    with smoke["Model"](command, answer) as model:
+        subprocess.run([binary, "run", "archive-write", "--input",
+                        "fixtures/implement-step/quantity.input.json", "--fixture", repository,
+                        "--fixture-rev", "baseline", "--model", "synthetic",
+                        "--model-base-url", model.url()], cwd=project, env=env, check=True, timeout=300)
+    output = smoke["tool_outputs"](model.requests)
+    if f"{expected}  archive-copy.py" not in output or "Process exited with code 0" not in output:
+        raise ValueError(f"the coding turn did not confirm the worktree copy: {output}")
+    if (repository / "archive-copy.py").exists():
+        raise ValueError("the coding turn wrote the copy in the original fixture checkout")
+    print(f"Worktree archive-copy.py matched the fixture SHA-256 {expected}", flush=True)
 
 
 def exercise(archive, sbom, scratch):
@@ -57,6 +93,7 @@ def exercise(archive, sbom, scratch):
             raise ValueError("the rendered prompt did not reuse the first context snapshot")
     print("Both context renders used the first snapshot's region, eu-west", flush=True)
     run(sys.executable, ROOT / "scripts/release-helper-smoke.py", binary, cwd=scratch)
+    coding_turn(binary, project, fixture / "repository", env)
 
 
 if __name__ == "__main__":

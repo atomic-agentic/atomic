@@ -36,8 +36,9 @@ class Model:
     exec_command call, the request carrying its output gets the answer, and
     any other request (a thread title) gets a title."""
 
-    def __init__(self, command):
+    def __init__(self, command, answer=ANSWER):
         self.command = command
+        self.answer = answer
         self.requests = []
         self.called = False
         self.lock = threading.Lock()
@@ -87,7 +88,7 @@ class Model:
                         status="completed", content=[dict(type="output_text", text=text, annotations=[])])
 
         if tool_outputs([request]):
-            return message(ANSWER)
+            return message(self.answer)
         if "exec_command" in json.dumps(request.get("tools", [])):
             if self.called:
                 return None
