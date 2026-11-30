@@ -25,7 +25,9 @@ use atomic_durable::{
     },
 };
 use atomic_graph::{
-    renderer_admission::{DispatchState, TurnAuthority, TurnDecline, advance_journal_head},
+    renderer_admission::{
+        DispatchState, ObservedTurn, TurnAuthority, TurnDecline, advance_journal_head,
+    },
     sqlite::SqliteStore,
     store::{Actor, Draft, GraphStore, Lease},
     transactional_claim,
@@ -1450,6 +1452,216 @@ async fn seed_first_turn(runtime: &Durare, lease: &Lease) -> Value {
         "journal": RUN, "epoch": lease.epoch, "key": codex_key("$turn", "1"),
         "agent": spec, "input": "recorded task", "reserveTokens": 64,
     })
+}
+
+#[tokio::test]
+async fn only_the_current_holder_can_reconcile_an_exact_hosted_turn_observation() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let lease = claim(&graph, "observed-turn-before").await;
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
+    running(&runtime).await;
+    let mut params = seed_first_turn(&runtime, &lease).await;
+    let old = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(&runtime).await,
+        params.clone(),
+    )
+    .expect("initial holder authority");
+    let GuardedAdmission::Ledger(UsageAdmission::Admitted {
+        request, attempt, ..
+    }) = admit_scripted_turn(
+        &runtime,
+        &lease,
+        &params,
+        durable_projection(&runtime).await,
+    )
+    .await
+    .expect("reserve the turn")
+    else {
+        panic!("expected a reserved turn");
+    };
+    let observed = ObservedTurn {
+        attempt,
+        thread_id: "hosted-thread".into(),
+        input_id: "opaque-client-input".into(),
+        turn_id: "transcript-turn".into(),
+    };
+    assert_eq!(old.request_id().expect("turn request ID"), request);
+    assert!(
+        !old.record_observed_turn(runtime.as_ref(), &request, &observed)
+            .await
+            .expect("a reservation alone is not a submission")
+    );
+    assert_eq!(
+        old.begin_dispatch(
+            runtime.as_ref(),
+            &request,
+            attempt,
+            &observed.thread_id,
+            &observed.input_id,
+            false
+        )
+        .await
+        .expect("commit the handoff"),
+        None
+    );
+    // A possible send can outlive the meter and the holder. Advance the journal
+    // with a pause, then let a fresh holder reconcile its transcript evidence.
+    runtime
+        .ledger()
+        .settle(&request, attempt, Settlement::Unknown)
+        .await
+        .expect("the old meter could not account for provider usage");
+    let usage = runtime
+        .ledger()
+        .attempts(RUN)
+        .await
+        .expect("uncertain attempt");
+    record_operator_command(&runtime, &lease, "pause").await;
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let lease = claim(&graph, "observed-turn-after").await;
+    assert!(matches!(
+        old.record_observed_turn(runtime.as_ref(), &request, &observed)
+            .await,
+        Err(DurableError::Parked { .. })
+    ));
+
+    let reopened = Durare::sqlite(&scratch.0.join("bead.sqlite"))
+        .await
+        .expect("reopen the journal database");
+    params["epoch"] = json!(lease.epoch);
+    let fresh = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(&reopened).await,
+        params.clone(),
+    )
+    .expect("replacement holder authority");
+    assert!(
+        fresh
+            .record_observed_turn(&reopened, "another request", &observed)
+            .await
+            .is_err()
+    );
+    let record = async |evidence: &ObservedTurn| {
+        fresh
+            .record_observed_turn(&reopened, &request, evidence)
+            .await
+            .expect("check hosted evidence")
+    };
+    for wrong in [
+        ObservedTurn {
+            attempt: attempt + 1,
+            ..observed.clone()
+        },
+        ObservedTurn {
+            thread_id: "another thread".into(),
+            ..observed.clone()
+        },
+        ObservedTurn {
+            input_id: "another input".into(),
+            ..observed.clone()
+        },
+    ] {
+        assert!(!record(&wrong).await);
+    }
+    assert_eq!(
+        fresh
+            .dispatch_state(&reopened)
+            .await
+            .expect("read uncertain handoff"),
+        Some(DispatchState::MayHaveSent {
+            attempt,
+            thread_id: observed.thread_id.clone(),
+            input_id: observed.input_id.clone(),
+        })
+    );
+    assert!(
+        !fresh
+            .release_undispatched(&reopened, &request, attempt)
+            .await
+            .expect("lack of hosted evidence cannot release a possible send")
+    );
+
+    // Inject the exact hosted identity as fixture evidence. The transcript
+    // search itself belongs to the hosted Codex runtime.
+    assert!(record(&observed).await, "record the exact match");
+    assert!(record(&observed).await, "replay the same match");
+    let conflict = ObservedTurn {
+        turn_id: "conflicting turn".into(),
+        ..observed.clone()
+    };
+    assert!(!record(&conflict).await, "preserve the original match");
+    assert_eq!(
+        fresh
+            .dispatch_state(&reopened)
+            .await
+            .expect("read committed observation"),
+        Some(DispatchState::Observed(observed.clone()))
+    );
+    assert!(
+        !fresh
+            .release_undispatched(&reopened, &request, attempt)
+            .await
+            .expect("an observed turn was dispatched")
+    );
+
+    record_operator_command(&runtime, &lease, "resume").await;
+    let projection = durable_projection(&reopened).await;
+    assert_eq!(
+        admit_scripted_turn(&reopened, &lease, &params, projection)
+            .await
+            .expect("check another admission"),
+        GuardedAdmission::Declined(TurnDecline::Existing)
+    );
+    let resumed = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(&reopened).await,
+        params,
+    )
+    .expect("resumed holder authority");
+    assert!(
+        resumed
+            .begin_dispatch(
+                &reopened,
+                &request,
+                attempt,
+                &observed.thread_id,
+                &observed.input_id,
+                true
+            )
+            .await
+            .is_err(),
+        "an observed turn cannot be resent"
+    );
+    assert_eq!(
+        reopened
+            .ledger()
+            .attempts(RUN)
+            .await
+            .expect("preserved usage"),
+        usage
+    );
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].request, request);
+    assert_eq!(usage[0].state, "reserved");
+    assert_eq!(usage[0].charged.tokens, 32);
+
+    send(
+        &runtime,
+        Request::append(
+            "observed-finish".into(),
+            lease,
+            vec![json!({
+                "kind": "settle", "key": [{"name": RUN}, {"name": "$settle"}],
+                "payload": {"status": "done", "output": null},
+            })],
+        ),
+    )
+    .await;
+    assert_worker_finished(worker.output().await);
 }
 
 #[tokio::test]

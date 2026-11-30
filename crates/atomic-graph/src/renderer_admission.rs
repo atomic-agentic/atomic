@@ -35,6 +35,33 @@ enum DispatchMarker {
     ClosedBeforeSend {
         attempt: i64,
     },
+    Observed {
+        acquisition: String,
+        observation: ObservedTurn,
+    },
+}
+
+/// Evidence obtained by matching an input in the durable hosted transcript.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedTurn {
+    /// The exact attempt in the existing ledger.
+    pub attempt: i64,
+    /// The hosted thread containing the matched input.
+    pub thread_id: String,
+    /// The opaque client input identity matched in that thread.
+    pub input_id: String,
+    /// The hosted turn that contains that input.
+    pub turn_id: String,
+}
+
+impl ObservedTurn {
+    fn is_complete(&self) -> bool {
+        self.attempt > 0
+            && !self.thread_id.is_empty()
+            && !self.input_id.is_empty()
+            && !self.turn_id.is_empty()
+    }
 }
 
 /// Durable evidence a recovering holder can use before taking action on a turn.
@@ -56,6 +83,8 @@ pub enum DispatchState {
         /// The recorded, unused ledger attempt.
         attempt: i64,
     },
+    /// The hosted transcript confirmed the input was received by this turn.
+    Observed(ObservedTurn),
     /// The record lacks trustworthy handoff evidence, including older marker formats.
     Unknown,
 }
@@ -196,6 +225,11 @@ impl TurnAuthority {
                         Ok(DispatchMarker::ClosedBeforeSend { attempt }) if attempt > 0 => {
                             DispatchState::ClosedBeforeSend { attempt }
                         }
+                        Ok(DispatchMarker::Observed { observation, .. })
+                            if observation.is_complete() =>
+                        {
+                            DispatchState::Observed(observation)
+                        }
                         _ => DispatchState::Unknown,
                     }))
                 })
@@ -203,7 +237,8 @@ impl TurnAuthority {
             .await
     }
 
-    fn request_id(&self) -> Result<String> {
+    /// The stable usage request ID of this logical renderer turn.
+    pub fn request_id(&self) -> Result<String> {
         let segments = self.params["key"]
             .as_array()
             .ok_or_else(|| invalid("missing renderer turn key"))?;
@@ -221,6 +256,58 @@ impl TurnAuthority {
         let key = serde_json::to_string(&(&self.run, &self.lease.item_id, key))
             .map_err(|error| invalid(error.to_string()))?;
         Ok(format!("{TURN_REQUEST}:{key}"))
+    }
+
+    /// Record an independent hosted transcript observation under the current lease.
+    /// The host must supply the exact matched input and turn ID. A match advances
+    /// only the dispatch marker. A missing or conflicting match leaves it alone.
+    /// Repeating the same observation succeeds without changing the ledger.
+    pub async fn record_observed_turn(
+        &self,
+        runtime: &impl DurableRuntime,
+        request: &str,
+        observation: &ObservedTurn,
+    ) -> Result<bool> {
+        if self.request_id()? != request || !observation.is_complete() {
+            return Err(invalid(
+                "hosted observation does not identify this renderer turn",
+            ));
+        }
+        let (lease, request, observation) =
+            (self.lease.clone(), request.to_owned(), observation.clone());
+        runtime.control_transaction(move |mut tx| {
+            let (lease, request, observation) = (lease.clone(), request.clone(), observation.clone());
+            Box::pin(async move {
+                // Reconciliation records an earlier handoff, even if a later
+                // control command would prevent a new dispatch.
+                transactional_claim::validate_for_write(&mut tx, &lease).await?;
+                let Some(row) = tx.query_opt(
+                    "SELECT value FROM atomic_graph_requests WHERE request_id=? AND kind=?",
+                    &[text(&request), text(TURN_REQUEST)],
+                ).await? else { return Ok(false); };
+                let before = row.text("value")?;
+                let acquisition = match serde_json::from_str::<DispatchMarker>(&before) {
+                    Ok(DispatchMarker::MayHaveSent { acquisition, attempt, thread_id, input_id })
+                        if attempt == observation.attempt
+                            && thread_id == observation.thread_id
+                            && input_id == observation.input_id => acquisition,
+                    Ok(DispatchMarker::Observed { observation: observed, .. }) => {
+                        return Ok(observed == observation);
+                    }
+                    _ => return Ok(false),
+                };
+                let after = serde_json::to_string(&DispatchMarker::Observed { acquisition, observation })
+                    .map_err(|error| invalid(error.to_string()))?;
+                let changed = tx.execute(
+                    "UPDATE atomic_graph_requests SET value=? WHERE request_id=? AND kind=? AND value=?",
+                    &[text(&after), text(&request), text(TURN_REQUEST), text(&before)],
+                ).await?;
+                if changed != 1 {
+                    return Err(invalid("renderer turn dispatch observation changed"));
+                }
+                Ok(true)
+            })
+        }).await
     }
 
     /// Close dispatch before releasing the exact unused ticket. Repeating after a crash

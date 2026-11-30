@@ -438,6 +438,7 @@ where
     let mut schema = first.output_schema.clone();
     let mut report = ThreadReport {
         thread_id: String::new(),
+        last_turn_id: None,
         turns: 0,
         input_tokens: 0,
         output_tokens: 0,
