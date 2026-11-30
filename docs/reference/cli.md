@@ -552,6 +552,9 @@ made there, and need atomic-admin's human credential.
 
 ### The local console
 
+For a tour of the screens, see
+[Supervise runs in the local console](../guides/local-console.md).
+
 `atomic serve` serves the local web console, embedded in the binary, at
 `http://127.0.0.1:7357/`, and names that URL once it has started. On a terminal
 it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see

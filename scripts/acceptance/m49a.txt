@@ -56,11 +56,15 @@ console_cli a_write_needs_its_session_its_own_origin_and_its_csrf_token
 ## A prompt, title or output containing `<script>` is shown as text.
 # The API gives a gate's title holding `<script>` back as the characters it
 # holds, in JSON a browser does not sniff as a page, under a policy that runs
-# no inline script. How a screen shows it is the page's doing: the console's
-# tests in CI's Console job check that the text the Runs and Decisions screens
-# show of such a record keeps the markup as characters.
+# no inline script; a graph search finds a closed item by a handoff holding
+# `<img onerror>` and `<b>`, and its excerpt is that text with nothing added.
+# How a screen shows it is the page's doing: the console's tests in CI's
+# Console job check that the text the Runs, Decisions and Work graph screens
+# show of such a record keeps the markup as characters, and that no console
+# source hands a string to the DOM as markup.
 console_cli the_read_api_answers_what_each_json_command_prints_on_the_same_store
 console_cli serve_serves_the_console_with_its_security_headers
+console_cli the_console_finds_a_closed_item_by_its_handoff_and_its_state_filter_hides_it
 # By hand: with a run whose gate title, a recorded turn's prompt and the run's
 # output each hold `<script>alert(1)</script>`, open the Runs, Decisions and
 # Timeline screens; each shows the characters, and no alert opens.

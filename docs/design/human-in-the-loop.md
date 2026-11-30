@@ -342,7 +342,7 @@ when it expires. It uses the same admin operations as the terminal.
 
 ## Web console
 
-Managers and auditors want a browser rather than a terminal. From v1.0 (M49),
+Managers and auditors want a browser rather than a terminal. From v1.0 (M49b),
 `atomic serve` will serve a mostly read-only web console built on atomic's own
 API, offering:
 
@@ -363,7 +363,10 @@ API, offering:
 For traces the console links to the trace backend instead of building its own
 viewer. Every prompt and title it displays is treated as untrusted text.
 
-The local console that `atomic serve` and bare `atomic` serve from v0.3 has no
+The local console that `atomic serve` and bare `atomic` serve from v0.3 (M49a)
+shows one project's runs, its gates, questions and parked runs, which its
+operator decides there, its work graph and its goals
+([guide](../guides/local-console.md)). It has no
 sign-in. A link that atomic prints on its own terminal carries a one-time token,
 good for 10 minutes, which the browser exchanges for an `HttpOnly`,
 `SameSite=Strict` session cookie that lapses after 12 idle hours, and a page
