@@ -3473,9 +3473,7 @@ fn named_paths(text: &str, at: &str) -> Vec<String> {
         let mut rest = text;
         while let Some(i) = rest.find(open) {
             let after = &rest[i + open.len()..];
-            let end = after
-                .find(|c: char| c == '"' || c == ')' || c == '\'')
-                .unwrap_or(after.len());
+            let end = after.find(['"', ')', '\'']).unwrap_or(after.len());
             let named = &after[..end];
             rest = &after[end..];
             if *open == "\"./" {
