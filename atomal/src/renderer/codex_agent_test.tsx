@@ -70,9 +70,10 @@ function BudgetNote(): ReactNode {
 
 /** The agent under a harness that keeps its `onDone` output in agent state and settles the root with it. */
 function Harness(
-  { counts, maxTurns, schema, until = passes, budget = false }: {
+  { counts, maxTurns, maxTokens, schema, until = passes, budget = false }: {
     counts: Counts;
     maxTurns: number;
+    maxTokens?: number;
     /** Render a budget note in the Turn tier. */
     budget?: boolean;
     schema?: z.ZodType;
@@ -88,6 +89,7 @@ function Harness(
         role="coder"
         model="gpt-5"
         maxTurns={maxTurns}
+        maxTokens={maxTokens}
         worktree="fix-parse"
         until={schema === undefined ? until : undefined}
         onDone={(o) => setOut(o)}
@@ -274,40 +276,91 @@ Deno.test("a turn killed midway is retried from the last completed turn's commit
   }
 });
 
-Deno.test("a crash with a turn in flight resumes by asking for the same turn, which the host already holds", async () => {
-  const host = new CoderHost([
-    { status: "completed", output: "first edit", commit: "first", delayMs: 400 },
-    { status: "completed", output: "test fixed", commit: "passing" },
-  ]);
-  const counts: Counts = { harness: 0, prompt: 0 };
-  const live = createRoot(host, journal, 1, { watchMs: 5 });
-  let recovered: AtomalRoot | undefined;
-  try {
-    live.render(<Harness counts={counts} maxTurns={4} />);
-    await waitFor(() => host.requests("turn").length === 1, "the first turn request");
-    await live.idle();
-    live.unmount(); // The crash: the turn is still running on the host.
-    await live.idle();
-    assertEquals(host.journalEntries(journal).filter((e) => e.kind === "turn"), []);
-
-    recovered = await openRoot(host, journal, 1, { watchMs: 5 });
-    recovered.render(<Harness counts={counts} maxTurns={4} />);
-    await waitFor(() => rootResult(host) !== undefined, "the recovered agent to settle");
-    await recovered.idle();
-    assertEquals(recovered.issues, []);
-    // The recovered agent asks again under the same key and the host answers with the turn it holds.
-    assertEquals(host.requests("turn").map((t) => t.key), [
-      turnKey(agent, 1),
-      turnKey(agent, 1),
-      turnKey(agent, 2),
+for (const originalBudget of [120, undefined]) {
+  const cap = originalBudget === undefined ? "without a cap" : "with a cap";
+  Deno.test(`a crash with a turn in flight ${cap} replays its original reservation`, async () => {
+    const host = new CoderHost([
+      {
+        status: "completed",
+        output: "first edit",
+        commit: "first",
+        usage: { inputTokens: 11, outputTokens: 12 },
+        delayMs: 400,
+      },
+      { status: "completed", output: "test fixed", commit: "passing" },
     ]);
-    const [sent, resent] = host.requests("turn");
-    assertEquals(resent, sent, "the same request, from the recorded input");
-    assertEquals(host.journalEntries(journal).filter((e) => e.kind === "turn").length, 2);
+    const counts: Counts = { harness: 0, prompt: 0 };
+    const live = createRoot(host, journal, 1, { watchMs: 5 });
+    let recovered: AtomalRoot | undefined;
+    try {
+      live.render(<Harness counts={counts} maxTurns={4} maxTokens={originalBudget} />);
+      await waitFor(() => host.requests("turn").length === 1, "the first turn request");
+      await live.idle();
+      live.unmount(); // The crash: the turn is still running on the host.
+      await live.idle();
+      assertEquals(host.journalEntries(journal).filter((e) => e.kind === "turn"), []);
+
+      recovered = await openRoot(host, journal, 1, { watchMs: 5 });
+      recovered.render(<Harness counts={counts} maxTurns={4} maxTokens={350} />);
+      await waitFor(() => rootResult(host) !== undefined, "the recovered agent to settle");
+      await recovered.idle();
+      assertEquals(recovered.issues, []);
+      // The recovered agent asks again under the same key and the host answers with the turn it holds.
+      assertEquals(host.requests("turn").map((t) => t.key), [
+        turnKey(agent, 1),
+        turnKey(agent, 1),
+        turnKey(agent, 2),
+      ]);
+      const [sent, resent, next] = host.requests("turn");
+      assertEquals(sent.reserveTokens, originalBudget);
+      assertEquals(resent, sent, "the same request, including the original token reservation");
+      assertEquals(next.reserveTokens, 327, "a new request uses the new cap minus recorded spend");
+      assertEquals(host.journalEntries(journal).filter((e) => e.kind === "turn").length, 2);
+      assertEquals(rootResult(host), { status: "done", output: "test fixed", commit: "passing" });
+    } finally {
+      recovered?.unmount();
+      await recovered?.idle();
+      host.shutdown();
+    }
+  });
+}
+
+Deno.test("a legacy in-flight turn can recover with its recorded input and current cap", async () => {
+  const host = new CoderHost([{ status: "completed", output: "test fixed", commit: "passing" }]);
+  const counts: Counts = { harness: 0, prompt: 0 };
+  let root: AtomalRoot | undefined;
+  try {
+    const spec = {
+      model: "original-model",
+      worktree: "original-worktree",
+      sandbox: "read-only" as const,
+      instructions: "Original durable instructions.",
+      allowHosts: [],
+    };
+    host.hostAppend(journal, { key: threadKey(agent), kind: "read", payload: { value: spec } });
+    const key = turnKey(agent, 1);
+    host.hostAppend(journal, {
+      key: inputKey(key),
+      kind: "read",
+      payload: { value: { turn: "", input: "recorded prompt" } },
+    });
+
+    root = await openRoot(host, journal, 1, { watchMs: 5 });
+    root.render(<Harness counts={counts} maxTurns={4} maxTokens={90} />);
+    await waitFor(() => rootResult(host) !== undefined, "the legacy turn to settle");
+    assertEquals(host.requests("turn"), [{
+      journal,
+      epoch: 1,
+      key,
+      agent: spec,
+      input: "recorded prompt",
+      reserveTokens: 90,
+    }]);
     assertEquals(rootResult(host), { status: "done", output: "test fixed", commit: "passing" });
+    assertEquals(root.issues, []);
   } finally {
-    recovered?.unmount();
-    await recovered?.idle();
+    root?.unmount();
+    await root?.idle();
     host.shutdown();
   }
 });
