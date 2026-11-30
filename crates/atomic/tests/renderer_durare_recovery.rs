@@ -146,6 +146,7 @@ struct SignalDelivery {
 enum Scenario {
     Baseline,
     Recover,
+    Callback(&'static str),
     RecoverLoad,
     Signal,
     Timer,
@@ -164,6 +165,8 @@ enum RecoveryCut {
     Read,
     Settle,
     Delivery,
+    ErrorDelivery,
+    AdvanceDelivery,
 }
 
 impl RecoveryCut {
@@ -172,17 +175,24 @@ impl RecoveryCut {
             Self::Read => CHECKPOINT,
             Self::Settle => "checkpoint:after:renderer-z-settle",
             Self::Delivery => "checkpoint:after:renderer-z-delivery",
+            Self::ErrorDelivery => "checkpoint:after:renderer-error-delivery",
+            Self::AdvanceDelivery => "checkpoint:after:renderer-advance-delivery",
         }
     }
 
     fn matches(self, entry: &Value) -> bool {
-        let (kind, leaf) = match self {
-            Self::Read => ("read", "value"),
-            Self::Settle => ("settle", "$settle"),
-            Self::Delivery => ("delivery", "$settle"),
+        let (kind, scope, leaf) = match self {
+            Self::Read => ("read", "z", "value"),
+            Self::Settle => ("settle", "z", "$settle"),
+            Self::Delivery => ("delivery", "z", "$settle"),
+            Self::ErrorDelivery => ("delivery", "broken", "$error"),
+            Self::AdvanceDelivery => {
+                return entry["kind"] == "delivery"
+                    && entry["key"] == json!([{"name": RUN}, {"name": "$advance", "id": "next"}]);
+            }
         };
         entry["kind"] == kind
-            && entry["key"] == json!([{"name": RUN}, {"name": "z"}, {"name": leaf}])
+            && entry["key"] == json!([{"name": RUN}, {"name": scope}, {"name": leaf}])
     }
 }
 
@@ -503,7 +513,12 @@ async fn journal(ctx: impl WorkflowContext, wait: JournalWait) -> Result<Vec<Val
             .await?;
         // Keep the existing append transaction and projection. Only the crash
         // hook distinguishes these two commits, before the renderer gets a reply.
-        for cut in [RecoveryCut::Settle, RecoveryCut::Delivery] {
+        for cut in [
+            RecoveryCut::Settle,
+            RecoveryCut::Delivery,
+            RecoveryCut::ErrorDelivery,
+            RecoveryCut::AdvanceDelivery,
+        ] {
             if reply
                 .entries
                 .iter()
@@ -576,6 +591,10 @@ async fn render(
     let signal = matches!(scenario, Scenario::Signal);
     let timer = matches!(scenario, Scenario::Timer);
     let recover = matches!(scenario, Scenario::Recover);
+    let callback = match &scenario {
+        Scenario::Callback(name) => *name,
+        _ => "",
+    };
     let recover_load = matches!(scenario, Scenario::RecoverLoad);
     let (entry, source, codex) = match scenario {
         Scenario::Signal | Scenario::Timer => (
@@ -601,6 +620,7 @@ async fn render(
             "NODE_ENV": "production",
             "EPOCH": lease.epoch.to_string(),
             "RECOVER": recover.to_string(),
+            "CALLBACK": callback,
             "DURARE_TIMER": timer.to_string(),
             "LOAD_TURNS": if recover_load { LOAD_TURNS } else { 0 }.to_string(),
             "LOAD_RECOVERY_LIMIT_MS": LOAD_RECOVERY_LIMIT_MS.to_string(),
@@ -762,7 +782,7 @@ async fn render(
                         let entries = params["entries"].as_array().expect("renderer entries");
                         assert!(entries.iter().all(|entry| matches!(
                             entry["kind"].as_str(),
-                            Some("read" | "settle" | "delivery")
+                            Some("read" | "settle" | "delivery" | "error")
                         )));
                         let request = Request::append(receipt, lease.clone(), entries.clone());
                         if crashed
@@ -1030,6 +1050,106 @@ async fn renderer_does_not_repeat_a_committed_delivery_after_durare_worker_death
     assert_callback_recovery(RecoveryCut::Delivery, json!(["z"]), json!(["a"])).await;
 }
 
+#[tokio::test]
+async fn renderer_does_not_redeliver_a_committed_scope_error_after_worker_death() {
+    let error = json!({"name": "Error", "message": "fixture scope failure"});
+    assert_committed_callback_recovery(
+        "scope-error",
+        RecoveryCut::ErrorDelivery,
+        error.clone(),
+        "error-count",
+        json!({"key": [{"name": RUN}, {"name": "broken"}, {"name": "$error"}],
+            "kind": "error", "payload": error}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn renderer_does_not_repeat_a_committed_advance_after_worker_death() {
+    assert_committed_callback_recovery(
+        "advance",
+        RecoveryCut::AdvanceDelivery,
+        json!("advance"),
+        "advance-count",
+        json!({"key": [{"name": RUN}, {"name": "$advance", "id": "next"}],
+            "kind": "read", "payload": {"value": null}}),
+    )
+    .await;
+}
+
+async fn assert_committed_callback_recovery(
+    name: &'static str,
+    cut: RecoveryCut,
+    callback: Value,
+    state: &str,
+    mut trigger: Value,
+) {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let lease = claim(&graph, "before-callback-delivery-crash").await;
+    let epoch = lease.epoch;
+    let first = Worker::with_failpoint(&scratch.0, Scenario::Baseline, Some(cut.checkpoint()));
+    running(&runtime).await;
+    let interrupted = report(
+        render(
+            runtime.clone(),
+            lease,
+            Scenario::Callback(name),
+            Some((first, cut)),
+        )
+        .await,
+    );
+    assert_eq!(interrupted["callbacks"], json!([callback]), "{interrupted}");
+    assert_eq!(interrupted["settled"], Value::Null, "{interrupted}");
+    assert_eq!(
+        interrupted["errors"],
+        json!(["HostError: Durare worker died before acknowledgement"]),
+        "{interrupted}"
+    );
+    let checkpoint = durable_projection(&runtime).await;
+    let key = trigger["key"].clone();
+    trigger["journal"] = json!(RUN);
+    trigger["seq"] = json!(1);
+    trigger["epoch"] = json!(epoch);
+    assert_eq!(
+        checkpoint.entries(),
+        &[
+            trigger,
+            json!({"journal": RUN, "seq": 2, "epoch": epoch, "key": key,
+            "kind": "delivery", "answers": 1, "payload": {"sets": [{"key": [
+                {"name": RUN}, {"name": "$state", "id": state}
+            ], "value": 1}]}}),
+        ]
+    );
+
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let recovered = claim(&graph, "after-callback-delivery-crash").await;
+    let recovered_epoch = recovered.epoch;
+    assert!(recovered_epoch > epoch);
+    let second = Worker::start(&scratch.0, Scenario::Recover, false);
+    let resumed = report(render(runtime.clone(), recovered, Scenario::Callback(name), None).await);
+    assert_worker_finished(second.output().await);
+    for field in [
+        "callbacks",
+        "evaluations",
+        "errors",
+        "issues",
+        "storeErrors",
+    ] {
+        assert_eq!(resumed[field], json!([]), "{resumed}");
+    }
+    let result = json!({"status": "done", "output": 1});
+    assert_eq!(resumed["settled"], result, "{resumed}");
+    let finished = durable_projection(&runtime).await;
+    assert_eq!(&finished.entries()[..2], checkpoint.entries());
+    assert_eq!(
+        &finished.entries()[2..],
+        &[json!({
+            "journal": RUN, "seq": 3, "epoch": recovered_epoch,
+            "key": [{"name": RUN}, {"name": "$settle"}], "kind": "settle", "payload": result,
+        })]
+    );
+}
+
 async fn assert_callback_recovery(
     cut: RecoveryCut,
     before_callbacks: Value,
@@ -1084,7 +1204,9 @@ async fn assert_callback_recovery(
                 "{interrupted}"
             );
         }
-        RecoveryCut::Read => unreachable!("not a callback crash cut"),
+        RecoveryCut::Read | RecoveryCut::ErrorDelivery | RecoveryCut::AdvanceDelivery => {
+            unreachable!("not an onDone crash cut")
+        }
     }
     assert_eq!(
         runtime.status(RUN).await.expect("crashed status"),
