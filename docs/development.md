@@ -822,10 +822,11 @@ the whole workspace on macOS, every target, with the test features, and no
 tests. Code that only Linux builds, such as a call into a module
 `cfg(target_os = "linux")` keeps off macOS, fails it before it merges.
 
-Pushes to main also run two macOS jobs in parallel. "Clippy (macos-15)" runs
-formatting and Clippy while "Rust (macos-15)" builds and tests the workspace.
-A manual run, on main or on a branch, can add both jobs with the `macos`
-input, which is how a change for macOS is checked before it merges:
+On pushes to main, macOS runs formatting and Clippy, the workspace build,
+the workspace tests (including doctests), and the focused feature suites
+in parallel. "Rust (macos-15)" requires the build and both test jobs to pass.
+A manual run on main or a branch can request native validation with the
+`macos` input.
 
 ```bash
 gh workflow run ci.yml --ref <branch> -f macos=true
