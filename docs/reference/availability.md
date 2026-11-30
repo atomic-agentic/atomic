@@ -13,9 +13,10 @@ the coding agent and framework belong together.
 | --- | --- |
 | **v0.1 · one developer** | `init`, `run`, `runs resume`, local headless `serve`, `check`, evals and run inspection; file-defined Codex/lite/exec atoms; sequential durable workflows; local gates; local artifacts, budgets and basic spans |
 | **v0.2 · local graph and authoring** | SQLite work graph with Beads import/export and graph-driven work; Astro authoring with Boa helpers; coding review and delivery gates |
+| **v0.3 · one V8 and the local console** | The Astro compiler and helpers on `deno_core` over Codex's V8; Codex's terminal client and `atomic exec`; the [local web console](../guides/local-console.md) for runs, decisions, the work graph and goals |
 | **v0.5 · a team** | Full interactive CLI attachment, live agent supervision, shared Postgres graph and messages, initial identity/audit controls, full OpenTelemetry integration and optional local trace helper, Slack approvals, OpenAPI tools, triggers, parallel composition and merge queue |
 | **v0.7 · models and data** | Planner and code context, broader model routing, TypeScript in atoms on Deno, application data sources, typed files, retrieval, multimodal work and outcome-based learning |
-| **v1.0 · platform** | Remote workers/environments, Kubernetes/Substrate execution, extended TUI panes, TypeScript workflows, published MCP workflows, A2A, broader enterprise controls and web console |
+| **v1.0 · platform** | Remote workers/environments, Kubernetes/Substrate execution, extended TUI panes, TypeScript workflows, published MCP workflows, A2A, broader enterprise controls and the web console for teams and fleets |
 
 Codex's native web search and MCP client already exist upstream; Atomic
 configuration and policy integration remain planned; native web search does not
@@ -204,7 +205,7 @@ console from the binary on loopback (`atomic serve` not on a shared store unless
 Timeline, Decisions, Work graph, Goals, Atoms and workflows, Evals and
 Configuration screens on the project's own runs, gates, questions, parks,
 items, goals, definitions, kept eval reports and settings
-([CLI reference](cli.md#the-local-console)). A link printed on atomic's own
+([guide](../guides/local-console.md), [CLI reference](cli.md#the-local-console)). A link printed on atomic's own
 terminal opens a browser session once, within 10 minutes, and the session
 lapses after 12 idle hours; everything under `/api/v0/` needs that session's
 cookie and the page key the console's own tab holds, and a write also the
@@ -214,7 +215,7 @@ the eval reports `atomic eval` kept and the resolved configuration in the
 matching `--json` commands' shapes, with conditional GET; `atomic runs list` and
 `/api/v0/runs` list the project's runs, and `atomic definitions` and
 `/api/v0/definitions` its atoms and workflows, and `atomic evals list` and
-`/api/v0/evals` its kept eval reports. On Linux, with
+`/api/v0/evals` its kept eval reports. On Linux and macOS, with
 the operator's credential enrolled, its Decisions screen approves, rejects,
 answers and releases through the same path as `atomic gates` and `atomic parks
 release`; elsewhere its controls are shown disabled with the reason. The timeline

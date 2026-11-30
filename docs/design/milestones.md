@@ -13,7 +13,7 @@ Everything here is design. For what exists today, read
 
 ## Phases
 
-There are four phases, each closed by a gate that a real user has to get
+There are five phases, each closed by a gate that a real user has to get
 through. A phase does not depend on a later one except where this page says
 so. When a piece of the design is needed early but finished late, the early
 phase gets a standalone version of it: v0.1 keeps gate decisions in a store of
@@ -25,11 +25,13 @@ of those features waits until the milestone it needs has landed.
 ```mermaid
 flowchart LR
   v01["v0.1<br/>one developer"]
+  v03["v0.3<br/>one V8 and the console"]
   v05["v0.5<br/>a team"]
   v07["v0.7<br/>models and data"]
   v10["v1.0<br/>platform"]
   rel(["release"])
-  v01 -- "crashed run completes,<br/>nothing finished runs twice" --> v05
+  v01 -- "crashed run completes,<br/>nothing finished runs twice" --> v03
+  v03 -- "recovered workflow<br/>supervised in the browser" --> v05
   v05 -- "shared server<br/>under SSO and audit" --> v07
   v07 -- "benchmark and<br/>document pipeline" --> v10
   v10 -- "deployment on<br/>Agent Substrate" --> rel
@@ -38,6 +40,7 @@ flowchart LR
 | Phase | Milestones | What has to pass before the next phase |
 | --- | --- | --- |
 | v0.1 · one developer | M0 to M4; M11a; M12; M23; M31a; M35a; M36a; M38a; M39a; M42a; M45 | Three file-defined atoms with a terminal gate between them run as one workflow. The process is killed once mid-run and once while the gate waits. `atomic runs resume <run-id>` brings the run back under its original ID, it completes, no finished step executes again, the budgets and the gate deadline are the ones it started with, and the evals pass |
+| v0.3 · one V8 and the local console | M9a, M49a, M52a and M59 | On the one-V8 release build, the operator starts a two-gate workflow with a captured helper, kills it mid-step and observes recovery without repeated completed steps in the browser and the terminal client. The terminal client shows the atom’s transcript and accepts its command approval. The operator decides one gate in the browser and the other through atomic-admin in the terminal client. Both decisions record the operator’s identity. The release workflow builds, smoke-tests and signs Linux x86_64, macOS aarch64 and Windows AMD64 on the same commit. Native macOS workspace tests pass, unsupported operations report clear refusals, and the owner signs off |
 | v0.5 · a team | M5 to M7; M9; M11b; M13; M14; M15; M16; M18; M27a; M28; M29a; M33a; M34a; M38b; M39b; M44; M46 | Several people use a single `atomic serve` backed by Postgres. They take work from the graph and answer gates in Slack after signing in through SSO, and the audit log holds every decision. Some of atomic's own work is done by its atoms, counted against the work done by hand |
 | v0.7 · models and data | M17a; M34b; M40; M42b; M43a; M47; M48; M51; M52; M53; M54; M55; M56 | A single server running a local model of about 30B parameters, with the benchmark harness published, reports what the work graph changes. A document pipeline reads a folder of spreadsheets into typed records, and questions over a knowledge base are answered with retrieval filtered by the asker's permissions |
 | v1.0 · platform | M8; M10; M17b; M19; M20; M21; M22; M24; M25; M26; M27b; M29b; M30; M31b; M32; M33b; M35b; M36b; M37; M41; M43b; M49b; M50 | A deployment on Agent Substrate runs with encryption on, carries out deletion requests, ships signed releases and sends nothing to hosts outside its allowlist |

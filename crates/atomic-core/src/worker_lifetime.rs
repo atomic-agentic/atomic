@@ -73,13 +73,30 @@ pub(crate) fn supervisor_fd() -> Option<RawFd> {
 }
 
 /// Starts the lifetime check before the worker reads or executes its request.
-pub(crate) fn watch_supervisor() -> io::Result<()> {
+pub(crate) fn watch_supervisor() -> io::Result<RawFd> {
     let fd = supervisor_fd().ok_or_else(|| io::Error::other("missing worker supervisor socket"))?;
     let parent = std::env::var(WORKER_SUPERVISOR_PID)
         .ok()
         .and_then(|value| value.parse::<libc::pid_t>().ok())
         .filter(|pid| *pid > 0)
         .ok_or_else(|| io::Error::other("missing worker supervisor PID"))?;
+    watch_socket(fd, parent, None)?;
+    Ok(fd)
+}
+
+/// A confined script receives its lifetime socket on stderr across the
+/// sandbox launcher. A directly started worker inherits a private descriptor.
+pub(crate) fn watch_script_supervisor() -> io::Result<RawFd> {
+    if std::env::var_os(WORKER_SUPERVISOR_FD).is_some() {
+        return watch_supervisor();
+    }
+    let (socket, parent) = atomic_exec::process::worker_supervisor()?;
+    let fd = socket.as_raw_fd();
+    watch_socket(fd, parent, Some(socket))?;
+    Ok(fd)
+}
+
+fn watch_socket(fd: RawFd, parent: libc::pid_t, owned: Option<UnixStream>) -> io::Result<()> {
     // SAFETY: this only changes the descriptor's close-on-exec flag.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
         return Err(io::Error::last_os_error());
@@ -102,8 +119,9 @@ pub(crate) fn watch_supervisor() -> io::Result<()> {
     std::thread::Builder::new()
         .name("atomic-worker-supervisor".into())
         .spawn(move || {
-            // The supervisor never writes. EOF, a byte, or a failed read
-            // all mean this worker no longer has a usable supervisor.
+            let _socket = owned;
+            // After startup the supervisor sends nothing. EOF, a byte or a
+            // failed read means the worker no longer has a usable supervisor.
             let mut socket = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -161,9 +179,16 @@ mod tests {
     #[test]
     #[ignore = "worker subprocess for the lifetime test"]
     fn worker_entry() {
-        if let Err(error) = watch_supervisor() {
+        if let Err(error) = watch_script_supervisor() {
             eprintln!("{error}");
             std::process::exit(2);
+        }
+        if std::env::var_os("ATOMIC_TEST_WORKER_DIAGNOSTICS").is_some() {
+            let limit = atomic_exec::process::STDERR_LIMIT;
+            io::stderr()
+                .write_all(&vec![b'x'; 2 * limit])
+                .expect("diagnostics");
+            std::process::exit(17);
         }
         let mut stdout = io::stdout().lock();
         stdout.write_all(b"worker watching\n").expect("announce");
@@ -186,13 +211,86 @@ mod tests {
         command
     }
 
+    // The confined launcher may discard every extra descriptor and variable.
+    // The child's stderr still carries its actual parent's lifetime across exec.
+    #[test]
+    fn closing_the_stderr_supervisor_stops_the_worker_after_exec() {
+        use std::net::Shutdown;
+        use std::os::fd::OwnedFd;
+
+        let (mut peer, worker) = UnixStream::pair().expect("socket");
+        peer.write_all(&std::process::id().to_be_bytes())
+            .expect("parent PID");
+        let command = worker_command();
+        let child = Command::new("/usr/bin/env")
+            .arg("-i")
+            .arg(command.get_program())
+            .args(command.get_args())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(OwnedFd::from(worker)))
+            .spawn()
+            .expect("worker");
+        assert_stops_when(child, || {
+            // The stderr reader remains open while supervision ends.
+            peer.shutdown(Shutdown::Write)
+                .expect("close the supervision channel");
+        });
+    }
+
+    #[test]
+    fn supervised_workers_keep_their_diagnostics_exit_code_and_timeout() {
+        let worker = worker_command();
+        let command = atomic_exec::Command {
+            program: worker
+                .get_program()
+                .to_str()
+                .expect("test executable")
+                .to_owned(),
+            args: worker
+                .get_args()
+                .map(|arg| arg.to_str().expect("test argument").to_owned())
+                .collect(),
+            cwd: std::env::current_dir().expect("cwd"),
+            env: vec![("ATOMIC_TEST_WORKER_DIAGNOSTICS".into(), "1".into())],
+            output_limit: 1024,
+            time_limit: Duration::from_secs(5),
+            supervise_worker: true,
+            ..Default::default()
+        };
+        // Check the worker setting at the other side of a runner request too.
+        let request = atomic_exec::runner::Request::new(&command);
+        let encoded = serde_json::to_vec(&request).expect("encode runner request");
+        let request: atomic_exec::runner::Request =
+            serde_json::from_slice(&encoded).expect("decode runner request");
+        let done = atomic_exec::LocalBackend::run_in(
+            atomic_exec::process::Group::Own,
+            &request.command().expect("runner command"),
+        )
+        .expect("run supervised worker");
+        assert_eq!(done.code, Some(17));
+        assert_eq!(done.stderr, vec![b'x'; atomic_exec::process::STDERR_LIMIT]);
+
+        let mut waiting = request.command().expect("runner command");
+        waiting.env.clear();
+        waiting.time_limit = Duration::from_millis(300);
+        let stopped = atomic_exec::LocalBackend::run_in(atomic_exec::process::Group::Own, &waiting);
+        assert!(
+            matches!(stopped, Err(atomic_exec::ExecError::TimedOut { .. })),
+            "{stopped:?}"
+        );
+    }
+
     #[test]
     fn closing_the_supervisor_stops_an_active_worker() {
         let mut command = worker_command();
         let mut supervisor = Supervisor::prepare(&mut command).expect("socket");
-        let mut child = command.spawn().expect("worker");
+        let child = command.spawn().expect("worker");
         supervisor.child_spawned();
 
+        assert_stops_when(child, || drop(supervisor));
+    }
+
+    fn assert_stops_when(mut child: Child, stop: impl FnOnce()) {
         let stdout = child.stdout.take().expect("worker stdout");
         let (announce, ready) = mpsc::channel();
         let reader = std::thread::spawn(move || {
@@ -207,7 +305,7 @@ mod tests {
         });
         let announced = ready.recv_timeout(Duration::from_secs(10)).is_ok();
         let was_running = matches!(child.try_wait(), Ok(None));
-        drop(supervisor);
+        stop();
         let status = wait_for_exit(&mut child);
         reader.join().expect("output reader");
         assert!(announced && was_running, "worker did not start watching");
