@@ -226,8 +226,6 @@ spike(
     }),
 );
 
-const askHoldBlocked =
-  "the reference host's hold looks up effect rows only and returns not-found: Unknown effect request for an Ask key";
 const tool = { name: "commit-sink", binding: { destination: "spike" } };
 const effectInput = { message: "deliver once" };
 const question = "Approve the delivery?";
@@ -344,7 +342,9 @@ function requestState(db: TestDb) {
       FROM effect_requests WHERE journal = ? ORDER BY key
     `).all(journal),
     gates: db.sql.prepare(`
-      SELECT key, kind, gate_id, status, outcome_id FROM request_gates WHERE journal = ? ORDER BY key
+      SELECT key, kind, gate_id, status, outcome_id,
+        EXISTS (SELECT 1 FROM ask_holds WHERE gate_id = request_gates.gate_id) AS held
+      FROM request_gates WHERE journal = ? ORDER BY key
     `).all(journal),
     journal: entries(db, ["proposal", "ask", "outcome"]),
   };
@@ -360,6 +360,7 @@ function pendingRequest({ db, sink }: RequestFixture, element: Element) {
     gate_id: gateId,
     status: null,
     outcome_id: null,
+    held: 0,
   }]);
   const operationId = state.effects[0]?.operation_id;
   if (element === "Effect") {
@@ -386,9 +387,12 @@ function pendingRequest({ db, sink }: RequestFixture, element: Element) {
   return { state, gateId };
 }
 
-async function answerRequest(fixture: RequestFixture, element: Element) {
+async function answerRequest(
+  fixture: RequestFixture,
+  element: Element,
+  { state: before, gateId } = pendingRequest(fixture, element),
+) {
   const { host, db, sink } = fixture;
-  const { state: before, gateId } = pendingRequest(fixture, element);
   await host.answer({ gateId, status: "done", by: "operator" });
   await host.drain();
   const after = requestState(db);
@@ -400,6 +404,7 @@ async function answerRequest(fixture: RequestFixture, element: Element) {
     ...before.gates[0],
     status: "done",
     outcome_id: element === "Ask" ? outcomeId : null,
+    held: 0,
   }]);
   if (element === "Effect") {
     assert(typeof effect.intent_at === "number", "the approved effect reached intent");
@@ -604,14 +609,16 @@ spike(2, "Ask is held when an error boundary removes it", () =>
     render(false);
     await until("the Ask committed before the boundary failed", () => requestState(db).gates.length > 0);
     await root.idle();
-    const { state: before } = pendingRequest(fixture, "Ask");
+    const { state: before, gateId } = pendingRequest(fixture, "Ask");
 
     render(true);
     await checkBoundary(db, root);
     assertEquals(calls, [initialCall("Ask"), { method: "hold", key: requestKey, held: true, isHeld: true }]);
-    assertEquals(requestState(db), before);
+    const held = { ...before, gates: [{ ...before.gates[0], held: 1 }] };
+    assertEquals(requestState(db), held);
     assertEquals(sink.total(), 0);
-  }), { blocked: askHoldBlocked });
+    await answerRequest(fixture, "Ask", { state: held, gateId });
+  }));
 
 for (const element of ["Effect", "Ask"] as const) {
   spike(
@@ -643,6 +650,5 @@ for (const element of ["Effect", "Ask"] as const) {
         assertEquals(requestState(db), before);
         await answerRequest(fixture, element);
       }),
-    element === "Ask" ? { blocked: askHoldBlocked } : {},
   );
 }
