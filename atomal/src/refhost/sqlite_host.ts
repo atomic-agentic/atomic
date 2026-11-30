@@ -1,34 +1,75 @@
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  type CommandRequest,
-  type CommandResult,
-  type Host,
+  type CreateBeadRequest,
   HOST_PROTOCOL,
   HostError,
+  type HostKind,
   type JournalEntry,
   type Json,
   type Key,
-  type Operator,
-  type OperatorCommandRequest,
 } from "../host.ts";
+import { checkKey, decodeKey, encodeKey as encodeCanonicalKey, KeyError } from "../keys.ts";
+import type {
+  HostContext,
+  HostModule,
+  JournalState,
+  ModuleInstance,
+  ReferenceHostMethods,
+  ReferenceHostOptions,
+} from "./context.ts";
+import { commandsModule } from "./commands.ts";
+import { effectsModule } from "./effects.ts";
+import { signalsModule } from "./signals.ts";
+import { timersModule } from "./timers.ts";
 
-export interface ReferenceHostOptions {
-  path: string;
-  now?: () => number;
-  busyTimeoutMs?: number;
-}
+export type { ReferenceHostOptions } from "./context.ts";
 
-export interface ReferenceHost extends Host, Operator {
-  command(req: CommandRequest | OperatorCommandRequest): Promise<CommandResult>;
+export interface ReferenceHost extends ReferenceHostMethods {
+  /** Runs every module's due host-side work once: timers, ask timeouts, signal delivery, dispatch. */
+  tick(): Promise<void>;
+  /** Resolves when background work started by this host (in-flight dispatches) has finished. */
+  drain(): Promise<void>;
   closeDatabase(): void;
 }
 
+/** The modules a reference host is built from, in the order their schemas run. */
+export const defaultModules: readonly HostModule[] = [
+  effectsModule,
+  timersModule,
+  signalsModule,
+  commandsModule,
+];
+
+const allMethods = [
+  "hello",
+  "append",
+  "fold",
+  "snapshot",
+  "claim",
+  "heartbeat",
+  "close",
+  "read",
+  "propose",
+  "hold",
+  "ask",
+  "setTimer",
+  "readSignals",
+  "command",
+  "turn",
+  "createBead",
+  "answer",
+  "post",
+  "ledger",
+] as const satisfies readonly (keyof ReferenceHostMethods)[];
+
 interface JournalRow {
+  id: string;
   epoch: number;
   holder: string | null;
   lease_until: number | null;
   status: "open" | "closed";
+  bead: string;
 }
 
 interface EntryRow {
@@ -53,31 +94,23 @@ function encodeKey(key: Key, journal: string): string {
   if (!Array.isArray(key) || key.length === 0) {
     throw new HostError("invalid", "An entry key must have at least one segment");
   }
-  for (const segment of key) {
-    if (
-      typeof segment?.name !== "string" ||
-      ("id" in segment && typeof segment.id !== "string") ||
-      ("attempt" in segment && !Number.isFinite(segment.attempt))
-    ) {
-      throw new HostError("invalid", "Invalid entry key segment");
-    }
+  try {
+    checkKey(key);
+  } catch (error) {
+    if (error instanceof KeyError) throw new HostError("invalid", "Invalid entry key segment");
+    throw error;
   }
   if (key[0].name !== journal) {
     throw new HostError("invalid", "An entry key must start with its journal id");
   }
-  return JSON.stringify(key.map((s) => [s.name, s.id ?? null, s.attempt ?? null]));
+  return encodeCanonicalKey(key);
 }
 
 function decodeEntry(row: EntryRow): JournalEntry {
-  const segments = JSON.parse(row.key) as [string, string | null, number | null][];
   return {
     journal: row.journal,
     seq: row.seq,
-    key: segments.map(([name, id, attempt]) => ({
-      name,
-      ...(id === null ? {} : { id }),
-      ...(attempt === null ? {} : { attempt }),
-    })),
+    key: decodeKey(row.key),
     kind: row.kind,
     payload: JSON.parse(row.payload) as Json,
     epoch: row.epoch,
@@ -108,7 +141,10 @@ function unavailable(method: string): () => Promise<never> {
   };
 }
 
-export function openReferenceHost(opts: ReferenceHostOptions): ReferenceHost {
+export function openReferenceHost(
+  opts: ReferenceHostOptions,
+  modules: readonly HostModule[] = defaultModules,
+): ReferenceHost {
   const now = opts.now ?? Date.now;
   const busyTimeoutMs = opts.busyTimeoutMs ?? 5_000;
   if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 2_147_483_647) {
@@ -151,10 +187,13 @@ export function openReferenceHost(opts: ReferenceHostOptions): ReferenceHost {
           state TEXT NOT NULL
         );
       `);
+      for (const module of modules) if (module.schema) db.exec(module.schema);
     });
 
     const insertJournal = db.prepare("INSERT INTO journals (id, bead) VALUES (?, ?)");
-    const getJournal = db.prepare("SELECT epoch, holder, lease_until, status FROM journals WHERE id = ?");
+    const getJournal = db.prepare(
+      "SELECT id, epoch, holder, lease_until, status, bead FROM journals WHERE id = ?",
+    );
     const claimJournal = db.prepare(
       "UPDATE journals SET epoch = ?, holder = ?, lease_until = ? WHERE id = ?",
     );
@@ -185,7 +224,7 @@ export function openReferenceHost(opts: ReferenceHostOptions): ReferenceHost {
       return row;
     }
 
-    function checkEpoch(journal: string, epoch: number, row: JournalRow): void {
+    function checkEpoch(journal: string, epoch: number, row: { epoch: number }): void {
       if (row.epoch !== epoch) {
         throw new HostError("stale-epoch", `Epoch ${epoch} is stale for journal ${journal}`);
       }
@@ -201,7 +240,57 @@ export function openReferenceHost(opts: ReferenceHostOptions): ReferenceHost {
       return until;
     }
 
-    return {
+    const ctx: HostContext = {
+      db,
+      options: opts,
+      instance: crypto.randomUUID(),
+      now,
+      write: (op) => transact(db, "BEGIN IMMEDIATE", op),
+      read: (op) => transact(db, "BEGIN", op),
+      journal(id): JournalState {
+        const row = loadJournal(id);
+        return {
+          id: row.id,
+          epoch: row.epoch,
+          holder: row.holder,
+          leaseUntil: row.lease_until,
+          status: row.status,
+          bead: JSON.parse(row.bead) as CreateBeadRequest,
+        };
+      },
+      checkEpoch(journal, epoch) {
+        checkEpoch(journal.id, epoch, journal);
+        if (journal.status === "closed") {
+          throw new HostError("stale-epoch", `Journal is closed: ${journal.id}`);
+        }
+      },
+      encodeKey,
+      decodeKey,
+      appendHostEntry(journal, entry: { key: Key; kind: HostKind; payload: Json }) {
+        if (!db.isTransaction) throw new Error("appendHostEntry must run inside a write transaction");
+        const { epoch } = loadJournal(journal);
+        const inserted = insertEntry.get(
+          journal,
+          encodeKey(entry.key, journal),
+          entry.kind,
+          JSON.stringify(entry.payload),
+          epoch,
+          null,
+        ) as unknown as EntryRow;
+        return decodeEntry(inserted);
+      },
+      failpoint(name) {
+        opts.failpoint?.(name);
+      },
+    };
+
+    const instances: ModuleInstance[] = modules.map((module) => module.open(ctx));
+
+    async function tick(): Promise<void> {
+      for (const instance of instances) await instance.tick?.();
+    }
+
+    const core: Partial<ReferenceHostMethods> = {
       async hello({ protocol }) {
         if (protocol !== HOST_PROTOCOL) {
           throw new HostError("protocol", `Expected host protocol ${HOST_PROTOCOL}, received ${protocol}`);
@@ -299,6 +388,7 @@ export function openReferenceHost(opts: ReferenceHostOptions): ReferenceHost {
       async fold({ journal, after, waitMs }) {
         const deadline = performance.now() + (waitMs ?? 0);
         while (true) {
+          await tick();
           const result = transact(db, "BEGIN", () => {
             const { epoch } = loadJournal(journal);
             const snapshot = after === undefined
@@ -337,19 +427,26 @@ export function openReferenceHost(opts: ReferenceHostOptions): ReferenceHost {
           closeJournal.run(JSON.stringify({ status, result }), journal);
         });
       },
+    };
 
-      read: unavailable("read"),
-      propose: unavailable("propose"),
-      hold: unavailable("hold"),
-      ask: unavailable("ask"),
-      setTimer: unavailable("setTimer"),
-      readSignals: unavailable("readSignals"),
-      command: unavailable("command"),
-      turn: unavailable("turn"),
-      answer: unavailable("answer"),
-      post: unavailable("post"),
-      ledger: unavailable("ledger"),
+    const served = new Map<string, string>(Object.keys(core).map((method) => [method, "core"]));
+    const methods: Record<string, unknown> = { ...core };
+    for (const [index, instance] of instances.entries()) {
+      for (const [method, fn] of Object.entries(instance.methods)) {
+        const owner = served.get(method);
+        if (owner) throw new Error(`${method} is served by both ${owner} and ${modules[index].name}`);
+        served.set(method, modules[index].name);
+        methods[method] = fn;
+      }
+    }
+    for (const method of allMethods) methods[method] ??= unavailable(method);
 
+    return {
+      ...(methods as unknown as ReferenceHostMethods),
+      tick,
+      async drain() {
+        await Promise.all(instances.map((instance) => instance.drain?.()));
+      },
       closeDatabase() {
         db.close();
       },
