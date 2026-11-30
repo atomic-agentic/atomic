@@ -1,0 +1,1 @@
+argument-area-known-end|crates/atomic-core/src/argument_area.rs|    let Some(end) = first_apple else {|    let Some(end) = first_apple.or(Some(env_end)) else { // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- argument_area::tests::an_unknown_end_of_the_original_environment_refuses

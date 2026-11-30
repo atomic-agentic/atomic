@@ -65,6 +65,12 @@ const THREAD_KEY: &str = "atomic.thread";
 /// waits under the key it names.
 const NO_WAITING_THREAD: &str = "atomic has no thread waiting under that key";
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Hold this test's start after registration, before the server can take the key.
+    static PENDING_START_INSERTED: Arc<tokio::sync::Notify>;
+}
+
 /// How long the server has to start listening.
 const START_PATIENCE: Duration = Duration::from_secs(60);
 
@@ -1561,6 +1567,13 @@ impl Hosted {
         let key = thread_key()?;
         // Taken by the server, or, however this ends, never to be.
         let pending = Pending::insert(Arc::clone(&self.host), key.clone(), config);
+        #[cfg(test)]
+        if PENDING_START_INSERTED
+            .try_with(|ready| ready.notify_one())
+            .is_ok()
+        {
+            std::future::pending::<()>().await;
+        }
         let answers = if attended {
             Answers::LeaveApprovals
         } else {
@@ -1689,7 +1702,7 @@ impl Drop for Pending {
         self.host
             .pending
             .lock()
-            .expect("pending threads")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key);
     }
 }
@@ -3306,18 +3319,22 @@ mod tests {
             let hosted = hosted(&home, &model).await;
             let endpoint = endpoint_of(&model);
             let config = || new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0);
-            // Abandoned: polled once, as far as its first wait, then dropped.
+            // Abandon a start that has registered its config but has not sent
+            // the key to the server, regardless of how fast the server runs.
             {
+                let inserted = Arc::new(tokio::sync::Notify::new());
                 let start =
                     hosted.start_thread(config().await.expect("config"), None, None, false, &[]);
+                let start = PENDING_START_INSERTED.scope(Arc::clone(&inserted), start);
                 tokio::pin!(start);
-                let polled = futures_util::poll!(start.as_mut());
-                assert!(polled.is_pending(), "the start finished at once");
-                assert_eq!(
-                    hosted.host.pending.lock().expect("pending").len(),
-                    1,
-                    "the configuration waits while the start does"
-                );
+                tokio::select! {
+                    registered = tokio::time::timeout(START_PATIENCE, inserted.notified()) => {
+                        registered.expect("thread start did not register its configuration");
+                    }
+                    _ = &mut start => panic!("the start finished before abandonment"),
+                }
+                let waiting = hosted.host.pending.lock().expect("pending").len();
+                assert_eq!(waiting, 1, "the configuration waits while the start does");
             }
             assert!(hosted.host.pending.lock().expect("pending").is_empty());
             assert!(hosted.host.threads.lock().expect("threads").is_empty());
@@ -3338,6 +3355,38 @@ mod tests {
             );
             assert!(hosted.host.pending.lock().expect("pending").is_empty());
             assert!(hosted.host.threads.lock().expect("threads").is_empty());
+        });
+    }
+
+    /// Dropping a waiting start after another thread panicked still releases
+    /// its key. A clean-up panic here could abort an already unwinding test.
+    #[test]
+    fn abandoning_a_thread_start_removes_its_key_from_a_poisoned_map() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("poisoned-pending");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("config");
+            let pending = Pending::insert(Arc::clone(&hosted.host), "waiting".into(), config);
+            let map = &hosted.host.pending;
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = map.lock().expect("pending");
+                panic!("failed while inspecting a pending start");
+            }));
+            assert!(failure.is_err() && map.is_poisoned());
+            drop(pending);
+            assert!(
+                map.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            );
         });
     }
 
@@ -4520,7 +4569,7 @@ mod tests {
         (state, guard)
     }
 
-    /// The command a [`command_caller`] runs.
+    /// The command a test asks its model to run.
     #[cfg(unix)]
     const TOUCH: &str = "touch approved.txt";
 
@@ -4528,29 +4577,41 @@ mod tests {
     #[cfg(target_os = "linux")]
     const PATCH: &str = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: approved.txt\n+hi\n*** End Patch\nEOF\n";
 
-    /// A model that calls `exec_command` with `arguments`, and once it has
-    /// the command's outcome answers `Done.`.
+    /// A model that sends `call` and answers when it has the outcome.
     #[cfg(unix)]
-    async fn caller_of(arguments: Value) -> FakeModel {
+    async fn caller_of(call: Reply) -> FakeModel {
         FakeModel::respond(move |request| {
             if request.to_string().contains("function_call_output") {
                 Reply::Text("Done.".into())
             } else {
-                Reply::Tool {
-                    name: "exec_command".into(),
-                    arguments: arguments.clone(),
-                }
+                call.clone()
             }
         })
         .await
         .expect("fake model")
     }
 
-    /// A model that asks to run `cmd`, and once it has the command's outcome
-    /// answers `Done.`.
     #[cfg(unix)]
-    async fn command_caller(cmd: &'static str) -> FakeModel {
-        caller_of(json!({"cmd": cmd, "yield_time_ms": 20000})).await
+    fn command_call(arguments: Value) -> Reply {
+        Reply::Tool {
+            name: "exec_command".into(),
+            arguments,
+        }
+    }
+
+    #[cfg(unix)]
+    fn command(cmd: &str) -> Reply {
+        command_call(json!({"cmd": cmd, "yield_time_ms": 20000}))
+    }
+
+    /// Keep a followed turn open until the stock client's thread/resume
+    /// succeeds. A fast model can otherwise finish before the client attaches.
+    #[cfg(target_os = "linux")]
+    fn after_follow(state: &Path, reply: Reply) -> Reply {
+        Reply::Gated {
+            file: state.join("follower-ready"),
+            reply: Box::new(reply),
+        }
     }
 
     /// One attended turn of `prompt`, named `name`, on a thread of the
@@ -4594,7 +4655,44 @@ mod tests {
         crate::testing::stock::wait_for(&link).await;
         let client = StockClient::attach(&link).await;
         let id = client.follow(name).await;
+        std::fs::write(state.join("follower-ready"), "").expect("release the model reply");
         (client, id)
+    }
+
+    /// Even an immediate text answer waits for the named thread's follower.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stock_client_follows_before_the_scripted_turn_finishes() {
+        crate::testing::on_codex_runtime(async {
+            let (state, guard) = project_state("follow-then-finish");
+            advertise_app_server(&state);
+            let asked = Arc::new(tokio::sync::Notify::new());
+            let requested = Arc::clone(&asked);
+            let reply = after_follow(&state, Reply::Text("Done.".into()));
+            let model = FakeModel::respond(move |_| {
+                requested.notify_one();
+                reply.clone()
+            })
+            .await
+            .expect("fake model");
+            let mut turn = attended_turn(&state, guard, &model, "check · followed");
+            tokio::time::timeout(START_PATIENCE, asked.notified())
+                .await
+                .expect("the model was never asked");
+            let follow = tokio::time::timeout(START_PATIENCE, follower(&state, "check · followed"));
+            let (_client, id) = tokio::select! {
+                followed = follow => followed.expect("the stock client did not follow the thread"),
+                _ = &mut turn => panic!("the scripted turn finished before the client followed"),
+            };
+            assert!(!id.is_empty());
+            let (answer, _) = tokio::time::timeout(START_PATIENCE, turn)
+                .await
+                .expect("the followed turn did not finish")
+                .expect("turn task")
+                .expect("the followed turn");
+            assert_eq!(answer, "Done.");
+            assert_eq!(model.calls(), 1);
+        });
     }
 
     /// The outcome of the first tool call that reached `model`.
@@ -4619,7 +4717,7 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended");
             advertise_app_server(&state);
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(after_follow(&state, command(TOUCH))).await;
             let turn = attended_turn(&state, guard, &model, "check · run-1");
             let (mut client, id) = follower(&state, "check · run-1").await;
             let approval = client
@@ -4672,7 +4770,7 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-patch");
             advertise_app_server(&state);
-            let model = command_caller(PATCH).await;
+            let model = caller_of(after_follow(&state, command(PATCH))).await;
             let turn = attended_turn(&state, guard, &model, "check · run-3");
             let (mut client, _) = follower(&state, "check · run-3").await;
             let (answer, _) = turn.await.expect("the turn's task").expect("the turn");
@@ -4699,12 +4797,15 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-escalation");
             advertise_app_server(&state);
-            let model = caller_of(json!({
-                "cmd": TOUCH,
-                "yield_time_ms": 20000,
-                "sandbox_permissions": "require_escalated",
-                "justification": "Allow it?",
-            }))
+            let model = caller_of(after_follow(
+                &state,
+                command_call(json!({
+                    "cmd": TOUCH,
+                    "yield_time_ms": 20000,
+                    "sandbox_permissions": "require_escalated",
+                    "justification": "Allow it?",
+                })),
+            ))
             .await;
             let turn = attended_turn(&state, guard, &model, "check · run-4");
             let (mut client, _) = follower(&state, "check · run-4").await;
@@ -4751,7 +4852,7 @@ mod tests {
             {
                 let (state, guard) = project_state(&format!("attended-once-{n}"));
                 advertise_app_server(&state);
-                let model = command_caller(TOUCH).await;
+                let model = caller_of(after_follow(&state, command(TOUCH))).await;
                 let name = format!("check · once-{n}");
                 let turn = attended_turn(&state, guard, &model, &name);
                 let (mut client, _) = follower(&state, &name).await;
@@ -4965,16 +5066,8 @@ mod tests {
                         ((*id).to_owned(), "exec_command".to_owned(), (*args).clone())
                     })
                     .collect();
-                let model = FakeModel::respond(move |request| {
-                    if request.to_string().contains("function_call_output") {
-                        Reply::Text("Done.".into())
-                    } else {
-                        Reply::Calls(calls.clone())
-                    }
-                })
-                .await
-                .expect("fake model");
                 let (state, guard) = project_state(&format!("attended-ids-{n}"));
+                let model = caller_of(after_follow(&state, Reply::Calls(calls))).await;
                 advertise_app_server(&state);
                 let name = format!("check · ids-{n}");
                 let turn = attended_turn(&state, guard, &model, &name);
@@ -5075,7 +5168,7 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-unanswered");
             advertise_app_server(&state);
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(command(TOUCH)).await;
             let turn = attended_turn(&state, guard, &model, "check · run-5");
             let ended = tokio::time::timeout(ATTENDED_PATIENCE * 12, turn)
                 .await
@@ -5096,7 +5189,7 @@ mod tests {
     fn an_attended_turn_on_a_server_the_link_does_not_name_is_refused() {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-unlinked");
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(command(TOUCH)).await;
             let refused = attended_turn(&state, guard, &model, "check · run-6")
                 .await
                 .expect("the turn's task")
@@ -5115,7 +5208,7 @@ mod tests {
     fn an_attended_turn_off_linux_is_refused_before_the_model_is_called() {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-platform");
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(command(TOUCH)).await;
             let refused = attended_turn(&state, guard, &model, "check · run-7")
                 .await
                 .expect("the turn's task")

@@ -35,7 +35,7 @@
 //! own under `atomic.*` (see [`attributes`]).
 
 use atomic_durable::DurableError;
-use opentelemetry::trace::{Status, TracerProvider as _};
+use opentelemetry::trace::{Status, TraceContextExt as _, TracerProvider as _};
 use opentelemetry::{KeyValue, Value};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
@@ -369,33 +369,42 @@ pub const FLUSH_DEADLINE: Duration = Duration::from_secs(2);
 /// signal can still stop it at once (see `runs::stop`). It returns by
 /// [`FLUSH_DEADLINE`].
 pub fn flush_blocking() {
-    atomic_core::spans::end_all();
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+
+    atomic_core::spans::end_all_with(|span| {
+        let context = span.context();
+        // Let the tracing layer close normally if this was its last handle.
+        // If a worker still has the span entered, end its export here, before
+        // shutting down the provider. Ending an already-ended span is inert.
+        drop(span);
+        context.span().end();
+    });
     if let Some(provider) = PROVIDER.get()
         && !flush_within(provider.clone(), FLUSH_DEADLINE)
     {
         atomic_core::log_line!(
-            "atomic: the trace collector did not take the last spans within {} s; they are \
-             dropped",
+            "atomic: the final trace export failed or exceeded its {} s deadline. If any spans \
+             remain unsent, they are dropped.",
             FLUSH_DEADLINE.as_secs()
         );
     }
 }
 
 /// Send what `provider` holds and shut it down, on a thread of its own that
-/// is left behind if it has not finished within `deadline`. Whether it
-/// finished.
+/// is left behind if it has not finished within `deadline`. Returns true
+/// when both operations succeed within the deadline.
 fn flush_within(provider: SdkTracerProvider, deadline: Duration) -> bool {
     let started = std::time::Instant::now();
     let (done, finished) = std::sync::mpsc::channel();
     let flushing = std::thread::Builder::new()
         .name("atomic-flush".into())
         .spawn(move || {
-            let _ = provider.force_flush();
+            let flushed = provider.force_flush();
             let left = deadline.saturating_sub(started.elapsed());
-            let _ = provider.shutdown_with_timeout(left.max(Duration::from_millis(50)));
-            let _ = done.send(());
+            let shutdown = provider.shutdown_with_timeout(left.max(Duration::from_millis(50)));
+            let _ = done.send(flushed.is_ok() && shutdown.is_ok());
         });
-    flushing.is_ok() && finished.recv_timeout(deadline).is_ok()
+    flushing.is_ok() && finished.recv_timeout(deadline) == Ok(true)
 }
 
 /// An exporter that redacts every span before `E` exports it.
@@ -494,6 +503,26 @@ mod tests {
         ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
             std::future::pending()
         }
+    }
+
+    #[test]
+    fn a_rejected_export_fails_the_final_flush() {
+        use opentelemetry::trace::Tracer;
+        use opentelemetry_sdk::error::OTelSdkError;
+
+        #[derive(Debug)]
+        struct Refusing;
+        impl SpanExporter for Refusing {
+            async fn export(&self, _: Vec<SpanData>) -> OTelSdkResult {
+                Err(OTelSdkError::InternalFailure("rejected".into()))
+            }
+        }
+
+        let provider = SdkTracerProvider::builder()
+            .with_batch_exporter(Refusing)
+            .build();
+        provider.tracer("atomic").in_span("held", |_| {});
+        assert!(!flush_within(provider, FLUSH_DEADLINE));
     }
 
     /// A flush whose export never ends gives up at its deadline.
