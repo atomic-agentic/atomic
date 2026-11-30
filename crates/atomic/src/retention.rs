@@ -79,7 +79,7 @@ pub async fn read_kept(
     rt: &Durare,
     keep: &BTreeSet<ArtifactRef>,
 ) -> anyhow::Result<Kept> {
-    read_kept_then(store, rt, keep, || {}).await
+    read_kept_then(store, rt, keep, std::time::SystemTime::now, || {}).await
 }
 
 /// [`read_kept`], calling `between` once the holds are read and before the
@@ -90,9 +90,10 @@ async fn read_kept_then(
     store: &LocalStore,
     rt: &Durare,
     keep: &BTreeSet<ArtifactRef>,
+    now: impl FnOnce() -> std::time::SystemTime,
     between: impl FnOnce(),
 ) -> anyhow::Result<Kept> {
-    let read_at = std::time::SystemTime::now();
+    let read_at = now();
     let mut artifacts = keep.clone();
     let held = held_now(store).await?;
     between();
@@ -895,6 +896,29 @@ mod tests {
         (dir, rt, store, input)
     }
 
+    #[tokio::test]
+    async fn the_keep_set_is_dated_from_before_the_runs_are_read() {
+        let (dir, rt, store, _) = racing("dated").await;
+        let before = std::time::SystemTime::UNIX_EPOCH;
+        let reading = before + std::time::Duration::from_secs(1);
+        let clock = std::cell::Cell::new(before);
+        let kept = read_kept_then(
+            &store,
+            &rt,
+            &BTreeSet::new(),
+            || clock.get(),
+            || clock.set(reading),
+        )
+        .await
+        .expect("read");
+        assert_eq!(clock.get(), reading, "reached the runs");
+        assert_eq!(kept.read_at, before, "keep set dated after reading started");
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A sweep that read the runs before a run existed, and takes the
     /// store's lock while the run is admitted, keeps what the run's input
     /// names: it is held.
@@ -1321,9 +1345,15 @@ mod tests {
                     .expect("backdate");
             }
             let hold = store.hold(&patch).expect("hold");
-            let kept = read_kept_then(&store, &rt, &BTreeSet::new(), || drop(hold))
-                .await
-                .expect("read");
+            let kept = read_kept_then(
+                &store,
+                &rt,
+                &BTreeSet::new(),
+                std::time::SystemTime::now,
+                || drop(hold),
+            )
+            .await
+            .expect("read");
             let swept = store
                 .sweep(&kept.artifacts, Grace::none_for_tests(), kept.read_at)
                 .expect("sweep");
