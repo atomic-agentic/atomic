@@ -9023,7 +9023,7 @@ fn a_release_names_what_is_wrong_with_its_park_or_its_cap() {
     let t = text(&out);
     assert!(!out.status.success(), "{t}");
     assert!(
-        t.contains("--tokens must be a whole number, zero or more"),
+        t.contains("tokens (--tokens) must be a whole number, zero or more"),
         "{t}"
     );
     let out = atomic(
