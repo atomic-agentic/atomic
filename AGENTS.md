@@ -7,14 +7,12 @@ in the Rust `atomic` binary is to own the journal, claims and leases, effects,
 timers, signals, reads and Codex turns. Each result is journaled, so after a
 crash the next claimant folds the journal and renders again to resume the run.
 
-**Status.** None of the new model is in the binary yet. The Rust crates
-implement the earlier model, typed atoms composed in durable workflows, and
-the v0.3 release line is built from them. The new model is being proven in
-`atomal/`: a TypeScript renderer and a reference host on SQLite, run under
-plain Deno, with tests written against the host interface so that the Rust
-host can later be held to the same tests. Use the bead's scope to choose
-between maintaining the Rust runtime and proving the new contract in
-`atomal/`.
+**Status.** The Rust crates implement typed atoms and durable workflows for
+v0.3. The v0.4 spike runs the TypeScript renderer from `atomal/` in the binary's
+private renderer child through a Rust integration harness. The harness uses
+the existing Durare adapter, graph leases and hosted Codex. The SQLite reference
+host runs the shared protocol cases while native parity is being established.
+Use the bead's scope to select the relevant runtime or fixture.
 
 ## Where things are
 
