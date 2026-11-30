@@ -1,0 +1,1 @@
+bare-client-attaches|crates/atomic/src/runs.rs|            let client = if terminal && answering.is_some() {|            let client = if false { // CONTROL_OFF: an attached bare atomic opens no client|-p atomic-agentic --test codex_client -- a_second_bare_atomic_opens_codexs_client_on_the_holders_app_server

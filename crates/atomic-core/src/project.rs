@@ -104,7 +104,7 @@ impl Default for DenoSettings {
 
 /// `12h` or `7d` as a duration; anything else is `None`.
 fn age(text: &str) -> Option<std::time::Duration> {
-    let (count, unit) = text.split_at(text.len().checked_sub(1)?);
+    let (count, unit) = text.split_at_checked(text.len().checked_sub(1)?)?;
     let count: u64 = count.parse().ok().filter(|count| *count > 0)?;
     let hours = match unit {
         "h" => count,

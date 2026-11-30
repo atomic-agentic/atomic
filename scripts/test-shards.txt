@@ -30,6 +30,7 @@ lib
 bins
 doc
 examples
+test argument_area
 test astro_cli
 test admin_auth
 test budgets
@@ -50,13 +51,16 @@ test epic_run
 test entry_point
 test examples
 test exec_private_state
+test keychain_reach
 test late_links
+test macos_turn_home
 test second_mounts
 test stale_roots
 test exec_caches
 test exec_network
 test exec_scratch
 test exec_network_fds
+test exec_network_macos
 test exec_network_relist
 test exec_network_syn_drop
 test exec_limits
@@ -109,6 +113,7 @@ test test_database
 test model_auth
 test model_auth_sandbox
 test stop_all
+test stop_all_macos
 test secret_socket
 test stop_bomb
 

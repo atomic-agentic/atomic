@@ -76,7 +76,10 @@ use std::sync::Arc;
 
 mod app_server;
 mod atomic_mcp;
-pub use app_server::{APP_SERVER_LINK, advertise_app_server, app_server_answers};
+pub use app_server::{
+    APP_SERVER_LINK, advertise_app_server, app_server_answers, stop_servers as stop_app_servers,
+};
+pub use atomic_mcp::MODEL_SAFE_TOOLS;
 
 /// Run a command as Codex's terminal client runs a person's `!` command,
 /// for tests (see [`app_server::person_shell_command`]).
@@ -99,6 +102,95 @@ pub struct ModelEndpoint {
     /// Codex backend with it, and `base_url` and `api_key_env` are not
     /// used. Lite atoms cannot use it.
     pub sign_in: Option<crate::signin::SignIn>,
+}
+
+/// A host's tools narrowed to the names an atom declares
+/// (`tools.atomic`): only those are listed, and a call to any other is
+/// refused before the host sees it.
+#[derive(Debug)]
+pub struct DeclaredTools {
+    host: Arc<dyn NativeToolHost>,
+    names: Vec<String>,
+}
+
+impl DeclaredTools {
+    fn declares(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+}
+
+impl NativeToolHost for DeclaredTools {
+    fn specs(&self) -> Vec<NativeToolSpec> {
+        let mut listed = Vec::new();
+        for spec in self.host.specs() {
+            // `scripts/controls/atom-tools-listed-declared.row` switches this off.
+            if self.declares(spec.name) {
+                listed.push(spec);
+            }
+        }
+        listed
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
+    > {
+        // `scripts/controls/atom-tools-call-declared.row` switches this off.
+        if !self.declares(name) {
+            return Box::pin(std::future::ready(Err(format!(
+                "`{name}` is not one of this atom's tools"
+            ))));
+        }
+        self.host.call(name, arguments)
+    }
+}
+
+/// The tools a turn of the atom `atom` is offered: what its step's `host`
+/// offers when the atom declares none (`declared` is `None`), and otherwise
+/// exactly the declared ones, none for an empty declaration. Refused, naming
+/// them, when it declares a tool its step's host does not offer: a graph
+/// tool, say, on a step that claims no graph item.
+pub fn declared_tools(
+    atom: &str,
+    declared: Option<Vec<String>>,
+    host: Option<Arc<dyn NativeToolHost>>,
+) -> Result<Option<Arc<dyn NativeToolHost>>, String> {
+    let Some(names) = declared else {
+        return Ok(host);
+    };
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let offered: Vec<&'static str> = host
+        .as_ref()
+        .map(|h| h.specs().into_iter().map(|s| s.name).collect())
+        .unwrap_or_default();
+    let missing: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !offered.contains(n))
+        .collect();
+    // `scripts/controls/atom-tools-all-given.row` switches this off.
+    if !missing.is_empty() {
+        let why: Vec<String> = missing
+            .iter()
+            .map(|name| {
+                let given = if name.starts_with("workflow_") {
+                    "atomic gives its workflow tools only to the steps of a workflow run"
+                } else {
+                    "atomic gives its graph tools only to a codex step that claims a graph item \
+                     in its own worktree"
+                };
+                format!("`{name}`, which this step is not given: {given}")
+            })
+            .collect();
+        return Err(format!("`{atom}` declares {}", why.join("; and ")));
+    }
+    // With no host, every declared name was missing, and refused above.
+    Ok(host.map(|host| Arc::new(DeclaredTools { host, names }) as Arc<dyn NativeToolHost>))
 }
 
 /// One turn to run on a fresh thread.
@@ -246,6 +338,9 @@ pub const HOME_SECRETS: &[&str] = &[
     ".config/rclone/rclone.conf",
     ".password-store",
     ".local/share/keyrings",
+    // The login and other keychains on macOS: encrypted, but a copy can be
+    // attacked offline.
+    "Library/Keychains",
     ".profile",
     ".bash_profile",
     ".bash_login",
@@ -1315,6 +1410,106 @@ impl StateGuard {
     }
 }
 
+/// Where a session would work, `dir` resolved, and why it may not work
+/// there, or `None` when it may. Resolved first, so a link to one of these
+/// is refused as the place itself, and the resolved directory is what the
+/// caller works in.
+///
+/// Every session is refused a directory in the atomic home, such as an
+/// atom's worktree under `<home>/projects/`. With `no_manifest`, a session
+/// working in a directory that is no project's, a directory is also refused
+/// that is a filesystem root, the home directory, one that holds the home
+/// directory, the atomic home or a place `guard` denies every atom's
+/// commands (such as `/home`, or the directory above `ATOMIC_HOME`), or one
+/// inside such a place (such as `~/.ssh`): a session there may write all of
+/// it, and its commands read whatever in it they are not denied. A
+/// directory that cannot be resolved is an error.
+pub fn too_broad_to_work_in(
+    dir: &Path,
+    guard: &StateGuard,
+    no_manifest: bool,
+) -> anyhow::Result<(PathBuf, Option<String>)> {
+    // A place resolved as far as it exists, the rest of its path kept as it
+    // is: one not made yet is caught under a linked parent all the same.
+    let real = |p: &Path| {
+        let mut rest = Vec::new();
+        let mut existing = p;
+        loop {
+            if let Ok(resolved) = std::fs::canonicalize(existing) {
+                return rest
+                    .iter()
+                    .rev()
+                    .fold(resolved, |path, part| path.join(part));
+            }
+            match (existing.parent(), existing.file_name()) {
+                (Some(parent), Some(name)) => {
+                    rest.push(name.to_owned());
+                    existing = parent;
+                }
+                _ => return p.to_owned(),
+            }
+        }
+    };
+    let here = std::fs::canonicalize(dir).with_context(|| format!("resolve {}", dir.display()))?;
+    let atomic_home = real(&crate::state::base_dir()?);
+    let why = |why: String| Ok((here.clone(), Some(why)));
+    // `scripts/controls/too-broad-atomic-home.row` switches this off.
+    if here.starts_with(&atomic_home) {
+        return why(format!(
+            "it is in the atomic home, {}, which holds atomic's own state",
+            atomic_home.display()
+        ));
+    }
+    if !no_manifest {
+        return Ok((here, None));
+    }
+    // `scripts/controls/too-broad-root.row` switches this off.
+    if here.parent().is_none() {
+        return why("it is a filesystem root".into());
+    }
+    let homes: Vec<PathBuf> = [
+        std::env::var_os("HOME").map(PathBuf::from),
+        crate::state::passwd_home(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|home| home.is_absolute())
+    .map(|home| real(&home))
+    .collect();
+    let is_home = homes.contains(&here);
+    // `scripts/controls/too-broad-home.row` switches this off.
+    if is_home {
+        return why("it is your home directory".into());
+    }
+    let mut held = homes;
+    held.push(atomic_home);
+    let mut denied = Vec::new();
+    if let StateGuard::Deny(private) = guard {
+        denied.push(private.private.clone());
+        denied.extend(private.also.iter().cloned());
+    }
+    for place in &denied {
+        let inside = here.starts_with(real(place)) || here.starts_with(place);
+        // `scripts/controls/too-broad-denied.row` switches this off.
+        if inside {
+            return why(format!(
+                "it is in {}, which atomic denies every atom's commands",
+                place.display()
+            ));
+        }
+    }
+    held.extend(denied.iter().map(|place| real(place)));
+    let holds = held.iter().find(|place| place.starts_with(&here));
+    // `scripts/controls/too-broad-holds.row` switches this off.
+    if let Some(place) = holds {
+        return why(format!(
+            "it holds {}, which a session there could write",
+            place.display()
+        ));
+    }
+    Ok((here, None))
+}
+
 /// The person's `CODEX_HOME`, as the process was started with it, before
 /// [`dispatch`] points it at atomic's own.
 static PERSON_CODEX_HOME: std::sync::OnceLock<Option<std::ffi::OsString>> =
@@ -2359,6 +2554,132 @@ pub(crate) fn permission_profile_with(
     ))
 }
 
+/// Who reviews a thread's approvals, as a requirement every thread's
+/// configuration carries: the user, which for atomic's app-server means
+/// atomic's host, never Codex's automatic reviewer. Codex checks a turn's
+/// or a settings update's `approvalsReviewer` against it and refuses any
+/// other.
+fn locked_reviewer() -> anyhow::Result<codex_config::ConstrainedWithSource<ApprovalsReviewer>> {
+    // `scripts/controls/locked-reviewer.row` switches this off.
+    let reviewer = only("approvals_reviewer", ApprovalsReviewer::User)?;
+    Ok(codex_config::ConstrainedWithSource::new(reviewer, None))
+}
+
+/// `value`, which a later request may set to nothing else. The refusal
+/// names the setting, the value asked for and the one atomic gave, as
+/// "invalid value for `approval_policy`: `UnlessTrusted` is not in the
+/// allowed set [OnRequest], which atomic gives this thread".
+fn only<T>(field_name: &'static str, value: T) -> anyhow::Result<Constrained<T>>
+where
+    T: Clone + std::fmt::Debug + PartialEq + Send + Sync + 'static,
+{
+    let allowed = value.clone();
+    Ok(Constrained::new(value, move |candidate| {
+        if *candidate == allowed {
+            return Ok(());
+        }
+        Err(codex_config::ConstraintError::InvalidValue {
+            field_name,
+            candidate: format!("{candidate:?}"),
+            allowed: format!("[{allowed:?}], which atomic gives this thread"),
+            requirement_source: codex_config::RequirementSource::Unknown,
+        })
+    })?)
+}
+
+/// A thread's permissions, kept as atomic gave them: a later turn or
+/// settings update (`turn/start`, `thread/settings/update`), which Codex
+/// applies to the thread's configuration through these constraints, may
+/// set the approval policy only to `approval` itself, and the permission
+/// profile only to one [`keeps`] accepts against `profile`. So no client
+/// takes an approval from atomic's host by asking for none, and none widens
+/// the sandbox, turns the network on or drops a denial.
+pub(crate) fn locked_permissions(
+    approval: AskForApproval,
+    profile: PermissionProfile,
+) -> anyhow::Result<Permissions> {
+    let kept = profile.clone();
+    let profile = Constrained::new(profile, move |candidate| keeps(&kept, candidate))?;
+    // `scripts/controls/locked-approval.row` switches this off.
+    let approval = only("approval_policy", approval)?;
+    Ok(Permissions::from_approval_and_profile(approval, profile)?)
+}
+
+/// Whether `candidate` keeps what `given` holds a thread to: a sandbox
+/// Codex builds (no full access, no outside sandbox), its network the same,
+/// every place `given` denies still denied, and nothing writable that
+/// `given` did not make writable.
+fn keeps(
+    given: &PermissionProfile,
+    candidate: &PermissionProfile,
+) -> codex_config::ConstraintResult<()> {
+    use codex_protocol::permissions::FileSystemSandboxKind;
+    let refuse = |why: &str| {
+        Err(codex_config::ConstraintError::InvalidValue {
+            field_name: "permissions",
+            candidate: why.to_owned(),
+            allowed: "the sandbox atomic gave this thread".to_owned(),
+            requirement_source: codex_config::RequirementSource::Unknown,
+        })
+    };
+    let (given_files, given_network) = given.to_runtime_permissions();
+    let (files, network) = candidate.to_runtime_permissions();
+    let sandboxed = matches!(candidate, PermissionProfile::Managed { .. })
+        && files.kind == FileSystemSandboxKind::Restricted;
+    // `scripts/controls/locked-profile-sandboxed.row` switches this off.
+    if !sandboxed {
+        return refuse("full access, an outside sandbox or none");
+    }
+    // `scripts/controls/locked-profile-network.row` switches this off.
+    if network != given_network {
+        return refuse("another network");
+    }
+    // `scripts/controls/locked-profile-denials.row` switches this off.
+    if drops_a_denial(&given_files, &files) {
+        return refuse("a sandbox that leaves out a place atomic denies");
+    }
+    // `scripts/controls/locked-profile-writes.row` switches this off.
+    if writes_more(&given_files, &files) {
+        return refuse("a sandbox that writes where atomic's does not");
+    }
+    Ok(())
+}
+
+/// Whether `files` leaves out a place `given` denies.
+fn drops_a_denial(
+    given: &codex_protocol::permissions::FileSystemSandboxPolicy,
+    files: &codex_protocol::permissions::FileSystemSandboxPolicy,
+) -> bool {
+    use codex_protocol::permissions::FileSystemAccessMode;
+    given
+        .entries
+        .iter()
+        .filter(|kept| kept.access == FileSystemAccessMode::Deny)
+        .any(|kept| {
+            !files
+                .entries
+                .iter()
+                .any(|entry| entry.path == kept.path && entry.access == kept.access)
+        })
+}
+
+/// Whether `files` lets a place be written that `given` does not.
+fn writes_more(
+    given: &codex_protocol::permissions::FileSystemSandboxPolicy,
+    files: &codex_protocol::permissions::FileSystemSandboxPolicy,
+) -> bool {
+    files
+        .entries
+        .iter()
+        .filter(|entry| entry.access.can_write())
+        .any(|entry| {
+            !given
+                .entries
+                .iter()
+                .any(|kept| kept.path == entry.path && kept.access.can_write())
+        })
+}
+
 /// `profile` with `denied` denied as well: the backend's scratch
 /// directories. What the thread may write inside a denied directory, such as
 /// its own scratch directory, stays writable, as a writable root of its own.
@@ -2374,7 +2695,22 @@ pub(crate) fn permission_profile_with(
 /// every command of its turn. That fails closed, and is what supporting
 /// scratch or state directories moved elsewhere and linked back would have to
 /// settle -- by resolving them here, before they are denied.
-fn deny_also(profile: PermissionProfile, denied: &[PathBuf]) -> anyhow::Result<PermissionProfile> {
+/// Make each of `dirs`, scratch roots a session's commands are denied, if
+/// missing, as a workspace makes them: a root that appeared later, while the
+/// session ran, would not be denied to its commands. Made private, as
+/// [`crate::state`] makes its own.
+pub(crate) fn make_denied(dirs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    for dir in dirs {
+        crate::state::private_dir(dir)
+            .with_context(|| format!("create {}, which its commands are denied", dir.display()))?;
+    }
+    Ok(dirs.to_vec())
+}
+
+pub(crate) fn deny_also(
+    profile: PermissionProfile,
+    denied: &[PathBuf],
+) -> anyhow::Result<PermissionProfile> {
     use codex_protocol::permissions::{
         FileSystemAccessMode, FileSystemPath, FileSystemSandboxEntry,
     };
@@ -4060,7 +4396,7 @@ fn widen(sandbox: atomic_core::codex::ExecSandbox) -> atomic_core::codex::ExecSa
 )]
 #[derive(Clone, Debug)]
 pub struct ExecSandbox {
-    helper: PathBuf,
+    launcher: Launcher,
     guard: StateGuard,
     codex_home: PathBuf,
     /// The proxies that limit commands declaring network access to their
@@ -4070,17 +4406,44 @@ pub struct ExecSandbox {
     loopback_for_tests: Vec<String>,
 }
 
+/// Whether [`ExecSandbox`] confines commands on this platform: on Linux,
+/// through Codex's sandbox helper, and on macOS, through Seatbelt. What
+/// needs a command confined, such as trial-merge checks and controls proof,
+/// is refused where it does not.
+pub const CONFINES_EXEC: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
+/// What puts an exec atom's command under Codex's sandbox.
+#[derive(Clone, Debug)]
+enum Launcher {
+    /// Codex's Linux sandbox helper at this path, which runs bubblewrap.
+    LinuxHelper(PathBuf),
+    /// macOS's Seatbelt, through `/usr/bin/sandbox-exec`, with the policy
+    /// Codex writes for the same permission profile.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Seatbelt,
+}
+
 impl ExecSandbox {
-    /// Confinement through `paths`' sandbox helper, denying what `guard`
-    /// denies; `codex_home` is the Codex home atom threads use, whose records
-    /// are denied too. Fails where this process has no helper.
+    /// Confinement denying what `guard` denies; `codex_home` is the Codex
+    /// home atom threads use, whose records are denied too. On Linux it runs
+    /// through `paths`' sandbox helper, and fails where this process has
+    /// none; on macOS through Seatbelt. Elsewhere it fails.
     pub fn new(paths: &CodexPaths, guard: StateGuard, codex_home: PathBuf) -> anyhow::Result<Self> {
-        let helper = paths.linux_sandbox().map(Path::to_owned).context(
-            "this process has no Linux sandbox helper to confine exec atoms' commands with; \
-             run atomic itself, which provides one",
-        )?;
+        let launcher = if cfg!(target_os = "macos") {
+            Launcher::Seatbelt
+        } else if cfg!(target_os = "linux") {
+            Launcher::LinuxHelper(paths.linux_sandbox().map(Path::to_owned).context(
+                "this process has no Linux sandbox helper to confine exec atoms' commands with; \
+                 run atomic itself, which provides one",
+            )?)
+        } else {
+            anyhow::bail!(
+                "atomic confines exec atoms' commands on Linux and macOS only, not on {}",
+                std::env::consts::OS
+            )
+        };
         Ok(Self {
-            helper,
+            launcher,
             guard,
             codex_home,
             proxies: crate::network::Proxies::default(),
@@ -4171,6 +4534,248 @@ impl ExecSandbox {
             SANDBOX_NETWORK,
         ))
     }
+
+    /// The hosts `command` declares, checked again here, whoever built the
+    /// command: only atomic's policy decides what a command may reach, and
+    /// a loopback address only for a test that asked for it. With them, the
+    /// loopback addresses among them that a test allowed.
+    fn declared_hosts(
+        &self,
+        command: &atomic_exec::Command,
+        fail: &dyn Fn(String) -> atomic_exec::ExecError,
+    ) -> Result<(Vec<String>, Vec<String>), atomic_exec::ExecError> {
+        let (loopback, hosts): (Vec<String>, Vec<String>) = command
+            .network
+            .iter()
+            .cloned()
+            .partition(|h| self.loopback_for_tests.contains(h));
+        let hosts = crate::network::check_hosts(&hosts);
+        let hosts = hosts.map_err(|e| fail(format!("its network: {e}")))?;
+        Ok((hosts, loopback))
+    }
+
+    /// `command` confined on macOS: run by `/usr/bin/sandbox-exec` under the
+    /// Seatbelt policy Codex writes for the profile the Linux helper is
+    /// given, which denies network and every socket. Its environment is
+    /// exactly the command's own, since the backend starts it with no other,
+    /// and `sandbox-exec` adds none.
+    ///
+    /// A command that declares hosts gets, besides, a bridge of its own in
+    /// front of the relay, held while it runs: its policy lets it connect
+    /// to the bridge's loopback port alone, its proxy variables name the
+    /// bridge, and the bridge adds the token the Linux helper's bridge adds,
+    /// for connections from the command's own processes only. Its policy
+    /// also denies the security server Codex's network rules allow.
+    ///
+    /// A command handed secret variables ([`atomic_exec::SecretEnv`]) is
+    /// refused. On macOS any process of the same user, another atom's
+    /// confined command among them, can read a running command's arguments
+    /// and environment through `sysctl` (`KERN_PROCARGS2`), which Seatbelt
+    /// does not mediate; on Linux atomic's sandbox helper takes them from
+    /// their socket, and a command in another sandbox sees no other pid.
+    /// Nothing here reads them, and a command that needs them would have to
+    /// take them in its environment, where every other command could read
+    /// them.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn confine_seatbelt(
+        &self,
+        command: &atomic_exec::Command,
+    ) -> Result<(atomic_exec::Command, Option<atomic_exec::Held>), atomic_exec::ExecError> {
+        use codex_sandboxing::{
+            SandboxCommand, SandboxManager, SandboxSelection, SandboxTransformRequest, SandboxType,
+        };
+        let fail = |message: String| atomic_exec::ExecError::Start {
+            program: command.program.clone(),
+            message,
+        };
+        // With no hosts declared the command has no network at all. With
+        // some, its only way out is a bridge atomic runs for it alone, in
+        // front of the proxy that forwards to those hosts: its policy lets
+        // it connect to the bridge's port and nothing else, and its proxy
+        // variables name the bridge (see [`crate::network`]).
+        let mut env = command.env.clone();
+        let mut managed_network = None;
+        let mut held: Option<atomic_exec::Held> = None;
+        if !command.network.is_empty() {
+            let (hosts, loopback) = self.declared_hosts(command, &fail)?;
+            let (bridged, context, lease) = self
+                .proxies
+                .prepare_bridged(&hosts, &loopback, command.env.iter().cloned().collect())
+                .map_err(|e| {
+                    fail(format!(
+                        "start the proxy for the hosts it declares ({}): {e:#}",
+                        command.network.join(", ")
+                    ))
+                })?;
+            env = bridged.into_iter().collect();
+            env.sort();
+            managed_network = Some(context);
+            held = Some(lease);
+        }
+        let handed_secrets = !command.secret_env.is_empty();
+        if handed_secrets {
+            let names: Vec<&str> = command
+                .secret_env
+                .0
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect();
+            return Err(fail(format!(
+                "it is handed secret variables ({}), and on macOS any process of your user can \
+                 read a running command's environment, so atomic hands a confined command none; \
+                 run it on Linux",
+                names.join(", ")
+            )));
+        }
+        // Resolved here, on this machine's PATH: the command's own
+        // environment has none unless it declares one.
+        let program = atomic_exec::process::resolve(&command.program).map_err(fail)?;
+        // Codex writes the command line as UTF-8.
+        if program.to_str().is_none() {
+            return Err(fail(format!("{} is not UTF-8", program.display())));
+        }
+        let profile = self
+            .profile(
+                &command.cwd,
+                &command.writable,
+                &command.read_only,
+                &command.denied,
+            )
+            .map_err(|e| fail(format!("{e:#}")))?;
+        let cwd = AbsolutePathBuf::from_absolute_path(&command.cwd).map_err(|e| {
+            fail(format!(
+                "resolve its directory {}: {e}",
+                command.cwd.display()
+            ))
+        })?;
+        let cwd = codex_utils_path_uri::PathUri::from_abs_path(&cwd);
+        let wrapped = SandboxManager::new()
+            .transform(SandboxTransformRequest {
+                command: SandboxCommand {
+                    program: program.into_os_string(),
+                    args: command.args.clone(),
+                    cwd: cwd.clone(),
+                    env: std::collections::HashMap::new(),
+                    managed_network: managed_network.clone(),
+                    additional_permissions: None,
+                },
+                permissions: &profile,
+                workspace_roots: None,
+                runtime_readable_paths: &[],
+                selection: SandboxSelection::Explicit(SandboxType::MacosSeatbelt),
+                enforce_managed_network: managed_network.is_some(),
+                environment_id: None,
+                network: None,
+                sandbox_policy_cwd: &cwd,
+                sandbox_exe: None,
+                use_legacy_landlock: false,
+                windows_sandbox_level: codex_protocol::config_types::WindowsSandboxLevel::Disabled,
+            })
+            .map_err(|e| fail(format!("write its Seatbelt policy: {e}")))?;
+        let mut argv = wrapped.into_command_request().command.into_iter();
+        let launcher = argv
+            .next()
+            .ok_or_else(|| fail("Codex gave no command to run it under Seatbelt".into()))?;
+        let mut args: Vec<String> = argv.collect();
+        let ancestors = denied_ancestors(&profile, command);
+        if !ancestors.is_empty() {
+            // `-p <policy>` leads, then the policy's `-D` parameters.
+            if args.first().map(String::as_str) != Some("-p") || args.len() < 2 {
+                return Err(fail(
+                    "Codex wrote its Seatbelt command without a policy first".into(),
+                ));
+            }
+            for (index, ancestor) in ancestors.iter().enumerate() {
+                let key = format!("ATOMIC_DENIED_ANCESTOR_{index}");
+                args[1].push_str(&format!(
+                    "\n(allow file-read-metadata (literal (param \"{key}\")))"
+                ));
+                let value = ancestor
+                    .to_str()
+                    .ok_or_else(|| fail(format!("{} is not UTF-8", ancestor.display())))?;
+                args.insert(2 + index, format!("-D{key}={value}"));
+            }
+        }
+        if managed_network.is_some() {
+            // Codex's network policy lets a command look up the security
+            // server, which answers keychain queries itself: denied after
+            // it, so the denial is the rule that holds.
+            if args.first().map(String::as_str) != Some("-p") || args.len() < 2 {
+                return Err(fail(
+                    "Codex wrote its Seatbelt command without a policy first".into(),
+                ));
+            }
+            args[1].push_str(SEATBELT_NO_SECURITY_SERVER);
+        }
+        Ok((
+            atomic_exec::Command {
+                program: launcher,
+                args,
+                env,
+                writable: Vec::new(),
+                read_only: Vec::new(),
+                network: Vec::new(),
+                denied: Vec::new(),
+                ..command.clone()
+            },
+            held,
+        ))
+    }
+}
+
+/// The rule appended to the Seatbelt policy of a command that declares
+/// hosts: Codex's network rules let it look up `com.apple.SecurityServer`
+/// for TLS, and the security server reads keychain items for whoever asks,
+/// whatever the policy says of the keychain files. A later rule takes
+/// precedence in a Seatbelt policy.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SEATBELT_NO_SECURITY_SERVER: &str =
+    "\n(deny mach-lookup (global-name \"com.apple.SecurityServer\"))";
+
+/// The directories inside a denied one that lie above a directory `command`
+/// is given (its working directory, and those it may write or read), each
+/// as named and as resolved.
+///
+/// Codex's Seatbelt policy denies a directory by leaving it out of what may
+/// be read, so a command cannot even `lstat` the directories on the way to
+/// its own scratch directory inside the denied state directory, and resolving
+/// that directory's name (`realpath`) fails. Linux's sandbox reopens that
+/// path, so there it resolves. Seatbelt is given their metadata alone: what
+/// is in them stays denied.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn denied_ancestors(profile: &PermissionProfile, command: &atomic_exec::Command) -> Vec<PathBuf> {
+    use codex_protocol::permissions::{FileSystemAccessMode, FileSystemPath};
+    let named_and_resolved = |path: &Path| {
+        let resolved = std::fs::canonicalize(path)
+            .ok()
+            .filter(|resolved| resolved != path);
+        std::iter::once(path.to_owned()).chain(resolved)
+    };
+    let denied: Vec<PathBuf> = profile
+        .file_system_sandbox_policy()
+        .entries
+        .iter()
+        .filter(|entry| entry.access == FileSystemAccessMode::Deny)
+        .filter_map(|entry| match &entry.path {
+            FileSystemPath::Path { path } => Some(path.to_path_buf()),
+            _ => None,
+        })
+        .flat_map(|path| named_and_resolved(&path).collect::<Vec<_>>())
+        .collect();
+    let given = std::iter::once(&command.cwd)
+        .chain(&command.writable)
+        .chain(&command.read_only);
+    let mut ancestors = std::collections::BTreeSet::new();
+    for dir in given {
+        for dir in named_and_resolved(dir) {
+            for ancestor in dir.ancestors().skip(1) {
+                if denied.iter().any(|d| ancestor.starts_with(d)) {
+                    ancestors.extend(named_and_resolved(ancestor));
+                }
+            }
+        }
+    }
+    ancestors.into_iter().collect()
 }
 
 impl atomic_exec::Confine for ExecSandbox {
@@ -4200,6 +4805,10 @@ impl atomic_exec::Confine for ExecSandbox {
         command: &atomic_exec::Command,
         tmp: &Path,
     ) -> Result<(atomic_exec::Command, Option<atomic_exec::Held>), atomic_exec::ExecError> {
+        let helper = match &self.launcher {
+            Launcher::LinuxHelper(helper) => helper,
+            Launcher::Seatbelt => return self.confine_seatbelt(command),
+        };
         let fail = |message: String| atomic_exec::ExecError::Start {
             program: command.program.clone(),
             message,
@@ -4261,16 +4870,7 @@ impl atomic_exec::Confine for ExecSandbox {
         let mut held = None;
         let mut secret = atomic_exec::SecretEnv::default();
         if !command.network.is_empty() {
-            // Checked again here, whoever built the command: only atomic's
-            // policy decides what a command may reach, and a loopback
-            // address only for a test that asked for it.
-            let (loopback, hosts): (Vec<String>, Vec<String>) = command
-                .network
-                .iter()
-                .cloned()
-                .partition(|h| self.loopback_for_tests.contains(h));
-            let hosts = crate::network::check_hosts(&hosts)
-                .map_err(|e| fail(format!("its network: {e}")))?;
+            let (hosts, loopback) = self.declared_hosts(command, &fail)?;
             let (prepared, lease) = self
                 .proxies
                 .prepare(&hosts, &loopback, command.env.iter().cloned().collect())
@@ -4280,7 +4880,9 @@ impl atomic_exec::Confine for ExecSandbox {
                         command.network.join(", ")
                     ))
                 })?;
-            held = Some(lease as atomic_exec::Held);
+            held = Some(
+                std::sync::Arc::new(crate::network::Leasing { _lease: lease }) as atomic_exec::Held,
+            );
             let context = serde_json::to_string(&prepared.sandbox_context)
                 .map_err(|e| fail(format!("encode the network context: {e}")))?;
             args.extend(["--managed-network".to_owned(), context]);
@@ -4322,7 +4924,7 @@ impl atomic_exec::Confine for ExecSandbox {
         args.extend(command.args.iter().cloned());
         Ok((
             atomic_exec::Command {
-                program: text(&self.helper)?,
+                program: text(helper)?,
                 args,
                 env: helper_env,
                 writable: Vec::new(),
@@ -4365,6 +4967,19 @@ impl atomic_exec::Confine for ExecSandbox {
         };
         match done {
             Ok(done) if done.success() => Ok(()),
+            // sandbox-exec has no setup that may pass: a policy it refuses,
+            // or a sandbox it cannot apply, it refuses every time.
+            Ok(done) if matches!(self.launcher, Launcher::Seatbelt) => {
+                Err(atomic_exec::ExecError::Unconfinable {
+                    message: format!(
+                        "exec atoms' commands run under macOS's Seatbelt sandbox, and a trial \
+                         command under it exited with {}: {}",
+                        done.code
+                            .map_or_else(|| "a signal".to_owned(), |c| format!("code {c}")),
+                        String::from_utf8_lossy(&done.stderr).trim()
+                    ),
+                })
+            }
             Ok(done) => {
                 let stderr = String::from_utf8_lossy(&done.stderr);
                 let why = format!(
@@ -4924,12 +5539,16 @@ impl SkillInvocationContributor for NoSkillCatalog {
 /// start, with the same records, socket and sign-in. A turn on that home and
 /// sign-in later runs on it. For the holder of a project's execution lock,
 /// which names its server where other clients look (see
-/// [`advertise_app_server`]) before any atom has run.
+/// [`advertise_app_server`]) before any atom has run. A session another
+/// client starts on it works in `project`, its commands denied what atoms'
+/// are, `denied` among it (the project's scratch roots).
 pub async fn host_app_server(
     paths: &CodexPaths,
     codex_home: &Path,
     endpoint: &ModelEndpoint,
     guard: &StateGuard,
+    project: &Path,
+    denied: &[PathBuf],
 ) -> anyhow::Result<()> {
     if endpoint.sign_in.is_some() {
         crate::signin::protected()?;
@@ -4942,6 +5561,9 @@ pub async fn host_app_server(
         endpoint,
         instructions: Arc::new(NoHostInstructions),
         socket_dir: socket_dir_of(guard, codex_home),
+        guard,
+        project: Some(project),
+        denied,
         windows_sockets_in: windows_sockets_in(guard, codex_home),
     })
     .await
@@ -5073,9 +5695,9 @@ where
     if attended && !attended_runs_on(std::env::consts::OS) {
         bail!(ATTENDED_PLATFORM);
     }
-    config.permissions = Permissions::from_approval_and_profile(
-        Constrained::allow_any(approval_policy(spec.approvals)),
-        Constrained::allow_any(deny_also(
+    config.permissions = locked_permissions(
+        approval_policy(spec.approvals),
+        deny_also(
             permission_profile_with(
                 spec.sandbox,
                 guard,
@@ -5092,7 +5714,7 @@ where
                 &spec.denied,
             )?,
             &spec.denied,
-        )?),
+        )?,
     )?;
     let mut writable_roots = spec.writable_roots.clone();
     writable_roots.push(cwd.to_owned());
@@ -5186,6 +5808,9 @@ where
         endpoint: &endpoint,
         instructions: user_instructions_provider,
         socket_dir: socket_dir_of(guard, codex_home),
+        guard,
+        project: None,
+        denied: &spec.denied,
         windows_sockets_in: windows_sockets_in(guard, codex_home),
     })
     .await?;
@@ -5220,11 +5845,7 @@ where
         }
         None => None,
     };
-    // Kept, under a name for its step and run, so another client of the
-    // server lists and reads it; gone from the server once atomic stops
-    // listening to it.
-    config.ephemeral = false;
-    config.thread_unload_delay = std::time::Duration::ZERO;
+    app_server::kept_for_clients(&mut config);
     let mut thread = hosted
         .start_thread(
             config,
@@ -5244,6 +5865,8 @@ where
     // The thread's running totals as last reported: each turn's usage is
     // what they grew by, so each reported token is charged once.
     let mut seen = (0_i64, 0_i64);
+    // How the thread's stop went, once a turn that did not answer stopped it.
+    let mut stopped = None;
     let outcome = loop {
         // Admitted before the turn is submitted, settled once after it.
         let (ticket, limit) = match meter
@@ -5279,7 +5902,7 @@ where
             warnings: 0,
             said: None,
         };
-        let (turn, progress) = span
+        let (turn, mut progress) = span
             .run(run_turn(
                 &mut thread,
                 &current,
@@ -5294,24 +5917,20 @@ where
             crate::usage::note_step_failure(e);
             crate::usage::record_error(&span, e);
         }
-        let totals = progress.totals(seen);
-        // Codex repeats the last totals in every token count, so a turn
-        // whose requests reported nothing shows them unchanged; a request
-        // that reports usage always grows them. A turn with nothing reported
-        // spent something unknown and stays charged at its reservation.
-        let fresh = totals.filter(|(input, output, _)| *input > seen.0 || *output > seen.1);
-        // A turn stopped with a provider request in flight, which has
-        // reported nothing yet, spent more than the thread grew by: it is
-        // charged the growth and one more request's bound (see
-        // [`Progress::in_flight`]).
+        // A turn that did not answer may still be running: one whose
+        // interrupt landed before its input did runs on. Its thread is
+        // stopped before the turn is settled, so that each model call it
+        // completed before it stopped is charged.
+        if turn.is_err() {
+            stopped = Some(stop_observing(&mut thread, &mut progress).await);
+        }
         let cut_off = matches!(&turn, Err(e) if e.downcast_ref::<CutOff>().is_some());
-        let in_flight = progress.in_flight(cut_off, turn.is_err());
-        let outcome = match fresh {
-            Some((input, output, total)) => {
-                let grown = Usage {
-                    input_tokens: (input - seen.0).max(0),
-                    output_tokens: (output - seen.1).max(0),
-                };
+        let outcome = match settled_as(&progress, seen, cut_off, turn.is_err()) {
+            Some(Settled {
+                outcome,
+                grown,
+                totals: (input, output, total),
+            }) => {
                 seen = (input, output);
                 if let Some(span) = span.span() {
                     crate::usage::record_usage(&span, &grown);
@@ -5319,17 +5938,7 @@ where
                 report.input_tokens = input;
                 report.output_tokens = output;
                 report.total_tokens = total;
-                if in_flight {
-                    Outcome::Partial {
-                        reported: grown,
-                        last: progress.last.map(|(input_tokens, output_tokens)| Usage {
-                            input_tokens,
-                            output_tokens,
-                        }),
-                    }
-                } else {
-                    Outcome::Reported(grown)
-                }
+                outcome
             }
             None => Outcome::Unknown,
         };
@@ -5369,7 +5978,10 @@ where
     } else {
         app_server::STOP_PATIENCE
     };
-    let stopped = thread.stop(patience).await;
+    let stopped = match stopped {
+        Some(stopped) => stopped,
+        None => thread.stop(patience).await,
+    };
     match (outcome, stopped) {
         (Ok(outcome), Ok(())) => Ok(outcome),
         (Ok(_), Err(stop)) => Err(stop),
@@ -5492,6 +6104,11 @@ async fn new_config_reading(
         ConfigRequirements {
             allowed_login_methods: requirements.allowed_login_methods.clone(),
             allowed_chatgpt_workspaces: requirements.allowed_chatgpt_workspaces.clone(),
+            // Every approval a thread asks for comes to atomic: a later
+            // request (`approvalsReviewer` on a turn or a settings update)
+            // may not hand them to Codex's automatic reviewer, whose
+            // approval would run a command outside the sandbox unasked.
+            approvals_reviewer: locked_reviewer()?,
             ..Default::default()
         },
         ConfigRequirementsToml {
@@ -6030,6 +6647,10 @@ struct Progress {
     streaming: bool,
     /// Whether the turn completed.
     completed: bool,
+    /// Whether the turn said it failed. Codex completes a turn after its
+    /// error too, and a turn read on until its thread stopped is seen to,
+    /// but its broken response's usage stays unreported.
+    errored: bool,
 }
 
 impl Progress {
@@ -6059,6 +6680,7 @@ impl Progress {
             | EventMsg::PlanDelta(_)
             | EventMsg::StreamError(_) => self.streaming = true,
             EventMsg::TurnComplete(_) => self.completed = true,
+            EventMsg::Error(_) => self.errored = true,
             _ => {}
         }
     }
@@ -6084,18 +6706,72 @@ impl Progress {
 
     /// Whether the turn stopped with a provider request in flight: one sent
     /// whose usage is not in the totals. A turn cut off at its time is taken
-    /// to be waiting on one unless it had completed: a tool that yields to
+    /// to be waiting on one unless it had completed without an error, as
+    /// Codex completes a failed turn too: a tool that yields to
     /// the model while it runs, as a unified exec session does, leaves no
     /// sign of the requests made meanwhile, so a turn cut off while a tool
     /// ran may be charged one request too many, never one too few. A turn
     /// that failed was, only if a response had begun streaming and broke
     /// off, not if the provider refused the request outright.
     fn in_flight(&self, cut_off: bool, failed: bool) -> bool {
-        if self.completed {
+        // `scripts/controls/codex-error-then-complete.row` switches this off.
+        if self.completed && !self.errored {
             return false;
         }
         cut_off || (failed && self.streaming)
     }
+}
+
+/// What a turn reported, as it is settled (see [`settled_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settled {
+    /// What the turn is settled with.
+    outcome: Outcome,
+    /// What the thread's totals grew by.
+    grown: Usage,
+    /// The thread's totals after the turn (input, output, total).
+    totals: (i64, i64, i64),
+}
+
+/// How a turn that got to `progress`, on a thread whose totals were `seen`
+/// before it, is settled; `None` when it reported nothing. `cut_off` and
+/// `failed` are how it ended.
+fn settled_as(
+    progress: &Progress,
+    seen: (i64, i64),
+    cut_off: bool,
+    failed: bool,
+) -> Option<Settled> {
+    // Codex repeats the last totals in every token count, so a turn whose
+    // requests reported nothing shows them unchanged; a request that reports
+    // usage always grows them. A turn with nothing reported spent something
+    // unknown and stays charged at its reservation.
+    let (input, output, total) = progress
+        .totals(seen)
+        .filter(|(input, output, _)| *input > seen.0 || *output > seen.1)?;
+    let grown = Usage {
+        input_tokens: (input - seen.0).max(0),
+        output_tokens: (output - seen.1).max(0),
+    };
+    // A turn stopped with a provider request in flight, which has reported
+    // nothing yet, spent more than the thread grew by: it is charged the
+    // growth and one more request's bound (see [`Progress::in_flight`]).
+    let outcome = if progress.in_flight(cut_off, failed) {
+        Outcome::Partial {
+            reported: grown,
+            last: progress.last.map(|(input_tokens, output_tokens)| Usage {
+                input_tokens,
+                output_tokens,
+            }),
+        }
+    } else {
+        Outcome::Reported(grown)
+    };
+    Some(Settled {
+        outcome,
+        grown,
+        totals: (input, output, total),
+    })
 }
 
 /// Where a running turn sends a line it has to say: production gives the
@@ -6266,6 +6942,20 @@ async fn interrupt(thread: &mut app_server::HostedThread, progress: &mut Progres
     .await;
 }
 
+/// Stop `thread`, whose turn did not answer, keeping in `progress` what
+/// the turn reports until the thread has stopped.
+async fn stop_observing(
+    thread: &mut app_server::HostedThread,
+    progress: &mut Progress,
+) -> anyhow::Result<()> {
+    thread
+        .stop_observing(app_server::STOP_PATIENCE, |msg| {
+            // `scripts/controls/codex-meter-until-stopped.row` switches this off.
+            progress.observe(msg);
+        })
+        .await
+}
+
 async fn turn(
     thread: &mut app_server::HostedThread,
     spec: &TurnSpec,
@@ -6317,6 +7007,120 @@ async fn turn(
 
 #[cfg(test)]
 mod tests {
+
+    /// A host offering the graph tools' names, answering each call with its
+    /// name.
+    #[derive(Debug)]
+    struct Named(&'static [&'static str]);
+
+    impl NativeToolHost for Named {
+        fn specs(&self) -> Vec<NativeToolSpec> {
+            self.0
+                .iter()
+                .map(|name| NativeToolSpec {
+                    name,
+                    description: "a tool",
+                    parameters: serde_json::json!({"type": "object"}),
+                })
+                .collect()
+        }
+
+        fn call<'a>(
+            &'a self,
+            name: &'a str,
+            _arguments: serde_json::Value,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
+        > {
+            Box::pin(std::future::ready(Ok(serde_json::json!(name))))
+        }
+    }
+
+    const GRAPH: &[&str] = &["graph_ready", "graph_show", "graph_create"];
+
+    fn names(host: &Option<Arc<dyn NativeToolHost>>) -> Option<Vec<&'static str>> {
+        host.as_ref()
+            .map(|h| h.specs().into_iter().map(|s| s.name).collect())
+    }
+
+    /// No declaration keeps what the step is given; a declaration gives
+    /// exactly the declared tools, and refuses a call to any other.
+    #[tokio::test]
+    async fn a_declaration_narrows_a_steps_tools_to_the_declared_ones() {
+        let host = || Some(Arc::new(Named(GRAPH)) as Arc<dyn NativeToolHost>);
+        assert_eq!(
+            names(&declared_tools("a", None, host()).expect("kept")),
+            Some(GRAPH.to_vec())
+        );
+        assert_eq!(names(&declared_tools("a", None, None).expect("none")), None);
+        assert_eq!(
+            names(&declared_tools("a", Some(Vec::new()), host()).expect("none")),
+            None
+        );
+        let narrowed = declared_tools("a", Some(vec!["graph_show".into()]), host())
+            .expect("narrowed")
+            .expect("a host");
+        assert_eq!(
+            narrowed
+                .specs()
+                .into_iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>(),
+            ["graph_show"]
+        );
+        assert_eq!(
+            narrowed.call("graph_show", serde_json::json!({})).await,
+            Ok(serde_json::json!("graph_show"))
+        );
+        assert_eq!(
+            narrowed.call("graph_create", serde_json::json!({})).await,
+            Err("`graph_create` is not one of this atom's tools".to_owned())
+        );
+    }
+
+    /// A declared tool the step's host does not offer refuses the turn,
+    /// naming it, rather than running with fewer.
+    #[test]
+    fn a_declared_tool_the_step_is_not_given_is_refused() {
+        let host = Some(Arc::new(Named(&["graph_show"])) as Arc<dyn NativeToolHost>);
+        let expected = "`fix-item` declares `graph_create`, which this step is not given: \
+                        atomic gives its graph tools only to a codex step that claims a graph \
+                        item in its own worktree";
+        // Each missing tool is named, with why its kind is not given.
+        assert_eq!(
+            declared_tools(
+                "ask",
+                Some(vec![
+                    "graph_show".into(),
+                    "workflow_status".into(),
+                    "graph_list".into()
+                ]),
+                host.clone()
+            )
+            .err()
+            .as_deref(),
+            Some(
+                "`ask` declares `workflow_status`, which this step is not given: atomic gives \
+                 its workflow tools only to the steps of a workflow run; and `graph_list`, \
+                 which this step is not given: atomic gives its graph tools only to a codex \
+                 step that claims a graph item in its own worktree"
+            )
+        );
+        for host in [host, None] {
+            let declared = if host.is_some() {
+                vec!["graph_show".into(), "graph_create".into()]
+            } else {
+                vec!["graph_create".into()]
+            };
+            assert_eq!(
+                declared_tools("fix-item", Some(declared), host)
+                    .err()
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
     use super::*;
 
     /// An older atomic's credentials and checkpoint key, kept in the
@@ -9488,6 +10292,95 @@ mod tests {
         }
     }
 
+    /// A thread's permissions keep what atomic gave it: the approval policy
+    /// only as it is, and a profile only while it is a sandbox Codex builds,
+    /// with the same network, every denial, and nothing writable that was not.
+    #[test]
+    fn a_threads_permissions_keep_what_atomic_gave_it() {
+        use codex_protocol::permissions::{
+            FileSystemAccessMode, FileSystemPath, FileSystemSandboxEntry, NetworkSandboxPolicy,
+        };
+        let dir = scratch("locked");
+        let (work, codex, secrets) = (dir.join("work"), dir.join("codex"), dir.join("secrets"));
+        for d in [&work, &codex, &secrets] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        let guard = StateGuard::Deny(PrivateState {
+            state_dir: dir.join("state"),
+            private: dir.join("private"),
+            also: vec![secrets.clone()],
+        });
+        let given = permission_profile(
+            crate::typed::Sandbox::WorkspaceWrite,
+            &guard,
+            &codex,
+            Some(&work),
+            std::slice::from_ref(&work),
+        )
+        .expect("profile");
+        let permissions =
+            locked_permissions(AskForApproval::OnRequest, given.clone()).expect("permissions");
+        assert!(
+            permissions
+                .approval_policy
+                .can_set(&AskForApproval::OnRequest)
+                .is_ok()
+        );
+        assert!(
+            permissions
+                .approval_policy
+                .can_set(&AskForApproval::Never)
+                .is_err()
+        );
+        let refused = permissions
+            .approval_policy
+            .can_set(&AskForApproval::UnlessTrusted)
+            .expect_err("another policy")
+            .to_string();
+        assert!(
+            refused.contains(
+                "invalid value for `approval_policy`: `UnlessTrusted` is not in the allowed set [OnRequest], which atomic gives this thread"
+            ),
+            "{refused}"
+        );
+        let reviewer = locked_reviewer().expect("reviewer");
+        assert!(reviewer.can_set(&ApprovalsReviewer::User).is_ok());
+        let refused = reviewer
+            .can_set(&ApprovalsReviewer::AutoReview)
+            .expect_err("the automatic reviewer")
+            .to_string();
+        assert!(
+            refused.contains(
+                "invalid value for `approvals_reviewer`: `AutoReview` is not in the allowed set [User], which atomic gives this thread"
+            ),
+            "{refused}"
+        );
+        assert!(keeps(&given, &given).is_ok(), "what it was given");
+        let (files, network) = given.to_runtime_permissions();
+        let refused = |candidate: &PermissionProfile| {
+            keeps(&given, candidate).expect_err("refused").to_string()
+        };
+        assert!(refused(&PermissionProfile::Disabled).contains("full access"));
+        let open =
+            PermissionProfile::from_runtime_permissions(&files, NetworkSandboxPolicy::Enabled);
+        assert!(refused(&open).contains("another network"));
+        let mut undenied = files.clone();
+        undenied
+            .entries
+            .retain(|e| e.access != FileSystemAccessMode::Deny);
+        let undenied = PermissionProfile::from_runtime_permissions(&undenied, network);
+        assert!(refused(&undenied).contains("leaves out a place atomic denies"));
+        let mut wider = files.clone();
+        wider.entries.push(FileSystemSandboxEntry::new(
+            FileSystemPath::from(
+                AbsolutePathBuf::from_absolute_path(dir.join("outside")).expect("absolute"),
+            ),
+            FileSystemAccessMode::Write,
+        ));
+        let wider = PermissionProfile::from_runtime_permissions(&wider, network);
+        assert!(refused(&wider).contains("writes where atomic's does not"));
+    }
+
     fn scratch(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("atomic-codex-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&d).expect("mkdir");
@@ -10089,6 +10982,7 @@ mod tests {
     /// with exactly the command's environment, then the command: its
     /// profile denies atomic's private state and lets it write only its own
     /// directories and those it is given, such as its run's caches.
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_exec_command_is_confined_under_the_sandbox_helper() {
         use atomic_exec::Confine;
@@ -10162,10 +11056,197 @@ mod tests {
         assert!(text.contains("restricted"), "no network: {text}");
     }
 
+    /// On macOS an exec command, confined, is `sandbox-exec` running the
+    /// command under a Seatbelt policy that denies atomic's private state
+    /// and lets it write its own directories: the command's environment is
+    /// its own, with nothing of atomic's added.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_exec_command_is_confined_under_seatbelt_on_macos() {
+        use atomic_exec::Confine;
+        let state_scratch = Scratch::new("exec-seatbelt");
+        let state = state_scratch.0.clone();
+        let scratch_dir = state.join("scratch/a1");
+        std::fs::create_dir_all(&scratch_dir).expect("scratch");
+        std::fs::create_dir_all(state.join("keys")).expect("keys");
+        let paths = CodexPaths::with_helpers(
+            PathBuf::from("/opt/atomic"),
+            PathBuf::from("/opt/bin/codex-linux-sandbox"),
+        );
+        let guard = StateGuard::Deny(PrivateState {
+            state_dir: state.clone(),
+            private: state.join("private"),
+            also: vec![state.join("keys")],
+        });
+        let sandbox = ExecSandbox::new(&paths, guard, state.join("codex")).expect("Seatbelt");
+        let env = vec![("HOME".to_owned(), scratch_dir.display().to_string())];
+        let confined = sandbox
+            .confine(
+                &atomic_exec::Command {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "true".into()],
+                    cwd: state.clone(),
+                    env: env.clone(),
+                    writable: vec![scratch_dir.clone()],
+                    ..Default::default()
+                },
+                &state.join("scratch/.tmp"),
+            )
+            .expect("confined");
+        assert_eq!(confined.program, "/usr/bin/sandbox-exec");
+        assert_eq!(confined.env, env);
+        assert!(confined.writable.is_empty() && confined.denied.is_empty());
+        assert_eq!(confined.args[0], "-p", "{:?}", confined.args);
+        let split = confined
+            .args
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or_else(|| panic!("-- in {:?}", confined.args));
+        let rest = &confined.args[split + 1..];
+        assert!(rest[0].ends_with("/sh"), "resolved: {rest:?}");
+        assert_eq!(&rest[1..], ["-c", "true"]);
+        // The policy and its parameters name what it denies and what it may
+        // write, as the kernel sees them.
+        let policy = confined.args[..split].join("\n");
+        for path in [state.join("keys"), scratch_dir] {
+            let real = std::fs::canonicalize(&path).expect("canonical");
+            assert!(
+                policy.contains(&real.display().to_string()),
+                "{real:?}: {policy}"
+            );
+        }
+    }
+
+    /// On macOS a command that declares hosts is confined with a bridge of
+    /// its own held: its proxy variables name the bridge, it holds no
+    /// token, and its policy lets it reach the bridge's port alone, and
+    /// denies it the security server.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_with_hosts_is_confined_through_its_bridge_on_macos() {
+        use atomic_exec::Confine;
+        let state_scratch = Scratch::new("exec-hosts-macos");
+        let state = state_scratch.0.clone();
+        let paths = CodexPaths::with_helpers(
+            PathBuf::from("/opt/atomic"),
+            PathBuf::from("/opt/bin/codex-linux-sandbox"),
+        );
+        let sandbox = ExecSandbox::new(&paths, StateGuard::NoProjectState, state.join("codex"))
+            .expect("Seatbelt");
+        let command = atomic_exec::Command {
+            program: "sh".into(),
+            cwd: state.clone(),
+            network: vec!["allowed.invalid".into()],
+            ..Default::default()
+        };
+        let (confined, held) = sandbox
+            .confine_held(&command, &state)
+            .expect("confined with its bridge");
+        assert!(held.is_some(), "its bridge and proxy are held");
+        let env: std::collections::HashMap<_, _> = confined.env.iter().cloned().collect();
+        let proxy = env.get("HTTP_PROXY").expect("HTTP_PROXY").clone();
+        let port: u16 = proxy
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap_or_else(|| panic!("the bridge on loopback: {proxy}"))
+            .parse()
+            .expect("a port");
+        assert!(
+            !env.contains_key(codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY),
+            "the command holds no token: {env:?}"
+        );
+        assert_eq!(confined.program, "/usr/bin/sandbox-exec");
+        let policy = &confined.args[1];
+        assert!(
+            policy.contains(&format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))"
+            )),
+            "{policy}"
+        );
+        assert_eq!(
+            policy.matches("(remote ip ").count(),
+            1,
+            "the bridge's port alone: {policy}"
+        );
+        assert!(policy.ends_with(SEATBELT_NO_SECURITY_SERVER), "{policy}");
+    }
+
+    /// A command handed secret variables is refused under Seatbelt, naming
+    /// them and never their values: there any process of the user could read
+    /// them from the command's environment.
+    #[test]
+    fn a_command_handed_secrets_is_refused_under_seatbelt() {
+        let state_scratch = Scratch::new("exec-secrets-seatbelt");
+        let state = state_scratch.0.clone();
+        let paths = CodexPaths::with_helpers(
+            PathBuf::from("/opt/atomic"),
+            PathBuf::from("/opt/bin/codex-linux-sandbox"),
+        );
+        let sandbox = ExecSandbox::new(&paths, StateGuard::NoProjectState, state.join("codex"))
+            .expect("a sandbox");
+        let command = atomic_exec::Command {
+            program: "sh".into(),
+            cwd: state.clone(),
+            secret_env: atomic_exec::SecretEnv(vec![
+                ("DEPLOY_TOKEN".into(), "canary-secret".into()),
+                ("API_KEY".into(), "canary-key".into()),
+            ]),
+            ..Default::default()
+        };
+        let Err(atomic_exec::ExecError::Start { program, message }) =
+            sandbox.confine_seatbelt(&command)
+        else {
+            panic!("a command handed secrets was confined under Seatbelt");
+        };
+        assert_eq!(program, "sh");
+        assert_eq!(
+            message,
+            "it is handed secret variables (DEPLOY_TOKEN, API_KEY), and on macOS any process of \
+             your user can read a running command's environment, so atomic hands a confined \
+             command none; run it on Linux"
+        );
+    }
+
+    /// On macOS a command handed secret variables is refused through the
+    /// confinement the backend calls.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_handed_secrets_is_refused_on_macos() {
+        use atomic_exec::Confine;
+        let state_scratch = Scratch::new("exec-secrets-macos");
+        let state = state_scratch.0.clone();
+        let paths = CodexPaths::with_helpers(
+            PathBuf::from("/opt/atomic"),
+            PathBuf::from("/opt/bin/codex-linux-sandbox"),
+        );
+        let sandbox = ExecSandbox::new(&paths, StateGuard::NoProjectState, state.join("codex"))
+            .expect("Seatbelt");
+        let command = atomic_exec::Command {
+            program: "sh".into(),
+            cwd: state.clone(),
+            secret_env: atomic_exec::SecretEnv(vec![("DEPLOY_TOKEN".into(), "canary".into())]),
+            ..Default::default()
+        };
+        for confined in [
+            sandbox.confine(&command, &state).map(|_| ()),
+            sandbox.confine_held(&command, &state).map(|_| ()),
+        ] {
+            let Err(error) = confined else {
+                panic!("a command handed secrets was confined on macOS");
+            };
+            let text = error.to_string();
+            assert!(
+                text.contains("it is handed secret variables (DEPLOY_TOKEN)")
+                    && !text.contains("canary"),
+                "{text}"
+            );
+        }
+    }
+
     /// A command that declares hosts is confined only with its proxy held:
     /// `confine`, which would drop the proxy before the command starts,
     /// refuses it, and `confine_held` routes it to the proxy and hands back
     /// the hold.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_command_with_hosts_is_confined_only_with_its_proxy_held() {
         use atomic_exec::Confine;
@@ -10200,6 +11281,7 @@ mod tests {
     /// pipe only: it is in neither the helper's exec environment nor its
     /// arguments, both of which other processes can read before the helper
     /// can protect itself.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_commands_proxy_token_reaches_its_helper_on_a_socket_only() {
         use atomic_exec::Confine;
@@ -11299,8 +12381,22 @@ mod tests {
         // when a request was refused outright.
         assert!(at(true, false).in_flight(false, true));
         assert!(!at(false, false).in_flight(false, true));
-        // A completed turn never is.
+        // A completed turn never is, unless it said it failed first: Codex
+        // completes a failed turn too, its broken response unreported.
         assert!(!at(false, true).in_flight(false, false));
+        let errored = Progress {
+            errored: true,
+            ..at(true, true)
+        };
+        assert!(errored.in_flight(false, true));
+        assert!(errored.in_flight(true, true));
+        assert!(
+            !Progress {
+                streaming: false,
+                ..errored
+            }
+            .in_flight(false, true)
+        );
     }
 
     #[test]

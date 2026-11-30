@@ -25,6 +25,24 @@ and so can any client of the same user: it can read, resume, fork and start
 turns on atom threads, and answer an attended atom's approvals. Gate decisions
 do not go through it; they need atomic-admin's human credential.
 
+atomic holds one connection to the server for each of its threads, and keeps
+no fact it learns from the server's notifications, which the server may drop:
+it reads a thread's state with requests, and its turns' events in-process. When
+the server closes that connection, as it closes one whose queue of messages
+fills, atomic makes it again and follows the thread on it once more
+(`thread/resume` of the running thread); a thread no client follows stays
+loaded 30 seconds after it goes idle, so a turn that ends while atomic is away
+loses nothing. A read whose answer was lost is asked again. A `turn/start` is
+never sent twice: one that never left a closed connection is sent on the new
+one, and one whose answer was lost is found among the thread's turns by the
+unguessable id atomic gave its input (`clientUserMessageId`); if no such turn
+started, or another client's turn is all there is, the turn fails rather than
+be sent again. Only reads and the thread's name are ever sent twice. On
+this connection atomic approves nothing (it leaves an attended thread's
+approvals to a person and refuses every other request the server makes of
+it) and decides no gate, and an atom's tools reach atomic through its own MCP
+server, so a connection made again repeats no effect.
+
 An approval inside a turn is Codex's own: the server sends it to every client
 following the thread and takes the first answer. An `attended` atom's thread
 runs under Codex's `untrusted` approval policy, asking before each command
@@ -62,7 +80,12 @@ authentication, and the environments commands run in, and it hears each
 thread's events in-process, as the server's own listener does. It is handed
 each thread it starts, and shuts down any thread whose turn it stops waiting
 for, so no turn runs on unseen. The server writes no log of its own, and keeps
-its threads in memory, never on disk. Atom threads carry the session source of
+its threads in memory, never on disk. It runs on a runtime of its own, with no
+signal handlers of its own, so SIGINT, SIGTERM and SIGHUP stay atomic's: when
+atomic stops on a signal, or as bare `atomic`'s client closes, it shuts that
+runtime down once its steps have stopped, which ends every task the server
+started, and removes the server's socket and the links to it. The server stops
+too when the runtime that started it ends. Atom threads carry the session source of
 Codex's terminal client, so its resume list shows them; Codex's memories and
 the skills bundled with Codex are off for them.
 
@@ -149,14 +172,14 @@ operations without a client, as `atomic workflows|graph|gates|atom … --json`.
 
 ## Running atomic
 
-From v0.5, running `atomic` with no subcommand is the all-in-one mode. If a
-control plane is already running and answers, it attaches to it; if not, it
-starts a control plane and a local runner in its own process and opens the
-terminal client.
+From v0.3, running `atomic` with no subcommand on a terminal is the
+all-in-one mode. If a control plane is already running and answers, it
+attaches to it; if not, it starts a control plane and a local runner in its
+own process and opens the terminal client.
 
 | Command | Control plane | Runner | Terminal client |
 | --- | --- | --- | --- |
-| `atomic` · v0.5 | Attaches, or starts one in-process | Local | Yes |
+| `atomic` · v0.3 local, v0.5 remote | Attaches, or starts one in-process | Local | Yes, on a terminal |
 | `atomic --remote <url>` · v0.5 | Remote | Wherever the remote places it | Yes |
 | `atomic run` / `atomic runs resume` · v0.1 | In the foreground; a new run, or the same unfinished one | Local | No |
 | `atomic serve` · v0.1 local, v0.5 team | In the foreground; an outside supervisor keeps it running in the background | Local, later the configured backends | No |
@@ -169,7 +192,11 @@ terminal client.
   against the same database. From v0.3 the local half is built: bare `atomic`
   probes the project's `app-server.sock`, which the lock's holder names its
   app-server by and starts as it starts, and the lock decides: refused it,
-  bare `atomic` attaches; given it, it runs the project.
+  bare `atomic` attaches; given it, it runs the project. Either way, on a
+  terminal, it then opens Codex's terminal client on the server at that
+  link, a new session in the person's directory rather than an atom's
+  thread, which the person reaches through the client's session list:
+  typing into an atom's thread would steer it.
 - **Closing a client.** Closing a client that is attached to a service running
   on its own leaves the service up. In all-in-one mode, closing the client stops
   the runtime inside it, and nothing hands the work to a background process.
@@ -357,14 +384,16 @@ viewer. Every prompt and title it displays is treated as untrusted text.
 The local console that `atomic serve` and bare `atomic` serve from v0.3 has no
 sign-in. A link that atomic prints on its own terminal carries a one-time token,
 good for 10 minutes, which the browser exchanges for an `HttpOnly`,
-`SameSite=Strict` session cookie that lapses after 12 idle hours. atomic never
-writes the token to disk, the environment or the project. Every API request
-needs that session; a write also needs the console's own `Origin` and the
-session's CSRF token. A program on the same machine that reaches the port
-without the session reads nothing. That leaves three gaps, named in the CLI
-reference: the cookie also reaches other servers on `127.0.0.1`, the browser
-keeps it on disk, which on Linux atoms' commands are denied only for the
-browsers atomic lists, and on macOS an exec atom's commands run unconfined. A second `atomic`
+`SameSite=Strict` session cookie that lapses after 12 idle hours, and a page
+key the page keeps in the tab's session storage, scoped to the console's own
+origin. atomic never writes the token to disk, the environment or the project.
+Every API request needs both the cookie and the key; a write also needs the
+console's own `Origin` and the session's CSRF token. A program on the same
+machine that reaches the port without them reads nothing, and a server on
+another port of `127.0.0.1`, which the browser sends the cookie to, gets no
+key. That leaves two gaps, named in the CLI reference: the browser can keep
+both on disk, which on Linux atoms' commands are denied only for the browsers
+atomic lists, and on macOS an exec atom's commands run unconfined. A second `atomic`
 gives its terminal a link to the running holder's console by leaving only the
 SHA-256 of a fresh token in the project's private state, which the holder takes
 once. See [the local console](../reference/cli.md#opening-the-console). Its

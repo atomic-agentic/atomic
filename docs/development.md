@@ -232,6 +232,27 @@ backend and the process runner apply them to the command before `exec` on Unix:
 `RLIMIT_CPU` caps CPU seconds and `RLIMIT_DATA` caps writable data bytes.
 The limits are inherited by children, but each process has its own counter and
 address space. They are not aggregate quotas for the command's process tree.
+macOS refuses an `RLIMIT_DATA` below the size of a process's whole address
+map, so there the process that waits on the command holds `data_bytes`
+instead (`crates/atomic-exec/src/process.rs`, `mod memory`). About every ten
+milliseconds it finds the command's processes, the command itself, the
+members of its process group (for a runner's command, of the runner's group,
+which the runner leads and which holds that one command; never the runner
+itself), each process found before that is still the same process, and their
+descendants, and reads the physical footprint of each. A process is known by
+the unique identifier macOS gives it, which no later process shares and which
+it gives for any user's process, and a listed process counts only while
+macOS still says it is a child of the parent, or a member of the group, it
+was listed under. It stops the command when one process is over the limit,
+or when one cannot be listed, identified or read, and reports why on the
+command's stderr; it finds the rest first, and keeps one it cannot identify
+among them. So a process the command starts, one that leaves its group
+included, is held too once a reading has found it. When the watch ends,
+every process it found that is still running and not known to be another
+process now is killed. As on Linux, the limit applies to each process on
+its own. A process can exceed it briefly between two readings, and one
+outside the command's group whose parent ended before any reading found it,
+as a double fork and `setsid` can make between two readings, is not found.
 The fields are optional and default to no OS limit; a caller that requires
 these bounds must set them. Non-Unix backends refuse a command that sets either
 field. The command's existing wall time and output limits still apply.
@@ -553,6 +574,7 @@ scripts/dev.sh scripts/acceptance.py m42a # lists no Postgres or sandbox tests
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m12
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m39a
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m45
+ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m49a
 ```
 
 Each clause is written as the milestones state it, and a clause of several
@@ -684,6 +706,11 @@ in turn:
 | Build, lockfile and SBOM | `cargo build`; the doctests without the test features, which must include the compile-fail doctest showing that `ExecSandbox`'s loopback method is absent without its feature; `scripts/v8-archive-test.sh`, `scripts/lock-resolves.sh`, `scripts/lock-check.sh v8-built`, `scripts/lock-check.sh kept-out` and `scripts/sbom.sh` |
 | Rust (ubuntu-24.04) | Passes only when every job above passes |
 
+Every pull request and merge group also runs "Check (macos-15)": Clippy over
+the whole workspace on macOS, every target, with the test features, and no
+tests. Code that only Linux builds, such as a call into a module
+`cfg(target_os = "linux")` keeps off macOS, fails it before it merges.
+
 Pushes to main also run two macOS jobs in parallel. "Clippy (macos-15)" runs
 formatting and Clippy while "Rust (macos-15)" builds and tests the workspace.
 A manual run, on main or on a branch, can add both jobs with the `macos`
@@ -811,7 +838,21 @@ A release starts from a tag `v<version>` whose version equals the
    the binary, and checks that each binary, run with `PATH` empty, checks a
    copy of `examples/08-templating` and renders its two helper layouts exactly
    as their tracked snapshots (`scripts/release-helper-smoke.py`; on Windows
-   the fresh-machine test runs it on the extracted `atomic.exe`);
+   the fresh-machine test runs it on the extracted `atomic.exe`). Each binary
+   also runs `atomic exec` against a scripted Responses endpoint on loopback
+   (`scripts/release-exec-smoke.py`). On Linux and macOS the session's one
+   command, in Codex's sandbox, must write a file in its working directory, be
+   refused reading atomic's private state and writing outside the working
+   directory, and the session must exit 0 with the model's answer;
+   `--dangerously-bypass-approvals-and-sandbox` must exit 2 before any request
+   reaches the model. On Windows, where `atomic exec` does not run yet, it must
+   refuse with that reason and reach no model. Bare `atomic` then opens Codex's
+   terminal client in a scratch project (`scripts/release-client-smoke.py`): on
+   Linux and macOS, on a pseudo-terminal, the client must draw its composer,
+   send a typed prompt to the project's model on the same kind of endpoint,
+   draw the answer and close on Ctrl-C twice, with atomic exiting 0; on a
+   Windows console, where the client does not open yet, atomic must say so and
+   serve with no client;
 2. packages each binary with `LICENSE`, `NOTICE` and
    `THIRD-PARTY-NOTICES.md` into a deterministic archive. Windows uses a ZIP
    containing `atomic.exe` and the three sandbox helpers built from the Codex pin.
@@ -844,6 +885,8 @@ refuses a binary that holds the checkout's path:
 ```bash
 scripts/dev.sh bash -c 'RUSTFLAGS="--remap-path-prefix=$PWD=/atomic --remap-path-prefix=$CARGO_HOME=/cargo" cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu'
 scripts/dev.sh python3 scripts/release-helper-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
+ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-exec-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
+ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-client-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 scripts/dev.sh scripts/release-package.sh x86_64-unknown-linux-gnu   # writes target/dist/
 ```
 
@@ -1002,14 +1045,20 @@ refuses an output that still holds an inline script or style, a style or
 event-handler attribute, a stylesheet `data:` URL, or any absolute URL but the
 few `console/tools/strict.mjs` lists exactly, each in its own file and with
 why nothing fetches it (XML namespace names and React's error link in the React
-DOM chunk, the icon's namespace, and a sample loopback endpoint shown as text):
-the console is served under a Content-Security-Policy without
-`'unsafe-inline'`, and contacts no outside host. CI's Console job mounts only
+DOM chunk, and the icon's namespace): the console is served under a
+Content-Security-Policy without `'unsafe-inline'`, and contacts no outside
+host. `npm test` includes `console/tests/escaping.test.mjs`, which bundles
+every screen's view but the Work graph's and Goals' with rolldown, renders each from the test fixtures with
+markup added to every string they hold, and fails when any of it comes out as
+an element, a handler or a link off the console, or when a console source
+writes HTML from a string. CI's Console job mounts only
 `console/` and `crates/atomic/assets` into the Node container, with no
 credential left in the checkout, and compares the result with git's diff
 drivers, text conversion and hooks off. It writes `crates/atomic/assets/console-manifest.json`, the
 hashes of every source and built file and the versions and licences of the
-npm packages the pages ship, which the SBOM lists, and copies those packages'
+npm packages the pages ship, which the SBOM lists (the build derives those
+packages from the modules and assets that end up in its output and fails,
+naming them, when they differ from the list in `console/tools/shipped.mjs`), and copies those packages'
 licence files to `crates/atomic/assets/console-licenses`, which release
 archives carry under `licenses/console/`. Dependencies are pinned to exact
 versions in `console/package.json` and locked in `console/package-lock.json`.

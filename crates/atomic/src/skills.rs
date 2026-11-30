@@ -210,7 +210,12 @@ const FIELD_NOTES: &[(&str, &str)] = &[
     ),
     (
         "tools",
-        "Omit it: this version refuses atoms that declare tools.",
+        "Only `{ atomic: [names] }`, for a `codex` atom: the turn is offered exactly the named \
+         atomic tools (`graph_ready`, `graph_show`, `graph_create`, `graph_close`, \
+         `graph_dep_add`, `graph_remember`, `workflow_status`, and `{ workflow_start: \
+         ['workflow'] }` to start the listed workflows once the step is accepted). Omit it and \
+         a step that claims a graph item in its own worktree gets the six graph tools, any \
+         other none. A step not given a listed tool fails; OpenAPI and MCP tools are refused.",
     ),
     (
         "trust",

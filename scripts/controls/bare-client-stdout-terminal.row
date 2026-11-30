@@ -1,0 +1,1 @@
+bare-client-stdout-terminal|crates/atomic/src/client.rs|    cfg!(unix) && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()|    cfg!(unix) && std::io::stdin().is_terminal() // CONTROL_OFF: any standard output|-p atomic-agentic --test codex_client -- bare_atomic_off_a_terminal_serves_without_the_client

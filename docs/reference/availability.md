@@ -118,7 +118,9 @@ and `criteria clear` removes the list. Imported Beads acceptance prose is
 stored separately and is never executed as a criterion. The staged graph work
 loop runs each executable item criterion after the author and before reviewers
 or publication. Test and HTTP criteria require a runner that has verified
-confinement and hides other projects’ scratch directories. A failed criterion
+confinement and hides other projects’ scratch directories. On macOS a test
+criterion runs under Seatbelt, and an HTTP criterion reaches its host
+through its command's bridge, as any command that declares hosts does there. A failed criterion
 enters a bounded repair round. Diagnostic text is redacted before atomic
 checkpoints it or passes it to the repair model.
 On criterion failure or before a human review gate, that loop records a
@@ -198,17 +200,25 @@ the operator starts a new run; completed review turns remain checkpointed.
 `atomic config --explain` and a local foreground `atomic serve` are built.
 For v0.3, `atomic serve`, and bare `atomic` in a project, serve the local web
 console from the binary on loopback (`atomic serve` not on a shared store unless
-`--console-addr` is given; bare `atomic` on any store), its pages on sample
-records for now
+`--console-addr` is given; bare `atomic` on any store), its Overview, Runs,
+Timeline, Decisions, Work graph, Goals, Atoms and workflows, Evals and
+Configuration screens on the project's own runs, gates, questions, parks,
+items, goals, definitions, kept eval reports and settings
 ([CLI reference](cli.md#the-local-console)). A link printed on atomic's own
 terminal opens a browser session once, within 10 minutes, and the session
-lapses after 12 idle hours; everything under `/api/v0/` needs that session,
-and a write also the console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (one at a time), gates, parks,
-the work graph (ready, show, search), goals and the resolved configuration in
-the matching `--json` commands' shapes, with conditional GET; there is no
-endpoint yet for a list of runs, definitions or eval reports. Its decisions
-in the browser and its screens on the project's own records are not built
-yet.
+lapses after 12 idle hours; everything under `/api/v0/` needs that session's
+cookie and the page key the console's own tab holds, and a write also the
+console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (listed, and one at a time), gates, parks,
+the work graph (ready, show, search), goals, the project's atoms and workflows,
+the eval reports `atomic eval` kept and the resolved configuration in the
+matching `--json` commands' shapes, with conditional GET; `atomic runs list` and
+`/api/v0/runs` list the project's runs, and `atomic definitions` and
+`/api/v0/definitions` its atoms and workflows, and `atomic evals list` and
+`/api/v0/evals` its kept eval reports. On Linux, with
+the operator's credential enrolled, its Decisions screen approves, rejects,
+answers and releases through the same path as `atomic gates` and `atomic parks
+release`; elsewhere its controls are shown disabled with the reason. The timeline
+links to no trace backend yet.
 For v0.3, `atomic exec` is built on Linux and macOS: Codex's non-interactive
 mode, linked unmodified, on one prompt in the working directory under session
 permissions, with Codex's flags, `--json` event stream and exit codes
@@ -237,12 +247,16 @@ its own and none of the skills bundled with Codex. It creates its state
 databases in the private records, `state_5`, `logs_2`, `goals_1`, `memories_1`
 and `queue_1` (each a `.sqlite` file), and none holds anything a turn sent.
 Any client of the same user that reaches the socket can read, resume and start
-turns on atom threads. The commands of a Codex atom's turn, which run in
-Codex's sandbox, cannot reach it, nor on Linux can an exec atom's commands,
-which run under the same sandbox helper; on macOS an exec atom's commands run
-unconfined and can.
+turns on atom threads. No command atomic runs can: a Codex atom's turn's,
+`atomic exec`'s, and an exec atom's, on the local backend or in a runner
+process, with declared hosts or none, all run under Codex's sandbox, which
+hides `/tmp/codex-daemon-<uid>/` from them, so the socket can be neither
+looked up nor connected to, through its link or by its own path. The sandbox
+suites check this on Linux, and on macOS, where Seatbelt hides the directory,
+for exec atoms.
 A Codex atom given atomic's graph tools (a step that claims a graph item and
-runs in a worktree) reaches them through atomic's `atomic` MCP server, not as
+runs in a worktree, narrowed to the ones its file's `tools.atomic` names when
+it names any; see [atomic tools](atom-files.md#atomic-tools)) reaches them through atomic's `atomic` MCP server, not as
 tools of its own thread: one server for each hosted app-server, on a loopback
 port, speaking MCP's Streamable HTTP with rmcp at Codex's pinned revision. The
 thread's configuration names the server with a bearer token
@@ -265,13 +279,18 @@ notice arrives. If the server cannot listen when its app-server starts, only
 threads given atomic tools fail, until the process is restarted. The server lists only model-safe tools:
 `graph_ready` and `graph_show`, and the proposals `graph_create`,
 `graph_close`, `graph_dep_add` and `graph_remember`, which land in the
-attempt's private candidate batch and commit nothing. A thread offered any
+attempt's private candidate batch and commit nothing; and, for an atom whose
+file lists them, `workflow_status`, which reads only its own run and the runs
+it started, and `workflow_start`, which records a start of one of the
+workflows its file lists, started only once the step is accepted and charged
+to the starting run's budget (see [atomic tools](atom-files.md#atomic-tools)).
+A thread offered any
 other name does not start. Every call's arguments are checked against the
 tool's full JSON Schema before the tool runs. The model sees the tools in the
 `mcp__atomic` namespace, and a client of the socket can call them on an atom's
 thread, as that atom, with `mcpServer/tool/call`; a thread another client
-starts has no `atomic` server. Message tools, workflow status and
-`workflow_start` are not on it yet. `atomic-admin`, the server for the
+starts has no `atomic` server. Message tools are not on it yet, and a person's
+own session cannot call `workflow_start` or `workflow_status`. `atomic-admin`, the server for the
 human-only actions, is built for gates on Linux; see below.
 On a ChatGPT sign-in the server also looks up, at the ChatGPT backend and only
 over HTTPS, the workspace the sign-in routes to, as Codex's own clients do.
@@ -286,9 +305,30 @@ start that server when they start, before any atom runs. A second bare
 decides: refused it, bare `atomic` starts no control plane of its own, says
 where the running one's server answers, names its console and exits (or
 serves the console alone when that process serves none); given it, it runs the
-project, whatever answered at the link. Attaching to a remote control plane,
-and opening Codex's terminal client from bare `atomic`, are not built yet. The
-server stops when its process does. On Linux, an atom that declares
+project, whatever answered at the link. On a terminal, on Linux and macOS,
+bare `atomic` opens Codex's terminal client, linked from Codex unforked, on
+the server at the project's link: its own in all-in-one mode, where closing
+the client stops the runtime and releases the lock, or the holder's when it
+attached, where closing the client leaves the holder running. The client opens
+a new session in the directory atomic was started in; while it is open, the
+process's standard error goes, redacted, to a private log, and atomic keeps
+its redacting panic hook in place of the one Codex's client installs. Off a
+terminal and on Windows, bare `atomic` opens no client. On a terminal in a
+directory with no manifest it does the same for that directory, whose state is
+kept under the atomic home as a project's is, so the session edits and runs
+the directory's code there; anywhere else it prints help there. Attaching to a remote
+control plane is not built yet. A thread a client starts on that server
+without atomic's key, the person's own session among them, is configured by
+atomic as an atom's thread is, each time one starts: workspace-write in the
+project, no network, approvals asked of the person, and everything atoms'
+commands are denied denied (private state, credential places, scratch
+directories, the Codex home's files); such threads are refused on Windows and
+on a server an atom's turn started. `thread/fork`, and `thread/resume` of a
+thread that is not running, are refused there. Codex's client fetches an
+announcement as it starts. It would also ask the model for each session's
+title and for recaps of it; atomic's server refuses the hidden threads it
+starts for those, so neither model call is made. The server stops when its
+process does. On Linux, an atom that declares
 `approvals: attended` asks before each command its turn runs that Codex's own
 rules do not allow, and waits, an hour at most when its budget sets no time
 limit, for a client to answer; atomic's own connection answers none. Attended
@@ -357,7 +397,7 @@ Windows until they keep an operator credential.
 
 Codex atoms can run on a ChatGPT sign-in (`atomic model login`, `model status`,
 `model logout`), kept in the OS keyring or the opt-in credential file store, on Linux
-only, for the developer's own runs: a shared store and `atomic serve` refuse it.
+and macOS, for the developer's own runs: a shared store and `atomic serve` refuse it.
 Lite atoms need a model endpoint and say so.
 
 A project's artifact store takes a lock in its private state while it is
@@ -445,8 +485,14 @@ a command, or another program atomic starts. On Linux, atomic uses
 `close_range`, or, on a kernel before 5.11, the list in `/proc/self/fd`; where
 it has neither, atomic does not start, and the helper does not start the
 command. Codex's process launcher also marks, as far as it can, what a turn's
-commands would inherit close-on-exec. On macOS atomic relies on
-the list in `/dev/fd`, which is not verified. Windows, where a process
+commands would inherit close-on-exec. On macOS atomic marks them from
+the list in `/dev/fd`. With no sandbox helper there to close them, it also
+marks every descriptor its process holds close-on-exec in each exec command's
+child, before `sandbox-exec` starts, so a program that embeds atomic's
+libraries does not leak its own descriptors either.
+Tests on macOS show that an exec atom's command holds none of them, run on
+atomic's own backend or through a runner, or confined by a library caller. That a
+turn's commands hold none on macOS is not yet tested. Windows, where a process
 inherits handles rather than descriptors, is not covered. A turn's commands run with no
 login shell; a `workspace-write` turn's `HOME` (and `ZDOTDIR`) is a private
 scratch directory of the attempt's own, a `read-only` turn's `HOME` is
@@ -465,7 +511,19 @@ write its own, cannot reach it at all, not even to list it, nor its `TMPDIR`
 or `CARGO_HOME` there. Apart from macOS, whose own sandbox denies them, only
 Codex's Linux sandbox helper, which the `atomic` binary provides, can deny
 them, so a process without it refuses the turn instead of running it. On macOS
-none of this is verified. An exec atom's command, which has a scratch
+a turn's commands run under Seatbelt, and its tests show they read none of the
+places in your home where credentials are kept, through a link or not, nor any
+descriptor atomic was started with; that they cannot reach another turn's
+scratch is not yet tested there. A `workspace-write` turn writes a home of its
+own there too, and a tool that walks a full path down from `/`, such as
+`mkdir -p "$HOME/.cache"`, works. Two limits remain on macOS. A command a model
+runs can read the arguments and environment of your other processes; atomic
+moves its own environment out of reach when it starts (see below). And a file
+linked into a credential place after a turn began,
+such as `~/.aws/credentials` made a link to a key kept elsewhere, is denied
+through the link but stays readable by its own path for the rest of that turn:
+on Linux the sandbox helper looks for new links as each command starts, and on
+macOS nothing does yet. An exec atom's command, which has a scratch
 directory of its own too, is kept out of the others in the same way, its own
 apart, wherever its command is confined, on Linux; where exec atoms' commands
 run unconfined, it is not. (Codex's sandbox keeps its registry of the mount
@@ -562,10 +620,33 @@ the run goes on once the sandbox starts. A sandbox that fails in a way that may 
 on a full disk, makes the step wait, as a backend with no room does. Atoms that run no commands run as usual. When atomic
 stops with commands still running, on Linux it ends every process they
 started, inside their sandboxes too, before it exits and frees the project's
-execution lock. On macOS it kills each command's process group and does not wait, so a
-process that left its group may outlive atomic and the lock. Standalone exec
-commands run unconfined on macOS. On Windows, atomic refuses standalone exec
-commands. Both platforms refuse credentialed gate decisions.
+execution lock. On macOS it does the same for every process that still
+descends from atomic, one in another process group or session included, and
+waits for each to end. macOS has no process namespace and no subreaper, so a
+process whose parent ended before atomic stopped has gone to launchd, and it
+may outlive atomic and the lock. On macOS a
+standalone exec command runs under Seatbelt, the macOS sandbox, with the
+policy Codex writes for the same permissions as on Linux. The macOS sandbox
+suite shows such a command cannot read a project's database or write a gate
+decision into it, cannot read the operator credential store, a ChatGPT
+sign-in, another project's database or a key in your home directory, and
+cannot open a socket or a network connection. Seatbelt does not stop a
+command reading another process's argument area, which holds the environment
+that process was started with, so atomic moves its environment out of its own
+area when it starts and refuses to start when it cannot; the macOS sandbox
+suite shows neither an exec atom's command nor a turn's finds atomic's
+credentials there. A command whose atom declares
+hosts reaches them on macOS through a bridge of its own in front of the
+proxy, which passes on only its own processes' connections (see
+[atom files](atom-files.md#network-access)); the macOS sandbox suite shows it
+fetches from the host it is given, is refused another, opens no connection
+of its own and holds no proxy token, and that its bridge closes a
+connection from a process outside the command. On Windows,
+atomic refuses standalone exec commands and credentialed gate decisions. On
+macOS, operator credentials are kept in the login keychain or the opt-in file
+store, and the macOS sandbox suites show that neither an exec command nor a
+turn's command can read a keychain item, the keychain files or the file
+store.
 
 An exec atom's command hands large results over by reference: it writes a
 file to its outputs directory and names it in its output, and the next step's
@@ -627,11 +708,10 @@ Running an atom by the path to its file, and passing input with `--data` or on
 standard input, are part of the v0.1 `atomic run`. `atomic curl` arrives with
 the HTTP API in v0.5. [Code on the Deno runtime](../guides/scripts-and-cloud-sdks.md) is partly
 built: an exec atom's [`exec.script`](atom-files.md#scripts-on-the-embedded-deno-runtime)
-runs on Linux, with `env`, `network.allow` and `effects`, and the manifest's
+uses the exec backend, with `env`, `network.allow`, `effects` and the manifest's
 `runtime.deno.lock` and `allow_packages`. Separate SDK scripts, `.atom.ts`
-code atoms, the atom's `runtime.deno` and the manifest's other
-`runtime.deno` settings, named credentials, `atomic runtimes lock` and
-`atomic test` are planned for v0.7. The runtime they run on is
+code atoms, the atom's own `runtime.deno` settings, named credentials,
+`atomic runtimes lock` and `atomic test` are planned. The runtime they run on is
 built for Unix and tested on Linux: Deno's runtime crates, embedded in the
 atomic binary, run a script in a child process of atomic with Deno's
 permissions built from a declaration (the hosts it may reach, the variables
@@ -640,13 +720,12 @@ scratch directory it may write; Deno's permissions refuse atomic's state
 directory), under a frozen lockfile, with no import from a URL and nothing
 downloaded at run time. Those checks run inside the child and are not a
 boundary against links made by other processes; the OS sandbox around the
-child is. A script runs through the exec backend under Codex's Linux
-sandbox, which keeps it out of atomic's private state and its declared state
+child is. The exec backend selects Codex’s Linux sandbox or macOS Seatbelt.
+The sandbox keeps the script out of atomic's private state and its declared state
 directory, lets it write only its scratch directory and gives it no network
 but the sandbox's proxy to its declared hosts, whatever Deno's permissions
-allow; a backend that cannot confine it, as on
-macOS and Windows today, or whose sandbox does not deny atomic's private
-state, refuses to run it. A script reaches its declared hosts with `fetch`
+allow. A backend that cannot confine the script or protect atomic's private
+state refuses it. Windows reports that the embedded Deno runtime is unavailable. A script reaches its declared hosts with `fetch`
 alone, through the sandbox's proxy. No Deno
 executable is downloaded or called. A plain
 `exec.command` is v0.1.

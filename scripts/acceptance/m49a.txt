@@ -1,0 +1,67 @@
+# M49a, the local console: each acceptance clause of docs/design/milestones.md
+# § M49a, word for word, and the tests that show them, as
+# `<binary> <test path>`.
+# Run by scripts/acceptance.py m49a; see that script for the format.
+#
+# What a browser does with the pages (draws them, runs their scripts, shows a
+# record's text) has no cargo test: the console's own tests (console/tests,
+# run by CI's Console job in the pinned Node container) check the screens'
+# logic, and a person checks the rest by hand with the recipe each pending
+# clause gives.
+
+## With atomic started in a project and the network disabled, every console page renders from the binary alone.
+# atomic serves every file the console's build wrote (the manifest's list), each
+# byte for byte the embedded copy, under a Content-Security-Policy that lets a
+# page load, connect and post only to the console itself; and everything a page,
+# a stylesheet or a script names for the browser to load is one of those files,
+# so nothing is fetched from another host or from disk. The build itself
+# (console/tools/build.mjs, in CI's Console job) refuses a page that names an
+# outside URL.
+console_cli every_console_page_and_what_it_loads_comes_from_the_binary
+console_cli serve_serves_the_console_with_its_security_headers
+# By hand: in a project, with the machine's network turned off, run bare
+# `atomic`, open the link it prints in a browser, and visit each screen in the
+# navigation: each draws, and the browser's network panel lists requests to
+# the console's own loopback address only.
+pending: a browser drawing the pages with the network off is checked by hand, by the recipe above
+
+## A killed and resumed run shows its checkpointed steps, both executions and usage equal to `atomic runs show --json`.
+# A child process runs a workflow's first step, which makes one metered call,
+# and is killed at the failpoint after that step's checkpoint; another process
+# recovers the run. The console's /api/v0/runs/<id> answers exactly what
+# `atomic --json runs show <id>` prints: two executions, the first step from
+# the killed one, the second from the resume, and the one call charged to the
+# first step only. run_cli's test shows the same of a real atom workflow killed
+# by `ATOMIC_FAILPOINT` and resumed with `atomic runs resume`, and the read API
+# test that every runs endpoint answers what its command prints.
+console_cli a_killed_and_resumed_run_shows_in_the_console_as_runs_show_prints_it
+run_cli runs_show_says_which_steps_came_from_checkpoints_and_which_attempt_ran_them
+console_cli the_read_api_answers_what_each_json_command_prints_on_the_same_store
+
+## A gate approved and a park released in the browser are recorded exactly as the CLI records them, once.
+# One gate is approved through the console's API and another with `atomic
+# gates approve`, and one park is released each way: the recorded decisions
+# and releases match field for field, the same request sent again changes
+# nothing and answers the first result, and each run goes on once.
+console_cli the_console_decides_and_releases_as_the_cli_does
+
+## A request from an atom's shell, or with a foreign Host or Origin, is refused.
+# An exec atom's command, given loopback, finds no session it can read or
+# decide with; a request naming another Host, or a write from another origin
+# or site or without the session's CSRF token, is refused.
+console_shell an_exec_atoms_command_with_loopback_reads_and_decides_nothing_through_the_console
+console_cli a_request_for_another_host_or_with_another_method_is_refused
+console_cli a_write_needs_its_session_its_own_origin_and_its_csrf_token
+
+## A prompt, title or output containing `<script>` is shown as text.
+# The API gives a gate's title holding `<script>` back as the characters it
+# holds, in JSON a browser does not sniff as a page, under a policy that runs
+# no inline script. How a screen shows it is the page's doing: the console's
+# tests in CI's Console job check that the text the Runs and Decisions screens
+# show of such a record keeps the markup as characters.
+console_cli the_read_api_answers_what_each_json_command_prints_on_the_same_store
+console_cli serve_serves_the_console_with_its_security_headers
+# By hand: with a run whose gate title, a recorded turn's prompt and the run's
+# output each hold `<script>alert(1)</script>`, open the Runs, Decisions and
+# Timeline screens; each shows the characters, and no alert opens.
+pending: how each screen shows a record is checked by the console's tests and by hand, by the recipe above; a cargo test cannot draw a page
