@@ -279,19 +279,15 @@ spike(
   },
 );
 
+const codexRecoveryBlocked =
+  "requires the integrated renderer host to recover a real Codex turn through the recorded " +
+  "Durare checkpoint, graph claim and original host policy";
+
 spike(
   6,
   "reclaim (c): a reclaimed bead continues from the same Codex turn",
-  () => {
-    // Needs a <CodexAgent> on this host and a build with Codex inside: a holder killed mid-turn is
-    // reclaimed, and the new holder's turn forks the thread at the last recorded turn and resets
-    // the worktree to its commit.
-    return Promise.reject(new Error("not written yet"));
-  },
-  {
-    blocked: "the reference host serves no turn and no build with Codex inside exists " +
-      "(<CodexAgent> runs on scripted turns only)",
-  },
+  () => Promise.reject(new Error(codexRecoveryBlocked)),
+  { blocked: codexRecoveryBlocked },
 );
 
 spike(

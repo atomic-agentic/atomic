@@ -455,10 +455,11 @@ unsupported isolation.
 1. **Admission.** Inside a short fenced write transaction verify the scope,
    fixed agent spec, turn number and exact `after` tuple against the latest
    completed turn in this scope. Use the host-recorded initial base for turn
-   one. Compare any existing logical turn for input, predecessor and spec
-   conflicts. A running or published exact match returns `existing`. Freeze
-   the selected base and config and create the new attempt with its budget
-   reservation. Return `parked` and record the reason if the bead cap prevents
+   one. The renderer replays the token reservation recorded with the input.
+   Compare any existing logical turn for input, predecessor, spec and
+   reservation conflicts. A running or published exact match returns
+   `existing`. Freeze the selected base and config and create the new attempt
+   with its budget reservation. Return `parked` and record the reason if the bead cap prevents
    admission. Extract the `usage::admit_in` transaction logic to couple it to
    the attempt record because `Ledger::admit` owns its transactions.
    [Budget admission](../../crates/atomic-durable/src/usage.rs#L1116)
