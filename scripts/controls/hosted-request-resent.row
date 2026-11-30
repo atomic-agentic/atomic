@@ -1,0 +1,1 @@
+hosted-request-resent|crates/atomic-core/src/codex/app_server.rs|            Err(lost) if gone(&lost).is_some() => {|            Err(lost) if false && gone(&lost).is_some() => { // CONTROL_OFF: a lost answer is not asked again|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_connection_cut_mid_turn_is_made_again_and_loses_nothing

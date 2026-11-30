@@ -203,22 +203,24 @@ the operator starts a new run; completed review turns remain checkpointed.
 For v0.3, `atomic serve`, and bare `atomic` in a project, serve the local web
 console from the binary on loopback (`atomic serve` not on a shared store unless
 `--console-addr` is given; bare `atomic` on any store), its Overview, Runs,
-Timeline, Decisions, Work graph and Goals screens on the project's own records and its
-other pages on sample records for now
+Timeline, Decisions, Work graph, Goals, Atoms and workflows, Evals and
+Configuration screens on the project's own runs, gates, questions, parks,
+items, goals, definitions, kept eval reports and settings
 ([guide](../guides/local-console.md), [CLI reference](cli.md#the-local-console)). A link printed on atomic's own
 terminal opens a browser session once, within 10 minutes, and the session
 lapses after 12 idle hours; everything under `/api/v0/` needs that session's
 cookie and the page key the console's own tab holds, and a write also the
 console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (listed, and one at a time), gates, parks,
-the work graph (ready, show, search), goals and the resolved configuration in
-the matching `--json` commands' shapes, with conditional GET; there is no
-endpoint yet for definitions or eval reports; `atomic runs list` and
-`/api/v0/runs` list the project's runs. On Linux, with
+the work graph (ready, show, search), goals, the project's atoms and workflows,
+the eval reports `atomic eval` kept and the resolved configuration in the
+matching `--json` commands' shapes, with conditional GET; `atomic runs list` and
+`/api/v0/runs` list the project's runs, and `atomic definitions` and
+`/api/v0/definitions` its atoms and workflows, and `atomic evals list` and
+`/api/v0/evals` its kept eval reports. On Linux, with
 the operator's credential enrolled, its Decisions screen approves, rejects,
 answers and releases through the same path as `atomic gates` and `atomic parks
-release`; elsewhere its controls are shown disabled with the reason. Its
-Atoms and workflows, Evals and Configuration screens on the project's own
-records are not built yet; the timeline links to no trace backend yet.
+release`; elsewhere its controls are shown disabled with the reason. The timeline
+links to no trace backend yet.
 For v0.3, `atomic exec` is built on Linux and macOS: Codex's non-interactive
 mode, linked unmodified, on one prompt in the working directory under session
 permissions, with Codex's flags, `--json` event stream and exit codes
@@ -322,8 +324,9 @@ commands are denied denied (private state, credential places, scratch
 directories, the Codex home's files); such threads are refused on Windows and
 on a server an atom's turn started. `thread/fork`, and `thread/resume` of a
 thread that is not running, are refused there. Codex's client fetches an
-announcement as it starts and asks the model for each session's title; the
-title call is not counted in usage records yet. The server stops when its
+announcement as it starts. It would also ask the model for each session's
+title and for recaps of it; atomic's server refuses the hidden threads it
+starts for those, so neither model call is made. The server stops when its
 process does. On Linux, an atom that declares
 `approvals: attended` asks before each command its turn runs that Codex's own
 rules do not allow, and waits, an hour at most when its budget sets no time
