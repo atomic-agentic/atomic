@@ -1,0 +1,1 @@
+exec-memory-kill-found|crates/atomic-exec/src/process.rs|                    _ => self.procs.kill(pid),|                    _ => {} // CONTROL_OFF|-p atomic-agentic-exec --lib -- process::memory::tests::every_process_found_is_killed_when_the_watch_ends
