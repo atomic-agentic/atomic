@@ -2,7 +2,7 @@
 import React from "atomic-renderer:///npm/react.mjs";
 import { connectHostObjects } from "atomic-renderer:///atomal/src/channel/host_client.ts";
 import { Advance } from "atomic-renderer:///atomal/src/renderer/advance.tsx";
-import { Prompt, Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
+import { Effect, Prompt, Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
 import { step } from "atomic-renderer:///atomal/src/renderer/reads.ts";
 import { openRoot } from "atomic-renderer:///atomal/src/renderer/root.ts";
 import { settleKey } from "atomic-renderer:///atomal/src/renderer/runtime.ts";
@@ -107,6 +107,24 @@ function AdvanceAgent() {
   );
 }
 
+function EffectAgent() {
+  const [count, setCount] = useAgentState("result-count", 0);
+  return h(
+    React.Fragment,
+    null,
+    h(Effect, {
+      name: "ship",
+      tool: { name: "sink", binding: "callback-test" },
+      input: "already applied",
+      onResult(outcome) {
+        callbacks.push(outcome);
+        setCount((previous) => previous + 1);
+      },
+    }),
+    count > 0 ? h(Result, { value: count }) : null,
+  );
+}
+
 let resolveError;
 const failure = new Promise((resolve) => {
   resolveError = resolve;
@@ -160,7 +178,9 @@ if (loadTurns > 0) {
     },
   });
 } else {
-  const SelectedAgent = { "scope-error": ErrorAgent, advance: AdvanceAgent }[callback] ?? Agent;
+  const SelectedAgent = { "scope-error": ErrorAgent, advance: AdvanceAgent, "effect-result": EffectAgent }[
+    callback
+  ] ?? Agent;
   root.render(h(SelectedAgent));
   let timer;
   const settled = await Promise.race([
