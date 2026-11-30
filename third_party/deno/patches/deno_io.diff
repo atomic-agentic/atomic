@@ -1,0 +1,22 @@
+diff --git a/deno_io/Cargo.toml b/deno_io/Cargo.toml
+index 93e0822..c24c497 100644
+--- a/deno_io/Cargo.toml
++++ b/deno_io/Cargo.toml
+@@ -69,7 +69,7 @@ features = ["v4"]
+ version = "0.2.168"
+ 
+ [target."cfg(not(windows))".dependencies.os_pipe]
+-version = "=1.2.1"
++version = "1.2.1"
+ features = ["io_safety"]
+ 
+ [target."cfg(unix)".dependencies.nix]
+@@ -90,7 +90,7 @@ version = "0.2.168"
+ version = "0.12.0"
+ 
+ [target."cfg(windows)".dependencies.rand]
+-version = "=0.8.5"
++version = "0.8.5"
+ 
+ [target."cfg(windows)".dependencies.windows-sys]
+ version = "0.59.0"

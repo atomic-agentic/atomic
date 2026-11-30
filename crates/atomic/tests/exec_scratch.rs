@@ -378,17 +378,18 @@ fn executable_criteria_isolate_other_projects_scratch_on_both_runners() {
     std::fs::remove_dir_all(dir).expect("remove fixtures");
 }
 
-/// On macOS an HTTP criterion is refused before curl starts, on both
-/// runners: its command declares the criterion's host, and atomic cannot
-/// yet give a Seatbelt-confined command a network proxy of its own. The
-/// refusal is a known failure, which a graph item repairs, never a pass and
-/// never an unknown outcome. The URL is a closed loopback port, so the test
-/// needs no network even with the refusal switched off.
+/// On macOS an HTTP criterion runs through its command's bridge, on both
+/// runners: given a server on this machine that the test lets the proxy
+/// reach, the criterion passes, and a criterion whose status is not the
+/// server's fails. A host atomic's policy refuses, as it refuses an address
+/// no test allowed, is refused before curl starts, a known failure, never an
+/// unknown outcome. No request leaves this machine.
 #[cfg(target_os = "macos")]
 #[test]
-fn http_criteria_are_refused_before_they_run_on_macos() {
+fn http_criteria_run_through_the_bridge_on_macos() {
     use atomic_app::criteria::{CriterionError, evaluate};
     use atomic_core::workflow::Criterion;
+    use std::io::{Read, Write};
     support::require_sandbox();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("criteria-http-macos-{}", std::process::id()));
@@ -400,47 +401,69 @@ fn http_criteria_are_refused_before_they_run_on_macos() {
     for root in [&state, &candidate] {
         std::fs::create_dir_all(root).expect("fixture directory");
     }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let server = listener.local_addr().expect("address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            );
+        }
+    });
     let paths = CodexPaths::with_helpers(
         env!("CARGO_BIN_EXE_atomic").into(),
         dir.join("bin/codex-linux-sandbox"),
     );
-    let local = LocalBackend::in_dir(scratch_home.join("project/run"))
-        .denying([scratch_home])
-        .confined(Arc::new(
-            ExecSandbox::new(
-                &paths,
-                StateGuard::deny_state_dir(&state).expect("guard"),
-                state.join("codex"),
-            )
-            .expect("sandbox"),
-        ));
-    let process = atomic_exec::runner::ProcessRunner {
-        workspaces: local.clone(),
-        ..atomic_exec::runner::ProcessRunner::atomic(env!("CARGO_BIN_EXE_atomic").into())
+    let backends = |loopback: Vec<String>| {
+        let local = LocalBackend::in_dir(scratch_home.join("project/run"))
+            .denying([scratch_home.clone()])
+            .confined(Arc::new(
+                ExecSandbox::new(
+                    &paths,
+                    StateGuard::deny_state_dir(&state).expect("guard"),
+                    state.join("codex"),
+                )
+                .expect("sandbox")
+                .reaching_loopback_for_tests(loopback),
+            ));
+        let process = atomic_exec::runner::ProcessRunner {
+            workspaces: local.clone(),
+            ..atomic_exec::runner::ProcessRunner::atomic(env!("CARGO_BIN_EXE_atomic").into())
+        };
+        (local, process)
     };
-    let check = Criterion::Http {
+    let check = |status: u16| Criterion::Http {
         method: "GET".into(),
-        url: "http://127.0.0.1:9/ready".into(),
+        url: format!("http://{server}/ready"),
         allowed_host: "127.0.0.1".into(),
-        status: 200,
-        timeout_ms: 5000,
+        status,
+        timeout_ms: 20_000,
     };
+    let (local, process) = backends(vec!["127.0.0.1".into()]);
     for (name, backend) in [
         ("local", &local as &dyn ExecutionBackend),
         ("runner", &process),
     ] {
-        match evaluate(&check, backend, &candidate, &[]) {
+        let passed = evaluate(&check(200), backend, &candidate, &[]).expect("evaluated");
+        assert!(passed.passed, "{name}: {}", passed.detail);
+        let failed = evaluate(&check(204), backend, &candidate, &[]).expect("evaluated");
+        assert!(!failed.passed, "{name}: {}", failed.detail);
+    }
+    let (local, process) = backends(Vec::new());
+    for (name, backend) in [
+        ("local", &local as &dyn ExecutionBackend),
+        ("runner", &process),
+    ] {
+        match evaluate(&check(200), backend, &candidate, &[]) {
             Err(error @ CriterionError::Runner(atomic_exec::ExecError::Start { .. })) => {
                 assert!(!error.outcome_unknown(), "{name}: {error}");
-                assert!(
-                    error.to_string().contains(
-                        "it declares hosts (127.0.0.1), and on macOS atomic cannot yet give a \
-                         confined command a network proxy of its own"
-                    ),
-                    "{name}: {error}"
-                );
+                assert!(error.to_string().contains("its network"), "{name}: {error}");
             }
-            other => panic!("{name}: an HTTP criterion was not refused on macOS: {other:?}"),
+            other => panic!("{name}: a refused host was not refused: {other:?}"),
         }
     }
     std::fs::remove_dir_all(dir).expect("remove fixtures");

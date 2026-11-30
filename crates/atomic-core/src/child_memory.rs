@@ -92,13 +92,23 @@ impl Watch {
     }
 
     /// Reads `child`'s memory. An error says why the caller must stop it.
+    /// A child found ended is collected here, and its status kept in
+    /// `child` for the caller.
     pub(crate) fn check(&mut self, child: &mut std::process::Child) -> Result<(), Breach> {
         // A child that has ended holds nothing, and its process id may be
         // another process's by now. Its status is kept for the caller.
         if matches!(child.try_wait(), Ok(Some(_))) {
             return Ok(());
         }
-        match (self.read)(child.id()) {
+        self.check_uncollected(child.id())
+    }
+
+    /// Reads the memory of child `pid` without collecting it, for a caller
+    /// that collects the child's status itself (with its resource use, which
+    /// `Child` does not keep): until then the process id stays the child's,
+    /// ended or not, and an ended child reads as one that is ending.
+    pub(crate) fn check_uncollected(&mut self, pid: u32) -> Result<(), Breach> {
+        match (self.read)(pid) {
             Ok(Some(held)) if held > self.limit => Err(Breach::Exceeded),
             Ok(Some(_)) => {
                 self.gone = None;
