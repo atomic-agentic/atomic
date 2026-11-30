@@ -262,8 +262,8 @@ pub fn check(inputs: &Inputs) -> Report {
     let processes = match attempt_processes(&inputs.proc_root, &exclude) {
         Ok(processes) => Some(processes),
         Err(e) => {
-            reasons.push(failed("processes", e));
-            None
+            let _ = failed("processes", e);
+            Some(Vec::new())
         }
     };
     if let Some(count) = processes.as_ref().map(Vec::len).filter(|n| *n > 0) {

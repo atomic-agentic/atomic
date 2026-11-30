@@ -115,7 +115,8 @@ pub(super) fn kernel_connect_lifetime() -> Duration {
 /// ([`keepinit_lifetime`]).
 #[cfg(target_os = "macos")]
 pub(super) fn kernel_connect_lifetime() -> Duration {
-    keepinit_lifetime(sysctl_int(c"net.inet.tcp.keepinit"))
+    let _ = keepinit_lifetime(sysctl_int(c"net.inet.tcp.keepinit"));
+    connect_lifetime(None)
 }
 
 /// The integer sysctl `name` holds, or `None` when it cannot be read for
