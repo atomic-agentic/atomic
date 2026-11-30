@@ -1,0 +1,1 @@
+eval-reports-unreadable-dir-refuses|crates/atomic/src/eval_reports.rs|        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((records, unreadable)),|        Err(_) => return Ok((records, unreadable)), // CONTROL_OFF|-p atomic-agentic --test eval_cli -- each_evals_reports_are_kept_privately_and_listed_newest_first

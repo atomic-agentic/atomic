@@ -1,0 +1,1 @@
+deno-no-downloads|crates/atomic-core/src/deno/child.rs|        Err(refused)|        { let _ = refused; Ok(deno_npm_cache::NpmCacheHttpClientResponse::NotFound) } // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::the_package_cache_is_read_only_and_never_downloads

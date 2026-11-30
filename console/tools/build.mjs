@@ -12,6 +12,7 @@ import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { externalize, problems } from './strict.mjs';
+import { SHIPPED, differences, recorder, shippedPackages } from './shipped.mjs';
 
 process.env.ASTRO_TELEMETRY_DISABLED = '1';
 
@@ -22,24 +23,6 @@ const out = path.join(repo, 'crates/atomic/assets/console');
 const manifest = path.join(repo, 'crates/atomic/assets/console-manifest.json');
 const licenses = path.join(repo, 'crates/atomic/assets/console-licenses');
 
-/**
- * The npm packages whose code or fonts the built console holds: the island
- * runtime and React renderer, React and its scheduler, rolldown's module
- * helper, and the three fonts. Their versions and licences go into the
- * manifest, for the SBOM, and their licence files beside it.
- */
-export const SHIPPED = [
-  'astro',
-  '@astrojs/react',
-  '@astrojs/react-renderer',
-  'react',
-  'react-dom',
-  'scheduler',
-  'rolldown',
-  '@fontsource-variable/funnel-display',
-  '@fontsource-variable/funnel-sans',
-  '@fontsource-variable/jetbrains-mono',
-];
 
 /** Directories under console/ that are not its source. */
 export const NOT_SOURCE = new Set(['node_modules', '.astro', 'dist']);
@@ -67,7 +50,8 @@ function relative(from, file) {
 const dist = path.join(root, 'dist');
 await rm(dist, { recursive: true, force: true });
 const { build } = await import('astro');
-await build({ root, logLevel: 'warn' });
+const emitted = new Map();
+await build({ root, logLevel: 'warn', vite: { plugins: [recorder(emitted)] } });
 await rm(out, { recursive: true, force: true });
 await cp(dist, out, { recursive: true });
 
@@ -80,6 +64,15 @@ for (const file of await files(out)) {
 }
 await mkdir(path.join(out, '_astro'), { recursive: true });
 for (const [name, text] of moved) await writeFile(path.join(out, '_astro', name), text);
+
+// What the pages ship is what the list says, no more and no less.
+const built = new Set((await files(out)).map((file) => relative(out, file)));
+const { unlisted, unshipped } = differences(shippedPackages(emitted, built, moved.size > 0), SHIPPED);
+if (unlisted.length > 0 || unshipped.length > 0) {
+  if (unlisted.length > 0) console.error(`the built console holds packages SHIPPED does not list: ${unlisted.join(', ')}`);
+  if (unshipped.length > 0) console.error(`SHIPPED lists packages the built console does not hold: ${unshipped.join(', ')}`);
+  throw new Error('the console\'s shipped packages and the SHIPPED list in tools/shipped.mjs differ');
+}
 
 const refused = [];
 const assets = {};
