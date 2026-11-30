@@ -579,3 +579,7 @@ jobs:
       - name: Sandbox tests (macOS)
         if: ${{ !cancelled() }}
         run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test exec_private_state --test exec_scratch
+      # A writing turn walks to its own home inside the denied scratch/.
+      - name: Turn home tests (macOS)
+        if: ${{ !cancelled() }}
+        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test macos_turn_home
