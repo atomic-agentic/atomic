@@ -40,8 +40,9 @@ one. Off a terminal atomic prints no link.
 
 When another atomic process already runs the project, bare `atomic` does not
 run it twice. If that process serves the console, bare `atomic` names its
-address and prints a link to it, then exits. Otherwise it serves the console
-alone, without executing runs.
+address and prints a link to it. Otherwise it serves the console alone,
+without executing runs. On Linux and macOS, bare `atomic` also opens Codex's
+terminal client when input and output are terminals and the app-server is available.
 
 ## What the screens show
 
@@ -75,7 +76,7 @@ numbers as `atomic runs show <id> --json`.
 
 ## Decide gates, answer questions and release parks
 
-On Linux, once you have enrolled the operator credential with
+On Linux and macOS, once you have enrolled the operator credential with
 `atomic gates enroll`, the Decisions screen approves or rejects a gate with a
 comment, answers a question, and releases a parked run, optionally with a
 higher token cap. Each decision goes through the same code as `atomic gates
@@ -84,8 +85,9 @@ under the operator (`local:<user>`) exactly as the command records it, and
 wakes the run. A decision sent twice decides once. A gate whose proposal
 changed while you looked at it refuses the decision, and you look again.
 
-Outside Linux, or with no operator enrolled, the screen shows its controls
-disabled with the reason. Decide from the terminal there.
+If the platform cannot protect the credential, or the credential is unavailable,
+the screen disables decisions and shows the reason. On Windows the same
+platform restriction applies to the CLI.
 
 While it lasts, a session can decide as the operator. It ends when it has
 been idle for 12 hours or when atomic stops; closing the tab does not end it
@@ -102,8 +104,8 @@ excerpt. Opening one shows that item, and the search stays in view beside it.
 
 ## What the console refuses
 
-- A request addressed to any host but the console's own loopback address and
-  port gets 403, so a web page elsewhere cannot read it, even under a name that
+- A request must name the console's bound address or `localhost` at its port.
+  Other hosts get 403, so a web page elsewhere cannot read it, even under a name that
   resolves to this machine.
 - Every API request needs the session's cookie and the page key the console's
   own tab holds. A write also needs the console's own `Origin` and the
@@ -112,9 +114,9 @@ excerpt. Opening one shows that item, and the search stays in view beside it.
   holds the console's links and records, and the profiles of the browsers
   atomic lists, where a browser can keep a session's cookie; an exec atom's
   command reaches no loopback address at all. So an atom cannot open a session
-  or decide a gate through the console. On macOS an exec atom's commands run
-  unconfined; the [CLI reference](../reference/cli.md#opening-the-console)
-  describes that gap with the others.
+  or decide a gate using those files. On macOS standalone exec commands run
+  under Seatbelt. Use a listed browser in its default profile. A profile
+  stored elsewhere can expose the session. See [opening the console](../reference/cli.md#opening-the-console).
 
 ## Not in v0.3
 

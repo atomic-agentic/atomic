@@ -1,0 +1,17 @@
+# Crates Cargo.lock may hold but no atomic build may compile, each with the
+# reason it is kept out. Codex's lockfile has them, so they stay locked;
+# `scripts/lock-check.sh kept-out` (it needs cargo, so run it through
+# scripts/dev.sh) proves with `cargo tree` that none is in the build graph
+# for any workspace feature or target.
+
+[[kept_out]]
+crate = "quinn"
+reason = "QUIC: the vendored deno_net leaves out Deno.connectQuic, WebTransport and the Deno Deploy tunnel (third_party/deno/README.md), so scripts have no QUIC; quinn-proto 0.11.18 and quinn-udp 0.5.14, the versions Codex locks, carry RUSTSEC-2026-0523, 0524 and 0538"
+
+[[kept_out]]
+crate = "quinn-proto"
+reason = "QUIC's protocol crate, through quinn; see quinn"
+
+[[kept_out]]
+crate = "quinn-udp"
+reason = "QUIC's UDP crate, through quinn; see quinn"

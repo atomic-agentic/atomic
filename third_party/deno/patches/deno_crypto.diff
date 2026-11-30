@@ -1,0 +1,39 @@
+diff --git a/deno_crypto/Cargo.toml b/deno_crypto/Cargo.toml
+index 953633c..f300c39 100644
+--- a/deno_crypto/Cargo.toml
++++ b/deno_crypto/Cargo.toml
+@@ -31,7 +31,7 @@ name = "deno_crypto"
+ path = "lib.rs"
+ 
+ [dependencies.aes]
+-version = "=0.8.3"
++version = "0.8.3"
+ 
+ [dependencies.aes-gcm]
+ version = "0.10"
+@@ -41,12 +41,14 @@ version = "0.2.1"
+ features = ["alloc"]
+ 
+ [dependencies.argon2]
+-version = "0.6.0-rc.8"
++# atomic: 0.6 (blake2 0.11) moved back to 0.5 (blake2 0.10, Codex's).
++version = "0.5"
+ features = ["alloc"]
+ default-features = false
+ 
+ [dependencies.aws-lc-rs]
+-version = "1.18.2"
++# atomic: relaxed to Codex's 1.18.1.
++version = "1.18.1"
+ features = ["unstable"]
+ 
+ [dependencies.base64]
+@@ -147,7 +149,7 @@ features = [
+ ]
+ 
+ [dependencies.rand]
+-version = "=0.8.5"
++version = "0.8.5"
+ 
+ [dependencies.rsa]
+ version = "0.9.9"

@@ -394,9 +394,8 @@ Every API request needs both the cookie and the key; a write also needs the
 console's own `Origin` and the session's CSRF token. A program on the same
 machine that reaches the port without them reads nothing, and a server on
 another port of `127.0.0.1`, which the browser sends the cookie to, gets no
-key. That leaves two gaps, named in the CLI reference: the browser can keep
-both on disk, which on Linux atoms' commands are denied only for the browsers
-atomic lists, and on macOS an exec atom's commands run unconfined. A second `atomic`
+key. A browser can keep both on disk. A profile outside the protected
+browser directories can expose the session. A second `atomic`
 gives its terminal a link to the running holder's console by leaving only the
 SHA-256 of a fresh token in the project's private state, which the holder takes
 once. See [the local console](../reference/cli.md#opening-the-console). Its

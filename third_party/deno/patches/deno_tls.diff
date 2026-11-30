@@ -1,0 +1,13 @@
+diff --git a/deno_tls/Cargo.toml b/deno_tls/Cargo.toml
+index 717c0fc..178d23f 100644
+--- a/deno_tls/Cargo.toml
++++ b/deno_tls/Cargo.toml
+@@ -49,7 +49,7 @@ version = "0.4.28"
+ features = ["kv"]
+ 
+ [dependencies.rustls]
+-version = "=0.23.40"
++version = "0.23.40"
+ features = [
+     "logging",
+     "std",

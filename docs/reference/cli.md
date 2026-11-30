@@ -245,10 +245,15 @@ once, still answers every decision sent to it on a connection it holds: it
 takes no new connection, serves the open ones while decisions keep coming,
 for at most three seconds, then answers one still being carried out that
 whether it was recorded is not known (read the gate before deciding again),
-and one sent after that, for up to two seconds more, that nothing was done.
-With no connection open it stops at once; a second signal stops it at once
-too, answering nothing more. `atomic gates` reads your credential before it
-connects, so a decision is sent as soon as it has a connection.
+and every one sent after that that nothing was done, until half a second
+passes with none, two seconds at most. With no connection open it stops at
+once. A stop signal while it stops (SIGINT, SIGTERM, SIGHUP or SIGQUIT,
+unless the process inherited it as ignored, as under `nohup`; for `atomic
+serve`, a second one) stops it at once, answering nothing more. `atomic gates` reads your credential once,
+before it connects, so a decision is sent as soon as it has a connection;
+told that nothing was done, it makes the decision in its own process, under
+the same command id; told that whether it was recorded is not known, it says
+so, names the command id to send it again with, and decides nothing.
 
 From Codex's terminal client, in the session opened in the project, type
 `!atomic gates approve <gate-id>`: a `!` command runs as you, outside the
@@ -698,19 +703,18 @@ atom's command reaches no loopback address at all (see
 console and its links are in the project's private state, which every atom's
 commands are denied.
 
-Three limits. On macOS an exec atom's commands run unconfined (Windows refuses
-them; see [availability](availability.md)), so there they can read and write
-the project's private state, where a link file can be left, as they can its
-store. A browser sends a cookie to every port of the host it was set for, so
+On macOS a standalone exec command runs under Seatbelt, which denies access
+to the project's private state. Windows refuses standalone exec commands
+(see [availability](availability.md)). A browser sends a cookie to every port of the host it was set for, so
 the session cookie also reaches another server you open in that browser at
 `127.0.0.1` on another port; without the page key, which that server never
 receives, it reads nothing from the API, but such a server can still learn
 that a console session is open. And a browser keeps its cookies on disk, in its
 profile. On Linux atoms' commands cannot read the profiles and caches of the
-browsers listed under [configuration](atom-files.md#configuration), but a
-browser not listed there, or a profile kept elsewhere, they can read, as
-they can on macOS, where their commands are not confined yet: while a
-session is open, a command that reads the cookie and the page key there (a
+browsers listed under [configuration](atom-files.md#configuration). The
+deny list also names default macOS browser directories. A browser or profile
+outside the protected directories can expose an open session. A command
+that reads the cookie and the page key there (a
 browser can keep session storage on disk to restore a tab) and reaches the
 port can use them.
 
@@ -795,7 +799,7 @@ command's error document.
 
 `GET /api/v0/session` also says whether this process can decide:
 `{"csrf": …, "decisions": {"available": true}}`, or `available: false` with a
-`reason`, where credentialed decisions are not kept (outside Linux) or no
+`reason`, where credentialed decisions are not supported (outside Linux and macOS) or no
 operator credential is enrolled here; it is found again at most every 30
 seconds for the page, and afresh for each decision. Then the screen shows its controls
 disabled with that reason, and every decision request gets 403

@@ -622,7 +622,7 @@ backends, as in the test jobs, hence `ATOMIC_DEV_SANDBOX=on`.
 
 Two of M49a's clauses need a browser: that every console page draws with the
 network off, and that markup in a record is shown as text. This walk checks
-both in a few minutes, on Linux (where the console decides gates), with an
+both in a few minutes, on Linux, with an
 atomic build on `PATH`, `python3` and a browser on the same machine. It needs
 no model.
 
@@ -674,14 +674,14 @@ atomic run check --data '{"text":"<script>alert(1)</script>"}' < /dev/null
 
 It prints `run <id> waits at gate <id>:ship: decide it from a terminal with …`
 and waits. Now turn the machine's network off (Wi-Fi and any cable), and in a
-second terminal, in the project, run bare `atomic`. It says it is
-`serving the console only, without executing runs, at http://127.0.0.1:7357/`
-and prints a link. Open the link in the browser, open its developer tools'
+second terminal, in the project, run `atomic < /dev/null`. This keeps the
+terminal client closed while standard error is still a terminal for the
+one-time console link. It prints the loopback address and the link. Open the link in the browser, open its developer tools'
 network panel with the log preserved, and then:
 
 1. Visit each entry of the navigation in turn: Overview, Runs, Decisions, Work
    graph, Goals, Atoms and workflows, Evals, Configuration and Timeline. Each
-   draws, and every request in the network panel went to `127.0.0.1:7357` and
+   draws, and every request in the network panel went to the loopback address and port atomic printed and
    none failed. This is the first clause.
 2. On the Overview, "Needs attention" lists `<script>alert(1)</script>` as
    those characters. On Decisions, the gate's title and its note show the same
@@ -783,8 +783,13 @@ in turn:
 | Test (1/3), Test (2/3), Test (3/3) | The workspace's tests, with Postgres and the sandbox, one shard each |
 | Crash suite | `crates/atomic/tests/crash.rs`, the shard `crash` |
 | Acceptance and backends | Builds every test, checks that the shards run each test exactly once, runs the M42a, M12, M35a, M39a and M45 acceptance checks, and runs the Postgres and sandbox suites without their backends |
-| Build, lockfile and SBOM | `cargo build`; the doctests without the test features, which must include the compile-fail doctest showing that `ExecSandbox`'s loopback method is absent without its feature; `scripts/v8-archive-test.sh`, `scripts/lock-resolves.sh`, `scripts/lock-check.sh v8-built` and `scripts/sbom.sh` |
+| Build, lockfile and SBOM | `cargo build`; the doctests without the test features, which must include the compile-fail doctest showing that `ExecSandbox`'s loopback method is absent without its feature; `scripts/v8-archive-test.sh`, `scripts/lock-resolves.sh`, `scripts/lock-check.sh v8-built`, `scripts/lock-check.sh kept-out` and `scripts/sbom.sh` |
 | Rust (ubuntu-24.04) | Passes only when every job above passes |
+
+Every pull request and merge group also runs "Check (macos-15)": Clippy over
+the whole workspace on macOS, every target, with the test features, and no
+tests. Code that only Linux builds, such as a call into a module
+`cfg(target_os = "linux")` keeps off macOS, fails it before it merges.
 
 Pushes to main also run two macOS jobs in parallel. "Clippy (macos-15)" runs
 formatting and Clippy while "Rust (macos-15)" builds and tests the workspace.
@@ -953,10 +958,12 @@ twice against a local scripted Responses endpoint. Each time, the sandboxed
 `cmd.exe` must copy a fixture file in its worktree, hash the copy and receive
 access denied when reading private Atomic state.
 
-To package a build locally:
+To package a build locally, build it as `release.yml` does, with the
+checkout's and cargo's home's paths remapped; `scripts/release-package.sh`
+refuses a binary that holds the checkout's path:
 
 ```bash
-scripts/dev.sh cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu
+scripts/dev.sh bash -c 'RUSTFLAGS="--remap-path-prefix=$PWD=/atomic --remap-path-prefix=$CARGO_HOME=/cargo" cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu'
 scripts/dev.sh python3 scripts/release-helper-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-exec-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-client-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
@@ -1129,7 +1136,9 @@ writes HTML from a string. CI's Console job mounts only
 credential left in the checkout, and compares the result with git's diff
 drivers, text conversion and hooks off. It writes `crates/atomic/assets/console-manifest.json`, the
 hashes of every source and built file and the versions and licences of the
-npm packages the pages ship, which the SBOM lists, and copies those packages'
+npm packages the pages ship, which the SBOM lists (the build derives those
+packages from the modules and assets that end up in its output and fails,
+naming them, when they differ from the list in `console/tools/shipped.mjs`), and copies those packages'
 licence files to `crates/atomic/assets/console-licenses`, which release
 archives carry under `licenses/console/`. Dependencies are pinned to exact
 versions in `console/package.json` and locked in `console/package-lock.json`.

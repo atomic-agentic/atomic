@@ -29,6 +29,26 @@ fn permissions(frontmatter: &Value) -> Value {
     })
 }
 
+/// What [`listed`] reads, as each file's path, length and modification
+/// time: the project's manifest and every file its collections hold. Two
+/// equal fingerprints list the same definitions, so the console can keep a
+/// listing until one changes rather than load every atom at each poll.
+pub(crate) type Fingerprint = Vec<(std::path::PathBuf, u64, Option<std::time::SystemTime>)>;
+
+/// The fingerprint of the project at `root`'s definitions.
+pub(crate) fn fingerprint(root: &Path) -> anyhow::Result<Fingerprint> {
+    let project = project::discover(root)?;
+    let files = collections::collect(&project)?;
+    let mut print = Vec::new();
+    for path in std::iter::once(&project.manifest).chain(files.values().flatten().map(|f| &f.path))
+    {
+        let meta = std::fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
+        print.push((path.clone(), meta.len(), meta.modified().ok()));
+    }
+    print.sort();
+    Ok(print)
+}
+
 /// The project at `root`'s atoms and workflows, by name: each atom's kind,
 /// description, file (relative to the project), version, input and output
 /// schema ids and permissions; each workflow's file, version and steps, in

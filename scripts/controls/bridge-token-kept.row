@@ -1,0 +1,1 @@
+bridge-token-kept|crates/atomic-core/src/network/bridge.rs|        .remove(codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY)|        .get(codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY).cloned() // CONTROL_OFF: the token stays in the command's environment|-p atomic-agentic-core --lib -- network::bridge::tests::the_commands_variables_name_the_bridge_and_hold_no_token

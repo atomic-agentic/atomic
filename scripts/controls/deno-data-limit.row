@@ -1,0 +1,1 @@
+deno-data-limit|crates/atomic-core/src/deno/child.rs|        ("memory", libc::RLIMIT_DATA, memory, 0),|        ("memory", libc::RLIMIT_DATA, memory * 2, 0), // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::the_child_has_no_core_files_and_a_bounded_number_of_open_files
