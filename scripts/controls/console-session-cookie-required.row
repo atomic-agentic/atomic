@@ -1,0 +1,1 @@
+console-session-cookie-required|crates/atomic/src/console/session.rs|            None => return None, // the page key alone is no session|            None => open.values_mut().next()?, // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_on_a_terminal_prints_a_link_that_opens_one_session_once

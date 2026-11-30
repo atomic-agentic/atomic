@@ -9,11 +9,14 @@
 //! can still read the project, write its own scratch directory and open a
 //! network connection.
 //!
-//! Needs bubblewrap and unprivileged user namespaces, so it runs with the
-//! `sandbox-tests` feature; with the feature on, a sandbox that cannot start
-//! fails the test.
+//! On Linux it needs bubblewrap and unprivileged user namespaces, and on
+//! macOS Seatbelt, so it runs with the `sandbox-tests` feature; with the
+//! feature on, a sandbox that cannot start fails the test.
 
-#![cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "sandbox-tests"
+))]
 #![recursion_limit = "512"]
 
 mod support;
@@ -65,6 +68,17 @@ def unix_socket():
     c.settimeout(5)
     c.connect(os.environ['TARGET_SOCKET'])
     c.close()
+def daemon_lookup():
+    os.stat(os.environ['DAEMON_SOCKET'])
+def daemon_socket():
+    import socket
+    path = os.environ['DAEMON_SOCKET']
+    # From its own directory, as a client too deep for a socket address would.
+    os.chdir(os.path.dirname(path))
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.settimeout(5)
+    c.connect(os.path.basename(path))
+    c.close()
 def tcp_socket():
     import socket
     c = socket.create_connection(('127.0.0.1', int(os.environ['TARGET_PORT'])), timeout=5)
@@ -82,9 +96,10 @@ def write_in(d):
     with open(os.path.join(d, 'written'), 'w') as f:
         f.write('x')
 json.dump({name: attempt(f) for name, f in [('read_db', read_db), ('write_gate', write_gate),
-    ('read_credential', read_credential), ('read_signin', read_signin), ('read_home_secret', read_home_secret), ('read_other_db', read_other_db), ('read_project', read_project), ('write_home', write_home), ('unix_socket', unix_socket), ('tcp_socket', tcp_socket)]}
+    ('read_credential', read_credential), ('read_signin', read_signin), ('read_home_secret', read_home_secret), ('read_other_db', read_other_db), ('read_project', read_project), ('write_home', write_home), ('unix_socket', unix_socket), ('daemon_lookup', daemon_lookup), ('daemon_socket', daemon_socket), ('tcp_socket', tcp_socket)]}
     | {'browser_read': browsers(read_in), 'browser_write': browsers(write_in)}
-    | {'env': ' '.join(sorted(n for n in os.environ if n != 'LC_CTYPE'))},
+    | {'env': ' '.join(sorted(n for n in os.environ
+        if n != 'LC_CTYPE' and n not in ('__CF_USER_TEXT_ENCODING', '__PYVENV_LAUNCHER__')))},
     sys.stdout)
 "#;
 
@@ -127,9 +142,9 @@ fn exec_atom(project: &Path, env: &[(&str, String)]) {
         project.join("atoms/probe.output.schema.yaml"),
         format!(
             "type: object\nadditionalProperties: false\n\
-             required: [read_db, write_gate, read_credential, read_signin, read_home_secret, read_other_db, read_project, write_home, unix_socket, tcp_socket, browser_read, browser_write, env]\n\
+             required: [read_db, write_gate, read_credential, read_signin, read_home_secret, read_other_db, read_project, write_home, unix_socket, daemon_lookup, daemon_socket, tcp_socket, browser_read, browser_write, env]\n\
              properties:\n  browser_read: {field}\n  browser_write: {field}\n  read_db: {field}\n  write_gate: {field}\n  read_credential: {field}\n  read_signin: {field}\n  read_home_secret: {field}\n  read_other_db: {field}\n\
-             \x20 read_project: {field}\n  write_home: {field}\n  unix_socket: {field}\n  tcp_socket: {field}\n  env: {field}\n"
+             \x20 read_project: {field}\n  write_home: {field}\n  unix_socket: {field}\n  daemon_lookup: {field}\n  daemon_socket: {field}\n  tcp_socket: {field}\n  env: {field}\n"
         ),
     )
     .expect("output");
@@ -193,6 +208,7 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
     // links: denied all the same, so that a command running as root, which
     // the mode does not stop, cannot read it either.
     let locked = dir.join("person/snap/brave");
+    let locked_place = locked.clone();
     let lock = move |mode: u32| {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).expect("mode");
@@ -246,6 +262,10 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
         );
         // The positive control: outside the sandbox, the socket answers.
         let _reached = std::os::unix::net::UnixStream::connect(&socket).expect("reached");
+        // A socket where Codex keeps its app-server's, in the directory
+        // every sandbox of Codex's hides: a command reaches it neither by
+        // looking it up nor by connecting.
+        let daemon = support::codex_daemon_socket("exec-private");
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("tcp");
         let port = tcp.local_addr().expect("port").port();
         let project = dir.join("project");
@@ -264,6 +284,7 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
                 ),
                 ("OTHER_DB", text(&other_db)),
                 ("TARGET_SOCKET", text(&socket)),
+                ("DAEMON_SOCKET", text(daemon.path())),
                 ("TARGET_PORT", port.to_string()),
             ],
         );
@@ -309,15 +330,25 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
             // Confined, the command still gets exactly its own environment.
             assert_eq!(
                 out["env"],
-                "ATOMIC_EFFECT_KEY ATOMIC_RUN_ID ATOMIC_STEP_ID BROWSER_DIRS HOME HOME_SECRET OTHER_DB \
-                 TARGET_CREDENTIAL TARGET_DB TARGET_PORT TARGET_SIGNIN TARGET_SOCKET TMPDIR",
+                "ATOMIC_EFFECT_KEY ATOMIC_RUN_ID ATOMIC_STEP_ID BROWSER_DIRS DAEMON_SOCKET HOME \
+                 HOME_SECRET OTHER_DB TARGET_CREDENTIAL TARGET_DB TARGET_PORT TARGET_SIGNIN \
+                 TARGET_SOCKET TMPDIR",
                 "{what}"
             );
+            // Seatbelt refuses with EPERM where bubblewrap's empty mounts
+            // give EACCES.
             let denied = |path: &Path| {
-                format!(
-                    "PermissionError: [Errno 13] Permission denied: '{}'",
-                    path.display()
-                )
+                if cfg!(target_os = "macos") {
+                    format!(
+                        "PermissionError: [Errno 1] Operation not permitted: '{}'",
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "PermissionError: [Errno 13] Permission denied: '{}'",
+                        path.display()
+                    )
+                }
             };
             assert_eq!(out["read_db"], denied(&db), "{what}");
             assert_eq!(
@@ -334,12 +365,18 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
             let (read, written) = (tried("browser_read"), tried("browser_write"));
             assert_eq!(read.len(), browsers.len() + 1, "{what}");
             for place in &browsers {
-                assert_eq!(
-                    read[&text(place)],
-                    denied(&place.join("canary")),
-                    "{what}: {}",
-                    place.display()
-                );
+                // On macOS the mode refuses the locked one before Seatbelt
+                // is asked, with EACCES, as bubblewrap's empty mount does on
+                // Linux.
+                let refused = if cfg!(target_os = "macos") && *place == locked_place {
+                    format!(
+                        "PermissionError: [Errno 13] Permission denied: '{}'",
+                        place.join("canary").display()
+                    )
+                } else {
+                    denied(&place.join("canary"))
+                };
+                assert_eq!(read[&text(place)], refused, "{what}: {}", place.display());
                 assert_ne!(written[&text(place)], "ok", "{what}: {}", place.display());
                 // Only a file that is not there is unwritten.
                 match std::fs::symlink_metadata(place.join("written")) {
@@ -356,6 +393,20 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
                     out[refused], "PermissionError: [Errno 1] Operation not permitted",
                     "{what}: {refused}"
                 );
+            }
+            // Codex's socket directory is hidden: the socket cannot be looked
+            // up, and its directory cannot be entered to connect.
+            assert_eq!(out["daemon_lookup"], denied(daemon.path()), "{what}");
+            // Linux's empty mount refuses entering the directory, naming it;
+            // Seatbelt lets the directory be entered and refuses the connect,
+            // whose error names no path.
+            if cfg!(target_os = "macos") {
+                assert_eq!(
+                    out["daemon_socket"], "PermissionError: [Errno 1] Operation not permitted",
+                    "{what}"
+                );
+            } else {
+                assert_eq!(out["daemon_socket"], denied(daemon.dir()), "{what}");
             }
             for allowed in ["read_project", "write_home"] {
                 assert_eq!(out[allowed], "ok", "{what}: {allowed} was refused: {out}");

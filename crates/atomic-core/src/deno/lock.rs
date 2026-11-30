@@ -546,7 +546,7 @@ pub(crate) async fn check_ages<C: deno_npm_cache::NpmCacheHttpClient>(
 /// any other request refused, so nothing is fetched.
 #[derive(Debug, Default)]
 pub(crate) struct ArchiveDownloads {
-    tarballs: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    tarballs: std::sync::Mutex<std::collections::HashMap<String, Arc<Vec<u8>>>>,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -566,7 +566,10 @@ impl deno_npm_cache::NpmCacheHttpClient for ArchiveDownloads {
             .cloned();
         match bytes {
             Some(bytes) => Ok(deno_npm_cache::NpmCacheHttpClientResponse::Bytes(
-                deno_npm_cache::NpmCacheHttpClientBytesResponse { bytes, etag: None },
+                deno_npm_cache::NpmCacheHttpClientBytesResponse {
+                    bytes: bytes.as_ref().clone(),
+                    etag: None,
+                },
             )),
             None => Err(deno_npm_cache::DownloadError {
                 status_code: None,
@@ -581,13 +584,14 @@ impl deno_npm_cache::NpmCacheHttpClient for ArchiveDownloads {
 /// The most an archive may hold, in bytes, uncompressed.
 const ARCHIVE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 
-/// The `.tgz` files a tar archive (gzipped or not) holds, by file name. A
-/// name met twice, a file larger than [`DOWNLOAD_LIMIT`] or an archive
-/// larger than [`ARCHIVE_LIMIT`] refuses; entries that are not `.tgz`
-/// files are passed over.
-pub(crate) fn read_archive(
-    path: &std::path::Path,
-) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+/// Archive members grouped by npm-pack basename and SHA-512 digest. Several
+/// peer resolutions can use the same verified bytes, while distinct packages
+/// with the same basename can be distinguished by their locked digest.
+type ArchiveFiles =
+    std::collections::HashMap<String, std::collections::HashMap<String, Arc<Vec<u8>>>>;
+
+pub(crate) fn read_archive(path: &std::path::Path) -> Result<ArchiveFiles, String> {
+    use sha2::Digest;
     use std::io::Read;
     let refuse = |why: String| format!("atomic: cannot read the archive {}: {why}", path.display());
     let mut file = std::fs::File::open(path).map_err(|e| refuse(e.to_string()))?;
@@ -601,19 +605,19 @@ pub(crate) fn read_archive(
         Box::new(file)
     };
     let mut archive = tar::Archive::new(reader.take(ARCHIVE_LIMIT + 1));
-    let mut out = std::collections::HashMap::new();
+    let mut out = ArchiveFiles::new();
+    let mut paths = std::collections::HashSet::new();
     let mut total: u64 = 0;
     for entry in archive.entries().map_err(|e| refuse(e.to_string()))? {
         let entry = entry.map_err(|e| refuse(e.to_string()))?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let name = entry
+        let path = entry
             .path()
             .map_err(|e| refuse(e.to_string()))?
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_owned);
+            .into_owned();
+        let name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
         let Some(name) = name.filter(|n| n.ends_with(".tgz")) else {
             continue;
         };
@@ -627,9 +631,14 @@ pub(crate) fn read_archive(
             .take(size)
             .read_to_end(&mut bytes)
             .map_err(|e| refuse(e.to_string()))?;
-        if out.insert(name.clone(), bytes).is_some() {
-            return Err(refuse(format!("it holds {name} twice")));
+        if !paths.insert(path) {
+            return Err(refuse(format!("it holds {name} twice at the same path")));
         }
+        let digest = base64(&sha2::Sha512::digest(&bytes));
+        out.entry(name)
+            .or_default()
+            .entry(digest)
+            .or_insert_with(|| Arc::new(bytes));
     }
     Ok(out)
 }
@@ -676,9 +685,8 @@ pub(crate) fn verified_tarballs(
         String,
         Option<deno_npm::registry::NpmPackageVersionDistInfo>,
     )],
-    archive: &mut std::collections::HashMap<String, Vec<u8>>,
-) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
-    use sha2::Digest;
+    archive: &ArchiveFiles,
+) -> Result<std::collections::HashMap<String, Arc<Vec<u8>>>, String> {
     let mut out = std::collections::HashMap::new();
     for (name, version, dist) in packages {
         let dist = dist.as_ref().ok_or_else(|| {
@@ -696,30 +704,24 @@ pub(crate) fn verified_tarballs(
             }
         };
         let file = packed_name(name, version);
-        let bytes = archived_file(archive, &file, name, version)?;
-        if base64(&sha2::Sha512::digest(&bytes)) != expected {
+        let Some(candidates) = archive.get(&file) else {
             return Err(format!(
-                "atomic: the archive's {file} does not match the lockfile's integrity for npm:{name}@{version}, so nothing was installed"
+                "atomic: the archive has no {file} for npm:{name}@{version}, so nothing was installed"
+            ));
+        };
+        let matching = candidates.get(&expected);
+        let bytes = matching.ok_or_else(|| format!(
+            "atomic: the archive's {file} does not match the lockfile's integrity for npm:{name}@{version}, so nothing was installed"
+        ))?;
+        if let Some(prior) = out.insert(dist.tarball.clone(), Arc::clone(bytes))
+            && prior != *bytes
+        {
+            return Err(format!(
+                "atomic: the lockfile gives conflicting contents for the tarball of npm:{name}@{version}"
             ));
         }
-        out.insert(dist.tarball.clone(), bytes);
     }
     Ok(out)
-}
-
-/// The archive's `file` for `name`@`version`, taken out of it; one it
-/// lacks refuses.
-fn archived_file(
-    archive: &mut std::collections::HashMap<String, Vec<u8>>,
-    file: &str,
-    name: &str,
-    version: &str,
-) -> Result<Vec<u8>, String> {
-    archive.remove(file).ok_or_else(|| {
-        format!(
-            "atomic: the archive has no {file} for npm:{name}@{version}, so nothing was installed"
-        )
-    })
 }
 
 /// Put every package the frozen lockfile pins in the package cache: from
@@ -738,7 +740,7 @@ async fn install(
         ));
     }
     let failed = |what: &str, e: &dyn std::fmt::Display| format!("atomic: {what}: {e:#}");
-    let mut archived = match archive {
+    let archived = match archive {
         Some(path) => Some(read_archive(path)?),
         None => None,
     };
@@ -754,7 +756,7 @@ async fn install(
         packages.dedup();
         packages
     };
-    let packages = if let Some(archived) = archived.as_mut() {
+    let packages = if let Some(archived) = archived.as_ref() {
         let (rf, inf) = installer(checked, from_archive.clone())?;
         inf.initialize_npm_resolution_if_managed()
             .await

@@ -109,6 +109,40 @@ pub enum External {
 }
 
 impl Atom {
+    /// The atomic tools its `tools.atomic` declaration chooses, as loading
+    /// checked them; `None` when it makes none, and the step is given what
+    /// atomic gives a step that makes no declaration.
+    pub fn atomic_tools(&self) -> Option<Vec<String>> {
+        let names = self.frontmatter.pointer("/tools/atomic")?.as_array()?;
+        Some(
+            names
+                .iter()
+                .filter_map(|entry| match entry {
+                    Value::String(name) => Some(name.clone()),
+                    Value::Object(o) if o.contains_key("workflow_start") => {
+                        Some("workflow_start".to_owned())
+                    }
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// The workflows its `tools.atomic` lets it start (`{ workflow_start:
+    /// [names] }`), as loading checked them; none when it lists none.
+    pub fn startable_workflows(&self) -> Vec<String> {
+        self.frontmatter
+            .pointer("/tools/atomic")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("workflow_start")?.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Its `effects.external` declaration, if it makes one.
     pub fn external(&self) -> Option<External> {
         match self.frontmatter.pointer("/effects/external")?.as_str()? {
@@ -149,6 +183,158 @@ impl std::error::Error for AtomError {}
 /// Check an exec atom's command and environment, and that no other atom
 /// declares them. `exec.command` is a literal argument array, run with no
 /// shell; `env` is the whole environment the command receives.
+/// Check an atom's `tools` block: `tools: { atomic: [names] }`, each name one
+/// of the `atomic` server's model-safe tools
+/// ([`crate::codex::MODEL_SAFE_TOOLS`]), listed once, for a codex atom.
+/// Refused, naming the entry: a name that is not one of them (a human-only
+/// action of `atomic-admin`'s said as such), one listed twice, an entry that
+/// is not a name, an `atomic` that is not a list, a `tools` that is not a
+/// map, any other kind of tools (OpenAPI, MCP), which this version does not
+/// offer, and atomic tools on an atom of another kind, which has no thread to
+/// offer them to. An empty list, like no `tools` block, asks for none.
+fn check_tools(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (String, String)> {
+    let tools = match fm.get("tools") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(a)) if a.is_empty() => return Ok(()),
+        Some(Value::Object(o)) => o,
+        Some(_) => {
+            return Err((
+                "/tools".into(),
+                "`tools` is a map, such as `{ atomic: ['graph_show'] }`".into(),
+            ));
+        }
+    };
+    for (key, value) in tools {
+        let empty = match value {
+            Value::Null => true,
+            Value::Array(a) => a.is_empty(),
+            _ => false,
+        };
+        if key != "atomic" {
+            // `scripts/controls/atom-tools-other-kinds.row` switches this off.
+            if !empty && key != "atomic" {
+                return Err((
+                    format!("/tools/{key}"),
+                    format!(
+                        "`tools.{key}`: only atomic's own tools (`tools.atomic`) can be given to \
+                         an atom at this version of atomic; OpenAPI and MCP tools are not \
+                         supported yet"
+                    ),
+                ));
+            }
+            continue;
+        }
+        let Some(names) = value.as_array() else {
+            if empty {
+                continue;
+            }
+            return Err((
+                "/tools/atomic".into(),
+                "`tools.atomic` is a list of tool names, such as `['graph_show']`".into(),
+            ));
+        };
+        // `scripts/controls/atom-tools-codex-only.row` switches this off.
+        if !names.is_empty() && kind != "codex" {
+            return Err((
+                "/tools/atomic".into(),
+                format!(
+                    "`tools.atomic` is for codex atoms: a {kind} atom has no thread to offer \
+                     atomic's tools to"
+                ),
+            ));
+        }
+        let mut seen = Vec::new();
+        for (i, entry) in names.iter().enumerate() {
+            let pointer = format!("/tools/atomic/{i}");
+            let name = match entry {
+                Value::String(name) => {
+                    // `scripts/controls/atom-tools-start-lists.row` switches this off.
+                    if name == "workflow_start" {
+                        return Err((
+                            pointer,
+                            "`tools.atomic` names `workflow_start` without the workflows it may \
+                             start: write `{ workflow_start: ['name'] }`"
+                                .into(),
+                        ));
+                    }
+                    name.as_str()
+                }
+                Value::Object(o) if o.len() == 1 && o.contains_key("workflow_start") => {
+                    check_startable(&o["workflow_start"], &format!("{pointer}/workflow_start"))?;
+                    "workflow_start"
+                }
+                _ => {
+                    return Err((
+                        pointer,
+                        "`tools.atomic` is a list of tool names, such as `['graph_show']`, and \
+                         `{ workflow_start: [workflows] }`"
+                            .into(),
+                    ));
+                }
+            };
+            // atomic-admin is built on Linux only; elsewhere its names are
+            // not atomic's tools at all and are refused just below.
+            #[cfg(target_os = "linux")]
+            let human_only = crate::admin::TOOLS.iter().any(|t| t.name == name);
+            #[cfg(not(target_os = "linux"))]
+            let human_only = false;
+            // `scripts/controls/atom-tools-admin.row` switches this off.
+            if human_only {
+                return Err((
+                    pointer,
+                    format!(
+                        "`tools.atomic` names `{name}`, a human-only action of atomic-admin, \
+                         which no model is offered"
+                    ),
+                ));
+            }
+            // `scripts/controls/atom-tools-model-safe.row` switches this off.
+            if !crate::codex::MODEL_SAFE_TOOLS.contains(&name) {
+                return Err((
+                    pointer,
+                    format!(
+                        "`tools.atomic` names `{name}`, which is not one of atomic's tools: {}",
+                        crate::codex::MODEL_SAFE_TOOLS.join(", ")
+                    ),
+                ));
+            }
+            // `scripts/controls/atom-tools-once.row` switches this off.
+            if seen.contains(&name) {
+                return Err((pointer, format!("`tools.atomic` names `{name}` twice")));
+            }
+            seen.push(name);
+        }
+    }
+    Ok(())
+}
+
+/// Check `workflow_start`'s list at `pointer`: one or more workflow names,
+/// each listed once.
+fn check_startable(list: &Value, pointer: &str) -> Result<(), (String, String)> {
+    let names = match list.as_array() {
+        Some(names) if !names.is_empty() => names,
+        _ => {
+            return Err((
+                pointer.to_owned(),
+                "`workflow_start` lists the workflows it may start, such as `['triage']`".into(),
+            ));
+        }
+    };
+    let mut listed = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let pointer = format!("{pointer}/{i}");
+        let Some(name) = name.as_str().filter(|n| !n.is_empty()) else {
+            return Err((pointer, "a workflow's name is a non-empty string".into()));
+        };
+        // `scripts/controls/atom-tools-start-once.row` switches this off.
+        if listed.contains(&name) {
+            return Err((pointer, format!("`workflow_start` names `{name}` twice")));
+        }
+        listed.push(name);
+    }
+    Ok(())
+}
+
 fn check_exec(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (String, String)> {
     let refuse = |pointer: &str, message: &str| Err((pointer.to_owned(), message.to_owned()));
     if kind != "exec" {
@@ -292,7 +478,7 @@ fn check_script_packages(file: &Path, root: &Path, script: &Value) -> Result<(),
     };
     let source = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read the script {}: {e}", path.display()))?;
-    for name in npm_imports(&source) {
+    for name in npm_imports(&source, Path::new(script))? {
         if !allowed
             .iter()
             .any(|pattern| crate::project::package_allowed(pattern, &name))
@@ -305,18 +491,51 @@ fn check_script_packages(file: &Path, root: &Path, script: &Value) -> Result<(),
     Ok(())
 }
 
-/// The npm packages `source` names in an `npm:` specifier inside quotes,
-/// wherever it does: an import, an export, a dynamic import, or a comment
-/// or string that only looks like one, which is refused all the same.
-fn npm_imports(source: &str) -> Vec<String> {
-    static SPECIFIER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"["'`]npm:([^"'`\s]+)["'`]"#).expect("a valid pattern")
-    });
-    SPECIFIER
-        .captures_iter(source)
-        .filter_map(|captures| captures.get(1))
-        .map(|rest| package_name(rest.as_str()))
-        .collect()
+/// The npm packages imported or re-exported by the entry module, including
+/// dynamic imports whose module specifier is a literal.
+fn npm_imports(source: &str, path: &Path) -> Result<Vec<String>, String> {
+    use oxc_ast::ast::{Expression, ImportExpression};
+    use oxc_ast_visit::{Visit, walk};
+
+    #[derive(Default)]
+    struct DynamicImports(Vec<String>);
+
+    impl<'a> Visit<'a> for DynamicImports {
+        fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
+            let specifier = match import.source.get_inner_expression() {
+                Expression::StringLiteral(s) => Some(s.value),
+                Expression::TemplateLiteral(t) => t.single_quasi(),
+                _ => None,
+            };
+            if let Some(name) = specifier.and_then(|s| s.as_str().strip_prefix("npm:")) {
+                self.0.push(package_name(name));
+            }
+            walk::walk_import_expression(self, import);
+        }
+    }
+
+    let arena = oxc_allocator::Allocator::default();
+    let kind = oxc_span::SourceType::from_path(path).map_err(|e| e.to_string())?;
+    let parsed = oxc_parser::Parser::new(&arena, source, kind).parse();
+    if let Some(error) = parsed.errors.first() {
+        return Err(format!(
+            "cannot parse script {}: {}",
+            path.display(),
+            error.message
+        ));
+    }
+    let mut imports = DynamicImports::default();
+    imports.visit_program(&parsed.program);
+    imports.0.extend(
+        parsed
+            .module_record
+            .requested_modules
+            .keys()
+            .filter_map(|specifier| specifier.strip_prefix("npm:").map(package_name)),
+    );
+    imports.0.sort();
+    imports.0.dedup();
+    Ok(imports.0)
 }
 
 /// The package an `npm:` specifier's rest names: `@scope/name` or `name`,
@@ -703,21 +922,8 @@ pub fn load(file: &Path, registry: &mut Registry) -> Result<Atom, AtomError> {
             ));
         }
     }
-    let has_tools = match fm.get("tools") {
-        None | Some(Value::Null) => false,
-        Some(Value::Object(o)) => o
-            .values()
-            .any(|v| v.as_array().is_none_or(|a| !a.is_empty())),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(_) => true,
-    };
-    if has_tools {
-        return Err(fail(
-            line_of("/tools"),
-            "/tools",
-            "atomic, OpenAPI and MCP tools for atoms are not supported by this version of atomic yet".into(),
-        ));
-    }
+    check_tools(&kind, fm)
+        .map_err(|(pointer, message)| fail(line_of(&pointer), &pointer, message))?;
     check_exec(&kind, fm)
         .map_err(|(pointer, message)| fail(line_of(&pointer), &pointer, message))?;
     if let Some(script) = fm.get("exec").and_then(|exec| exec.get("script")) {

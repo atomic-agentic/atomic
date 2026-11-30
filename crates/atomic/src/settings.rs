@@ -1964,6 +1964,13 @@ pub(crate) fn config_document(
     project: Option<&Path>,
 ) -> anyhow::Result<Value> {
     let (root, rows, notes) = explained(engine, project)?;
+    let profile = selected_profile(engine, &Surroundings::here())?.map(|(name, _)| name);
+    let dir = config_dir(&root);
+    let profiles = if dir.join("atomic.yaml").is_file() {
+        profile_names(&dir)?
+    } else {
+        Vec::new()
+    };
     let settings: Vec<Value> = rows
         .iter()
         .map(|(path, value, source)| {
@@ -1973,11 +1980,36 @@ pub(crate) fn config_document(
     // Masked already, and redacted besides, as everything atomic prints.
     let mut doc = serde_json::json!({
         "project": root,
+        "profile": profile,
+        "profiles": profiles,
         "settings": settings,
         "notes": notes,
     });
     atomic_core::redact::value(&mut doc);
     Ok(doc)
+}
+
+/// The profiles the project configured in `dir` has: each `atomic.<name>.yaml`
+/// beside its manifest whose name `--profile` takes, sorted.
+pub(crate) fn profile_names(dir: &Path) -> anyhow::Result<Vec<String>> {
+    use anyhow::Context;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        let file = entry.file_name();
+        let Some(name) = file
+            .to_str()
+            .and_then(|f| f.strip_prefix("atomic."))
+            .and_then(|f| f.strip_suffix(".yaml"))
+        else {
+            continue;
+        };
+        if config::valid_profile_name(name) {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// Every setting the project at `project`, or here, resolves to with

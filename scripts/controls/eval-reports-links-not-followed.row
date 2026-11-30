@@ -1,0 +1,1 @@
+eval-reports-links-not-followed|crates/atomic/src/eval_reports.rs|        let flags = [libc::O_NOFOLLOW, libc::O_NONBLOCK];|        let flags = [libc::O_NONBLOCK]; // CONTROL_OFF|-p atomic-agentic --test eval_cli -- each_evals_reports_are_kept_privately_and_listed_newest_first

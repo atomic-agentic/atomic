@@ -1464,6 +1464,19 @@ fn a_script_importing_a_package_the_manifest_does_not_allow_fails_to_load() {
         "import { S3Client } from \"npm:@aws-sdk/client-s3@3.0.0\";\nconsole.log(S3Client);\n",
     )
     .expect("an allowed package loads");
+    atom_with(
+        r#"// import "npm:comment";
+const label = "npm:display-label"; console.log(label);"#,
+    )
+    .expect("comments and ordinary strings are not imports");
+    for script in [
+        r#"export { pad } from "npm:unlisted";"#,
+        r#"await import("npm:unlisted");"#,
+        r#"await import(`npm:unlisted`);"#,
+    ] {
+        let error = atom_with(script).expect_err("unlisted import").to_string();
+        assert!(error.contains("npm:unlisted"), "{error}");
+    }
     let error = atom_with("import pad from 'npm:left-pad@1.3.0';\nconsole.log(pad);\n")
         .expect_err("a package the manifest does not allow");
     assert_eq!(error.path, "/exec/script");
@@ -2312,7 +2325,9 @@ fn a_codex_atom_passes_its_declared_tool_homes_to_its_workspace() {
 /// codex atom whose turn would run commands, is refused before anything
 /// runs as unconfinable, with what the sandbox needs, which a durable run
 /// stops on without recording anything. A failed check is not kept: each
-/// such atom checks again.
+/// such atom checks again. The helpers here fail as Codex's Linux helper
+/// does; macOS confines through Seatbelt, which takes no helper.
+#[cfg(target_os = "linux")]
 #[test]
 fn only_atoms_that_run_commands_need_the_sandbox() {
     use crate::codex::{CodexPaths, ExecSandbox, StateGuard};

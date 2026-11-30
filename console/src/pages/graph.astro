@@ -1,51 +1,9 @@
 ---
 import Console from '../layouts/Console.astro';
 import PageHeader from '../components/PageHeader.astro';
-import RecordPicker from '../components/RecordPicker.astro';
-import Disclosure from '../components/Disclosure.astro';
-import StatePill from '../components/StatePill.astro';
-import { columns, criteria } from '../data/graph';
-const tones = { Ready: 'blue', Claimed: 'amber', Blocked: 'red', Closed: 'green' } as const;
+import Work from '../components/react/Work';
 ---
-<Console active="graph" title="Work graph · Atomic">
+<Console active="graph" title="Work graph · Atomic" live>
   <PageHeader title="Work graph" />
-  <div class="context-callout graph-context">
-    <div class="record-stack"><strong>Pricing rules cleanup</strong><code>Epic cr-10 · 3 of 7 closed</code></div>
-    <StatePill tone="blue">2 ready</StatePill>
-    <StatePill tone="red">1 blocked</StatePill>
-    <a class="quiet-link" href="/runs/run-2ad1f6e0/">Open bound run <span aria-hidden="true">↗</span></a>
-  </div>
-  <RecordPicker initial="cr-13" class="graph-workspace">
-    <section class="board graph-board" aria-label="Items by state">
-      {columns.map((column) => <div class="board-column">
-        <h2 data-state={column.label} class="column-heading"><span class="grow">{column.label}</span><span class="muted">{column.count}</span></h2>
-        {column.items.map((item) => <a href={`#${item.id}`} class="work-item record-link" data-record-link aria-current={item.selected ? 'location' : undefined}>
-          <span class="mono-muted">{item.id}</span><strong>{item.title}</strong><small>{item.meta}</small>
-        </a>)}
-      </div>)}
-    </section>
-    <div class="graph-inspector">
-      {columns.flatMap((column) => column.items.map((item) => (
-        <section id={item.id} data-record-panel class="console-panel" tabindex="-1" aria-label={item.title}>
-          <div class="record-heading">
-            <div class="decision-kicker"><code>{item.id}</code><StatePill tone={tones[column.label]}>{column.label}</StatePill></div>
-            <h2>{item.title}</h2>
-            {item.id !== 'cr-13' && <p class="card-description">{item.meta}</p>}
-          </div>
-          {item.id === 'cr-13' && <div class="panel-content stack-12">
-            <div class="record-stack"><strong>Handoff</strong><small>Rounding is in <code>pricing.py</code>. The currency test still fails for JPY.</small></div>
-            <div class="record-stack"><strong>Checks</strong>
-              {criteria.map((criterion) => <div class="criterion"><span class="criterion-text">{criterion.text}</span><span class="criterion-result" data-state={criterion.state}>{criterion.state}</span></div>)}
-            </div>
-            <Disclosure title="Claim and close rule">
-              <a class="quiet-link" href="/runs/run-2ad1f6e0/">run-2ad1f6e0 · implement ↗</a>
-              <p class="card-description">Lease renews in 4m · epoch 2</p>
-              <p class="card-description">Closes when the host verifies a commit on <code>refs/heads/main</code>.</p>
-            </Disclosure>
-          </div>}
-          {item.id === 'cr-15' && <div class="panel-content inline-group"><a class="quiet-link" data-record-link href="#cr-13">Open cr-13</a><a class="quiet-link" data-record-link href="#cr-14">Open cr-14</a></div>}
-        </section>
-      )))}
-    </div>
-  </RecordPicker>
+  <Work mode="graph" client:only="react" />
 </Console>
