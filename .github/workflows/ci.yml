@@ -60,7 +60,7 @@ jobs:
           target-cache: test
       - name: Fork tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: cargo test --workspace --locked --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests --no-fail-fast --lib -- forked_at_a_recorded_turn --nocapture --test-threads=1
+        run: cargo test --workspace --locked --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests --no-fail-fast --lib -- forked_at_a_recorded_turn a_fork_or_a_reload_is_refused a_hosted_turn_leaves_no_skill_log_or_record_on_disk --nocapture --test-threads=1
 
   codex-fork-clippy:
     name: Codex fork Clippy
