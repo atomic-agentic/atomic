@@ -247,10 +247,13 @@ its own and none of the skills bundled with Codex. It creates its state
 databases in the private records, `state_5`, `logs_2`, `goals_1`, `memories_1`
 and `queue_1` (each a `.sqlite` file), and none holds anything a turn sent.
 Any client of the same user that reaches the socket can read, resume and start
-turns on atom threads. The commands of a Codex atom's turn, which run in
-Codex's sandbox, cannot reach it, nor on Linux can an exec atom's commands,
-which run under the same sandbox helper; on macOS an exec atom's commands run
-unconfined and can.
+turns on atom threads. No command atomic runs can: a Codex atom's turn's,
+`atomic exec`'s, and an exec atom's, on the local backend or in a runner
+process, with declared hosts or none, all run under Codex's sandbox, which
+hides `/tmp/codex-daemon-<uid>/` from them, so the socket can be neither
+looked up nor connected to, through its link or by its own path. The sandbox
+suites check this on Linux, and on macOS, where Seatbelt hides the directory,
+for exec atoms.
 A Codex atom given atomic's graph tools (a step that claims a graph item and
 runs in a worktree, narrowed to the ones its file's `tools.atomic` names when
 it names any; see [atomic tools](atom-files.md#atomic-tools)) reaches them through atomic's `atomic` MCP server, not as
