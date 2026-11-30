@@ -7,7 +7,9 @@
 //! whose environment names a library, by its path or by a name relative to
 //! its directory, where an earlier step could have left one, never loads it
 //! outside the sandbox. The library's constructor writes a marker outside
-//! every directory the command may write; it must never appear.
+//! every directory the command may write; it must never appear. Inside the
+//! sandbox the command gets the variable as its own, and the system program
+//! it runs has the loader refuse a library not built for it.
 //!
 //! Needs Seatbelt and a C compiler (`cc`, which macOS's command-line tools
 //! provide), so it runs with the `sandbox-tests` feature; with the feature
@@ -105,15 +107,14 @@ fn a_commands_loader_variables_never_reach_the_seatbelt_launcher() {
         );
         let done = atomic_exec::LocalBackend::run_in(atomic_exec::process::Group::Own, &confined)
             .expect("runs");
+        // The command gets the variable inside the sandbox, as its own:
+        // `/bin/echo`, a system program, has the loader refuse the library,
+        // built for plain arm64, and stops. That it got that far shows the
+        // command was started, by a launcher that never had the variable.
+        let stderr = String::from_utf8_lossy(&done.stderr);
         assert!(
-            done.success(),
-            "{named}: {}",
-            String::from_utf8_lossy(&done.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&done.stdout).trim(),
-            "ran",
-            "{named}"
+            stderr.contains("terminating because inserted dylib"),
+            "{named}: the command did not get its own variable: {done:?}"
         );
         assert!(
             !marker.exists(),
