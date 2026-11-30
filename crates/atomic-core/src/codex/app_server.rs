@@ -388,6 +388,42 @@ fn session_repository_instructions() -> (usize, Option<TrustLevel>) {
     )
 }
 
+/// `stack`, the one session layer [`new_config`] builds, with `key` set to
+/// `value` in that layer, its requirements kept. Not a second layer beside
+/// it, which Codex's terminal client does not cope with: in atomic's tests
+/// it stayed loading, or would not quit. Any other shape of `stack` is an
+/// error, and the session is refused.
+fn with_session_setting(
+    stack: &ConfigLayerStack,
+    key: &str,
+    value: codex_config::TomlValue,
+) -> anyhow::Result<ConfigLayerStack> {
+    let layers: Vec<&codex_config::ConfigLayerEntry> = stack.layers_low_to_high().collect();
+    // `scripts/controls/session-setting-one-layer.row` switches this off.
+    let [layer] = layers.as_slice() else {
+        bail!(
+            "its configuration has {} layers, not the one session layer atomic builds",
+            layers.len()
+        );
+    };
+    if layer.name != codex_config::ConfigLayerSource::SessionFlags {
+        bail!("its configuration's one layer is not a session layer");
+    }
+    let mut config = layer.config.clone();
+    let codex_config::TomlValue::Table(table) = &mut config else {
+        bail!("its session layer is not a table");
+    };
+    table.insert(key.to_owned(), value);
+    Ok(ConfigLayerStack::new(
+        vec![codex_config::ConfigLayerEntry::new(
+            codex_config::ConfigLayerSource::SessionFlags,
+            config,
+        )],
+        stack.requirements().clone(),
+        stack.requirements_toml().clone(),
+    )?)
+}
+
 /// The manifest names a project root holds one of.
 const MANIFESTS: [&str; 2] = ["atomic.yaml", ".atomic/atomic.yaml"];
 
@@ -505,23 +541,17 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
     config.active_project.trust_level = project_trust;
     // `scripts/controls/session-instructions-bounded.row` switches this off.
     let markers = session_root_markers(&plan.project);
-    let mut layer = codex_config::TomlValue::Table(Default::default());
-    if let codex_config::TomlValue::Table(table) = &mut layer {
-        table.insert(
-            "project_root_markers".to_owned(),
-            codex_config::TomlValue::Array(
-                markers
-                    .into_iter()
-                    .map(codex_config::TomlValue::String)
-                    .collect(),
-            ),
-        );
-    }
-    config.config_layer_stack = config
-        .config_layer_stack
-        .clone()
-        .with_session_config(layer)
-        .context("bound the walk for instruction files to the project")?;
+    config.config_layer_stack = with_session_setting(
+        &config.config_layer_stack,
+        "project_root_markers",
+        codex_config::TomlValue::Array(
+            markers
+                .into_iter()
+                .map(codex_config::TomlValue::String)
+                .collect(),
+        ),
+    )
+    .context("bound the walk for instruction files to the project")?;
     let writable = vec![cwd.clone()];
     // `scripts/controls/session-denials.row` switches this off.
     let denying = &plan.guard;
@@ -2994,6 +3024,61 @@ mod tests {
         ] {
             assert_eq!(session_dir(&project, asked.as_deref()), root, "{asked:?}");
         }
+    }
+
+    /// A setting goes into the one session layer atomic builds, with its
+    /// requirements kept; a configuration of any other shape, here one with
+    /// a second session layer, is refused, not added to.
+    #[test]
+    fn a_session_setting_goes_into_the_one_session_layer() {
+        crate::testing::on_codex_runtime(async {
+            let dir = scratch("session-setting");
+            let endpoint = ModelEndpoint {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                model: "synthetic".into(),
+                api_key_env: None,
+                sign_in: None,
+            };
+            let config = new_config(&endpoint, &dir, &dir, Arg0DispatchPaths::default())
+                .await
+                .expect("a configuration");
+            let stack = &config.config_layer_stack;
+            let set = with_session_setting(
+                stack,
+                "project_root_markers",
+                codex_config::TomlValue::Array(Vec::new()),
+            )
+            .expect("set");
+            let layers: Vec<_> = set.layers_low_to_high().collect();
+            assert_eq!(layers.len(), 1);
+            assert_eq!(
+                layers[0].config.get("project_root_markers"),
+                Some(&codex_config::TomlValue::Array(Vec::new()))
+            );
+            assert_eq!(
+                layers[0].config.get("chatgpt_base_url"),
+                stack
+                    .layers_low_to_high()
+                    .next()
+                    .and_then(|layer| layer.config.get("chatgpt_base_url")),
+                "the layer keeps what it held"
+            );
+            assert_eq!(set.requirements(), stack.requirements());
+            let two = stack
+                .clone()
+                .with_session_config(codex_config::TomlValue::Table(Default::default()))
+                .expect("a second layer");
+            let refused = with_session_setting(
+                &two,
+                "project_root_markers",
+                codex_config::TomlValue::Array(Vec::new()),
+            )
+            .expect_err("refused");
+            assert_eq!(
+                refused.to_string(),
+                "its configuration has 2 layers, not the one session layer atomic builds"
+            );
+        });
     }
 
     /// Codex's walk for a session's instruction files starts at atomic's
