@@ -76,7 +76,9 @@ use std::sync::Arc;
 
 mod app_server;
 mod atomic_mcp;
-pub use app_server::{APP_SERVER_LINK, advertise_app_server, app_server_answers};
+pub use app_server::{
+    APP_SERVER_LINK, advertise_app_server, app_server_answers, stop_servers as stop_app_servers,
+};
 pub use atomic_mcp::MODEL_SAFE_TOOLS;
 
 /// Run a command as Codex's terminal client runs a person's `!` command,
@@ -336,6 +338,9 @@ pub const HOME_SECRETS: &[&str] = &[
     ".config/rclone/rclone.conf",
     ".password-store",
     ".local/share/keyrings",
+    // The login and other keychains on macOS: encrypted, but a copy can be
+    // attacked offline.
+    "Library/Keychains",
     ".profile",
     ".bash_profile",
     ".bash_login",
@@ -4285,6 +4290,12 @@ pub struct ExecSandbox {
     /// Loopback addresses a command may name as a host, for tests only.
     loopback_for_tests: Vec<String>,
 }
+
+/// Whether [`ExecSandbox`] confines commands on this platform: on Linux,
+/// through Codex's sandbox helper, and on macOS, through Seatbelt. What
+/// needs a command confined, such as trial-merge checks and controls proof,
+/// is refused where it does not.
+pub const CONFINES_EXEC: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 /// What puts an exec atom's command under Codex's sandbox.
 #[derive(Clone, Debug)]
