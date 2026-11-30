@@ -1,0 +1,1 @@
+codex-client-panic-hook|crates/atomic-core/src/codex_client.rs|    crate::redact::keep_panic_hook();|    // CONTROL_OFF: the hook Codex's client installs stays the process's|-p atomic-agentic --test codex_client -- a_panic_while_the_client_is_open_is_written_redacted

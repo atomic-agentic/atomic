@@ -16,4 +16,5 @@ pub mod panics;
 pub mod pipeline;
 pub mod retention;
 pub mod telemetry;
+pub mod workflow_tools;
 pub mod workflows;

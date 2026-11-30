@@ -1,0 +1,1 @@
+environment-unplaced|crates/atomic-core/src/codex/app_server.rs|        let Some(placed) = placed.get(&thread_id) else {|        let Some(placed) = placed.get(&thread_id) else { return None }; if false { // CONTROL_OFF: an unknown thread moves anywhere|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_move_of_a_thread_is_refused

@@ -25,7 +25,7 @@ const tones = { ok: 'green', open: 'blue', stopped: 'neutral', error: 'red' } as
     <div class="console-panel trace-inspector">
       <div class="record-heading">
         <a class="quiet-link mobile-back" href="/traces/">‹ Recent traces</a>
-        <div class="decision-kicker"><StatePill tone={tones[trace.state]}>{status[trace.state]}</StatePill><a class="quiet-link" href={`/runs/${trace.run}/`}>Open run <span aria-hidden="true">↗</span></a></div>
+        <div class="decision-kicker"><StatePill tone={tones[trace.state]}>{status[trace.state]}</StatePill><a class="quiet-link" href={`/runs/?run=${encodeURIComponent(trace.run)}`}>Open run <span aria-hidden="true">↗</span></a></div>
         <h2>{trace.workflow}</h2>
         <code>{trace.run} · Execution {trace.attempt} · {trace.duration}</code>
       </div>

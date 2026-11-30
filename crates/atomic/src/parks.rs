@@ -61,13 +61,112 @@ fn allows(caps: &Caps) -> String {
     said
 }
 
-/// `value`, rounded to a whole number, for the flag `flag`: refused when it
+/// Why a release was refused before it reached the store: what was asked
+/// for, worded for `atomic parks release` and the console alike.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Refused {
+    /// An allowance was named with no cap to raise it to.
+    #[error(
+        "an allowance (--scope, `scope`) names what to raise, and no cap was given: give tokens, \
+         minutes or dollars (--tokens, --minutes, --cost-usd; `tokens`, `minutes`, `cost_usd`)"
+    )]
+    ScopeWithoutCap,
+    /// A cap that is no number, below zero or too large.
+    #[error("{0} must be a whole number, zero or more")]
+    BadAmount(&'static str),
+    /// No park of that id.
+    #[error("no park {0}; `atomic parks list` lists the runs parked and not yet released")]
+    NoSuchPark(String),
+    /// A cap to raise, and no allowance named by the park or the request.
+    #[error("park {0} names no allowance; say which of its run's to raise (--scope, `scope`)")]
+    NoAllowance(String),
+}
+
+/// `value`, rounded to a whole number, for the cap `what`: refused when it
 /// is not a number, below zero or too large.
-fn whole(value: f64, flag: &str) -> anyhow::Result<i64> {
+fn whole(value: f64, what: &'static str) -> Result<i64, Refused> {
     if !value.is_finite() || value < 0.0 || value > i64::MAX as f64 {
-        anyhow::bail!("{flag} must be a number, zero or more");
+        return Err(Refused::BadAmount(what));
     }
     Ok(value.round() as i64)
+}
+
+/// A release of a park, as `atomic parks release` and the console ask for
+/// one: the park, the allowance and caps to raise, if any, a comment and a
+/// command id.
+#[derive(Debug, Default)]
+pub(crate) struct Releasing {
+    pub park: String,
+    pub scope: Option<String>,
+    pub tokens: Option<i64>,
+    pub minutes: Option<f64>,
+    pub cost_usd: Option<f64>,
+    pub comment: Option<String>,
+    pub command_id: Option<String>,
+}
+
+/// Release a park as the local operator, with their enrolled credential,
+/// raising a cap first when one is given: the one path `atomic parks
+/// release` and the console take. Returns the release and the command id
+/// it was sent with, a new one when none was given.
+pub(crate) async fn release_as_operator(
+    rt: &Durare,
+    state: &ProjectState,
+    asked: Releasing,
+) -> anyhow::Result<(release::Release, String)> {
+    let raising = asked.tokens.is_some() || asked.minutes.is_some() || asked.cost_usd.is_some();
+    if asked.scope.is_some() && !raising {
+        return Err(Refused::ScopeWithoutCap.into());
+    }
+    if asked.tokens.is_some_and(|t| t < 0) {
+        return Err(Refused::BadAmount("tokens (--tokens)").into());
+    }
+    let caps = Caps {
+        tokens: asked.tokens.unwrap_or(0),
+        millis: match asked.minutes {
+            Some(m) => whole(m * 60_000.0, "minutes (--minutes)")?,
+            None => 0,
+        },
+        micro_usd: match asked.cost_usd {
+            Some(d) => Some(whole(d * 1_000_000.0, "dollars (--cost-usd)")?),
+            None => None,
+        },
+    };
+    // The park as recorded, released or not, so a repeat of the command
+    // raises what the first one did.
+    let Some(park) = release::park(rt, &asked.park).await? else {
+        return Err(Refused::NoSuchPark(asked.park).into());
+    };
+    let credential = crate::gates::operator_credential(state)?;
+    let raise = if raising {
+        let scope = match (&asked.scope, park.scope()) {
+            (Some(scope), _) => scope.clone(),
+            (None, Some(scope)) => scope.to_owned(),
+            (None, None) => return Err(Refused::NoAllowance(asked.park).into()),
+        };
+        Some(Raise { scope, caps })
+    } else {
+        None
+    };
+    let command_id = match asked.command_id {
+        Some(id) => id,
+        None => format!(
+            "cli-{}",
+            credential::fresh_secret()?.get(..32).unwrap_or_default()
+        ),
+    };
+    let release = release::release_park(
+        rt,
+        &credential,
+        ReleaseCommand {
+            command_id: command_id.clone(),
+            park: asked.park,
+            raise,
+            comment: asked.comment,
+        },
+    )
+    .await?;
+    Ok((release, command_id))
 }
 
 pub async fn run(command: ParksCommand, state: &ProjectState, json: bool) -> anyhow::Result<()> {
@@ -95,65 +194,17 @@ pub async fn run(command: ParksCommand, state: &ProjectState, json: bool) -> any
             Ok(())
         }
         ParksCommand::Release(args) => {
-            let raising =
-                args.tokens.is_some() || args.minutes.is_some() || args.cost_usd.is_some();
-            if args.scope.is_some() && !raising {
-                anyhow::bail!(
-                    "--scope names an allowance to raise, and no cap was given: add --tokens, \
-                     --minutes or --cost-usd"
-                );
-            }
-            if args.tokens.is_some_and(|t| t < 0) {
-                anyhow::bail!("--tokens must be a whole number, zero or more");
-            }
-            let caps = Caps {
-                tokens: args.tokens.unwrap_or(0),
-                millis: match args.minutes {
-                    Some(m) => whole(m * 60_000.0, "--minutes")?,
-                    None => 0,
-                },
-                micro_usd: match args.cost_usd {
-                    Some(d) => Some(whole(d * 1_000_000.0, "--cost-usd")?),
-                    None => None,
-                },
-            };
-            // The park as recorded, released or not, so a repeat of the
-            // command raises what the first one did.
-            let Some(park) = release::park(&rt, &args.park).await? else {
-                anyhow::bail!(
-                    "no park {}; `atomic parks list` lists the runs parked and not yet released",
-                    args.park
-                );
-            };
-            let credential = crate::gates::operator_credential(state)?;
-            let raise = if raising {
-                let scope = match (&args.scope, park.scope()) {
-                    (Some(scope), _) => scope.clone(),
-                    (None, Some(scope)) => scope.to_owned(),
-                    (None, None) => anyhow::bail!(
-                        "park {} names no allowance; say which of its run's to raise with --scope",
-                        args.park
-                    ),
-                };
-                Some(Raise { scope, caps })
-            } else {
-                None
-            };
-            let command_id = match args.command_id {
-                Some(id) => id,
-                None => format!(
-                    "cli-{}",
-                    credential::fresh_secret()?.get(..32).unwrap_or_default()
-                ),
-            };
-            let release = release::release_park(
+            let (release, command_id) = release_as_operator(
                 &rt,
-                &credential,
-                ReleaseCommand {
-                    command_id: command_id.clone(),
+                state,
+                Releasing {
                     park: args.park,
-                    raise,
+                    scope: args.scope,
+                    tokens: args.tokens,
+                    minutes: args.minutes,
+                    cost_usd: args.cost_usd,
                     comment: args.comment,
+                    command_id: args.command_id,
                 },
             )
             .await?;
