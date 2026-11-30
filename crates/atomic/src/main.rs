@@ -245,7 +245,8 @@ fn main() -> std::process::ExitCode {
 #[allow(unsafe_code)]
 fn environment_out_of_argument_area() -> Result<(), String> {
     // SAFETY: the first thing `main` does, while the process has one thread.
-    unsafe { atomic_core::argument_area::scrub() }
+    // CONTROL_OFF: the scrub is not called.
+    Ok(())
 }
 
 /// Send the last spans, unless a signal says to stop at once.
