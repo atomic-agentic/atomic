@@ -1,0 +1,1 @@
+too-broad-atomic-home|crates/atomic-core/src/codex.rs|    if here.starts_with(&atomic_home) {|    if false { // CONTROL_OFF|-p atomic-agentic --test codex_exec --test codex_client -- exec_refuses_a_directory_too_broad_to_work_in bare_atomic_refuses_a_directory_too_broad_to_work_in exec_refuses_a_project_in_the_atomic_home bare_atomic_refuses_a_project_in_the_atomic_home
