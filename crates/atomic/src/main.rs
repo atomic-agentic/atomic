@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
 mod admin;
+mod client;
 mod console;
 mod delivery;
 mod delivery_remote;
