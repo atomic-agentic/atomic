@@ -2364,3 +2364,158 @@ fn the_project_imports_only_the_packages_the_manifest_allows() {
         "{stderr}"
     );
 }
+
+/// A create-only object store on loopback: `PUT /objects/<key>` with
+/// `If-None-Match: *` stores the body and answers 201, or answers 412 when
+/// the key holds one already; `GET /objects/<key>` answers what it holds.
+/// Returns its address and what it holds.
+fn create_only_store() -> (
+    std::net::SocketAddr,
+    Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let address = listener.local_addr().expect("address");
+    let objects = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let held = objects.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let (method, path) = (
+                parts.next().unwrap_or("").to_owned(),
+                parts.next().unwrap_or("").to_owned(),
+            );
+            let (mut length, mut create_only) = (0usize, false);
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+                let lower = header.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                if lower.starts_with("if-none-match:") && lower.contains('*') {
+                    create_only = true;
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            let key = path.trim_start_matches("/objects/").to_owned();
+            let mut store = held.lock().expect("store");
+            let (status, text) = match method.as_str() {
+                "PUT" if create_only && store.contains_key(&key) => {
+                    ("412 Precondition Failed", String::new())
+                }
+                "PUT" => {
+                    store.insert(key, String::from_utf8_lossy(&body).into_owned());
+                    ("201 Created", String::new())
+                }
+                "GET" => match store.get(&key) {
+                    Some(text) => ("200 OK", text.clone()),
+                    None => ("404 Not Found", String::new()),
+                },
+                _ => ("405 Method Not Allowed", String::new()),
+            };
+            drop(store);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    (address, objects)
+}
+
+/// Writes its input to the store under `ATOMIC_EFFECT_KEY`, create-only, and
+/// reports what the store holds for the key and whether this write made it.
+const CREATE_ONLY: &str = r#"
+const input = await new Response(Deno.stdin.readable).text();
+const url = `http://${Deno.env.get("STORE")}/objects/${Deno.env.get("ATOMIC_EFFECT_KEY")}`;
+const put = await fetch(url, { method: "PUT", headers: { "If-None-Match": "*" }, body: input });
+await put.body?.cancel();
+let stored = input;
+if (put.status === 412) {
+  stored = await (await fetch(url)).text();
+} else if (put.status !== 201) {
+  throw new Error(`the store answered ${put.status}`);
+}
+console.log(JSON.stringify({ created: put.status === 201, stored }));
+"#;
+
+// A create-only write a retried attempt repeats under the same effect key
+// reports the first attempt's result and replaces nothing; another step's
+// key writes afresh. atomic gives every attempt of a step one key
+// (`EffectIdentity::key`, which `pipeline`'s interrupted-step tests show
+// across a kill and a resume).
+#[test]
+fn a_repeated_create_only_write_reports_its_earlier_result_and_replaces_nothing() {
+    let fixture = Fixture::new("create-only");
+    fixture.script(CREATE_ONLY);
+    let (store, objects) = create_only_store();
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec![store.to_string()];
+    declaration.env = vec!["STORE".into(), "ATOMIC_EFFECT_KEY".into()];
+    let attempt = |key: &str, input: &[u8]| -> Value {
+        let store = store.to_string();
+        let key = key.to_owned();
+        let script = command_with(&declaration, LIMIT, &move |name| {
+            Ok(match name {
+                "STORE" => Some(store.clone()),
+                "ATOMIC_EFFECT_KEY" => Some(key.clone()),
+                _ => None,
+            })
+        })
+        .expect("command");
+        let finished = run_command(&script, input, LIMIT).expect("the script's child runs");
+        assert_eq!(
+            finished.code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&finished.stderr)
+        );
+        serde_json::from_slice(&finished.stdout).expect("JSON")
+    };
+    let step = crate::runtime::EffectIdentity {
+        run_id: "run-1".into(),
+        step_id: "write".into(),
+    };
+    let first = attempt(&step.key(), b"first attempt");
+    assert_eq!(
+        first,
+        serde_json::json!({"created": true, "stored": "first attempt"})
+    );
+    // The retry of the same step: its key is the same, so the store keeps
+    // what the first attempt wrote and the retry reports it.
+    let retried = crate::runtime::EffectIdentity {
+        run_id: "run-1".into(),
+        step_id: "write".into(),
+    };
+    let second = attempt(&retried.key(), b"retried attempt");
+    assert_eq!(
+        second,
+        serde_json::json!({"created": false, "stored": "first attempt"})
+    );
+    let other = crate::runtime::EffectIdentity {
+        run_id: "run-1".into(),
+        step_id: "another".into(),
+    };
+    let third = attempt(&other.key(), b"another step");
+    assert_eq!(
+        third,
+        serde_json::json!({"created": true, "stored": "another step"})
+    );
+    let objects = objects.lock().expect("store");
+    assert_eq!(
+        objects.get(&step.key()).map(String::as_str),
+        Some("first attempt")
+    );
+    assert_eq!(objects.len(), 2, "{objects:?}");
+}
