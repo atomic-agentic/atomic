@@ -154,8 +154,9 @@ you manage yourself, set `runtime.deno.binary` in the manifest. See
 
 If a check or a run reports that the lockfile is out of date, an import was
 added or its version changed. Run `atomic runtimes lock`, review the difference
-in `deno.lock` and commit it. Deno also refuses a package version published within the last day
-by default; pin a slightly older version or wait.
+in the lockfile and commit it. The lock refuses a package version published
+more recently than the manifest's `runtime.deno.minimum_dependency_age` (one
+day by default); pin a slightly older version or wait.
 
 ## `atomic eval` refuses an atom
 

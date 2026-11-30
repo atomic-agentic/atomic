@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The child side of `atomic runtimes lock`: walks each script's module
+//! graph, resolves the npm packages it imports under the manifest's
+//! `minimum_dependency_age` and `allow_packages`, fills the package cache
+//! and writes the lockfile, all with the resolver stack a script's child
+//! loads them with.
+
+use super::{LockRequest, Locked};
+use deno_error::JsErrorBox;
+use deno_graph::source::{LoadError, LoadFuture, LoadOptions, LoadResponse, Loader, Resolver};
+use deno_resolver::factory::{
+    ConfigDiscoveryOption, ResolverFactory, ResolverFactoryOptions, WorkspaceFactory,
+    WorkspaceFactoryOptions,
+};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use sys_traits::impls::RealSys;
+use url::Url;
+
+type Sys = RealSys;
+
+/// Locks the packages the request's scripts import and returns the exit
+/// status: 0 with what was locked on stdout, as JSON, or 1 with the reason
+/// on stderr.
+pub fn serve() -> i32 {
+    let status = match start() {
+        Ok(locked) => match serde_json::to_string(&locked) {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(e) => {
+                crate::log_line!("atomic: cannot report what was locked: {e}");
+                1
+            }
+        },
+        Err(message) => {
+            crate::log_line!("{message}");
+            1
+        }
+    };
+    let _ = std::io::stdout().flush();
+    status
+}
+
+fn start() -> Result<Locked, String> {
+    let mut args = std::env::args_os().skip(2);
+    let (Some(request), None) = (args.next(), args.next()) else {
+        return Err(format!(
+            "atomic: {} takes exactly one request",
+            super::LOCK_ARG
+        ));
+    };
+    let request = request
+        .into_string()
+        .map_err(|_| "atomic: the lock request is not UTF-8".to_owned())?;
+    let request: LockRequest = serde_json::from_str(&request)
+        .map_err(|e| format!("atomic: the lock request is malformed: {e}"))?;
+    let checked = request.check()?;
+    // Before any thread starts: the registry the resolver reads, the one a
+    // script's child reads its packages from.
+    super::child::use_registry(checked.registry.as_deref());
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("atomic: cannot start the lock's runtime: {e}"))?;
+    tokio.block_on(lock(&checked))
+}
+
+/// A lock request whose paths have been resolved and checked.
+pub(crate) struct CheckedLock {
+    pub(crate) project: PathBuf,
+    pub(crate) lockfile: PathBuf,
+    pub(crate) packages: PathBuf,
+    pub(crate) entries: Vec<PathBuf>,
+    pub(crate) registry: Option<String>,
+    pub(crate) newest: chrono::DateTime<chrono::Utc>,
+    pub(crate) allow_packages: Option<Vec<String>>,
+}
+
+/// The npm package requirements `graph`'s modules import, in the order
+/// first met, refused when a script's module imports anything other than a
+/// project module, an `npm:` package or a `node:` built-in, or, with
+/// `allow`, a package it does not cover. Every module the graph walks is the
+/// project's own: npm packages are not walked into.
+pub(crate) fn npm_requirements(
+    graph: &deno_graph::ModuleGraph,
+    allow: Option<&[String]>,
+) -> Result<Vec<deno_semver::package::PackageReq>, String> {
+    let mut reqs = Vec::new();
+    for module in graph.modules() {
+        let deno_graph::Module::External(external) = module else {
+            continue;
+        };
+        let req = deno_semver::npm::NpmPackageReqReference::from_specifier(&external.specifier)
+            .map_err(|e| format!("atomic: cannot lock {}: {e}", external.specifier))?
+            .into_inner()
+            .req;
+        if let Some(allow) = allow
+            && !allow
+                .iter()
+                .any(|pattern| crate::project::package_allowed(pattern, &req.name))
+        {
+            return Err(format!(
+                "atomic: a script imports npm:{}, which the manifest's runtime.deno.allow_packages does not allow",
+                req.name
+            ));
+        }
+        if !reqs.contains(&req) {
+            reqs.push(req);
+        }
+    }
+    Ok(reqs)
+}
+
+/// Serves deno_graph the project's own modules and marks `npm:` imports as
+/// external, so the graph stops at them; anything else is refused.
+struct ProjectLoader {
+    project: PathBuf,
+}
+
+impl Loader for ProjectLoader {
+    fn load(&self, specifier: &Url, _options: LoadOptions) -> LoadFuture {
+        let result = self.load_now(specifier);
+        Box::pin(async move { result })
+    }
+}
+
+impl ProjectLoader {
+    fn load_now(&self, specifier: &Url) -> Result<Option<LoadResponse>, LoadError> {
+        let refuse = |message: String| LoadError::Other(Arc::new(JsErrorBox::generic(message)));
+        match specifier.scheme() {
+            "npm" => Ok(Some(LoadResponse::External {
+                specifier: specifier.clone(),
+            })),
+            "file" => {
+                let path = super::child::url_path(specifier).map_err(|e| refuse(e.to_string()))?;
+                let path = super::child::inside(&path, &self.project, "the project")
+                    .map_err(|e| refuse(e.to_string()))?;
+                let content = std::fs::read(&path)
+                    .map_err(|e| refuse(format!("atomic: cannot read {}: {e}", path.display())))?;
+                Ok(Some(LoadResponse::Module {
+                    content: content.into(),
+                    mtime: None,
+                    specifier: specifier.clone(),
+                    maybe_headers: None,
+                }))
+            }
+            other => Err(refuse(format!(
+                "atomic: scripts cannot import modules from {other}: URLs ({specifier})"
+            ))),
+        }
+    }
+}
+
+/// Resolves as deno_graph does, refusing a URL whose scheme a script may
+/// not import from before it is loaded or fetched.
+#[derive(Debug)]
+struct ProjectResolver;
+
+impl Resolver for ProjectResolver {
+    fn resolve(
+        &self,
+        specifier_text: &str,
+        referrer_range: &deno_graph::Range,
+        _kind: deno_graph::source::ResolutionKind,
+    ) -> Result<Url, deno_graph::source::ResolveError> {
+        super::child::check_scheme(specifier_text)?;
+        Ok(deno_graph::resolve_import(
+            specifier_text,
+            &referrer_range.specifier,
+        )?)
+    }
+}
+
+/// The registry client the npm cache downloads packuments and tarballs
+/// with: plain GETs, each response held to [`DOWNLOAD_LIMIT`].
+#[derive(Debug)]
+pub(crate) struct Downloads {
+    client: reqwest::Client,
+}
+
+/// The most one packument or tarball may hold, in bytes.
+const DOWNLOAD_LIMIT: usize = 256 * 1024 * 1024;
+
+impl Downloads {
+    fn new() -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(300))
+            .build()
+            .map_err(|e| format!("atomic: cannot start the registry client: {e}"))?;
+        Ok(Self { client })
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl deno_npm_cache::NpmCacheHttpClient for Downloads {
+    async fn download_with_retries_on_any_tokio_runtime(
+        &self,
+        url: Url,
+        maybe_auth: Option<String>,
+        maybe_etag: Option<String>,
+        _maybe_registry_config: Option<&deno_npmrc::RegistryConfig>,
+    ) -> Result<deno_npm_cache::NpmCacheHttpClientResponse, deno_npm_cache::DownloadError> {
+        let failed = |status_code: Option<u16>, message: String| deno_npm_cache::DownloadError {
+            status_code,
+            error: JsErrorBox::generic(message),
+        };
+        let mut request = self.client.get(url.clone());
+        if let Some(auth) = maybe_auth {
+            request = request.header(reqwest::header::AUTHORIZATION, auth);
+        }
+        if let Some(etag) = maybe_etag {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|e| failed(None, format!("atomic: cannot fetch {url}: {e}")))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(deno_npm_cache::NpmCacheHttpClientResponse::NotFound);
+        }
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(deno_npm_cache::NpmCacheHttpClientResponse::NotModified);
+        }
+        if !status.is_success() {
+            return Err(failed(
+                Some(status.as_u16()),
+                format!("atomic: {url} answered {status}"),
+            ));
+        }
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| failed(None, format!("atomic: cannot read {url}: {e}")))?
+        {
+            if bytes.len() + chunk.len() > DOWNLOAD_LIMIT {
+                return Err(failed(
+                    None,
+                    format!("atomic: {url} is larger than {DOWNLOAD_LIMIT} bytes"),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(deno_npm_cache::NpmCacheHttpClientResponse::Bytes(
+            deno_npm_cache::NpmCacheHttpClientBytesResponse { bytes, etag },
+        ))
+    }
+}
+
+type InstallerFactory =
+    deno_npm_installer::NpmInstallerFactory<Downloads, deno_npm_installer::LogReporter, Sys>;
+
+/// The resolver stack a script's child loads with (`child::run`), with a
+/// lockfile that may be written, a registry client that downloads, and no
+/// release newer than `newest` resolvable.
+fn installer(
+    checked: &CheckedLock,
+) -> Result<(Arc<ResolverFactory<Sys>>, InstallerFactory), String> {
+    let wf = Arc::new(WorkspaceFactory::new(
+        RealSys,
+        checked.project.clone(),
+        WorkspaceFactoryOptions {
+            // No deno.json, package.json or .npmrc is read: the registry
+            // comes from the request, as the script's child gets it.
+            config_discovery: ConfigDiscoveryOption::Disabled,
+            frozen_lockfile: Some(false),
+            lock_arg: Some(checked.lockfile.clone()),
+            lockfile_skip_write: false,
+            maybe_custom_deno_dir_root: Some(checked.packages.clone()),
+            node_modules_dir: Some(deno_config::deno_json::NodeModulesDirMode::None),
+            ..Default::default()
+        },
+    ));
+    // deno_npm resolves each requirement to a release older than this.
+    use deno_config::deno_json::NewestDependencyDate;
+    let newest = Some(NewestDependencyDate::Enabled(checked.newest));
+    let rf = Arc::new(ResolverFactory::new(
+        wf,
+        ResolverFactoryOptions {
+            newest_dependency_date: newest,
+            ..Default::default()
+        },
+    ));
+    let downloads = Downloads::new()?;
+    let inf = deno_npm_installer::NpmInstallerFactory::new(
+        rf.clone(),
+        Arc::new(downloads),
+        // Install scripts never run: this executor does nothing, and with no
+        // node_modules directory (the global cache) none are considered.
+        Arc::new(deno_npm_installer::lifecycle_scripts::NullLifecycleScriptsExecutor),
+        deno_npm_installer::LogReporter,
+        None,
+        deno_npm_installer::NpmInstallerFactoryOptions {
+            cache_setting: deno_npm_cache::NpmCacheSetting::Use,
+            caching_strategy: deno_npm_installer::graph::NpmCachingStrategy::Manual,
+            clean_on_install: false,
+            dedup_lockfile_peer_variants: false,
+            lifecycle_scripts_config: deno_npm_installer::LifecycleScriptsConfig {
+                allowed: deno_npm_installer::PackagesAllowedScripts::None,
+                denied: Vec::new(),
+                initial_cwd: checked.project.clone(),
+                root_dir: checked.project.clone(),
+                explicit_install: false,
+            },
+            production: true,
+            skip_types: true,
+            resolve_npm_resolution_snapshot: Box::new(|| Ok(None)),
+        },
+    );
+    Ok((rf, inf))
+}
+
+/// An error and each error it was caused by, joined with ": ".
+fn chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let next = cause.to_string();
+        if !text.ends_with(&next) {
+            text.push_str(": ");
+            text.push_str(&next);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+async fn lock(checked: &CheckedLock) -> Result<Locked, String> {
+    // The scripts' modules: every import they make, walked without running
+    // them, and the npm packages among them.
+    let roots = checked
+        .entries
+        .iter()
+        .map(|entry| {
+            Url::from_file_path(entry)
+                .map_err(|()| format!("atomic: the script {} is not a file URL", entry.display()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut graph = deno_graph::ModuleGraph::new(deno_graph::GraphKind::CodeOnly);
+    let loader = ProjectLoader {
+        project: checked.project.clone(),
+    };
+    graph
+        .build(
+            roots,
+            Vec::new(),
+            &loader,
+            deno_graph::BuildOptions {
+                resolver: Some(&ProjectResolver),
+                ..Default::default()
+            },
+        )
+        .await;
+    graph
+        .valid()
+        .map_err(|e| format!("atomic: cannot lock the scripts' imports: {e}"))?;
+    let reqs = npm_requirements(&graph, checked.allow_packages.as_deref())?;
+
+    let (rf, inf) = installer(checked)?;
+    let failed = |what: &str, e: &dyn std::fmt::Display| format!("atomic: {what}: {e:#}");
+    // The lockfile as it is: what it pins stays pinned.
+    inf.initialize_npm_resolution_if_managed()
+        .await
+        .map_err(|e| failed("cannot read the lockfile", &e))?;
+    let installer = inf
+        .npm_installer()
+        .await
+        .map_err(|e| failed("cannot read the package cache", &e))?;
+    // Resolved under the newest date, nothing cached yet.
+    installer
+        .add_package_reqs_no_cache(&reqs)
+        .await
+        .map_err(|e| format!("atomic: cannot lock the scripts' packages: {}", chain(&e)))?;
+    // Every package the resolution holds, pinned before or now, must have
+    // been published before the newest date allowed.
+    let registry = inf
+        .registry_info_provider()
+        .map_err(|e| failed("cannot read the registry", &e))?;
+    let snapshot = rf.npm_resolution().snapshot();
+    let mut locked: Vec<String> = Vec::new();
+    for package in snapshot.all_packages_for_every_system() {
+        let nv = &package.id.nv;
+        let info = registry
+            .maybe_package_info(&nv.name)
+            .await
+            .map_err(|e| {
+                format!(
+                    "atomic: cannot read npm:{}'s releases: {}",
+                    nv.name,
+                    chain(&e)
+                )
+            })?
+            .ok_or_else(|| format!("atomic: the registry does not have npm:{}", nv.name))?;
+        check_age(
+            &nv.name,
+            &nv.version.to_string(),
+            info.time.get(&nv.version),
+            checked.newest,
+        )?;
+        locked.push(format!("{}@{}", nv.name, nv.version));
+    }
+    locked.sort();
+    locked.dedup();
+    // Only now into the package cache, as the lockfile pins them.
+    installer
+        .cache_packages(deno_npm_installer::PackageCaching::All)
+        .await
+        .map_err(|e| format!("atomic: cannot fill the package cache: {}", chain(&e)))?;
+    let lockfile = inf
+        .maybe_lockfile()
+        .await
+        .map_err(|e| failed("cannot read the lockfile", &e))?
+        .ok_or_else(|| "atomic: no lockfile was opened".to_owned())?;
+    lockfile
+        .write_if_changed()
+        .map_err(|e| format!("atomic: cannot write the lockfile: {}", chain(&e)))?;
+    Ok(Locked {
+        lockfile: checked.lockfile.clone(),
+        packages: locked,
+    })
+}
+
+/// Refuses `name`@`version` unless it was published (`time`) before
+/// `newest`. A release the registry gives no time for is refused too: its
+/// age cannot be known, and deno_npm's own date filter lets it through.
+pub(crate) fn check_age(
+    name: &str,
+    version: &str,
+    time: Option<&chrono::DateTime<chrono::Utc>>,
+    newest: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let too_young = |published: &chrono::DateTime<chrono::Utc>| {
+        format!(
+            "atomic: npm:{name}@{version} was published at {published}, not before {newest}, so it is newer than runtime.deno.minimum_dependency_age allows"
+        )
+    };
+    let untimed = || {
+        format!(
+            "atomic: the registry gives no publish time for npm:{name}@{version}, so its age against runtime.deno.minimum_dependency_age cannot be checked"
+        )
+    };
+    match time {
+        Some(published) if *published < newest => Ok(()),
+        Some(published) => Err(too_young(published)),
+        None => Err(untimed()),
+    }
+}
+
+impl LockRequest {
+    /// Resolve and check the request: the project must resolve, the
+    /// lockfile and every script must be inside it, and the package cache
+    /// must be a directory outside it.
+    pub(crate) fn check(&self) -> Result<CheckedLock, String> {
+        let project = super::directory("project", &self.project)?;
+        let packages = super::directory("package cache", &self.packages)?;
+        if super::overlaps(&packages, &project) {
+            return Err(format!(
+                "the package cache {} overlaps the project {}",
+                packages.display(),
+                project.display()
+            ));
+        }
+        let lockfile = super::lockfile_in(&project, &self.lockfile)?;
+        let entries = self
+            .entries
+            .iter()
+            .map(|entry| {
+                let path = std::fs::canonicalize(project.join(entry))
+                    .map_err(|e| format!("cannot read the script {}: {e}", entry.display()))?;
+                if !path.starts_with(&project) {
+                    return Err(format!(
+                        "the script {} is outside the project {}",
+                        entry.display(),
+                        project.display()
+                    ));
+                }
+                Ok(path)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let newest = chrono::DateTime::<chrono::Utc>::from_timestamp(self.newest, 0)
+            .ok_or_else(|| format!("the newest release time {} is not a time", self.newest))?;
+        Ok(CheckedLock {
+            project,
+            lockfile,
+            packages,
+            entries,
+            registry: self.registry.clone(),
+            newest,
+            allow_packages: self.allow_packages.clone(),
+        })
+    }
+}

@@ -73,6 +73,15 @@ pub fn dispatch_embedded_child() {
     if arg.as_deref() == Some(crate::helper_runtime::CHILD_ARG.as_ref()) {
         std::process::exit(crate::helper_runtime::serve());
     }
+    if arg.as_deref() == Some(DENO_LOCK_ARG.as_ref()) {
+        #[cfg(unix)]
+        std::process::exit(crate::deno::serve_lock());
+        #[cfg(not(unix))]
+        {
+            crate::log_line!("atomic: the embedded Deno runtime is not available on this platform");
+            std::process::exit(1);
+        }
+    }
     if arg.as_deref() == Some(DENO_CHILD_ARG.as_ref()) {
         #[cfg(unix)]
         std::process::exit(crate::deno::serve());
@@ -87,6 +96,10 @@ pub fn dispatch_embedded_child() {
 /// The argument that runs a script on the embedded Deno runtime
 /// (`crate::deno::CHILD_ARG` on Unix).
 const DENO_CHILD_ARG: &str = "__atomic-deno";
+
+/// The argument that locks a project's scripts' packages
+/// (`crate::deno::LOCK_ARG` on Unix).
+const DENO_LOCK_ARG: &str = "__atomic-deno-lock";
 
 /// Serves one compiler call on stdin and stdout and returns the exit status:
 /// the worker's own, 0 when it finishes, [`crate::child_exit::HEAP`] or
@@ -175,6 +188,11 @@ mod test_dispatch {
         if std::env::args_os().nth(1).as_deref() == Some(crate::deno::CHILD_ARG.as_ref()) {
             std::hint::black_box(TEST_DISPATCH);
             std::process::exit(crate::deno::serve());
+        }
+        #[cfg(all(unix, test))]
+        if std::env::args_os().nth(1).as_deref() == Some(crate::deno::LOCK_ARG.as_ref()) {
+            std::hint::black_box(TEST_DISPATCH);
+            std::process::exit(crate::deno::serve_lock());
         }
     }
 }

@@ -138,6 +138,11 @@ sys_traits = { workspace = true }
 async-trait = { workspace = true }
 ipnet = { workspace = true }
 rustls = { workspace = true }
+# `atomic runtimes lock`: the scripts' module graphs, release times, and the
+# lock child's own home directory.
+deno_graph = { workspace = true }
+chrono = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Package the service binary from the same locked Codex graph as atomic.exe.

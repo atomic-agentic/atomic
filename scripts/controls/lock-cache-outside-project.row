@@ -1,0 +1,1 @@
+lock-cache-outside-project|crates/atomic-core/src/deno/lock.rs|        if super::overlaps(&packages, &project) {|        if false { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::a_lock_request_outside_its_project_is_refused

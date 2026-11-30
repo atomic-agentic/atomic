@@ -274,7 +274,7 @@ replay as a live model result.
 | `atomic check --fix` | Planned Astro-aware escaping assistance; literal syntax currently uses entities | v0.5 |
 | `atomic stale [--as-of <date>]` | List [recorded decisions](manifest.md#recorded-decisions) that need another look: the review date has passed, or the evidence is too old, was produced on a different model or prompt version, or no longer holds | v0.7 |
 | `atomic runtimes install [--from <archive>]` | Fetch and verify the Deno version this Atomic release pins, ahead of time; `--from` installs from a file on a machine with no network | v0.7 |
-| `atomic runtimes lock` | Write `deno.lock` from the packages that atom code and scripts import | v0.7 |
+| `atomic runtimes lock` | Write the manifest's lockfile (`runtime.deno.lock`) from the npm packages exec atoms' scripts import, and put them in atomic's package cache. See [lock a project's script packages](#lock-a-projects-script-packages) | v0.3 for `exec.script`, built (Unix, tested on Linux); atom code v0.7 |
 | `atomic test` | Run the project's code tests on the managed Deno, with network access limited to the local machine | v0.7 |
 | `atomic deno <args>` | Run the managed Deno directly, for a project's own tests or to update `deno.lock` | v0.7 |
 | `atomic import`, `atomic export` | Convert agent and prompt definitions from other tools into atoms; write a lite atom as a Dotprompt or Prompty file | v1.0 |
@@ -286,6 +286,49 @@ the clock. A local run downloads the managed Deno by itself the first time a
 project needs it, so `atomic runtimes install` matters for CI, images and
 offline machines; see
 [you do not install Deno](../guides/atom-code-runtime.md).
+
+### Lock a project's script packages
+
+`atomic runtimes lock` reads every exec atom's `exec.script` in the project
+(`--project`, or the one the working directory is in), loading each atom as
+`atomic check` does, and walks each script's imports without running it: the
+project's own modules, `npm:` packages and `node:` built-ins. A module from a
+URL (`https:`, `jsr:`, `data:` or any other scheme) is refused, as it is at
+run time. It then resolves the npm packages from the registry the project
+root's `.npmrc` names (`registry=<URL>`; the public npm registry when there is
+none), and:
+
+- refuses an npm import from any of the project's modules that the
+  manifest's `runtime.deno.allow_packages` does not cover, before it fetches
+  anything;
+- resolves each import to a release published at least
+  `runtime.deno.minimum_dependency_age` ago (one day unless set), and refuses
+  a release that is younger, or that the registry gives no publish time for,
+  among everything the lockfile pins, the packages' own dependencies
+  included;
+- keeps what the lockfile already pins, and writes the lockfile only when
+  it changes, so a second lock leaves it byte for byte as it was;
+- puts the packages in atomic's package cache, `<atomic home>/deno/npm/`,
+  where a script's run loads them, and never runs a package's install
+  scripts.
+
+The lockfile is the manifest's `runtime.deno.lock` (`deno.lock` unless set),
+taken from the manifest's directory, and must stay inside the project. With
+`--json` it prints the lockfile, the scripts and the packages it pins. The
+lockfile is written last, so a lock that fails leaves it as it was, and no
+release a lock refuses is put in the package cache (the registry's package
+metadata it read may be).
+
+`.npmrc` may set only `registry`: a scope's registry, a token or any other
+setting is refused rather than ignored, and so is a registry URL with
+credentials in it. A script's run reads the same `.npmrc`, since the
+registry names the packages' folder in the cache. The lock runs on this
+machine, outside any sandbox, in a child process of atomic with an empty
+`HOME`, so a user `.npmrc` is not read; the proxy variables (`HTTPS_PROXY`,
+`NO_PROXY` and the rest) are passed to it.
+
+At run time the lockfile is frozen: an import it does not pin fails the run,
+and nothing is downloaded.
 
 ## Diagrams
 

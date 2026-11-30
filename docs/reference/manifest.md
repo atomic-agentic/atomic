@@ -164,7 +164,10 @@ asks. When an atom loads, a first check refuses a script whose own file names
 an `npm:` package the list does not cover; the control is the script's
 runtime, which refuses any import of such a package from the project's
 modules when the script runs, however it is written. `minimum_dependency_age`
-applies when `atomic runtimes lock` locks packages, which is not built yet.
+applies when [`atomic runtimes lock`](cli.md#lock-a-projects-script-packages)
+locks packages: it does not lock a release published less than that long ago,
+nor one the registry gives no publish time for, including one the lockfile
+already pins.
 `binary`, `install_scripts` and `audit_permissions` are refused rather than
 ignored until they are built.
 

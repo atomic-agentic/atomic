@@ -182,3 +182,160 @@ fn an_exec_script_runs_on_the_embedded_runtime_under_its_atom() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A script that answers with the export of `npm:aged@^1`.
+const AGED: &str = r#"
+import aged from "npm:aged@^1";
+const input: { n: number } = JSON.parse(await new Response(Deno.stdin.readable).text());
+console.log(JSON.stringify({
+  doubled: input.n * 2, region: "", effect: "", path: "", fetch: "", home: "", padded: aged,
+}));
+"#;
+
+// `atomic runtimes lock` resolves the script's packages from the registry
+// the project's .npmrc names, under the manifest's minimum_dependency_age,
+// writes the manifest's lockfile and fills the package cache where the
+// script's child reads it: `atomic run` then runs the script on what it
+// locked, fetching nothing. Once locked, an import the lockfile lacks fails
+// the run.
+#[test]
+fn runtimes_lock_writes_the_lockfile_a_script_then_runs_on() {
+    use atomic_core::testing::npm_registry::{FakeRegistry, Release};
+    support::require_sandbox();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("atomic-runtimes-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("home")).expect("home");
+    let dir = std::fs::canonicalize(&dir).expect("canonical");
+    let project = dir.join("project");
+    for sub in ["atoms", "tools"] {
+        std::fs::create_dir_all(project.join(sub)).expect("project");
+    }
+    let now = chrono_now();
+    let registry = FakeRegistry::start(std::collections::BTreeMap::from([(
+        "aged".to_owned(),
+        vec![
+            Release::commonjs(
+                "aged",
+                "1.0.0",
+                Some("2020-01-01T00:00:00.000Z"),
+                "'aged 1.0.0'",
+            ),
+            Release::commonjs("aged", "1.1.0", Some(&now), "'aged 1.1.0'"),
+        ],
+    )]));
+    std::fs::write(
+        project.join("atomic.yaml"),
+        "atomic: 1\nname: scripts\nruntime:\n  deno:\n    lock: locks/scripts.lock\n    minimum_dependency_age: 2d\n    allow_packages: ['npm:aged']\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        project.join(".npmrc"),
+        format!("registry={}\n", registry.url()),
+    )
+    .expect(".npmrc");
+    std::fs::create_dir_all(project.join("locks")).expect("locks");
+    std::fs::write(project.join("tools/aged.ts"), AGED).expect("script");
+    script_atom(&project, "aged", "../tools/aged.ts");
+
+    let out = atomic(&dir, &["--json", "runtimes", "lock"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let locked: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)));
+    assert_eq!(
+        locked["packages"],
+        serde_json::json!(["aged@1.0.0"]),
+        "{locked}"
+    );
+    assert_eq!(
+        locked["scripts"],
+        serde_json::json!(["tools/aged.ts"]),
+        "{locked}"
+    );
+    let lockfile = project.join("locks/scripts.lock");
+    assert_eq!(
+        locked["lockfile"],
+        lockfile.display().to_string(),
+        "{locked}"
+    );
+    let text_of_lock = std::fs::read_to_string(&lockfile).expect("the lockfile is written");
+    assert!(
+        text_of_lock.contains("\"npm:aged@1\": \"1.0.0\""),
+        "{text_of_lock}"
+    );
+    assert!(
+        dir.join(format!(
+            "atomic-home/deno/npm/{}/aged/1.0.0/index.js",
+            registry.cache_folder()
+        ))
+        .is_file()
+    );
+
+    let fetched = registry.requests();
+    let out = atomic(&dir, &["--json", "run", "aged", "--data", r#"{"n": 2}"#]);
+    assert!(out.status.success(), "{}", text(&out));
+    let result: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)));
+    assert_eq!(result["output"]["padded"], "aged 1.0.0", "{result}");
+    assert_eq!(
+        registry.requests(),
+        fetched,
+        "the run fetched from the registry"
+    );
+
+    // Not locked: 1.1.0 is younger than two days.
+    std::fs::write(
+        project.join("tools/aged.ts"),
+        AGED.replace("npm:aged@^1", "npm:aged@1.1.0"),
+    )
+    .expect("script");
+    let out = atomic(&dir, &["run", "aged", "--data", r#"{"n": 2}"#]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("Could not find constraint 'aged@1.1.0' in the list of packages."),
+        "{}",
+        text(&out)
+    );
+    let out = atomic(&dir, &["runtimes", "lock"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(
+            "Could not find npm package 'aged' matching '1.1.0'.\n\nA newer matching version was found, but it was not used because it was newer than the specified minimum dependency date of "
+        ),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lockfile).expect("lockfile"),
+        text_of_lock,
+        "a refused lock changed the lockfile"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Now, as a registry writes a release's time.
+fn chrono_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    // Days since the epoch to a civil date (Howard Hinnant's algorithm).
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}

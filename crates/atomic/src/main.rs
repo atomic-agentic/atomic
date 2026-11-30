@@ -28,6 +28,7 @@ mod init;
 mod parks;
 mod prompt;
 mod runs;
+mod runtimes;
 mod settings;
 mod setup;
 mod show;
@@ -118,6 +119,9 @@ enum Command {
     Model(ModelCommand),
     /// Install atomic's authoring skills for a coding agent.
     Setup(setup::SetupArgs),
+    /// The embedded Deno runtime's packages: lock what scripts import.
+    #[command(subcommand)]
+    Runtimes(runtimes::RuntimesCommand),
     /// Run Codex's non-interactive mode on one prompt, in the working
     /// directory, under session permissions: Codex's own `exec` flags,
     /// output and exit codes. Give it first: `atomic exec [FLAGS] PROMPT`.
@@ -332,6 +336,19 @@ fn real_main() -> anyhow::Result<()> {
             }
             Ok(())
         });
+    }
+    // `atomic runtimes` keeps nothing in a project's state and starts no
+    // Codex: it writes the project's lockfile and atomic's package cache.
+    if let Some(Command::Runtimes(_)) = &cli.command {
+        let json = cli.json;
+        let Some(Command::Runtimes(command)) = cli.command else {
+            unreachable!("matched above")
+        };
+        if let Err(e) = runtimes::run(command, cli.project.as_deref(), json) {
+            failure::report(&failure::analyze(&e), json);
+            std::process::exit(1);
+        }
+        return Ok(());
     }
     // A run id outside its rule is refused before anything is made: no state
     // directory, no store, no Codex.
@@ -597,6 +614,9 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
             None => tokio::task::spawn_blocking(move || schemas(path)).await?,
         },
         Some(Command::Setup(args)) => setup::run(args),
+        Some(Command::Runtimes(_)) => {
+            unreachable!("`atomic runtimes` runs without a state directory")
+        }
         // Bare `atomic` outside a project (in one it serves it).
         None => {
             Cli::command().print_help()?;

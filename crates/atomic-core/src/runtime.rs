@@ -2807,16 +2807,17 @@ async fn run_script(
         // Relative to the manifest's directory, which the workspace's root
         // need not be (an embedded project's manifest is in `.atomic/`).
         let lock_path = manifest.deno_lock().map_err(refuse)?;
+        // The registry its packages were locked from names their folder in
+        // the package cache.
+        let registry = crate::deno::project_registry(manifest.root()).map_err(refuse)?;
         let settings = manifest.deno;
         let home = crate::state::base_dir().map_err(|e| refuse(e.to_string()))?;
         // Deno's permissions refuse the atomic home's private state, which
         // the sandbox denies too; npm packages load only from its cache.
         let state = home.join("private");
-        // The package cache, as Deno lays it out: its npm packages in `npm/`.
-        let packages = home.join("deno");
-        for dir in [&state, &packages] {
-            crate::state::private_dir(dir).map_err(|e| refuse(e.to_string()))?;
-        }
+        crate::state::private_dir(&state).map_err(|e| refuse(e.to_string()))?;
+        // The package cache `atomic runtimes lock` fills.
+        let packages = crate::deno::package_cache().map_err(refuse)?;
         // What its atom declares, and not the build caches' variables a
         // command's workspace gives it: a script installs nothing.
         let mut values: Vec<(String, String)> = declared_env(atom)
@@ -2843,6 +2844,7 @@ async fn run_script(
             env: values.iter().map(|(name, _)| name.clone()).collect(),
             lockfile: lock_path,
             allow_packages: settings.allow_packages,
+            registry,
             ..crate::deno::Declaration::default()
         };
         let mut request =

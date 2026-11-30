@@ -71,10 +71,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod child;
+mod lock;
+#[cfg(test)]
+mod lock_tests;
 #[cfg(test)]
 mod tests;
 
 pub use child::serve;
+pub use lock::serve as serve_lock;
 
 /// The argument that makes the atomic binary run one script on the embedded
 /// Deno runtime.
@@ -130,6 +134,11 @@ pub struct Declaration {
     /// import are theirs.
     #[serde(default)]
     pub allow_packages: Option<Vec<String>>,
+    /// The npm registry packages were locked from (the project's `.npmrc`
+    /// `registry`), which names their folder in the package cache; the
+    /// default registry when `None`.
+    #[serde(default)]
+    pub registry: Option<String>,
 }
 
 fn default_lockfile() -> PathBuf {
@@ -151,6 +160,7 @@ impl Default for Declaration {
             env: Vec::new(),
             sys: Vec::new(),
             allow_packages: None,
+            registry: None,
         }
     }
 }
@@ -164,6 +174,199 @@ pub(crate) struct Request {
     pub(crate) heap: usize,
     /// The CPU seconds the child may use, over all of its threads.
     pub(crate) cpu_seconds: u64,
+}
+
+/// The argument that makes the atomic binary lock a project's scripts'
+/// packages (`atomic runtimes lock`).
+pub const LOCK_ARG: &str = "__atomic-deno-lock";
+
+/// What `atomic runtimes lock` asks of its child: the scripts whose imports
+/// to lock, and where. Paths are absolute but `lockfile` and `entries`,
+/// which are relative to the project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockRequest {
+    /// The project root the scripts and the lockfile are inside.
+    pub project: PathBuf,
+    /// The lockfile to write, inside the project.
+    pub lockfile: PathBuf,
+    /// The package cache to fill, as a script's child reads it.
+    pub packages: PathBuf,
+    /// Each script's module, relative to the project.
+    pub entries: Vec<PathBuf>,
+    /// The registry to resolve from (the project's `.npmrc` `registry`);
+    /// the default registry when `None`.
+    pub registry: Option<String>,
+    /// No release published at or after this time, in seconds since the
+    /// Unix epoch, may be locked.
+    pub newest: i64,
+    /// When set, the only npm packages the scripts may import.
+    pub allow_packages: Option<Vec<String>>,
+}
+
+/// What a lock wrote: the lockfile and the packages it pins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Locked {
+    /// The lockfile, resolved.
+    pub lockfile: PathBuf,
+    /// Each package the lockfile pins, as `name@version`, sorted.
+    pub packages: Vec<String>,
+}
+
+/// The variable Deno's resolver reads the npm registry from.
+pub(crate) const REGISTRY_VARIABLE: &str = "NPM_CONFIG_REGISTRY";
+
+/// The npm registry the project at `dir` names in its `.npmrc`, `None` when
+/// it has no `.npmrc` or names none. Only `registry=<http or https URL>`
+/// is read; any other setting (a scope's registry, a token) is refused
+/// rather than ignored, since
+/// locking and running would not honour it. Comments and blank lines are
+/// passed over. An `.npmrc` that is there but cannot be read refuses.
+pub fn project_registry(dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join(".npmrc");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut registry = None;
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let refuse = |why: &str| format!("{}:{}: {why}", path.display(), index + 1);
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(refuse("not a `key=value` setting"));
+        };
+        if key.trim() != "registry" {
+            return Err(refuse(&format!(
+                "atomic reads only `registry` from .npmrc, not `{}`",
+                key.trim()
+            )));
+        }
+        let value = value.trim();
+        let url = url::Url::parse(value)
+            .map_err(|e| refuse(&format!("the registry {value:?} is not a URL: {e}")))?;
+        if !web_registry(&url) {
+            return Err(refuse(&format!(
+                "the registry {value:?} is not an http or https URL with a host and no credentials"
+            )));
+        }
+        let mut text = url.to_string();
+        if !text.ends_with('/') {
+            text.push('/');
+        }
+        registry = Some(text);
+    }
+    Ok(registry)
+}
+
+/// The package cache scripts load npm packages from and
+/// `atomic runtimes lock` fills: `<atomic home>/deno`, laid out as Deno lays
+/// out a cache (npm packages under `npm/<registry>/`), made private if it is
+/// missing.
+pub fn package_cache() -> Result<PathBuf, String> {
+    let packages = crate::state::base_dir()
+        .map_err(|e| e.to_string())?
+        .join("deno");
+    crate::state::private_dir(&packages).map_err(|e| e.to_string())?;
+    Ok(packages)
+}
+
+/// Whether `url` can name a registry: `http` or `https`, with a host, and
+/// no credentials, query or fragment.
+fn web_registry(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// How long a lock may take before its child is killed.
+const LOCK_TIME_LIMIT: Duration = Duration::from_secs(600);
+
+/// Lock `request`'s scripts' packages, in a child of this atomic binary
+/// ([`LOCK_ARG`]) with an environment of its own: `HOME` an empty
+/// directory, so no user `.npmrc` is read, the proxy variables this
+/// process has, and nothing else. The child resolves from the request's
+/// registry, refuses what the manifest's settings refuse, fills the package
+/// cache and writes the lockfile.
+pub fn lock(request: &LockRequest) -> Result<Locked, String> {
+    request.check()?;
+    let home = tempfile::tempdir_in(&request.packages)
+        .map_err(|e| format!("cannot make the lock's home directory: {e}"))?;
+    let program = std::env::current_exe()
+        .map_err(|e| format!("cannot find the atomic binary to lock with: {e}"))?;
+    let text = serde_json::to_string(request).map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(program);
+    command
+        .arg(LOCK_ARG)
+        .arg(text)
+        .env_clear()
+        .env(HOME, home.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for name in child::PROXY_VARIABLES
+        .iter()
+        .copied()
+        .chain(["NO_PROXY", "no_proxy"])
+    {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot start the lock: {e}"))?;
+    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let deadline = std::time::Instant::now() + LOCK_TIME_LIMIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!(
+                    "the lock did not finish within {} seconds",
+                    LOCK_TIME_LIMIT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("cannot wait for the lock: {e}"));
+            }
+        }
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    drop(home);
+    let status = status?;
+    let stderr = crate::redact::text(String::from_utf8_lossy(&stderr).trim()).into_owned();
+    if !status.success() {
+        return Err(if stderr.is_empty() {
+            format!("the lock failed ({status})")
+        } else {
+            stderr
+        });
+    }
+    serde_json::from_slice(&stdout)
+        .map_err(|e| format!("the lock reported nothing it locked ({e}): {stderr}"))
 }
 
 /// A declaration whose paths have been resolved and checked.
@@ -181,6 +384,7 @@ pub(crate) struct Checked {
     pub(crate) env: Vec<String>,
     pub(crate) sys: Vec<String>,
     pub(crate) allow_packages: Option<Vec<String>>,
+    pub(crate) registry: Option<String>,
 }
 
 /// The variable that always points at scratch.
@@ -200,7 +404,7 @@ fn resolve(what: &str, path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("cannot resolve the script's {what} {}: {e}", path.display()))
 }
 
-fn directory(what: &str, path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn directory(what: &str, path: &Path) -> Result<PathBuf, String> {
     let resolved = resolve(what, path)?;
     let metadata = std::fs::metadata(&resolved)
         .map_err(|e| format!("cannot read the script's {what} {}: {e}", path.display()))?;
@@ -249,27 +453,9 @@ impl Declaration {
                 ));
             }
         }
-        let inside_project = |what: &str, relative: &Path| -> Result<PathBuf, String> {
-            let joined = project.join(relative);
-            let parent = joined.parent().ok_or_else(|| {
-                format!("the script's {what} {} has no directory", joined.display())
-            })?;
-            let name = joined
-                .file_name()
-                .ok_or_else(|| format!("the script's {what} {} names no file", joined.display()))?;
-            let placed = resolve(what, parent)?.join(name);
-            if !placed.starts_with(&project) {
-                return Err(format!(
-                    "the script's {what} {} is outside the project {}",
-                    relative.display(),
-                    project.display()
-                ));
-            }
-            Ok(placed)
-        };
         let entry = resolve(
             "entry module",
-            &inside_project("entry module", &self.entry)?,
+            &inside_project(&project, "entry module", &self.entry)?,
         )?;
         if !entry.starts_with(&project) {
             return Err(format!(
@@ -278,36 +464,7 @@ impl Declaration {
                 project.display()
             ));
         }
-        let lockfile = inside_project("lockfile", &self.lockfile)?;
-        // A lockfile that is not there is an empty one; one that is there
-        // must resolve inside the project, and anything else refuses.
-        let lockfile = match std::fs::symlink_metadata(&lockfile) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => lockfile,
-            Err(e) => {
-                return Err(format!(
-                    "cannot read the script's lockfile {}: {e}",
-                    lockfile.display()
-                ));
-            }
-            Ok(_) => {
-                let resolved = resolve("lockfile", &lockfile)?;
-                if !resolved.starts_with(&project) {
-                    return Err(format!(
-                        "the script's lockfile {} is outside the project {}",
-                        self.lockfile.display(),
-                        project.display()
-                    ));
-                }
-                if !std::fs::metadata(&resolved).is_ok_and(|m| m.is_file()) {
-                    return Err(format!(
-                        "the script's lockfile {} is not a file",
-                        self.lockfile.display()
-                    ));
-                }
-                check_lockfile(&resolved)?;
-                resolved
-            }
-        };
+        let lockfile = lockfile_in(&project, &self.lockfile)?;
         // Scratch is writable, so it may not hold, or be held by, anything
         // read as code or data the script did not write.
         for (what, path) in [("project", &project), ("package cache", &packages)]
@@ -351,7 +508,62 @@ impl Declaration {
             env,
             sys: self.sys.clone(),
             allow_packages: self.allow_packages.clone(),
+            registry: self.registry.clone(),
         })
+    }
+}
+
+/// `relative`, joined to `project` (already resolved), with its directory
+/// resolved through its links, refused unless that is inside the project.
+fn inside_project(project: &Path, what: &str, relative: &Path) -> Result<PathBuf, String> {
+    let joined = project.join(relative);
+    let parent = joined
+        .parent()
+        .ok_or_else(|| format!("the script's {what} {} has no directory", joined.display()))?;
+    let name = joined
+        .file_name()
+        .ok_or_else(|| format!("the script's {what} {} names no file", joined.display()))?;
+    let placed = resolve(what, parent)?.join(name);
+    if !placed.starts_with(project) {
+        return Err(format!(
+            "the script's {what} {} is outside the project {}",
+            relative.display(),
+            project.display()
+        ));
+    }
+    Ok(placed)
+}
+
+/// The lockfile at `relative` in `project` (already resolved): inside the
+/// project where its links lead. A lockfile that is not there is an empty
+/// one; one that is there must be a file whose npm packages stay inside the
+/// package cache ([`check_lockfile`]), and anything else refuses.
+pub(crate) fn lockfile_in(project: &Path, relative: &Path) -> Result<PathBuf, String> {
+    let lockfile = inside_project(project, "lockfile", relative)?;
+    match std::fs::symlink_metadata(&lockfile) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(lockfile),
+        Err(e) => Err(format!(
+            "cannot read the script's lockfile {}: {e}",
+            lockfile.display()
+        )),
+        Ok(_) => {
+            let resolved = resolve("lockfile", &lockfile)?;
+            if !resolved.starts_with(project) {
+                return Err(format!(
+                    "the script's lockfile {} is outside the project {}",
+                    relative.display(),
+                    project.display()
+                ));
+            }
+            if !std::fs::metadata(&resolved).is_ok_and(|m| m.is_file()) {
+                return Err(format!(
+                    "the script's lockfile {} is not a file",
+                    relative.display()
+                ));
+            }
+            check_lockfile(&resolved)?;
+            Ok(resolved)
+        }
     }
 }
 

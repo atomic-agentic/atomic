@@ -1,0 +1,1 @@
+lock-allow-packages|crates/atomic-core/src/deno/lock.rs|        if let Some(allow) = allow|        if let Some(allow) = None::<&[String]> // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::a_package_outside_allow_packages_is_refused_at_lock

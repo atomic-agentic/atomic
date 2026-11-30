@@ -250,6 +250,22 @@ fn keep_only_declared_env(checked: &Checked) {
     }
     // SAFETY: as above.
     unsafe { std::env::set_var(HOME, &checked.scratch) };
+    // The registry the packages were locked from, which names their folder
+    // in the package cache. Its variable cannot be declared
+    // (`NPM_CONFIG_`), and Deno's permissions keep it from the script.
+    use_registry(checked.registry.as_deref());
+}
+
+/// Points this process's npm resolver at `registry`, or at the default
+/// registry. Only while the process has one thread: a child calls it before
+/// it starts its runtime.
+pub(crate) fn use_registry(registry: Option<&str>) {
+    match registry {
+        // SAFETY: the caller is single-threaded (see above).
+        Some(registry) => unsafe { std::env::set_var(super::REGISTRY_VARIABLE, registry) },
+        // SAFETY: as above.
+        None => unsafe { std::env::remove_var(super::REGISTRY_VARIABLE) },
+    }
 }
 
 /// The variables among `names` to drop: every one the declaration does not

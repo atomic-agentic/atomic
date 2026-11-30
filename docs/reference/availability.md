@@ -628,10 +628,14 @@ standard input, are part of the v0.1 `atomic run`. `atomic curl` arrives with
 the HTTP API in v0.5. [Code on the Deno runtime](../guides/scripts-and-cloud-sdks.md) is partly
 built: an exec atom's [`exec.script`](atom-files.md#scripts-on-the-embedded-deno-runtime)
 runs on Linux, with `env`, `network.allow` and `effects`, and the manifest's
-`runtime.deno.lock` and `allow_packages`. Separate SDK scripts, `.atom.ts`
-code atoms, the atom's `runtime.deno` and the manifest's other
-`runtime.deno` settings, named credentials, `atomic runtimes lock` and
-`atomic test` are planned for v0.7. The runtime they run on is
+`runtime.deno.lock`, `minimum_dependency_age` and `allow_packages`.
+[`atomic runtimes lock`](cli.md#lock-a-projects-script-packages) is built for
+exec scripts: it writes the lockfile from the npm packages they import,
+resolved from the registry the project's `.npmrc` names under the minimum age
+and the allowed packages, and fills the package cache their runs load from.
+Separate SDK scripts, `.atom.ts` code atoms (and locking their imports), the
+atom's `runtime.deno` and the manifest's other `runtime.deno` settings,
+named credentials and `atomic test` are planned for v0.7. The runtime they run on is
 built for Unix and tested on Linux: Deno's runtime crates, embedded in the
 atomic binary, run a script in a child process of atomic with Deno's
 permissions built from a declaration (the hosts it may reach, the variables
