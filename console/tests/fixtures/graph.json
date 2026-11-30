@@ -67,6 +67,12 @@
         "title": "Held item",
         "status": "open",
         "excerpt": "Implementation body"
+      },
+      {
+        "id": "bd-done",
+        "title": "Finished <b>work</b>",
+        "status": "closed",
+        "excerpt": "Traced the quartz lantern regression <img src=x onerror=alert(1)> broke the <b>preview</b> Escape & keep"
       }
     ]
   },
