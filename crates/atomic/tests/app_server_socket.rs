@@ -816,6 +816,9 @@ const ADMIN_WORDS: &[&str] = &[
 /// Codex's own under none, so the checks over its list see both.
 #[test]
 fn offered_tools_reads_namespaced_and_plain_tools() {
+    // Every test of this sandbox suite needs the sandbox, as
+    // backends-check.sh holds them to, though this one reads no command.
+    support::require_sandbox();
     let request = json!({"tools": [
         {"type": "function", "name": "exec_command"},
         {"type": "namespace", "name": "mcp__atomic", "tools": [{"name": "graph_ready"}]},
