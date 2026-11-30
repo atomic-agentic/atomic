@@ -140,8 +140,9 @@ impl BindError {
 /// bind does, so connections an earlier console left in TIME_WAIT do not
 /// make the port busy. Port 0, any free port, holds nothing to probe. A
 /// machine with no IPv6 has no IPv6 wildcard to hold; any other failure is
-/// an error. On Linux the probe only says first what the bind would. Not
-/// on Windows, whose sockets share ports by rules of their own.
+/// an error. A listener on loopback alone also holds the port for the
+/// console, even when it listens in the other address family. Windows
+/// sockets share ports by rules of their own.
 #[cfg(unix)]
 fn wildcard_holds(port: u16) -> std::io::Result<bool> {
     use socket2::{Domain, Protocol, Socket, Type};
@@ -781,6 +782,31 @@ mod tests {
         match Console::bind(addr) {
             Err(BindError::InUse(refused)) => assert_eq!(refused, addr),
             other => panic!("{addr} was not refused as in use: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listener_on_either_loopback_address_reserves_the_console_port() {
+        let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        for (held, wanted) in [(v6, v4), (v4, v6)] {
+            let listener = match std::net::TcpListener::bind((held, 0)) {
+                Ok(listener) => listener,
+                Err(e) if held.is_ipv6() && no_ipv6(&e) => {
+                    eprintln!("IPv6 loopback is unavailable: {e}");
+                    return;
+                }
+                Err(e) => panic!("cannot listen on {held}: {e}"),
+            };
+            let addr = SocketAddr::new(wanted, listener.local_addr().expect("its address").port());
+            match Console::bind(addr) {
+                Err(BindError::InUse(refused)) => assert_eq!(refused, addr),
+                other => panic!("the listener on {held} did not reserve {addr}: {other:?}"),
+            }
+            drop(listener);
+            let console = Console::bind(addr).expect("the released port is available");
+            assert_eq!(console.addr, addr);
         }
     }
 
