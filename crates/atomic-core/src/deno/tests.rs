@@ -2356,10 +2356,50 @@ fn the_project_imports_only_the_packages_the_manifest_allows() {
     assert_eq!(fixture.answer(&allowed)["out"], "padded:x");
     let mut refused = fixture.declaration.clone();
     refused.allow_packages = Some(vec!["npm:@aws-sdk/*".into()]);
-    let stderr = fixture.refusal(&refused);
+    // The lockfile pins it, which is refused before the script starts.
+    let error = command(&refused, LIMIT).expect_err("refused");
+    assert_eq!(
+        error,
+        format!(
+            "the script's lockfile {} pins npm:left-pad, which the manifest's runtime.deno.allow_packages does not allow",
+            fixture.path("project/deno.lock").display()
+        )
+    );
+}
+
+// A package the lockfile pins only as another's dependency is the
+// dependency's: the project's own modules may not import it unless the
+// manifest allows it, though the lockfile's top level passes the list.
+#[test]
+fn the_project_cannot_import_a_dependency_the_manifest_does_not_allow() {
+    let fixture = Fixture::new("allow-transitive");
+    for (name, version) in [("wrapper", "1.0.0"), ("inner", "1.0.0")] {
+        put(
+            &fixture,
+            &format!("packages/npm/registry.npmjs.org/{name}/{version}/package.json"),
+            &format!(r#"{{"name": "{name}", "version": "{version}", "main": "index.js"}}"#),
+        );
+        put(
+            &fixture,
+            &format!("packages/npm/registry.npmjs.org/{name}/{version}/index.js"),
+            &format!("module.exports = '{name}';\n"),
+        );
+    }
+    let integrity = "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQEm4RDyZ8xYrOZ8CrBK8KVYAEJ7SdUf7Om6uWs1JvhBcP3fpA==";
+    std::fs::write(
+        fixture.root.join("project/deno.lock"),
+        format!(
+            r#"{{"version": "5", "specifiers": {{"npm:wrapper@1.0.0": "1.0.0"}}, "npm": {{"wrapper@1.0.0": {{"integrity": "{integrity}", "dependencies": ["inner"]}}, "inner@1.0.0": {{"integrity": "{integrity}"}}}}}}"#
+        ),
+    )
+    .expect("lock");
+    fixture.script("import inner from \"npm:inner@1.0.0\";\nconsole.log(inner);\n");
+    let mut declaration = fixture.declaration.clone();
+    declaration.allow_packages = Some(vec!["npm:wrapper".into()]);
+    let stderr = fixture.refusal(&declaration);
     assert!(
         stderr.contains(
-            "atomic: the script imports npm:left-pad, which the manifest's runtime.deno.allow_packages does not allow"
+            "atomic: the script imports npm:inner, which the manifest's runtime.deno.allow_packages does not allow"
         ),
         "{stderr}"
     );

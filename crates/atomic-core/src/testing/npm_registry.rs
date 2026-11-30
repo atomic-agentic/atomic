@@ -51,6 +51,16 @@ pub struct FakeRegistry {
     port: u16,
     requests: Arc<AtomicUsize>,
     packages: Arc<Mutex<BTreeMap<String, Vec<Release>>>>,
+    served: Arc<Mutex<Served>>,
+}
+
+/// How the registry answers besides its packages.
+#[derive(Default)]
+struct Served {
+    /// The host its packuments name in tarball URLs; `127.0.0.1` unless set.
+    tarball_host: Option<String>,
+    /// Paths answered with a redirect to a location.
+    redirects: BTreeMap<String, String>,
 }
 
 impl FakeRegistry {
@@ -60,15 +70,16 @@ impl FakeRegistry {
         let port = listener.local_addr().expect("its address").port();
         let requests = Arc::new(AtomicUsize::new(0));
         let packages = Arc::new(Mutex::new(packages));
+        let served = Arc::new(Mutex::new(Served::default()));
         let counted = requests.clone();
-        let served = packages.clone();
+        let (held, how) = (packages.clone(), served.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let counted = counted.clone();
-                let served = served.clone();
+                let (held, how) = (held.clone(), how.clone());
                 std::thread::spawn(move || {
-                    let _ = answer(stream, port, &served, &counted);
+                    let _ = answer(stream, port, &held, &how, &counted);
                 });
             }
         });
@@ -76,6 +87,7 @@ impl FakeRegistry {
             port,
             requests,
             packages,
+            served,
         }
     }
 
@@ -96,6 +108,21 @@ impl FakeRegistry {
         self.requests.load(Ordering::SeqCst)
     }
 
+    /// Name `host` (with the registry's port) in the tarball URLs of the
+    /// packuments it serves from now on.
+    pub fn tarball_host(&self, host: &str) {
+        self.served.lock().expect("served").tarball_host = Some(host.to_owned());
+    }
+
+    /// Answer `path` (such as `/aged`) with a redirect to `location`.
+    pub fn redirect(&self, path: &str, location: &str) {
+        self.served
+            .lock()
+            .expect("served")
+            .redirects
+            .insert(path.to_owned(), location.to_owned());
+    }
+
     /// Adds or replaces a package's releases.
     pub fn set(&self, name: &str, releases: Vec<Release>) {
         self.packages
@@ -109,6 +136,7 @@ fn answer(
     stream: std::net::TcpStream,
     port: u16,
     packages: &Mutex<BTreeMap<String, Vec<Release>>>,
+    served: &Mutex<Served>,
     requests: &AtomicUsize,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -122,6 +150,24 @@ fn answer(
         }
     }
     requests.fetch_add(1, Ordering::SeqCst);
+    let (tarball_host, redirect) = {
+        let served = served.lock().expect("served");
+        (
+            served
+                .tarball_host
+                .clone()
+                .unwrap_or_else(|| "127.0.0.1".to_owned()),
+            served.redirects.get(&path).cloned(),
+        )
+    };
+    if let Some(location) = redirect {
+        let mut stream = stream;
+        write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        return stream.flush();
+    }
     let packages = packages.lock().expect("packages").clone();
     let path = percent_decode(path.trim_start_matches('/'));
     let (status, body, kind) = match path.split_once("/-/") {
@@ -132,7 +178,7 @@ fn answer(
         None => match packages.get(&path) {
             Some(releases) => (
                 "200 OK",
-                packument(port, &path, releases).into_bytes(),
+                packument(&tarball_host, port, &path, releases).into_bytes(),
                 "application/json",
             ),
             None => ("404 Not Found", b"{}".to_vec(), "application/json"),
@@ -165,7 +211,7 @@ fn tarball_for(
     })
 }
 
-fn packument(port: u16, name: &str, releases: &[Release]) -> String {
+fn packument(host: &str, port: u16, name: &str, releases: &[Release]) -> String {
     let base = name.rsplit('/').next().unwrap_or(name);
     let mut versions = serde_json::Map::new();
     let mut time = serde_json::Map::new();
@@ -177,7 +223,7 @@ fn packument(port: u16, name: &str, releases: &[Release]) -> String {
                 "name": name,
                 "version": release.version,
                 "dist": {
-                    "tarball": format!("http://127.0.0.1:{port}/{name}/-/{base}-{}.tgz", release.version),
+                    "tarball": format!("http://{host}:{port}/{name}/-/{base}-{}.tgz", release.version),
                     "integrity": integrity,
                 },
             }),

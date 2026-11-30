@@ -306,6 +306,12 @@ none), and:
   a release that is younger, or that the registry gives no publish time for,
   among everything the lockfile pins, the packages' own dependencies
   included;
+- refuses a lockfile that pins, at its top level, a package
+  `allow_packages` does not cover (a pin added by hand, or left from before
+  the list), and any package with no `sha512` integrity to check its tarball
+  against;
+- fetches only from the registry's origin: a tarball a packument or the
+  lockfile names on another host is refused, and so is a redirect off it;
 - keeps what the lockfile already pins, and writes the lockfile only when
   it changes, so a second lock leaves it byte for byte as it was;
 - puts the packages in atomic's package cache, `<atomic home>/deno/npm/`,
@@ -321,7 +327,8 @@ metadata it read may be).
 
 `.npmrc` may set only `registry`: a scope's registry, a token or any other
 setting is refused rather than ignored, and so is a registry URL with
-credentials in it. A script's run reads the same `.npmrc`, since the
+credentials in it, or one that is not `https` (plain `http` is accepted only
+to this machine's loopback). A script's run reads the same `.npmrc`, since the
 registry names the packages' folder in the cache. The lock runs on this
 machine, outside any sandbox, in a child process of atomic with an empty
 `HOME`, so a user `.npmrc` is not read; the proxy variables (`HTTPS_PROXY`,

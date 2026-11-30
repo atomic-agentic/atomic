@@ -105,6 +105,8 @@ deno_config = { version = "=0.110.0", features = ["workspace"] }
 deno_graph = { version = "=0.111.1", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 tempfile = "=3.27.0"
+# The lockfile's resolution, as deno_npm_installer reads it.
+deno_npm = "=0.72.0"
 sys_traits = { version = "0.1.28", features = ["real", "libc", "getrandom"] }
 async-trait = "0.1"
 # The address ranges the embedded runtime guards, as deno_permissions takes them.

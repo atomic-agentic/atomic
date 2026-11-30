@@ -250,7 +250,7 @@ pub fn project_registry(dir: &Path) -> Result<Option<String>, String> {
             .map_err(|e| refuse(&format!("the registry {value:?} is not a URL: {e}")))?;
         if !web_registry(&url) {
             return Err(refuse(&format!(
-                "the registry {value:?} is not an http or https URL with a host and no credentials"
+                "the registry {value:?} is not an https URL (or http to this machine) with a host and no credentials"
             )));
         }
         let mut text = url.to_string();
@@ -274,10 +274,21 @@ pub fn package_cache() -> Result<PathBuf, String> {
     Ok(packages)
 }
 
-/// Whether `url` can name a registry: `http` or `https`, with a host, and
-/// no credentials, query or fragment.
+/// Whether `url` can name a registry: `https`, or `http` to this machine's
+/// loopback only, with a host, and no credentials, query or fragment.
 fn web_registry(url: &url::Url) -> bool {
-    matches!(url.scheme(), "http" | "https")
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name == "localhost",
+        None => false,
+    };
+    let secure = match url.scheme() {
+        "https" => true,
+        "http" => loopback,
+        _ => false,
+    };
+    secure
         && url.host_str().is_some()
         && url.username().is_empty()
         && url.password().is_none()
@@ -465,6 +476,9 @@ impl Declaration {
             ));
         }
         let lockfile = lockfile_in(&project, &self.lockfile)?;
+        if let Some(allow) = &self.allow_packages {
+            check_lockfile_allowed(&lockfile, allow)?;
+        }
         // Scratch is writable, so it may not hold, or be held by, anything
         // read as code or data the script did not write.
         for (what, path) in [("project", &project), ("package cache", &packages)]
@@ -600,6 +614,59 @@ fn check_lockfile(path: &Path) -> Result<(), String> {
         if !npm_package_id(id) {
             return Err(format!(
                 "the script's lockfile {} names the npm package {id:?}, which is not a package's name and version",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a lockfile, when there is one, whose top-level npm specifiers
+/// name a package `allow` does not cover: a pin added by hand, or left from
+/// before the list, would otherwise be in the package cache and loadable.
+fn check_lockfile_allowed(path: &Path, allow: &[String]) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot read the script's lockfile {}: {e}",
+                path.display()
+            ));
+        }
+    };
+    let doc: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("the script's lockfile {} is not JSON: {e}", path.display()))?;
+    let specifiers = match doc.get("version").and_then(serde_json::Value::as_str) {
+        Some("4" | "5") => doc.get("specifiers"),
+        Some("3") => doc.get("packages").and_then(|p| p.get("specifiers")),
+        Some("2") => doc.get("npm").and_then(|n| n.get("specifiers")),
+        version => return Err(unknown_lockfile_version(path, version)),
+    };
+    let Some(specifiers) = specifiers else {
+        return Ok(());
+    };
+    let specifiers = specifiers.as_object().ok_or_else(|| {
+        format!(
+            "the script's lockfile {} has specifiers that are not an object",
+            path.display()
+        )
+    })?;
+    for specifier in specifiers.keys() {
+        let Some(rest) = specifier.strip_prefix("npm:") else {
+            continue;
+        };
+        let name = match rest.strip_prefix('@') {
+            Some(scoped) => scoped.split_once('@').map(|(name, _)| format!("@{name}")),
+            None => rest.split_once('@').map(|(name, _)| name.to_owned()),
+        }
+        .unwrap_or_else(|| rest.to_owned());
+        if !allow
+            .iter()
+            .any(|pattern| crate::project::package_allowed(pattern, &name))
+        {
+            return Err(format!(
+                "the script's lockfile {} pins npm:{name}, which the manifest's runtime.deno.allow_packages does not allow",
                 path.display()
             ));
         }
