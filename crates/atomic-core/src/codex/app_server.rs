@@ -4404,6 +4404,7 @@ mod tests {
                     also: Vec::new(),
                 }),
                 project: dir.join("project"),
+                client_dir: None,
                 denied: Vec::new(),
                 temps: Mutex::new(Vec::new()),
             };
