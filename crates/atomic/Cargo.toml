@@ -62,7 +62,7 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 atomic-core = { workspace = true, features = ["fake-model", "failpoints", "compiler-in-tests", "deno-unconfined-tests"] }
 atomic-durable = { workspace = true, features = ["failpoints"] }
 sqlx = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "io-util", "process"] }
 
 [lib]
 # Workflows written in Rust, which the binary and its tests share.
