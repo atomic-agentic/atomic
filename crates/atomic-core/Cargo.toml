@@ -28,6 +28,10 @@ fake-model = ["dep:tokio-rustls", "dep:codex-app-server-client"]
 # reach this machine's loopback interface on any port, for the sandbox suites
 # that serve on it. Never in a build that runs atoms.
 exec-loopback-tests = []
+# atomic_core::deno::run and run_command, which start a script's child with
+# no OS sandbox, for the suites that test the runtime itself; atoms run
+# scripts only through run_confined. Never in a build that runs atoms.
+deno-unconfined-tests = []
 # A test binary that links atomic-core serves as the Astro compiler's child
 # process, as the atomic binary does, so other crates' tests can compile atoms
 # in-process. For other crates' tests; never in a release build.

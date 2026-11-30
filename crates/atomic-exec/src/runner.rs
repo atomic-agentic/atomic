@@ -539,6 +539,13 @@ impl ExecutionBackend for ProcessRunner {
         self.workspaces.exchange(workspace)
     }
 
+    /// As [`run`](ExecutionBackend::run), once its workspaces' backend's
+    /// confinement has been seen to work here; with none, refused.
+    fn run_confined(&self, command: &Command) -> Result<Completed, ExecError> {
+        self.workspaces.verified_confinement(command)?;
+        self.run(command)
+    }
+
     /// The command is confined here, before it crosses, as its workspaces'
     /// backend confines it: the runner runs what it is sent.
     fn run(&self, command: &Command) -> Result<Completed, ExecError> {
