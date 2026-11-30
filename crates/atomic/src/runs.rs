@@ -1321,7 +1321,11 @@ pub async fn serve(
     // client or a bare `atomic` finds it at the project's link before any
     // atom runs. One that cannot start is said: an atom's turn tries again.
     // `scripts/controls/serve-hosts-app-server.row` switches this off.
-    let hosted = match engine.host_app_server().await {
+    // Bare `atomic` opening Codex's terminal client reports the directory it
+    // opens it in trusted, so that the client asks no one (it would save the
+    // answer with a configuration write).
+    let client_dir = terminal.then(|| crate::client::session_dir(&state));
+    let hosted = match engine.host_app_server(client_dir.as_deref()).await {
         Ok(()) => {
             if cfg!(unix) {
                 atomic_core::redact::Line::new()

@@ -477,8 +477,13 @@ impl Engine {
     /// them does, so that it answers at the project's link (see
     /// `atomic_core::codex::APP_SERVER_LINK`) for as long as this process
     /// runs.
-    pub async fn host_app_server(&self) -> anyhow::Result<()> {
-        atomic_core::runtime::host_app_server(&self.codex, &self.denied_scratch).await
+    /// `client_dir` is the directory bare `atomic` opens Codex's terminal
+    /// client in, when this process does.
+    pub async fn host_app_server(
+        &self,
+        client_dir: Option<&std::path::Path>,
+    ) -> anyhow::Result<()> {
+        atomic_core::runtime::host_app_server(&self.codex, &self.denied_scratch, client_dir).await
     }
 
     /// The model its Codex atoms, and the app-server it hosts, use.

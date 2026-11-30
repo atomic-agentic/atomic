@@ -331,6 +331,9 @@ pub(super) struct SessionPlan {
     denied: Vec<PathBuf>,
     /// Each session's own temporary directory, kept while the server runs.
     temps: Mutex<Vec<TurnTemp>>,
+    /// The directory below the project's root that bare `atomic` opens Codex's
+    /// terminal client in, reported trusted as the root is.
+    client_dir: Option<PathBuf>,
 }
 
 /// How a thread another client starts is configured.
@@ -370,6 +373,9 @@ fn sessions(plan: &ServerPlan<'_>) -> Sessions {
         project: project.to_owned(),
         denied: plan.denied.to_vec(),
         temps: Mutex::new(Vec::new()),
+        client_dir: plan
+            .client_dir
+            .and_then(|dir| client_dir_inside(project, dir)),
     }))
 }
 
@@ -443,6 +449,16 @@ fn session_root_markers(project: &Path) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+/// `dir`, the directory bare `atomic` opens its client in, as the server
+/// reports it trusted: only a directory inside `project`, below its root, as
+/// a session's directory resolves it ([`session_dir`]); the root itself, one
+/// outside, or one that does not resolve, none.
+fn client_dir_inside(project: &Path, dir: &Path) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(project).ok()?;
+    let dir = session_dir(project, dir.to_str());
+    (dir != root && dir.starts_with(&root)).then_some(dir)
 }
 
 /// The directory a session works in: the one its `thread/start` names, when
@@ -1174,6 +1190,9 @@ pub(super) struct ServerPlan<'a> {
     /// state, the Codex home (see `windows_socket_dir`).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) windows_sockets_in: &'a Path,
+    /// The directory bare `atomic` opens Codex's terminal client in, when
+    /// this process does: reported trusted too, if inside the project.
+    pub(super) client_dir: Option<&'a Path>,
 }
 
 impl Hosted {
@@ -1637,14 +1656,14 @@ async fn is_dead_codex_socket(_target: &Path) -> bool {
 /// says so: every thread's is atomic's, built for it.
 fn server_overrides(
     config: &Config,
-    project: Option<&Path>,
+    project: Option<(&Path, Option<&Path>)>,
 ) -> codex_utils_cli::CliConfigOverrides {
     let mut raw_overrides = vec![format!(
         "chatgpt_base_url={}",
         Value::String(config.chatgpt_base_url.clone())
     )];
-    if let Some(project) = project {
-        raw_overrides.extend(trust_overrides(project));
+    if let Some((project, client_dir)) = project {
+        raw_overrides.extend(trust_overrides(project, client_dir));
     }
     let provider = &config.model_provider;
     // `scripts/controls/hosted-server-provider.row` switches this off.
@@ -1673,19 +1692,22 @@ fn server_overrides(
 /// The project whose root the server reports as trusted: a session's, on a
 /// server that builds sessions; none on one an atom's turn started, or one
 /// that refuses or derives them.
-fn trusted_project(sessions: &Sessions) -> Option<&Path> {
+fn trusted_project(sessions: &Sessions) -> Option<(&Path, Option<&Path>)> {
     match sessions {
-        Sessions::Built(plan) => Some(plan.project.as_path()),
+        Sessions::Built(plan) => Some((plan.project.as_path(), plan.client_dir.as_deref())),
         Sessions::Derived | Sessions::Refused(_) => None,
     }
 }
 
 /// The server's settings that report `project`'s root, as a session's
-/// directory resolves it ([`session_dir`]), trusted: the whole `projects`
-/// table, since a key path cannot name a directory (it splits on `.`), and,
-/// where the root holds atomic's manifest, markers that make it the project
-/// of a directory below it ([`session_root_markers`]).
-fn trust_overrides(project: &Path) -> Vec<String> {
+/// directory resolves it ([`session_dir`]), trusted, and `client_dir`, a
+/// directory below it bare `atomic` opens its client in: Codex's client
+/// attached to a server asks about its own directory exactly, not the
+/// project it is in. They are the whole `projects` table, since a key path
+/// cannot name a directory (it splits on `.`), and, where the root holds
+/// atomic's manifest, markers that make it the project of a directory below
+/// it ([`session_root_markers`]).
+fn trust_overrides(project: &Path, client_dir: Option<&Path>) -> Vec<String> {
     use codex_config::TomlValue;
     let root = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_owned());
     let table = |key: String, value: TomlValue| {
@@ -1695,13 +1717,17 @@ fn trust_overrides(project: &Path) -> Vec<String> {
         }
         table
     };
-    let projects = table(
-        root.display().to_string(),
+    let trusted = || {
         table(
             "trust_level".to_owned(),
             TomlValue::String("trusted".into()),
-        ),
-    );
+        )
+    };
+    let mut projects = table(root.display().to_string(), trusted());
+    // `scripts/controls/client-dir-trusted.row` switches this off.
+    if let (Some(dir), TomlValue::Table(entries)) = (client_dir, &mut projects) {
+        entries.insert(dir.display().to_string(), trusted());
+    }
     let mut overrides = vec![format!("projects={projects}")];
     let markers = session_root_markers(&root);
     if !markers.is_empty() {
@@ -2149,6 +2175,7 @@ pub async fn person_shell_command(
         project: None,
         denied: &[],
         windows_sockets_in: home,
+        client_dir: None,
     })
     .await?;
     let mut config = new_config(&endpoint, home, cwd, CodexPaths::without_helpers().0).await?;
@@ -2325,6 +2352,7 @@ mod tests {
             project: None,
             denied: &[],
             windows_sockets_in: home,
+            client_dir: None,
         })
         .await
         .expect("a hosted app-server")
@@ -2359,6 +2387,7 @@ mod tests {
                 project: None,
                 denied: &[],
                 windows_sockets_in: &home,
+                client_dir: None,
             })
             .await;
             std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))
@@ -3014,6 +3043,7 @@ mod tests {
             instructions: Arc::new(NoHostInstructions),
             socket_dir: &dir.join("state"),
             windows_sockets_in: &dir.join("state"),
+            client_dir: None,
             guard: &guard,
             project: None,
             denied: &[],
@@ -3179,7 +3209,7 @@ mod tests {
         let root = std::fs::canonicalize(&project).expect("the root");
         let parsed = |project: &Path| {
             codex_utils_cli::CliConfigOverrides {
-                raw_overrides: trust_overrides(project),
+                raw_overrides: trust_overrides(project, None),
             }
             .parse_overrides()
             .expect("overrides")
@@ -3198,6 +3228,29 @@ mod tests {
             serde_json::to_value(&with[1].1).expect("json"),
             json!(["atomic.yaml", ".atomic/atomic.yaml"])
         );
+        // With the directory below the root bare atomic opens its client in,
+        // that one too, and nothing else.
+        std::fs::create_dir_all(project.join("src")).expect("a directory");
+        let inside = client_dir_inside(&project, &project.join("src")).expect("inside");
+        assert_eq!(inside, root.join("src"));
+        let both = codex_utils_cli::CliConfigOverrides {
+            raw_overrides: trust_overrides(&project, Some(&inside)),
+        }
+        .parse_overrides()
+        .expect("overrides");
+        assert_eq!(
+            serde_json::to_value(&both[0].1).expect("json"),
+            json!({
+                root.display().to_string(): { "trust_level": "trusted" },
+                root.join("src").display().to_string(): { "trust_level": "trusted" },
+            })
+        );
+        // The root itself, a directory outside the project, and one that
+        // does not resolve add nothing.
+        std::fs::create_dir_all(dir.join("outside")).expect("a directory");
+        for dir in [project.clone(), dir.join("outside"), project.join("gone")] {
+            assert_eq!(client_dir_inside(&project, &dir), None, "{}", dir.display());
+        }
     }
 
     /// A session's configuration, as atomic builds it for a thread another

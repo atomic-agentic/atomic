@@ -5368,6 +5368,7 @@ pub async fn host_app_server(
     guard: &StateGuard,
     project: &Path,
     denied: &[PathBuf],
+    client_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
     if endpoint.sign_in.is_some() {
         crate::signin::protected()?;
@@ -5384,6 +5385,7 @@ pub async fn host_app_server(
         project: Some(project),
         denied,
         windows_sockets_in: windows_sockets_in(guard, codex_home),
+        client_dir,
     })
     .await
     .map(drop)
@@ -5631,6 +5633,7 @@ where
         project: None,
         denied: &spec.denied,
         windows_sockets_in: windows_sockets_in(guard, codex_home),
+        client_dir: None,
     })
     .await?;
     if endpoint.sign_in.is_some() && hosted.auth().auth().await.is_none() {

@@ -441,6 +441,12 @@ server only while it runs. Another process that runs atoms without the lock,
 such as `atomic eval`, keeps its server under its own name,
 `app-server-<pid>-<n>.sock`, beside it.
 
+The server reports the project's root as a trusted folder, and, when bare
+`atomic` opens its client below the root, that directory too, so Codex's
+client does not ask whether to trust them; nothing is written for it. Start
+a stock `codex --remote` client at the project's root: in any other directory
+it asks whether to trust that folder before it opens a session.
+
 Windows has no such link. There each server's socket is `<pid>-<n>.sock` in
 the `app-server` directory of the atomic home's `private` directory, which
 only the current user can open: atomic makes it owned by that user, with a

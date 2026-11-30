@@ -552,7 +552,7 @@ fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
         let scratch = dir.join("scratch-root");
         std::fs::create_dir_all(&scratch).unwrap();
         std::fs::write(scratch.join("left.txt"), "SCRATCH-CANARY\n").unwrap();
-        atomic_core::runtime::host_app_server(&runtime, std::slice::from_ref(&scratch))
+        atomic_core::runtime::host_app_server(&runtime, std::slice::from_ref(&scratch), None)
             .await
             .unwrap();
         let link = state.join(atomic_core::codex::APP_SERVER_LINK);
@@ -826,7 +826,7 @@ fn a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not() {
         std::fs::write(project.join("atomic.yaml"), "atomic: 1\nname: notes\n").unwrap();
         std::fs::write(project.join("AGENTS.md"), ROOT).unwrap();
         std::fs::write(src.join("AGENTS.md"), SRC).unwrap();
-        atomic_core::runtime::host_app_server(&runtime, &[])
+        atomic_core::runtime::host_app_server(&runtime, &[], None)
             .await
             .unwrap();
         let link = state.join(atomic_core::codex::APP_SERVER_LINK);
@@ -921,7 +921,7 @@ fn a_session_keeps_what_atomic_gave_it() {
         let (dir, state, runtime) = sandboxed("session-kept", &model);
         let outside = dir.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
-        atomic_core::runtime::host_app_server(&runtime, &[])
+        atomic_core::runtime::host_app_server(&runtime, &[], None)
             .await
             .unwrap();
         let link = state.join(atomic_core::codex::APP_SERVER_LINK);
