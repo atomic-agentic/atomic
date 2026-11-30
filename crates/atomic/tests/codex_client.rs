@@ -1078,6 +1078,12 @@ fn bare_atomic_on_a_terminal_opens_codexs_client_on_its_own_app_server() {
         "{text}"
     );
     assert!(text.contains("atomic serve: console at http://"), "{text}");
+    // The project's root is trusted as the server reports it: the client
+    // asks no one, so writes no configuration and reloads no thread.
+    assert!(
+        !text.contains("Trust this folder?"),
+        "the client asked whether to trust the session's folder: {text}"
+    );
     assert!(
         prompted,
         "the client drew its composer after {opening:?}: {text}"
@@ -1178,6 +1184,12 @@ fn a_second_bare_atomic_opens_codexs_client_on_the_holders_app_server() {
     assert!(
         text.contains("atomic: this project's runs are being executed already"),
         "{text}"
+    );
+    // The project's root is trusted as the server reports it: the client
+    // asks no one, so writes no configuration and reloads no thread.
+    assert!(
+        !text.contains("Trust this folder?"),
+        "the client asked whether to trust the session's folder: {text}"
     );
     assert!(
         prompted,

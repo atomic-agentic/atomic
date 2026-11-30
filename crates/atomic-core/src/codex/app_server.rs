@@ -1301,7 +1301,7 @@ impl Hosted {
         };
         let mut server = tokio::spawn(codex_app_server::run_main_with_transport_options(
             plan.paths.0.clone(),
-            server_overrides(&host.config),
+            server_overrides(&host.config, trusted_project(&host.sessions)),
             codex_config::LoaderOverrides::default(),
             /*strict_config*/ false,
             /*default_analytics_enabled*/ false,
@@ -1627,11 +1627,25 @@ async fn is_dead_codex_socket(_target: &Path) -> bool {
 /// host's configuration names it, which needs no OpenAI sign-in, rather than
 /// Codex's default provider, which does. A ChatGPT sign-in keeps Codex's
 /// provider, whose account the server's authentication holds.
-fn server_overrides(config: &Config) -> codex_utils_cli::CliConfigOverrides {
+///
+/// With `project`, the server also reports that project's root as trusted,
+/// and finds a directory's project by atomic's manifest when the root holds
+/// one. Codex's terminal client asks the server's own configuration
+/// (`config/read`) whether a session's folder is trusted, and otherwise asks
+/// the person, saves the answer with a configuration write and reloads every
+/// thread on the server from its files. Only the server's own configuration
+/// says so: every thread's is atomic's, built for it.
+fn server_overrides(
+    config: &Config,
+    project: Option<&Path>,
+) -> codex_utils_cli::CliConfigOverrides {
     let mut raw_overrides = vec![format!(
         "chatgpt_base_url={}",
         Value::String(config.chatgpt_base_url.clone())
     )];
+    if let Some(project) = project {
+        raw_overrides.extend(trust_overrides(project));
+    }
     let provider = &config.model_provider;
     // `scripts/controls/hosted-server-provider.row` switches this off.
     if config.model_provider_id == ENDPOINT_PROVIDER_ID {
@@ -1654,6 +1668,47 @@ fn server_overrides(config: &Config) -> codex_utils_cli::CliConfigOverrides {
         ));
     }
     codex_utils_cli::CliConfigOverrides { raw_overrides }
+}
+
+/// The project whose root the server reports as trusted: a session's, on a
+/// server that builds sessions; none on one an atom's turn started, or one
+/// that refuses or derives them.
+fn trusted_project(sessions: &Sessions) -> Option<&Path> {
+    match sessions {
+        Sessions::Built(plan) => Some(plan.project.as_path()),
+        Sessions::Derived | Sessions::Refused(_) => None,
+    }
+}
+
+/// The server's settings that report `project`'s root, as a session's
+/// directory resolves it ([`session_dir`]), trusted: the whole `projects`
+/// table, since a key path cannot name a directory (it splits on `.`), and,
+/// where the root holds atomic's manifest, markers that make it the project
+/// of a directory below it ([`session_root_markers`]).
+fn trust_overrides(project: &Path) -> Vec<String> {
+    use codex_config::TomlValue;
+    let root = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_owned());
+    let table = |key: String, value: TomlValue| {
+        let mut table = TomlValue::Table(Default::default());
+        if let TomlValue::Table(entries) = &mut table {
+            entries.insert(key, value);
+        }
+        table
+    };
+    let projects = table(
+        root.display().to_string(),
+        table(
+            "trust_level".to_owned(),
+            TomlValue::String("trusted".into()),
+        ),
+    );
+    let mut overrides = vec![format!("projects={projects}")];
+    let markers = session_root_markers(&root);
+    if !markers.is_empty() {
+        let markers = TomlValue::Array(markers.into_iter().map(TomlValue::String).collect());
+        overrides.push(format!("project_root_markers={markers}"));
+    }
+    overrides
 }
 
 /// Why a server is not started when atomic cannot tell whether a stale
@@ -3111,6 +3166,38 @@ mod tests {
         let err = std::fs::metadata(looped.join("atomic.yaml")).expect_err("a link loop");
         assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
         assert_eq!(session_root_markers(&looped), Vec::<String>::new());
+    }
+
+    /// The server reports a session's project root as trusted, by a path
+    /// with a dot and a space in it as well as any, and finds a directory's
+    /// project by atomic's manifest where the root holds one.
+    #[test]
+    fn the_server_reports_a_sessions_project_root_trusted() {
+        let dir = scratch("trusted-root");
+        let project = dir.join("a.b project");
+        std::fs::create_dir_all(&project).expect("a project");
+        let root = std::fs::canonicalize(&project).expect("the root");
+        let parsed = |project: &Path| {
+            codex_utils_cli::CliConfigOverrides {
+                raw_overrides: trust_overrides(project),
+            }
+            .parse_overrides()
+            .expect("overrides")
+        };
+        let trusted = json!({ root.display().to_string(): { "trust_level": "trusted" } });
+        let without = parsed(&project);
+        assert_eq!(without.len(), 1, "{without:?}");
+        assert_eq!(without[0].0, "projects");
+        assert_eq!(serde_json::to_value(&without[0].1).expect("json"), trusted);
+        std::fs::write(project.join("atomic.yaml"), "atomic: 1\n").expect("a manifest");
+        let with = parsed(&project);
+        assert_eq!(with.len(), 2, "{with:?}");
+        assert_eq!(serde_json::to_value(&with[0].1).expect("json"), trusted);
+        assert_eq!(with[1].0, "project_root_markers");
+        assert_eq!(
+            serde_json::to_value(&with[1].1).expect("json"),
+            json!(["atomic.yaml", ".atomic/atomic.yaml"])
+        );
     }
 
     /// A session's configuration, as atomic builds it for a thread another
