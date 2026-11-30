@@ -1,0 +1,1 @@
+codex-exec-passed-variables|crates/atomic-core/src/codex_client/exec.rs|            let passed = PASSED_VARIABLES.contains(&name);|            let passed = !(!PASSED_VARIABLES.contains(&name) & !name.starts_with("LC_")); // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test codex_exec -- exec_commands_get_a_narrow_environment_and_no_network
