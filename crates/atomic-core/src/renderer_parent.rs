@@ -21,16 +21,24 @@ const STDERR_DRAIN_LIMIT: Duration = Duration::from_millis(250);
 /// Reported separately from the platform-specific exit status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Termination {
+    /// The child exited on its own.
     Exited,
+    /// The parent cancelled the session before the child exited.
     Cancelled,
+    /// The session deadline expired before the child exited.
     TimedOut,
 }
 
+/// The child's exit status and the diagnostics retained by the supervisor.
 #[derive(Debug)]
 pub struct RendererExit {
+    /// The platform-specific process exit status.
     pub status: ExitStatus,
+    /// The event that ended the session.
     pub termination: Termination,
+    /// The retained prefix of the child's stderr, decoded lossily as UTF-8.
     pub stderr: String,
+    /// Whether the stderr cap or drain deadline may have omitted diagnostics.
     pub stderr_truncated: bool,
 }
 
@@ -109,9 +117,13 @@ impl RendererReader {
     }
 }
 
+/// The process lifetime owner and independent async endpoints for a renderer session.
 pub struct RendererTransport {
+    /// Owns cancellation and reaping for the child process.
     pub process: RendererProcess,
+    /// Sends frames to the child's stdin.
     pub writer: RendererWriter,
+    /// Receives frames from the child's stdout.
     pub reader: RendererReader,
 }
 
@@ -311,6 +323,7 @@ async fn read_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use serde_json::Value;
 
     #[tokio::test]
@@ -318,15 +331,21 @@ mod tests {
         let mut partial = Vec::new();
         let mut reader = BufReader::new("\"🧪\"\n0".as_bytes());
         assert_eq!(
-            read_frame(&mut reader, &mut partial, 6).await.unwrap(),
+            read_frame(&mut reader, &mut partial, 6)
+                .await
+                .expect("read a UTF-8 frame at the byte limit"),
             Some("\"🧪\"".into())
         );
         assert_eq!(
-            read_frame(&mut reader, &mut partial, 6).await.unwrap(),
+            read_frame(&mut reader, &mut partial, 6)
+                .await
+                .expect("read the final frame without a newline"),
             Some("0".into())
         );
         assert_eq!(
-            read_frame(&mut reader, &mut partial, 6).await.unwrap(),
+            read_frame(&mut reader, &mut partial, 6)
+                .await
+                .expect("read EOF after the final frame"),
             None
         );
 
@@ -335,18 +354,22 @@ mod tests {
             assert_eq!(
                 read_frame(&mut reader, &mut partial, 5)
                     .await
-                    .unwrap_err()
+                    .expect_err("reject invalid renderer frames")
                     .kind(),
                 io::ErrorKind::InvalidData,
             );
             partial.clear();
         }
         assert_eq!(
-            encode_frame(&"🧪", 6).unwrap().as_slice(),
+            encode_frame(&"🧪", 6)
+                .expect("encode a frame at the byte limit")
+                .as_slice(),
             "\"🧪\"\n".as_bytes()
         );
         assert_eq!(
-            encode_frame(&"🧪", 5).unwrap_err().kind(),
+            encode_frame(&"🧪", 5)
+                .expect_err("reject a frame beyond the byte limit")
+                .kind(),
             io::ErrorKind::InvalidInput
         );
     }
@@ -356,7 +379,7 @@ mod tests {
         let retained = Arc::new(Mutex::new(Diagnostics::default()));
         let bytes = vec![b'x'; STDERR_LIMIT * 2];
         drain_stderr(bytes.as_slice(), Arc::clone(&retained)).await;
-        let retained = retained.lock().unwrap();
+        let retained = retained.lock().expect("read retained stderr diagnostics");
         assert_eq!(retained.bytes.len(), STDERR_LIMIT);
         assert!(retained.truncated);
     }
@@ -369,7 +392,12 @@ mod tests {
             .await
             .expect("start fixture child");
         assert_eq!(
-            transport.reader.receive().await.unwrap().as_deref(),
+            transport
+                .reader
+                .receive()
+                .await
+                .expect("read the fixture child's ready frame")
+                .as_deref(),
             Some("0")
         );
         transport

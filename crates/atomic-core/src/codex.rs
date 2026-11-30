@@ -7526,6 +7526,9 @@ async fn turn(
                 if done.turn_id != turn_id {
                     bail!("a different Codex turn completed before the submitted turn");
                 }
+                if let Some(error) = done.error {
+                    bail!("{}", crate::redact::excerpt(&error.message, 4096));
+                }
                 return done
                     .last_agent_message
                     .context("the turn completed without a message")
