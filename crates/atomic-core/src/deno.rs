@@ -71,10 +71,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod child;
+mod lock;
+#[cfg(test)]
+mod lock_tests;
 #[cfg(test)]
 mod tests;
 
 pub use child::serve;
+pub use lock::serve as serve_lock;
 
 /// The argument that makes the atomic binary run one script on the embedded
 /// Deno runtime.
@@ -125,6 +129,16 @@ pub struct Declaration {
     /// The machine facts (Deno's `sys` names, `osRelease` say) it may read.
     #[serde(default)]
     pub sys: Vec<String>,
+    /// When set, the only npm packages the project's own modules may import
+    /// (the manifest's `runtime.deno.allow_packages`); packages those
+    /// import are theirs.
+    #[serde(default)]
+    pub allow_packages: Option<Vec<String>>,
+    /// The npm registry packages were locked from (the project's `.npmrc`
+    /// `registry`), which names their folder in the package cache; the
+    /// default registry when `None`.
+    #[serde(default)]
+    pub registry: Option<String>,
 }
 
 fn default_lockfile() -> PathBuf {
@@ -145,6 +159,8 @@ impl Default for Declaration {
             network: Vec::new(),
             env: Vec::new(),
             sys: Vec::new(),
+            allow_packages: None,
+            registry: None,
         }
     }
 }
@@ -154,10 +170,237 @@ impl Default for Declaration {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub(crate) declaration: Declaration,
+    /// The parent has resolved this declaration's state directory and put that
+    /// exact path on the OS deny list. Seatbelt blocks even its metadata.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    state_masked: bool,
     /// The V8 heap limit, in bytes.
     pub(crate) heap: usize,
     /// The CPU seconds the child may use, over all of its threads.
     pub(crate) cpu_seconds: u64,
+}
+
+/// The argument that makes the atomic binary lock a project's scripts'
+/// packages (`atomic runtimes lock`).
+pub const LOCK_ARG: &str = "__atomic-deno-lock";
+
+/// What `atomic runtimes lock` asks of its child: the scripts whose imports
+/// to lock, and where. Paths are absolute but `lockfile` and `entries`,
+/// which are relative to the project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockRequest {
+    /// The project root the scripts and the lockfile are inside.
+    pub project: PathBuf,
+    /// The lockfile to write, inside the project.
+    pub lockfile: PathBuf,
+    /// The package cache to fill, as a script's child reads it.
+    pub packages: PathBuf,
+    /// Each script's module, relative to the project.
+    pub entries: Vec<PathBuf>,
+    /// The registry to resolve from (the project's `.npmrc` `registry`);
+    /// the default registry when `None`.
+    pub registry: Option<String>,
+    /// No release published at or after this time, in seconds since the
+    /// Unix epoch, may be locked.
+    pub newest: i64,
+    /// When set, the only npm packages the scripts may import.
+    pub allow_packages: Option<Vec<String>>,
+    /// What to do: lock the scripts' imports, or install what the lockfile
+    /// pins.
+    #[serde(default)]
+    pub action: LockAction,
+}
+
+/// What a [`LockRequest`] asks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LockAction {
+    /// Resolve the scripts' imports and write the lockfile
+    /// (`atomic runtimes lock`).
+    #[default]
+    Lock,
+    /// Put what the frozen lockfile pins in the package cache, from the
+    /// registry (`atomic runtimes install`).
+    Install,
+    /// The same from an archive of the packages' tarballs, fetching nothing
+    /// (`atomic runtimes install --from`).
+    InstallFrom(PathBuf),
+}
+
+/// What a lock wrote: the lockfile and the packages it pins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Locked {
+    /// The lockfile, resolved.
+    pub lockfile: PathBuf,
+    /// Each package the lockfile pins, as `name@version`, sorted.
+    pub packages: Vec<String>,
+}
+
+/// The variable Deno's resolver reads the npm registry from.
+pub(crate) const REGISTRY_VARIABLE: &str = "NPM_CONFIG_REGISTRY";
+
+/// The npm registry the project at `dir` names in its `.npmrc`, `None` when
+/// it has no `.npmrc` or names none. Only `registry=<http or https URL>`
+/// is read; any other setting (a scope's registry, a token) is refused
+/// rather than ignored, since
+/// locking and running would not honour it. Comments and blank lines are
+/// passed over. An `.npmrc` that is there but cannot be read refuses.
+pub fn project_registry(dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join(".npmrc");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut registry = None;
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let refuse = |why: &str| format!("{}:{}: {why}", path.display(), index + 1);
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(refuse("not a `key=value` setting"));
+        };
+        if key.trim() != "registry" {
+            return Err(refuse(&format!(
+                "atomic reads only `registry` from .npmrc, not `{}`",
+                key.trim()
+            )));
+        }
+        let value = value.trim();
+        let url = url::Url::parse(value)
+            .map_err(|e| refuse(&format!("the registry {value:?} is not a URL: {e}")))?;
+        if !web_registry(&url) {
+            return Err(refuse(&format!(
+                "the registry {value:?} is not an https URL (or http to this machine) with a host and no credentials"
+            )));
+        }
+        let mut text = url.to_string();
+        if !text.ends_with('/') {
+            text.push('/');
+        }
+        registry = Some(text);
+    }
+    Ok(registry)
+}
+
+/// The package cache scripts load npm packages from and
+/// `atomic runtimes lock` fills: `<atomic home>/deno`, laid out as Deno lays
+/// out a cache (npm packages under `npm/<registry>/`), made private if it is
+/// missing.
+pub fn package_cache() -> Result<PathBuf, String> {
+    let packages = crate::state::base_dir()
+        .map_err(|e| e.to_string())?
+        .join("deno");
+    crate::state::private_dir(&packages).map_err(|e| e.to_string())?;
+    Ok(packages)
+}
+
+/// Whether `url` can name a registry: `https`, or `http` to this machine's
+/// loopback only, with a host, and no credentials, query or fragment.
+fn web_registry(url: &url::Url) -> bool {
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name == "localhost",
+        None => false,
+    };
+    let secure = match url.scheme() {
+        "https" => true,
+        "http" => loopback,
+        _ => false,
+    };
+    secure
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// How long a lock may take before its child is killed.
+const LOCK_TIME_LIMIT: Duration = Duration::from_secs(600);
+
+/// Lock `request`'s scripts' packages, in a child of this atomic binary
+/// ([`LOCK_ARG`]) with an environment of its own: `HOME` an empty
+/// directory, so no user `.npmrc` is read, the proxy variables this
+/// process has, and nothing else. The child resolves from the request's
+/// registry, refuses what the manifest's settings refuse, fills the package
+/// cache and writes the lockfile.
+pub fn lock(request: &LockRequest) -> Result<Locked, String> {
+    request.check()?;
+    let home = tempfile::tempdir_in(&request.packages)
+        .map_err(|e| format!("cannot make the lock's home directory: {e}"))?;
+    let program = std::env::current_exe()
+        .map_err(|e| format!("cannot find the atomic binary to lock with: {e}"))?;
+    let text = serde_json::to_string(request).map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(program);
+    command
+        .arg(LOCK_ARG)
+        .arg(text)
+        .env_clear()
+        .env(HOME, home.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for name in child::PROXY_VARIABLES
+        .iter()
+        .copied()
+        .chain(["NO_PROXY", "no_proxy"])
+    {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot start the lock: {e}"))?;
+    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = read(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let deadline = std::time::Instant::now() + LOCK_TIME_LIMIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!(
+                    "the lock did not finish within {} seconds",
+                    LOCK_TIME_LIMIT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("cannot wait for the lock: {e}"));
+            }
+        }
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    drop(home);
+    let status = status?;
+    let stderr = crate::redact::text(String::from_utf8_lossy(&stderr).trim()).into_owned();
+    if !status.success() {
+        return Err(if stderr.is_empty() {
+            format!("the lock failed ({status})")
+        } else {
+            stderr
+        });
+    }
+    serde_json::from_slice(&stdout)
+        .map_err(|e| format!("the lock reported nothing it locked ({e}): {stderr}"))
 }
 
 /// A declaration whose paths have been resolved and checked.
@@ -174,6 +417,8 @@ pub(crate) struct Checked {
     pub(crate) network: Vec<String>,
     pub(crate) env: Vec<String>,
     pub(crate) sys: Vec<String>,
+    pub(crate) allow_packages: Option<Vec<String>>,
+    pub(crate) registry: Option<String>,
 }
 
 /// The variable that always points at scratch.
@@ -193,7 +438,7 @@ fn resolve(what: &str, path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("cannot resolve the script's {what} {}: {e}", path.display()))
 }
 
-fn directory(what: &str, path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn directory(what: &str, path: &Path) -> Result<PathBuf, String> {
     let resolved = resolve(what, path)?;
     let metadata = std::fs::metadata(&resolved)
         .map_err(|e| format!("cannot read the script's {what} {}: {e}", path.display()))?;
@@ -217,9 +462,16 @@ impl Declaration {
     /// the entry and the lockfile must be inside the project, and each
     /// name must be one Deno takes literally (no wildcard, no empty name).
     pub(crate) fn check(&self) -> Result<Checked, String> {
+        self.check_with_state(None)
+    }
+
+    fn check_with_state(&self, masked_state: Option<&Path>) -> Result<Checked, String> {
         let project = directory("project", &self.project)?;
         let scratch = directory("scratch directory", &self.scratch)?;
-        let state = directory("state directory", &self.state)?;
+        let state = match masked_state {
+            Some(path) => path.to_owned(),
+            None => directory("state directory", &self.state)?,
+        };
         let packages = directory("package cache", &self.packages)?;
         let inputs = self
             .inputs
@@ -242,27 +494,9 @@ impl Declaration {
                 ));
             }
         }
-        let inside_project = |what: &str, relative: &Path| -> Result<PathBuf, String> {
-            let joined = project.join(relative);
-            let parent = joined.parent().ok_or_else(|| {
-                format!("the script's {what} {} has no directory", joined.display())
-            })?;
-            let name = joined
-                .file_name()
-                .ok_or_else(|| format!("the script's {what} {} names no file", joined.display()))?;
-            let placed = resolve(what, parent)?.join(name);
-            if !placed.starts_with(&project) {
-                return Err(format!(
-                    "the script's {what} {} is outside the project {}",
-                    relative.display(),
-                    project.display()
-                ));
-            }
-            Ok(placed)
-        };
         let entry = resolve(
             "entry module",
-            &inside_project("entry module", &self.entry)?,
+            &inside_project(&project, "entry module", &self.entry)?,
         )?;
         if !entry.starts_with(&project) {
             return Err(format!(
@@ -271,36 +505,10 @@ impl Declaration {
                 project.display()
             ));
         }
-        let lockfile = inside_project("lockfile", &self.lockfile)?;
-        // A lockfile that is not there is an empty one; one that is there
-        // must resolve inside the project, and anything else refuses.
-        let lockfile = match std::fs::symlink_metadata(&lockfile) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => lockfile,
-            Err(e) => {
-                return Err(format!(
-                    "cannot read the script's lockfile {}: {e}",
-                    lockfile.display()
-                ));
-            }
-            Ok(_) => {
-                let resolved = resolve("lockfile", &lockfile)?;
-                if !resolved.starts_with(&project) {
-                    return Err(format!(
-                        "the script's lockfile {} is outside the project {}",
-                        self.lockfile.display(),
-                        project.display()
-                    ));
-                }
-                if !std::fs::metadata(&resolved).is_ok_and(|m| m.is_file()) {
-                    return Err(format!(
-                        "the script's lockfile {} is not a file",
-                        self.lockfile.display()
-                    ));
-                }
-                check_lockfile(&resolved)?;
-                resolved
-            }
-        };
+        let lockfile = lockfile_in(&project, &self.lockfile)?;
+        if let Some(allow) = &self.allow_packages {
+            check_lockfile_allowed(&lockfile, allow)?;
+        }
         // Scratch is writable, so it may not hold, or be held by, anything
         // read as code or data the script did not write.
         for (what, path) in [("project", &project), ("package cache", &packages)]
@@ -343,7 +551,63 @@ impl Declaration {
             network: self.network.clone(),
             env,
             sys: self.sys.clone(),
+            allow_packages: self.allow_packages.clone(),
+            registry: self.registry.clone(),
         })
+    }
+}
+
+/// `relative`, joined to `project` (already resolved), with its directory
+/// resolved through its links, refused unless that is inside the project.
+fn inside_project(project: &Path, what: &str, relative: &Path) -> Result<PathBuf, String> {
+    let joined = project.join(relative);
+    let parent = joined
+        .parent()
+        .ok_or_else(|| format!("the script's {what} {} has no directory", joined.display()))?;
+    let name = joined
+        .file_name()
+        .ok_or_else(|| format!("the script's {what} {} names no file", joined.display()))?;
+    let placed = resolve(what, parent)?.join(name);
+    if !placed.starts_with(project) {
+        return Err(format!(
+            "the script's {what} {} is outside the project {}",
+            relative.display(),
+            project.display()
+        ));
+    }
+    Ok(placed)
+}
+
+/// The lockfile at `relative` in `project` (already resolved): inside the
+/// project where its links lead. A lockfile that is not there is an empty
+/// one; one that is there must be a file whose npm packages stay inside the
+/// package cache ([`check_lockfile`]), and anything else refuses.
+pub(crate) fn lockfile_in(project: &Path, relative: &Path) -> Result<PathBuf, String> {
+    let lockfile = inside_project(project, "lockfile", relative)?;
+    match std::fs::symlink_metadata(&lockfile) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(lockfile),
+        Err(e) => Err(format!(
+            "cannot read the script's lockfile {}: {e}",
+            lockfile.display()
+        )),
+        Ok(_) => {
+            let resolved = resolve("lockfile", &lockfile)?;
+            if !resolved.starts_with(project) {
+                return Err(format!(
+                    "the script's lockfile {} is outside the project {}",
+                    relative.display(),
+                    project.display()
+                ));
+            }
+            if !std::fs::metadata(&resolved).is_ok_and(|m| m.is_file()) {
+                return Err(format!(
+                    "the script's lockfile {} is not a file",
+                    relative.display()
+                ));
+            }
+            check_lockfile(&resolved)?;
+            Ok(resolved)
+        }
     }
 }
 
@@ -380,6 +644,59 @@ fn check_lockfile(path: &Path) -> Result<(), String> {
         if !npm_package_id(id) {
             return Err(format!(
                 "the script's lockfile {} names the npm package {id:?}, which is not a package's name and version",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a lockfile, when there is one, whose top-level npm specifiers
+/// name a package `allow` does not cover: a pin added by hand, or left from
+/// before the list, would otherwise be in the package cache and loadable.
+fn check_lockfile_allowed(path: &Path, allow: &[String]) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot read the script's lockfile {}: {e}",
+                path.display()
+            ));
+        }
+    };
+    let doc: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("the script's lockfile {} is not JSON: {e}", path.display()))?;
+    let specifiers = match doc.get("version").and_then(serde_json::Value::as_str) {
+        Some("4" | "5") => doc.get("specifiers"),
+        Some("3") => doc.get("packages").and_then(|p| p.get("specifiers")),
+        Some("2") => doc.get("npm").and_then(|n| n.get("specifiers")),
+        version => return Err(unknown_lockfile_version(path, version)),
+    };
+    let Some(specifiers) = specifiers else {
+        return Ok(());
+    };
+    let specifiers = specifiers.as_object().ok_or_else(|| {
+        format!(
+            "the script's lockfile {} has specifiers that are not an object",
+            path.display()
+        )
+    })?;
+    for specifier in specifiers.keys() {
+        let Some(rest) = specifier.strip_prefix("npm:") else {
+            continue;
+        };
+        let name = match rest.strip_prefix('@') {
+            Some(scoped) => scoped.split_once('@').map(|(name, _)| format!("@{name}")),
+            None => rest.split_once('@').map(|(name, _)| name.to_owned()),
+        }
+        .unwrap_or_else(|| rest.to_owned());
+        if !allow
+            .iter()
+            .any(|pattern| crate::project::package_allowed(pattern, &name))
+        {
+            return Err(format!(
+                "the script's lockfile {} pins npm:{name}, which the manifest's runtime.deno.allow_packages does not allow",
                 path.display()
             ));
         }
@@ -697,11 +1014,38 @@ pub struct ScriptCommand {
 /// left out, so the script reads it as unset; one whose value is not UTF-8
 /// refuses.
 pub fn command(declaration: &Declaration, time_limit: Duration) -> Result<ScriptCommand, String> {
-    let checked = declaration.check()?;
+    command_with(
+        declaration,
+        &declaration.check()?,
+        false,
+        time_limit,
+        &|name| match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+                "the environment variable {name} the script declares is not UTF-8"
+            )),
+        },
+    )
+}
+
+/// [`command`], with each declared variable's value from `value`: `None`
+/// for one that is not set.
+fn command_with(
+    declaration: &Declaration,
+    checked: &Checked,
+    state_masked: bool,
+    time_limit: Duration,
+    value: &dyn Fn(&str) -> Result<Option<String>, String>,
+) -> Result<ScriptCommand, String> {
     let program = std::env::current_exe()
         .map_err(|e| format!("cannot find the atomic binary to run the script: {e}"))?;
     let request = Request {
-        declaration: declaration.clone(),
+        declaration: Declaration {
+            state: checked.state.clone(),
+            ..declaration.clone()
+        },
+        state_masked,
         heap: HEAP_LIMIT,
         cpu_seconds: cpu_seconds(time_limit),
     };
@@ -711,14 +1055,8 @@ pub fn command(declaration: &Declaration, time_limit: Duration) -> Result<Script
         if name == HOME {
             continue;
         }
-        match std::env::var(name) {
-            Ok(value) => env.push((name.clone(), value)),
-            Err(std::env::VarError::NotPresent) => {}
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(format!(
-                    "the environment variable {name} the script declares is not UTF-8"
-                ));
-            }
+        if let Some(value) = value(name)? {
+            env.push((name.clone(), value));
         }
     }
     Ok(ScriptCommand {
@@ -944,31 +1282,47 @@ fn finished(code: Option<i32>, stdout: Vec<u8>, stderr: &[u8]) -> Result<Finishe
 
 /// The command that runs `declaration`'s script through an execution
 /// backend's OS sandbox ([`run_confined`]): this atomic binary with the
-/// request [`command`] makes, in the project, writing only scratch, kept out
+/// request [`command`] makes, each declared variable set as `env` gives it
+/// (one `env` does not name is unset), in the project, writing only scratch, kept out
 /// of `denied` (the workspace's, such as other attempts' scratch) and the
-/// declaration's state directory, with no network. The sandbox's terms and
+/// declaration's state directory. It reaches the network only through the
+/// sandbox's proxy, which forwards a request only to a declared host, and
+/// with no host declared it has no network at all. The sandbox's terms and
 /// the request come from the one declaration, checked first, and name each
 /// place where its links lead, as Deno's permissions do.
 ///
-/// The child limits its own memory, CPU time and open files, as it does
-/// however it is started, so the command asks the backend for none of them;
+/// The child limits its CPU time and open files. On macOS the backend holds
+/// the memory budget and supervises the child's lifetime; elsewhere the
+/// child applies its memory limit itself. As for an ordinary exec command,
 /// a child stopped at its CPU limit is reported as stopped by a signal.
 ///
-/// A script that declares hosts is refused: its traffic would have to go
-/// through the sandbox's proxy, which the runtime does not use yet.
+/// Inside the sandbox only `fetch` has a route, through the proxy (Deno's
+/// permissions let `fetch` alone reach the proxy's own address):
+/// `Deno.connect`, `node:net`, `node:http` and `WebSocket` open connections
+/// of their own, which reach nothing.
 pub fn confined(
     declaration: &Declaration,
+    env: &[(String, String)],
     stdin: &[u8],
     time_limit: Duration,
     denied: &[PathBuf],
 ) -> Result<atomic_exec::Command, String> {
-    if let Some(host) = declaration.network.first() {
-        return Err(format!(
-            "the script declares the host {host}, and a script that reaches the network cannot run under the OS sandbox yet"
-        ));
-    }
     let checked = declaration.check()?;
-    let script = command(declaration, time_limit)?;
+    // The sandbox's proxy takes names (and, for tests, loopback addresses)
+    // without ports; Deno's permissions hold each to its declared port.
+    let network = checked.network.iter().map(|host| host_of(host)).collect();
+    let script = command_with(
+        declaration,
+        &checked,
+        cfg!(target_os = "macos"),
+        time_limit,
+        &|name| {
+            Ok(env
+                .iter()
+                .find(|(declared, _)| declared == name)
+                .map(|(_, value)| value.clone()))
+        },
+    )?;
     let mut denied = denied.to_vec();
     denied.push(checked.state.clone());
     Ok(atomic_exec::Command {
@@ -979,10 +1333,27 @@ pub fn confined(
         stdin: stdin.to_vec(),
         time_limit,
         output_limit: STDOUT_LIMIT,
+        #[cfg(target_os = "macos")]
+        data_bytes: Some(memory_limit(HEAP_LIMIT)),
+        supervise_worker: cfg!(target_os = "macos"),
         writable: vec![checked.scratch],
+        network,
         denied,
         ..Default::default()
     })
+}
+
+/// `host` from a declared `host`, `host:port`, `[v6]` or `[v6]:port`.
+fn host_of(host: &str) -> String {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').map_or(rest, |(v6, _)| v6).to_owned();
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_owned();
+    }
+    host.rsplit_once(':')
+        .map_or(host, |(name, _)| name)
+        .to_owned()
 }
 
 /// Run `command`, which [`confined`] made, on `backend`, only under its OS

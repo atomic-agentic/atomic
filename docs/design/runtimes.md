@@ -26,8 +26,8 @@ the declarative atoms (M11a).
 - Exactly one JSON value goes in on standard input and exactly one comes back on
   standard output; diagnostics belong on standard error. A non-zero exit fails
   the attempt, and the runner checks both values against their schemas.
-- When a runtime is declared, `exec.script` names a file for it in place of a
-  command, and atomic assembles the command line (M52).
+- In v0.3, `exec.script` names a script file and atomic assembles the command
+  line for its embedded Deno runtime (M52a).
 - A script that runs for a long time is a step of its own, with a timeout, a
   heartbeat to keep the run's lease alive, and a clean kill when cancelled.
 
@@ -75,7 +75,7 @@ atomic keeps prompt text and executable code apart.
 | --- | --- | --- |
 | `.atom.astro` declarative atom | Nothing: the compiler parses a bounded TypeScript-shaped syntax tree and interprets it | v0.1 |
 | [TypeScript helper](../reference/atom-files.md#typescript-helpers) imported by an atom | A pure function, one call at a time, in an isolate with no network, files, environment or host clock | v0.1 |
-| Exec script on Deno | A script step with declared hosts, environment and credentials | v0.7 (M52) |
+| Exec script on Deno | A script step with declared hosts, environment and effects | v0.3 (M52a). Named credentials are planned for v0.7 |
 | `.atom.ts` code atom | A whole atom in TypeScript on Deno | v0.7 (M17a) |
 | `.workflow.ts` | A workflow in TypeScript with deterministic replay | v1.0 (M17b) |
 | Rust atom | Native code behind the `Atom` trait | v0.1 |
@@ -127,51 +127,44 @@ Every step runs at least once, and the code inside must tolerate that.
 
 ## Permissions from the declaration
 
-No one writes runtime permission flags. atomic derives the Deno command line
-from what the atom declares:
+No one writes runtime permission flags. atomic builds Deno's permissions for
+the embedded runtime from what the atom declares:
 
 | Declaration | Becomes |
 | --- | --- |
-| `network.allow` | `--allow-net` for exactly those hosts |
-| `env` | The entire environment the code gets; `--allow-env` for those names plus `HOME`, pointed at scratch; any other variable reads as unset |
-| `runtime.deno.sys` | The machine facts code may read, the OS release for example |
-| Project and inputs | `--allow-read` |
-| Scratch workspace | `--allow-write` |
-| Always | `--no-prompt`, a frozen lockfile fetched from cache only, no modules loaded from a URL, no subprocesses, no native code |
+| `network.allow` | Net permission for exactly those hosts, reached through the sandbox's proxy |
+| `env` | The entire environment the code gets; env permission for those names plus `HOME`, pointed at scratch; any other variable reads as unset |
+| Machine information | v0.3 grants no system-information access. Atom-level `runtime.deno.sys` is planned for v0.7 |
+| Project, inputs and the package cache | Read permission |
+| Scratch workspace | Write permission |
+| Always | No prompts, a frozen lockfile with packages read from atomic's cache only, no modules loaded from a URL, no subprocesses, no native code |
 
-Code therefore begins with nothing. It reaches no host, sees only its declared
-variables and no machine facts, reads only the project and its inputs, writes
-only to scratch, runs no install scripts, and imports only exact versions
-present in the lockfile. A refused permission is an error naming the host or
-variable involved. These requirements are what atomic asks of a runtime for
-atom code: network rules per host, no package install scripts, and a lockfile
-enforced when code runs rather than only at install time.
+A script can read its project, inputs and package cache and can write to
+scratch. Undeclared environment variables read as unset. A network request
+to an undeclared host fails with an error naming the host. Linux and macOS
+also apply the exec backend's OS sandbox.
 
-Under `runtime.deno` a manifest can narrow things further: how old a release
-must be before it can be locked (one day unless changed), which packages may
-run install scripts (none unless named), an `allow_packages` list that is the
-complete set of packages atom code may import, and `audit_permissions`, which
-writes every permission actually used into the step's trace. Managed
-requirements may tighten each setting and restrict which hosts and facts atoms
-may declare. Nothing at any layer can allow subprocesses or native code. See
+In v0.3, the manifest's `runtime.deno` settings select the lockfile, minimum
+dependency age (one day by default) and allowed direct packages.
+`atomic runtimes lock` resolves the script imports under those rules and
+writes the lockfile for review. `atomic check` checks direct npm imports
+and re-exports in the script's entry file against the allowed packages.
+At execution time the runtime checks the frozen lockfile and refuses a
+missing pin. Package install scripts never run. The manifest refuses
+`install_scripts` and `audit_permissions` in v0.3. See
 [settings for atom code](../reference/manifest.md#settings-for-atom-code).
 
-The OS sandbox (Landlock on Linux, Seatbelt on macOS) stays in force; Deno's
-permissions sit inside it as a second layer. What the second layer adds is that
-authority is written down once, in the atom, and the same declaration also
-drives the policy lock and the risk view.
-
-`atomic runtimes lock` finds every package that atom code imports, applies the
-manifest's age and package rules, and writes `deno.lock` for review and commit.
-`atomic check` rejects an import missing from the lockfile and tells the author
-to run that command.
+The design for later phases lets managed requirements tighten those settings
+and restrict the hosts or system information an atom may request. The same
+declarations will feed the policy lock and risk view. Runtime settings cannot
+grant subprocess or native-code access.
 
 ## Reads before the turn, writes in their own step
 
 atomic cannot see what a script transmits, so the code has to say:
 
 - Code marked `effects.external: read-only` may be retried at will and may run
-  during evals, renders and previews.
+  during evals.
 - Code marked `effects.external: idempotent` writes, so it is never part of a
   dry run; after a crash it is safe to run again.
 - Code marked neither way parks when an attempt crashes, rather than retrying.
@@ -183,13 +176,12 @@ repetition. The S3 example writes with create-only semantics and, if the object
 exists, compares checksums, so a repeated step recognises its own earlier write
 and never overwrites some other object.
 
-Nothing that writes runs in a dry run. `atomic eval`, `atomic render` and
-`--effects preview` execute `read-only` code and skip anything that declares a
-write. An eval of an atom that writes is refused and points at `atomic test`; a
-preview notes that the step would have run, together with its input. Code gets
-tested as code: The project's tests run under `atomic test`, on the managed
-Deno, and can open connections to the local machine and nowhere else. See [test
-code as code](../guides/testing-and-evals.md#test-code-as-code).
+`atomic render` shows the rendered atom and never starts its exec command
+or script. `atomic eval` refuses an exec atom unless it declares read-only
+external effects. The planned v0.5 `--effects preview` mode will report each
+skipped write with its input. A project's code tests under `atomic test` are
+planned for v0.7, with network access limited to the local machine.
+See [test code as code](../guides/testing-and-evals.md#test-code-as-code).
 
 ## Named credentials
 
@@ -215,43 +207,37 @@ only offers static keys, `env` can still carry a `{ secret: <name> }` reference.
 Naming a credential the manifest lacks fails the load. See
 [named credentials](../reference/manifest.md#named-credentials).
 
-## The managed Deno
+## The embedded Deno runtime
 
-Declarative atoms and planned code atoms use different runtimes.
+Atomic parses declarative atoms and interprets their bounded syntax trees.
+The bundled compiler, helper isolates and Deno script runtime use V8 linked
+into the atomic binary.
 
-**Today.** The bundled Astro compiler, which every declarative atom passes
-through, runs on the V8 engine linked into the atomic binary through
-`deno_core`, in a child
-process of atomic itself with no network, environment, filesystem or subprocess
-access; no Deno executable is needed. The same engine runs helper isolates.
-
-**From v0.7.** Code atoms and scripts run on a Deno that atomic downloads and
-manages itself, so that no one installs it and two machines never disagree on
-the version.
-
-- Each atomic release fixes one Deno version and embeds the SHA-256 of the
-  official archive for every platform it supports. The first time a project
-  needs it, atomic downloads that archive, verifies it against the embedded hash
-  rather than any checksum file fetched alongside, and unpacks it under
-  atomic's user-data directory.
-- Projects without atom code or Deno scripts never download it, and once
-  installed it is not fetched again.
-- `atomic runtimes install` installs it in advance for CI and image builds;
-  with `--from <archive>` it installs from a local file on a machine with no
-  network, under the same hash check. Offline bundles and container images ship
-  with it.
-- A server does not download at run time. In team mode `atomic serve` refuses to
-  load and names the install command. Managed requirements may forbid downloads
-  or redirect them to a mirror, which the hash check keeps safe.
-- It has its own package cache and its update check is off, so it neither uses
-  nor disturbs any Deno a developer installed. `runtime.deno.binary` chooses
-  `managed` (the default), `system` or an explicit path, and whichever is chosen
-  must be a version the release supports.
-- `atomic deno <args>` calls the managed binary directly.
-
-Linking the whole Deno runtime into the atomic binary, instead of downloading
-it, is a possible later option. It would first have to fit Codex's native
-dependencies and meet size, upgrade and portability requirements.
+- **Declarative atoms and helpers.** The bundled Astro compiler, which every
+  declarative atom passes through, and helper isolates run on V8 through
+  `deno_core`, in a child process of atomic with no network, environment,
+  filesystem or subprocess access.
+- **Scripts (v0.3).** An exec atom's `exec.script` runs on Deno's runtime
+  crates, embedded in the same binary: atomic starts itself as a child
+  process, with Deno's permissions built from the atom's declaration (see the
+  table above). The exec backend uses bubblewrap on Linux and Seatbelt on macOS.
+  A backend that cannot confine the script or deny access to atomic's private
+  state refuses it. Windows builds lack the script runtime. Each Unix release
+  uses the Deno version embedded in its binary.
+- **Packages.** `atomic runtimes lock` resolves the npm packages scripts
+  import, from the registry the project's `.npmrc` names, under
+  `runtime.deno.minimum_dependency_age` and `allow_packages`, writes the
+  manifest's lockfile and fills atomic's package cache. A run reads packages
+  only from that cache, as the frozen lockfile pins them; it downloads
+  nothing.
+- **Ahead of time.** `atomic runtimes install` fills the package cache from
+  the lockfile for CI and image builds, and with `--from <archive>` on a
+  machine with no network, every tarball checked against the lockfile first.
+- **Planned for v0.5.** Install scripts a manifest names
+  (`runtime.deno.install_scripts`; in v0.3 none ever runs) and
+  `audit_permissions`.
+- **Later (v0.7).** Code atoms (`.atom.ts`), named credentials, `atomic test`
+  for a project's own code tests, and atoms that mix code with prompts.
 
 ## TypeScript workflows
 

@@ -93,6 +93,7 @@ test console_cli
 test console_shell
 test deno_runtime
 test deno_confined
+test exec_script
 test turn_workspace
 test sandbox_registry
 test worktree_step

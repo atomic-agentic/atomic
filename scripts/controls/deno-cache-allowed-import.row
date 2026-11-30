@@ -1,0 +1,1 @@
+deno-cache-allowed-import|crates/atomic-core/src/deno/child.rs|        if let Some(list) = self.allow_packages.as_ref()|        if let Some(list) = None::<&Vec<String>> // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_pinned_package_loads_by_its_path_only_where_the_manifest_allows_it

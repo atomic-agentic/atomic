@@ -1,0 +1,1 @@
+exec-script-inside-project|crates/atomic-core/src/atom.rs|    if !path.starts_with(root) {|    if false { // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test exec_script -- an_exec_script_runs_on_the_embedded_runtime_under_its_atom

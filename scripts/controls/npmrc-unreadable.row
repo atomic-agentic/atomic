@@ -1,0 +1,1 @@
+npmrc-unreadable|crates/atomic-core/src/deno.rs|        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),|        Err(_) => return Ok(None), // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::the_project_registry_is_read_from_its_npmrc

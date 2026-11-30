@@ -1,0 +1,1 @@
+npmrc-registry-url|crates/atomic-core/src/deno.rs|        if !web_registry(&url) {|        if false { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::the_project_registry_is_read_from_its_npmrc

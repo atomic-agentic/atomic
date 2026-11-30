@@ -708,10 +708,23 @@ console follows at v1.0.
 
 Running an atom by the path to its file, and passing input with `--data` or on
 standard input, are part of the v0.1 `atomic run`. `atomic curl` arrives with
-the HTTP API in v0.5. [Code on the Deno runtime](../guides/scripts-and-cloud-sdks.md) is planned
-for v0.7: separate SDK scripts, `.atom.ts` code atoms and
-`exec.script`, with `env` and `runtime.deno`, the manifest's `runtime.deno`
-settings, named credentials and `atomic test`. The runtime they run on is
+the HTTP API in v0.5. [Code on the Deno runtime](../guides/scripts-and-cloud-sdks.md) is partly
+built: an exec atom's [`exec.script`](atom-files.md#scripts-on-the-embedded-deno-runtime)
+uses the exec backend, with `env`, `network.allow` and `effects`, and the manifest's
+`runtime.deno.lock`, `minimum_dependency_age` and `allow_packages`.
+[`atomic runtimes lock`](cli.md#lock-a-projects-script-packages) is built for
+exec scripts: it writes the lockfile from the npm packages they import,
+resolved from the registry the project's `.npmrc` names under the minimum age
+and the allowed packages, and fills the package cache their runs load from.
+[`atomic runtimes install`](cli.md#lock-a-projects-script-packages) is built
+too: it fills the package cache from the lockfile, from the registry or, with
+`--from`, from an archive checked against the lockfile. The manifest's
+`runtime.deno.install_scripts` and `audit_permissions` are refused by name in
+v0.3 and planned for v0.5. Separate SDK scripts, `.atom.ts` code atoms (and
+locking their imports), the atom's `runtime.deno`, named credentials,
+`atomic test` and atoms that mix code with prompts are planned for v0.7. No
+Deno executable is downloaded, installed or called: `runtime.deno.binary` is
+refused. The runtime they run on is
 built for Unix and tested on Linux: Deno's runtime crates, embedded in the
 atomic binary, run a script in a child process of atomic with Deno's
 permissions built from a declaration (the hosts it may reach, the variables
@@ -720,13 +733,13 @@ scratch directory it may write; Deno's permissions refuse atomic's state
 directory), under a frozen lockfile, with no import from a URL and nothing
 downloaded at run time. Those checks run inside the child and are not a
 boundary against links made by other processes; the OS sandbox around the
-child is. A script runs through the exec backend under Codex's Linux
-sandbox, which keeps it out of atomic's private state and its declared state
-directory, lets it write only its scratch directory and gives it no network,
-whatever Deno's permissions allow; a backend that cannot confine it, as on
-macOS and Windows today, or whose sandbox does not deny atomic's private
-state, refuses to run it, and a script that declares hosts
-does not run under the sandbox yet. No atom can name a script yet. No Deno
+child is. The exec backend selects Codex’s Linux sandbox or macOS Seatbelt.
+The sandbox keeps the script out of atomic's private state and its declared state
+directory, lets it write only its scratch directory and gives it no network
+but the sandbox's proxy to its declared hosts, whatever Deno's permissions
+allow. A backend that cannot confine the script or protect atomic's private
+state refuses it. Windows reports that the embedded Deno runtime is unavailable. A script reaches its declared hosts with `fetch`
+alone, through the sandbox's proxy. No Deno
 executable is downloaded or called. A plain
 `exec.command` is v0.1.
 TypeScript workflows follow in v1.0.

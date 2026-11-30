@@ -1,0 +1,1 @@
+lock-scheme|crates/atomic-core/src/deno/lock.rs|        super::child::check_scheme(specifier_text)?;|        let _ = super::child::check_scheme(specifier_text); // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::a_remote_import_is_refused_at_lock

@@ -39,7 +39,7 @@ PROVIDED = ("atomic:", "atoms:")  # modules atomic itself supplies
 
 # Project-wide settings in the manifest, under runtime.deno. Each has a default,
 # and each can only tighten what atom code may do.
-MANIFEST_KEYS = {"binary", "lock", "minimum_dependency_age", "install_scripts", "allow_packages", "audit_permissions"}
+MANIFEST_KEYS = {"lock", "minimum_dependency_age", "install_scripts", "allow_packages", "audit_permissions"}
 # What code that reaches the network says about itself. `read-only` may be run by
 # evals and previews; `idempotent` writes, and is only ever run by a real step.
 EFFECTS = {"read-only", "idempotent"}
@@ -168,6 +168,8 @@ def check_manifest(config, manifest):
         return
     _require(isinstance(runtime, dict) and set(runtime) == {"deno"}, f"{manifest}: runtime takes only deno in this catalog")
     deno = runtime["deno"]
+    _require(not (isinstance(deno, dict) and "binary" in deno),
+             f"{manifest}: runtime.deno.binary is not a setting: atomic runs scripts on the Deno runtime built into it; remove the key")
     _require(isinstance(deno, dict) and deno.keys() <= MANIFEST_KEYS, f"{manifest}: runtime.deno takes only {sorted(MANIFEST_KEYS)}")
     if "minimum_dependency_age" in deno:
         _require(isinstance(deno["minimum_dependency_age"], str) and AGE.fullmatch(deno["minimum_dependency_age"]),
@@ -178,9 +180,6 @@ def check_manifest(config, manifest):
             _require(isinstance(values, list) and all(isinstance(v, str) and PACKAGE_PATTERN.fullmatch(v) for v in values),
                      f"{manifest}: {key} lists packages such as npm:@aws-sdk/* or jsr:@std/assert")
     _require(isinstance(deno.get("audit_permissions", False), bool), f"{manifest}: audit_permissions is true or false")
-    binary = deno.get("binary", "managed")
-    _require(isinstance(binary, str) and (binary in ("managed", "system") or binary.startswith("/")),
-             f"{manifest}: binary is managed, system or an absolute path")
     _require(not any(v.endswith("*") for v in deno.get("install_scripts", [])), f"{manifest}: install_scripts names packages one by one")
     # The lock is the one every run must match, so it is checked as the
     # manifest is read, against the project directory the manifest stands in,

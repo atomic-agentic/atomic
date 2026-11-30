@@ -1,0 +1,1 @@
+effect-key-stable-across-attempts|crates/atomic-core/src/runtime.rs|        digest.update(b"atomic-effect-v1\0");|        digest.update(format!("atomic-effect-v1\0{}", new_attempt()).as_bytes()); // CONTROL_OFF|-p atomic-agentic --test pipeline -- an_interrupted_exec_step_declared_idempotent_runs_again

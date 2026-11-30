@@ -176,6 +176,7 @@ fn confined_command(
         output_limit: 64 * 1024,
         cpu_seconds: Some(60),
         data_bytes: Some(256 * 1024 * 1024),
+        supervise_worker: false,
         writable: vec![cwd.to_owned()],
         read_only: Vec::new(),
         network,

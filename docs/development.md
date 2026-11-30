@@ -588,7 +588,7 @@ sub-clause is not a part: a milestone's parts are the `a` and `b` sections under
 it, which are milestones of their own.
 
 A milestone's clauses are those of every Acceptance block under its heading, a
-titled block such as `**Acceptance, the managed Deno:**` included. A split
+titled block such as `**Acceptance, files and data:**` included. A split
 milestone is asked only for the clauses of its own text, which ends where its
 first part's section starts, so none of a part's clauses is counted as its
 parent's. A "b" part finishes its parent's work, so its list states its parent's
@@ -1121,8 +1121,9 @@ npm run probe:controls
 Use the Node version in `authoring/.node-version`. npm dependencies are contributor
 tooling only. Parser/compiler licenses accompany the assets and release notices.
 The `authoring/embedded` experiment is kept out of the repository, because it is a
-second Cargo workspace; the combined
-Atomic/Codex/Deno native dependency and release-packaging decision is still open.
+second Cargo workspace. Deno's runtime crates are in the one workspace, carried
+onto Codex's V8 in `third_party/deno` (see its README), and released in the
+atomic binary.
 Workflow-level durable execution context integration remains separate from the
 direct-invocation file checkpoint; do not substitute it for a durable transaction.
 

@@ -1,0 +1,1 @@
+deno-proxy-variables-hosts|crates/atomic-core/src/deno/child.rs|        let proxy = !checked.network.is_empty()|        let proxy = true // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::only_a_script_that_declares_hosts_keeps_its_sandboxs_proxy_variables

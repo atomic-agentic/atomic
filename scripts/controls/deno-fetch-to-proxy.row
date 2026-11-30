@@ -1,0 +1,1 @@
+deno-fetch-to-proxy|third_party/deno/deno_fetch/proxy.rs|            self.http.to_proxy(),|            self.http.clone(), // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::fetch_alone_reaches_the_runtime_proxy_and_only_for_declared_hosts

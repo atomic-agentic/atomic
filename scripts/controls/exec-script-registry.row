@@ -1,0 +1,1 @@
+exec-script-registry|crates/atomic-core/src/runtime.rs|            registry,|            registry: None, // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test exec_script -- runtimes_lock_writes_the_lockfile_a_script_then_runs_on

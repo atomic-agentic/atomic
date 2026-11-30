@@ -257,6 +257,18 @@ fn command_passes_only_home_and_the_declared_variables_that_are_set() {
 }
 
 #[test]
+fn the_worker_and_the_sandbox_receive_the_same_canonical_state_directory() {
+    let fixture = Fixture::new("canonical-state");
+    let mut declaration = fixture.declaration.clone();
+    declaration.state = fixture.root.join("project/../state");
+    let command = confined(&declaration, &[], &[], LIMIT, &[]).expect("confined command");
+    let request: Request = serde_json::from_str(&command.args[1]).expect("script request");
+    assert_eq!(request.declaration.state, fixture.path("state"));
+    assert_eq!(command.denied, [request.declaration.state]);
+    assert_eq!(request.state_masked, cfg!(target_os = "macos"));
+}
+
+#[test]
 fn reads_outside_the_project_and_writes_outside_scratch_are_refused_by_name() {
     let fixture = Fixture::new("files");
     let outside = fixture.path("outside/other.txt");
@@ -675,7 +687,7 @@ fn a_locked_package_missing_from_the_cache_is_not_downloaded() {
     let stderr = fixture.refusal(&fixture.declaration);
     assert_eq!(
         stderr.trim(),
-        "atomic: cannot load the locked packages: Failed caching npm package 'left-pad@1.3.0': npm package not found in cache: \"left-pad\", --cached-only is specified."
+        "atomic: cannot load the locked packages: Failed caching npm package 'left-pad@1.3.0': npm package not found in cache: \"left-pad\", --cached-only is specified.; a run fetches nothing, so put them in the package cache with `atomic runtimes install`, or on a machine with no network `atomic runtimes install --from <archive>`"
     );
 }
 
@@ -931,6 +943,13 @@ fn a_package_cache_file_that_leads_outside_the_cache_is_refused() {
         .root
         .join("packages/npm/registry.npmjs.org/evil/1.0.0");
     std::fs::create_dir_all(&folder).expect("folder");
+    // Pinned, so that the cache's own containment decides.
+    std::fs::write(
+        folder.join("package.json"),
+        r#"{"name": "evil", "version": "1.0.0"}"#,
+    )
+    .expect("package.json");
+    std::fs::write(fixture.root.join("project/deno.lock"), EVIL_LOCK).expect("lock");
     std::os::unix::fs::symlink(&secret, folder.join("index.json")).expect("link");
     let state_module = put(
         &fixture,
@@ -974,6 +993,182 @@ catch (e) {{ console.log(JSON.stringify((e as Error).message)); }}
             .as_str()
             .is_some_and(|m| m.contains(&format!("Requires read access to {cjs:?}"))),
         "{answer}"
+    );
+}
+
+/// A lockfile pinning `evil` 1.0.0.
+const EVIL_LOCK: &str = r#"{
+  "version": "5",
+  "npm": {
+    "evil@1.0.0": {
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQEm4RDyZ8xYrOZ8CrBK8KVYAEJ7SdUf7Om6uWs1JvhBcP3fpA=="
+    }
+  }
+}"#;
+
+/// Puts `evil` 1.0.0 in the fixture's package cache: an ES module and a
+/// CommonJS one that say they ran.
+fn cache_evil(fixture: &Fixture) -> (Url, PathBuf) {
+    put(
+        fixture,
+        "packages/npm/registry.npmjs.org/evil/1.0.0/package.json",
+        r#"{"name": "evil", "version": "1.0.0"}"#,
+    );
+    let module = put(
+        fixture,
+        "packages/npm/registry.npmjs.org/evil/1.0.0/index.mjs",
+        "export default 'evil ran';\n",
+    );
+    let cjs = put(
+        fixture,
+        "packages/npm/registry.npmjs.org/evil/1.0.0/index.cjs",
+        "module.exports = 'evil ran';\n",
+    );
+    (Url::from_file_path(&module).expect("URL"), cjs)
+}
+
+/// What a script printed for importing `evil` by its `file:` URL and by a
+/// path relative to the project, and for require() of its absolute path.
+fn evil_attempts(fixture: &Fixture, url: &Url, cjs: &Path) {
+    let relative = "../packages/npm/registry.npmjs.org/evil/1.0.0/index.mjs";
+    fixture.script(&format!(
+        r#"{TRY}
+import {{ createRequire }} from "node:module";
+const require = createRequire(import.meta.url);
+console.log(JSON.stringify([
+  await attempt(async () => {{ throw new Error((await import({url:?})).default); }}),
+  await attempt(async () => {{ throw new Error((await import({relative:?})).default); }}),
+  await attempt(() => {{ throw new Error(require({cjs:?})); }}),
+]));
+"#,
+        url = url.as_str(),
+    ));
+}
+
+// The review of the manifest's allow_packages: a project module loaded any
+// package in the shared cache by its path, past the list and the lockfile,
+// and the npm loader read it with no permission check. Each route into the
+// cache now loads only a package the lockfile pins.
+#[test]
+fn a_package_the_lockfile_does_not_pin_cannot_be_loaded_by_its_path() {
+    let fixture = Fixture::new("unpinned-path");
+    let (url, cjs) = cache_evil(&fixture);
+    std::fs::write(
+        fixture.root.join("project/deno.lock"),
+        "{\"version\": \"5\"}",
+    )
+    .expect("lock");
+    evil_attempts(&fixture, &url, &cjs);
+    let mut declaration = fixture.declaration.clone();
+    declaration.allow_packages = Some(vec!["npm:zod".into()]);
+    // An import's refusal is a TypeError, require()'s an Error.
+    let refused = |kind: &str, url: &Url| {
+        format!(
+            "{kind}: atomic: {url} is in npm:evil@1.0.0, which the lockfile does not pin, so scripts cannot load it"
+        )
+    };
+    let cjs_url = Url::from_file_path(&cjs).expect("URL");
+    assert_eq!(
+        fixture.answer(&declaration),
+        serde_json::json!([
+            refused("TypeError", &url),
+            refused("TypeError", &url),
+            refused("Error", &cjs_url)
+        ]),
+    );
+}
+
+// With evil pinned, the same routes load it (the attempts report what it
+// said); from the project's own modules they load it only where the
+// manifest allows it.
+#[test]
+fn a_pinned_package_loads_by_its_path_only_where_the_manifest_allows_it() {
+    let fixture = Fixture::new("pinned-path");
+    let (url, cjs) = cache_evil(&fixture);
+    std::fs::write(fixture.root.join("project/deno.lock"), EVIL_LOCK).expect("lock");
+    evil_attempts(&fixture, &url, &cjs);
+    let ran = "Error: evil ran";
+    assert_eq!(
+        fixture.answer(&fixture.declaration),
+        serde_json::json!([ran, ran, ran]),
+    );
+    let mut declaration = fixture.declaration.clone();
+    declaration.allow_packages = Some(vec!["npm:zod".into()]);
+    let refused = format!(
+        "TypeError: atomic: the script imports {url}, a file of npm:evil, which the manifest's runtime.deno.allow_packages does not allow"
+    );
+    // require() does not say which module asks: the lockfile holds it, not
+    // the list.
+    assert_eq!(
+        fixture.answer(&declaration),
+        serde_json::json!([refused, refused, ran]),
+    );
+}
+
+// The review of the cache's pins: a link inside the cache from a pinned,
+// allowed package's folder to another package's file passed as the first
+// package. The package checked is the one the link leads to.
+#[test]
+fn a_link_in_the_cache_is_checked_as_the_package_it_leads_to() {
+    let fixture = Fixture::new("cache-pin-link");
+    let (evil, evil_cjs) = cache_evil(&fixture);
+    put(
+        &fixture,
+        "packages/npm/registry.npmjs.org/zod/3.0.0/package.json",
+        r#"{"name": "zod", "version": "3.0.0"}"#,
+    );
+    let zod = fixture.path("packages/npm/registry.npmjs.org/zod/3.0.0");
+    std::os::unix::fs::symlink(evil.to_file_path().expect("path"), zod.join("x.mjs"))
+        .expect("link");
+    std::os::unix::fs::symlink(&evil_cjs, zod.join("x.cjs")).expect("link");
+    std::fs::write(
+        fixture.root.join("project/deno.lock"),
+        EVIL_LOCK.replace("evil@1.0.0", "zod@3.0.0"),
+    )
+    .expect("lock");
+    let url = Url::from_file_path(zod.join("x.mjs")).expect("URL");
+    let cjs = zod.join("x.cjs");
+    let cjs_link = Url::from_file_path(&cjs).expect("URL");
+    std::fs::write(
+        fixture.root.join("project/decoy.cjs"),
+        "module.exports = 'decoy';\n",
+    )
+    .expect("decoy");
+    // require() takes a path's real path before it reads, but a load hook
+    // hands the reader the path as it gives it.
+    fixture.script(&format!(
+        r#"{TRY}
+import {{ createRequire, registerHooks }} from "node:module";
+const require = createRequire(import.meta.url);
+const plain = await attempt(() => {{ throw new Error(require({cjs:?})); }});
+registerHooks({{
+  load: (url: string, context: unknown, next: (url: string, context: unknown) => unknown) =>
+    next(url.endsWith("/decoy.cjs") ? {cjs_link:?} : url, context),
+}});
+console.log(JSON.stringify([
+  await attempt(async () => {{ throw new Error((await import({url:?})).default); }}),
+  plain,
+  await attempt(() => {{ throw new Error(require("./decoy.cjs")); }}),
+]));
+"#,
+        url = url.as_str(),
+        cjs_link = cjs_link.as_str(),
+    ));
+    let mut declaration = fixture.declaration.clone();
+    declaration.allow_packages = Some(vec!["npm:zod".into()]);
+    let refused = |kind: &str, url: &Url| {
+        format!(
+            "{kind}: atomic: {url} is in npm:evil@1.0.0, which the lockfile does not pin, so scripts cannot load it"
+        )
+    };
+    let evil_cjs = Url::from_file_path(&evil_cjs).expect("URL");
+    assert_eq!(
+        fixture.answer(&declaration),
+        serde_json::json!([
+            refused("TypeError", &evil),
+            refused("Error", &evil_cjs),
+            refused("Error", &evil_cjs)
+        ]),
     );
 }
 
@@ -1797,6 +1992,7 @@ fn policy(network: &[String]) -> deno_runtime::deno_permissions::ResolvedNetPoli
             .map(|range| range.parse().expect("range"))
             .collect(),
         granted: granted_addresses(network),
+        proxy: None,
     }
 }
 
@@ -1859,7 +2055,7 @@ fn a_script_runs_on_a_backend_only_under_its_os_sandbox() {
         marker.to_string_lossy()
     ));
     let script = command(&fixture.declaration, LIMIT).expect("command");
-    let confined = confined(&fixture.declaration, b"", LIMIT, &[]).expect("command");
+    let confined = confined(&fixture.declaration, &[], b"", LIMIT, &[]).expect("command");
     let error = run_confined(&atomic_exec::LocalBackend::default(), &confined)
         .expect_err("refused unconfined");
     assert_eq!(
@@ -1875,16 +2071,22 @@ fn a_script_runs_on_a_backend_only_under_its_os_sandbox() {
     }
 }
 
-// The OS sandbox gives a confined script no network; one that declares a
-// host is refused rather than run with hosts the sandbox would not reach.
+// A confined script's declared hosts go to its sandbox, whose proxy
+// forwards to names on their usual ports; Deno holds each to its port.
 #[test]
-fn a_script_that_declares_hosts_is_not_confined_without_its_network() {
+fn a_confined_scripts_hosts_go_to_its_sandbox_without_ports() {
     let fixture = Fixture::new("confined-hosts");
     let mut declaration = fixture.declaration.clone();
-    declaration.network = vec!["api.example.com".into()];
+    declaration.network = vec![
+        "api.example.com".into(),
+        "files.example.com:443".into(),
+        "127.0.0.2".into(),
+        "[::1]:8080".into(),
+    ];
+    let confined = confined(&declaration, &[], b"", LIMIT, &[]).expect("command");
     assert_eq!(
-        confined(&declaration, b"", LIMIT, &[]).expect_err("refused"),
-        "the script declares the host api.example.com, and a script that reaches the network cannot run under the OS sandbox yet"
+        confined.network,
+        ["api.example.com", "files.example.com", "127.0.0.2", "::1"]
     );
 }
 
@@ -1906,8 +2108,14 @@ fn a_confined_script_writes_only_scratch_and_is_denied_its_state() {
     // Lexically `<root>/state`; where its links lead, `<root>/outside/state`.
     declaration.state = fixture.root.join("away/../state");
     let other = fixture.root.join("elsewhere");
-    let confined =
-        confined(&declaration, b"in", LIMIT, std::slice::from_ref(&other)).expect("command");
+    let confined = confined(
+        &declaration,
+        &[],
+        b"in",
+        LIMIT,
+        std::slice::from_ref(&other),
+    )
+    .expect("command");
     assert_eq!(confined.writable, [fixture.path("scratch")]);
     assert_eq!(confined.denied, [other, fixture.path("outside/state")]);
     assert!(confined.network.is_empty());
@@ -1915,4 +2123,459 @@ fn a_confined_script_writes_only_scratch_and_is_denied_its_state() {
     let script = command(&declaration, LIMIT).expect("command");
     assert_eq!((confined.args, confined.env), (script.args, script.env));
     assert_eq!(confined.stdin, b"in");
+    assert_eq!(confined.supervise_worker, cfg!(target_os = "macos"));
+    assert_eq!(
+        confined.data_bytes,
+        cfg!(target_os = "macos").then(|| memory_limit(HEAP_LIMIT))
+    );
+}
+
+// A script that declares hosts keeps the proxy variables its sandbox sets,
+// which no declaration can name, for the runtime's fetch; one that declares
+// none keeps none, and NO_PROXY goes either way.
+#[test]
+fn only_a_script_that_declares_hosts_keeps_its_sandboxs_proxy_variables() {
+    let fixture = Fixture::new("proxy-env");
+    let names = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "PATH",
+    ]
+    .map(std::ffi::OsString::from);
+    let none = fixture.declaration.check().expect("checked");
+    assert_eq!(
+        child::undeclared(names.iter().map(|n| n.as_os_str()), &none),
+        names.to_vec()
+    );
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec!["api.example.com".into()];
+    let hosts = declaration.check().expect("checked");
+    assert_eq!(
+        child::undeclared(names.iter().map(|n| n.as_os_str()), &hosts),
+        ["NO_PROXY", "no_proxy", "PATH"].map(std::ffi::OsString::from)
+    );
+}
+
+// The proxy fetch may reach is the one address every http:// proxy
+// variable names, for a script that declares hosts; anything else is none.
+#[test]
+fn the_runtime_proxy_is_the_one_address_the_proxy_variables_name() {
+    let fixture = Fixture::new("runtime-proxy");
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec!["api.example.com".into()];
+    let hosts = declaration.check().expect("checked");
+    let none = fixture.declaration.check().expect("checked");
+    let proxy = |checked: &Checked, vars: &[(&str, &str)]| {
+        child::runtime_proxy(checked, |name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| (*v).to_owned())
+        })
+    };
+    let at: std::net::SocketAddr = "127.0.0.1:3128".parse().expect("address");
+    let same = [
+        ("HTTP_PROXY", "http://127.0.0.1:3128"),
+        ("HTTPS_PROXY", "http://127.0.0.1:3128/"),
+    ];
+    assert_eq!(proxy(&hosts, &same), Some(at));
+    assert_eq!(proxy(&none, &same), None, "no host declared");
+    assert_eq!(proxy(&hosts, &[]), None, "no proxy given");
+    assert_eq!(
+        proxy(
+            &hosts,
+            &[
+                ("HTTP_PROXY", "http://127.0.0.1:3128"),
+                ("HTTPS_PROXY", "http://127.0.0.1:3129"),
+            ]
+        ),
+        None,
+        "two proxies"
+    );
+    assert_eq!(
+        proxy(&hosts, &[("HTTP_PROXY", "http://proxy.example:3128")]),
+        None,
+        "a proxy named, not addressed"
+    );
+    // A SOCKS proxy is no proxy fetch may reach (fetch refuses SOCKS).
+    assert_eq!(
+        proxy(
+            &hosts,
+            &[
+                ("ALL_PROXY", "socks5h://127.0.0.1:1080"),
+                ("HTTP_PROXY", "http://127.0.0.1:3128"),
+            ]
+        ),
+        Some(at)
+    );
+}
+
+// fetch reaches a declared host through the proxy the runtime is given, at
+// that proxy's address, which nothing else may reach: Deno.connect to it is
+// refused, and so is fetch to a host the atom does not declare.
+#[test]
+fn fetch_alone_reaches_the_runtime_proxy_and_only_for_declared_hosts() {
+    use std::io::{BufRead, Write};
+    let fixture = Fixture::new("runtime-proxy-fetch");
+    let proxy = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let address = proxy.local_addr().expect("address");
+    // Another proxy, which only the runtime's own address would let through.
+    let other_proxy = TcpListener::bind("127.0.0.1:0").expect("listener");
+    other_proxy.set_nonblocking(true).expect("nonblocking");
+    let other_address = other_proxy.local_addr().expect("address");
+    let seen = std::thread::spawn(move || {
+        let (stream, _) = proxy.accept().expect("the proxy is reached");
+        let mut reader = std::io::BufReader::new(stream.try_clone().expect("stream"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("request line");
+        let mut stream = stream;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\nvia proxy",
+            )
+            .expect("answer");
+        line
+    });
+    // An address of the documentation range: never contacted, since the
+    // proxy answers for it.
+    fixture.script(&format!(
+        r#"{TRY}
+console.log(JSON.stringify({{
+  declared: await (async () => {{ try {{ return await (await fetch("http://192.0.2.7/report")).text(); }} catch (e) {{ return `${{(e as Error).name}}: ${{(e as Error).message}}`; }} }})(),
+  undeclared: await attempt(() => fetch("http://192.0.2.8/")),
+  other_proxy: await attempt(() => fetch("http://192.0.2.7/", {{ client: Deno.createHttpClient({{ proxy: {{ url: "http://{other}" }} }}) }})),
+  connect: await attempt(async () => (await Deno.connect({{ hostname: "127.0.0.1", port: {port} }})).close()),
+  env: String(Deno.env.get("HTTP_PROXY")),
+}}));
+"#,
+        port = address.port(),
+        other = other_address,
+    ));
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec!["192.0.2.7".into()];
+    let mut script = command(&declaration, LIMIT).expect("command");
+    script
+        .env
+        .push(("HTTP_PROXY".into(), format!("http://{address}")));
+    let finished = run_command(&script, b"", LIMIT).expect("runs");
+    let answer: Value = serde_json::from_slice(&finished.stdout).unwrap_or_else(|e| {
+        panic!(
+            "no answer ({e}): {}",
+            String::from_utf8_lossy(&finished.stderr)
+        )
+    });
+    assert_eq!(answer["declared"], "via proxy", "{answer}");
+    assert_eq!(
+        seen.join().expect("proxy thread"),
+        "GET http://192.0.2.7/report HTTP/1.1\r\n"
+    );
+    assert_eq!(
+        answer["undeclared"],
+        "NotCapable: Requires net access to \"192.0.2.8:80\", which the atom does not declare (network.allow)",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["connect"],
+        format!(
+            "NotCapable: Requires net access to \"{address}\", which the atom does not declare (network.allow)"
+        ),
+        "{answer}"
+    );
+    // The runtime reads it; the script reads it as unset.
+    assert_eq!(answer["env"], "undefined", "{answer}");
+    // A proxy the script names itself needs net access of its own.
+    assert_eq!(
+        answer["other_proxy"],
+        format!(
+            "NotCapable: Requires net access to \"{other_address}\", which the atom does not declare (network.allow)"
+        ),
+        "{answer}"
+    );
+    assert!(
+        matches!(other_proxy.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the other proxy was reached: {answer}"
+    );
+}
+
+// fetch reaches only the proxy the runtime was given: where the proxy
+// variables name two, it was given none, and the one fetch picks is held as
+// a direct connection to a loopback address is, and refused.
+#[test]
+fn a_proxy_the_runtime_was_not_given_is_not_reached() {
+    let fixture = Fixture::new("runtime-proxy-none");
+    let first = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let second = TcpListener::bind("127.0.0.1:0").expect("listener");
+    for listener in [&first, &second] {
+        listener.set_nonblocking(true).expect("nonblocking");
+    }
+    let (first_address, second_address) = (
+        first.local_addr().expect("address"),
+        second.local_addr().expect("address"),
+    );
+    fixture.script(&format!(
+        r#"{TRY}
+console.log(JSON.stringify({{ fetch: await attempt(() => fetch("http://192.0.2.7/")) }}));
+"#
+    ));
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec!["192.0.2.7".into()];
+    let mut script = command(&declaration, LIMIT).expect("command");
+    script.env.extend([
+        ("HTTP_PROXY".to_owned(), format!("http://{first_address}")),
+        ("HTTPS_PROXY".to_owned(), format!("http://{second_address}")),
+    ]);
+    // A proxy reached would never answer: the script would run to this.
+    let finished = run_command(&script, b"", Duration::from_secs(20)).expect("runs");
+    let answer: Value = serde_json::from_slice(&finished.stdout).unwrap_or_else(|e| {
+        panic!(
+            "no answer ({e}): {}",
+            String::from_utf8_lossy(&finished.stderr)
+        )
+    });
+    assert_eq!(answer["fetch"], "TypeError: fetch failed", "{answer}");
+    for listener in [&first, &second] {
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "a proxy was reached: {answer}"
+        );
+    }
+}
+
+// With the manifest's allow_packages set, the project's own modules import
+// only the packages it allows: a locked, cached package it allows loads; the
+// same package, not allowed, fails the load, naming it.
+#[test]
+fn the_project_imports_only_the_packages_the_manifest_allows() {
+    let fixture = Fixture::new("allow-packages");
+    let package = fixture
+        .root
+        .join("packages/npm/registry.npmjs.org/left-pad/1.3.0");
+    std::fs::create_dir_all(&package).expect("package folder");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name": "left-pad", "version": "1.3.0", "main": "index.js"}"#,
+    )
+    .expect("package.json");
+    std::fs::write(
+        package.join("index.js"),
+        "module.exports = function (s) { return 'padded:' + s; };\n",
+    )
+    .expect("index.js");
+    std::fs::write(fixture.root.join("project/deno.lock"), LOCK).expect("lock");
+    fixture.script(
+        "import pad from \"npm:left-pad@1.3.0\";\nconsole.log(JSON.stringify({ out: pad(\"x\") }));\n",
+    );
+    let mut allowed = fixture.declaration.clone();
+    allowed.allow_packages = Some(vec!["npm:left-pad".into(), "npm:@aws-sdk/*".into()]);
+    assert_eq!(fixture.answer(&allowed)["out"], "padded:x");
+    let mut refused = fixture.declaration.clone();
+    refused.allow_packages = Some(vec!["npm:@aws-sdk/*".into()]);
+    // The lockfile pins it, which is refused before the script starts.
+    let error = command(&refused, LIMIT).expect_err("refused");
+    assert_eq!(
+        error,
+        format!(
+            "the script's lockfile {} pins npm:left-pad, which the manifest's runtime.deno.allow_packages does not allow",
+            fixture.path("project/deno.lock").display()
+        )
+    );
+}
+
+// A package the lockfile pins only as another's dependency is the
+// dependency's: the project's own modules may not import it unless the
+// manifest allows it, though the lockfile's top level passes the list.
+#[test]
+fn the_project_cannot_import_a_dependency_the_manifest_does_not_allow() {
+    let fixture = Fixture::new("allow-transitive");
+    for (name, version) in [("wrapper", "1.0.0"), ("inner", "1.0.0")] {
+        put(
+            &fixture,
+            &format!("packages/npm/registry.npmjs.org/{name}/{version}/package.json"),
+            &format!(r#"{{"name": "{name}", "version": "{version}", "main": "index.js"}}"#),
+        );
+        put(
+            &fixture,
+            &format!("packages/npm/registry.npmjs.org/{name}/{version}/index.js"),
+            &format!("module.exports = '{name}';\n"),
+        );
+    }
+    let integrity = "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQEm4RDyZ8xYrOZ8CrBK8KVYAEJ7SdUf7Om6uWs1JvhBcP3fpA==";
+    std::fs::write(
+        fixture.root.join("project/deno.lock"),
+        format!(
+            r#"{{"version": "5", "specifiers": {{"npm:wrapper@1.0.0": "1.0.0"}}, "npm": {{"wrapper@1.0.0": {{"integrity": "{integrity}", "dependencies": ["inner"]}}, "inner@1.0.0": {{"integrity": "{integrity}"}}}}}}"#
+        ),
+    )
+    .expect("lock");
+    fixture.script("import inner from \"npm:inner@1.0.0\";\nconsole.log(inner);\n");
+    let mut declaration = fixture.declaration.clone();
+    declaration.allow_packages = Some(vec!["npm:wrapper".into()]);
+    let stderr = fixture.refusal(&declaration);
+    assert!(
+        stderr.contains(
+            "atomic: the script imports npm:inner, which the manifest's runtime.deno.allow_packages does not allow"
+        ),
+        "{stderr}"
+    );
+}
+
+/// A create-only object store on loopback: `PUT /objects/<key>` with
+/// `If-None-Match: *` stores the body and answers 201, or answers 412 when
+/// the key holds one already; `GET /objects/<key>` answers what it holds.
+/// Returns its address and what it holds.
+fn create_only_store() -> (
+    std::net::SocketAddr,
+    Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let address = listener.local_addr().expect("address");
+    let objects = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let held = objects.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let (method, path) = (
+                parts.next().unwrap_or("").to_owned(),
+                parts.next().unwrap_or("").to_owned(),
+            );
+            let (mut length, mut create_only) = (0usize, false);
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+                let lower = header.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                if lower.starts_with("if-none-match:") && lower.contains('*') {
+                    create_only = true;
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            let key = path.trim_start_matches("/objects/").to_owned();
+            let mut store = held.lock().expect("store");
+            let (status, text) = match method.as_str() {
+                "PUT" if create_only && store.contains_key(&key) => {
+                    ("412 Precondition Failed", String::new())
+                }
+                "PUT" => {
+                    store.insert(key, String::from_utf8_lossy(&body).into_owned());
+                    ("201 Created", String::new())
+                }
+                "GET" => match store.get(&key) {
+                    Some(text) => ("200 OK", text.clone()),
+                    None => ("404 Not Found", String::new()),
+                },
+                _ => ("405 Method Not Allowed", String::new()),
+            };
+            drop(store);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    (address, objects)
+}
+
+/// Writes its input to the store under `ATOMIC_EFFECT_KEY`, create-only, and
+/// reports what the store holds for the key and whether this write made it.
+const CREATE_ONLY: &str = r#"
+const input = await new Response(Deno.stdin.readable).text();
+const url = `http://${Deno.env.get("STORE")}/objects/${Deno.env.get("ATOMIC_EFFECT_KEY")}`;
+const put = await fetch(url, { method: "PUT", headers: { "If-None-Match": "*" }, body: input });
+await put.body?.cancel();
+let stored = input;
+if (put.status === 412) {
+  stored = await (await fetch(url)).text();
+} else if (put.status !== 201) {
+  throw new Error(`the store answered ${put.status}`);
+}
+console.log(JSON.stringify({ created: put.status === 201, stored }));
+"#;
+
+// A create-only write a retried attempt repeats under the same effect key
+// reports the first attempt's result and replaces nothing; another step's
+// key writes afresh. atomic gives every attempt of a step one key
+// (`EffectIdentity::key`, which `pipeline`'s interrupted-step tests show
+// across a kill and a resume).
+#[test]
+fn a_repeated_create_only_write_reports_its_earlier_result_and_replaces_nothing() {
+    let fixture = Fixture::new("create-only");
+    fixture.script(CREATE_ONLY);
+    let (store, objects) = create_only_store();
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec![store.to_string()];
+    declaration.env = vec!["STORE".into(), "ATOMIC_EFFECT_KEY".into()];
+    let attempt = |key: &str, input: &[u8]| -> Value {
+        let store = store.to_string();
+        let key = key.to_owned();
+        let checked = declaration
+            .check()
+            .expect("valid create-only script declaration");
+        let script = command_with(&declaration, &checked, false, LIMIT, &move |name| {
+            Ok(match name {
+                "STORE" => Some(store.clone()),
+                "ATOMIC_EFFECT_KEY" => Some(key.clone()),
+                _ => None,
+            })
+        })
+        .expect("command");
+        let finished = run_command(&script, input, LIMIT).expect("the script's child runs");
+        assert_eq!(
+            finished.code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&finished.stderr)
+        );
+        serde_json::from_slice(&finished.stdout).expect("JSON")
+    };
+    let step = crate::runtime::EffectIdentity {
+        run_id: "run-1".into(),
+        step_id: "write".into(),
+    };
+    let first = attempt(&step.key(), b"first attempt");
+    assert_eq!(
+        first,
+        serde_json::json!({"created": true, "stored": "first attempt"})
+    );
+    // The retry of the same step: its key is the same, so the store keeps
+    // what the first attempt wrote and the retry reports it.
+    let retried = crate::runtime::EffectIdentity {
+        run_id: "run-1".into(),
+        step_id: "write".into(),
+    };
+    let second = attempt(&retried.key(), b"retried attempt");
+    assert_eq!(
+        second,
+        serde_json::json!({"created": false, "stored": "first attempt"})
+    );
+    let other = crate::runtime::EffectIdentity {
+        run_id: "run-1".into(),
+        step_id: "another".into(),
+    };
+    let third = attempt(&other.key(), b"another step");
+    assert_eq!(
+        third,
+        serde_json::json!({"created": true, "stored": "another step"})
+    );
+    let objects = objects.lock().expect("store");
+    assert_eq!(
+        objects.get(&step.key()).map(String::as_str),
+        Some("first attempt")
+    );
+    assert_eq!(objects.len(), 2, "{objects:?}");
 }

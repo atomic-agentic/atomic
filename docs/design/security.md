@@ -27,10 +27,11 @@ milestone (M14 and M27 to M32), described below. The user-facing summary is in
   executor rather than model-written requests. Model traffic, hosted web search,
   MCP connections and notification adapters each have their own destination,
   credential and data policy; restricting the shell's network does not restrict
-  hosted search. The managed Deno (v0.7) is designed to download from just two
-  places: its own release archive, which must match a hash built into the
-  atomic binary, and the package registry during the setup step, whose packages
-  must match the lockfile.
+  hosted search. Scripts' runtime is built into the atomic binary and downloads
+  nothing; only `atomic runtimes lock` and `atomic runtimes install` (without
+  `--from`) reach a package registry, the one the project's `.npmrc` names,
+  over https (or http to this machine), and a run loads packages only from atomic's cache, as the
+  lockfile pins them.
 - **A reproducible record.** Every step checkpoint records the content hash of
   the atom, workflow and code that ran.
 - **Change control.** Definitions and code are pinned by hash; code-carrying
@@ -173,7 +174,7 @@ with its pin.
 ## Enterprise builds
 
 M32 covers installs that must run with no internet access: offline bundles that
-include the pinned Deno, telemetry, updates and feedback off by default through
+include the locked packages, telemetry, updates and feedback off by default through
 managed requirements, corporate proxies, private registries and mirrors, and a
 FIPS build investigated across the whole dependency tree before it is offered.
 The acceptance test captures packets during an offline install and run against a

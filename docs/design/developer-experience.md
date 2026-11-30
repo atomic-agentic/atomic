@@ -105,7 +105,7 @@ package, meaning a git source at a pinned revision, namespaced and hashed into
 | `atomic runs show <id>` | Everything recorded about a run: each step with its input and output, the spend, what people did and the transcripts |
 | `atomic runs replay <id> [--from <step>]` | Re-runs from checkpoints using the recorded model calls; can step through, or fork with edited input |
 | `atomic stale [--as-of <date>]` | Lists recorded decisions whose evidence or review date has run out |
-| `atomic runtimes install`, `atomic runtimes lock`, `atomic deno`, `atomic test` | Install the pinned Deno, write `deno.lock`, call Deno directly, and run code tests that can reach only the local machine (see [runtimes](runtimes.md)) |
+| `atomic runtimes install`, `atomic runtimes lock`, `atomic test` | Fill the package cache ahead of time, write the lockfile, and run code tests that can reach only the local machine (see [runtimes](runtimes.md)) |
 
 A language server for templates and CEL, a documentation site and a gallery of
 examples will round this out (M39b).

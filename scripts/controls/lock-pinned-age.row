@@ -1,0 +1,1 @@
+lock-pinned-age|crates/atomic-core/src/deno/lock.rs|        Some(published) if *published < newest => Ok(()),|        Some(_) => Ok(()), // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::a_pinned_release_younger_than_the_minimum_age_is_refused

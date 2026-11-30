@@ -179,6 +179,17 @@ pub fn manifest_schema() -> Value {
                 "type": "object", "additionalProperties": false, "required": ["members"],
                 "properties": { "members": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Member directories, as globs." } },
             },
+            "runtime": {
+                "type": "object", "additionalProperties": false,
+                "properties": { "deno": {
+                    "type": "object", "additionalProperties": false,
+                    "properties": {
+                        "lock": { "type": "string", "description": "The lockfile every script run must match, inside the project; the default is deno.lock." },
+                        "minimum_dependency_age": { "type": "string", "pattern": "^[1-9][0-9]*[hd]$", "description": "How old a release must be before it can be locked, such as 12h or 7d; the default is 1d." },
+                        "allow_packages": { "type": "array", "items": { "type": "string", "pattern": "^npm:" }, "description": "When set, the only npm packages scripts may import, each npm:<name> or npm:<scope>/*." },
+                    },
+                } },
+            },
         },
     })
 }

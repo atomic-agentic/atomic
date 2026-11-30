@@ -56,7 +56,7 @@ name: note-tools
 | OpenAPI toolsets | `toolsets/**/*.openapi.yaml` or `.json` |
 | Shared prompt fragment | A component such as `ReviewRules.astro`, imported by an atom |
 | Code tests | `test/*_test.ts` under the manifest directory, run by `atomic test` · v0.7 |
-| Atom with code | A separate script named by an exec atom; packages are pinned in `deno.lock` beside the manifest · v0.7 |
+| Atom with code | A separate script named by an exec atom (`exec.script`), run on the embedded Deno runtime; packages are pinned in the manifest's lockfile, `deno.lock` beside the manifest unless `runtime.deno.lock` says otherwise · v0.3; `.atom.ts` code atoms v0.7 |
 
 A default name changes when its file is renamed. Set `name` explicitly when you
 want identity to remain stable across that move. Names are unique within a scope;

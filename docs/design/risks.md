@@ -44,7 +44,7 @@ stable.
 
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
-| v0.7 adds a Deno that atomic downloads and manages for code atoms and scripts (atomic embeds the native Astro compiler and a V8 helper runtime) | A first-use download that some networks block, and an executable fetched at run time | The managed Deno will be one version per release, checked against a hash built into atomic, installable offline from an archive, never fetched by a server at run time, and never fetched by a project with no atom code; managed requirements can forbid the download or point it at a mirror |
+| Scripts run on Deno's runtime crates built into the atomic binary (with the native Astro compiler and the V8 helper runtime) | A larger binary, Deno's crates carried onto Codex's V8 by atomic's own patches, and a Deno release that atomic must move to by hand | One V8 in the build, checked by the lockfile checks; the vendored crates are rebuilt from their pinned crates.io releases and patches in CI; no runtime is downloaded, and a run reads packages only from the cache `atomic runtimes lock` fills |
 | TypeScript workflow code that is not deterministic | A replay takes a different path | Workflow code gets no permissions, a seeded random source and a recorded clock; `atomic check` flags an `await` outside a context call |
 | Packs turn into a second supply chain | A pack ships a prompt that leaks context, or a new version reaches further | Packs are hash-pinned in the lock; first-party packs are signed; other packs are declarative only unless pinned at `team`; every permission lands in the policy lock, and `atomic update` shows prompt and permission diffs |
 | Atom code may import any npm package | A compromised dependency acts with the atom's credentials | The lockfile is frozen and pins each version exactly; packages never run install scripts; a release must reach a minimum age before it can be locked; the network reaches only declared hosts; and code loads only from trusted origins |
@@ -81,6 +81,5 @@ stable.
   per scope?
 - Should lite atoms call models through Codex's API crates or through a client
   of atomic's own?
-- If the managed Deno is ever replaced by Deno linked into the binary, how
-  would Deno's own SQLite and V8 requirements line up with the versions Codex
-  and the helper isolates already pin?
+- Each Deno release moves its runtime crates to a newer V8 than Codex may
+  pin: how long can atomic carry the patches that keep one V8 in the build?

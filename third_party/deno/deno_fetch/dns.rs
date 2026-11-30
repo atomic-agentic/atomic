@@ -175,6 +175,10 @@ pub struct PermissionedHttpConnector {
   local_address: Option<IpAddr>,
   permissions: Option<PermissionsContainer>,
   deny_check_kind: ResolvedDenyCheckKind,
+  /// atomic: whether this connector opens the connection to a proxy that
+  /// `fetch()` sends a request through, whose destination passed its own
+  /// check (see [`Self::to_proxy`]).
+  to_proxy: bool,
 }
 
 impl PermissionedHttpConnector {
@@ -189,8 +193,10 @@ impl PermissionedHttpConnector {
       local_address,
       permissions,
       deny_check_kind,
+      to_proxy: false,
     }
   }
+
 
   fn http_connector(&self, resolver: Resolver) -> HttpConnector<Resolver> {
     let mut connector = HttpConnector::new_with_resolver(resolver);
@@ -249,8 +255,23 @@ fn check_resolved(
   ip: &IpAddr,
   port: u16,
 ) -> Result<(), BoxError> {
+  check_reached(permissions, kind, false, ip, port)
+}
+
+/// atomic: [`check_resolved`], or for the connection to a proxy (`to_proxy`)
+/// [`PermissionsContainer::check_net_proxy`].
+fn check_reached(
+  permissions: &PermissionsContainer,
+  kind: ResolvedDenyCheckKind,
+  to_proxy: bool,
+  ip: &IpAddr,
+  port: u16,
+) -> Result<(), BoxError> {
   let mut permissions = permissions.clone();
   match kind {
+    ResolvedDenyCheckKind::Net if to_proxy => {
+      permissions.check_net_proxy(ip, port, "fetch() proxy")
+    }
     ResolvedDenyCheckKind::Net => {
       permissions.check_net_resolved(ip, port, "fetch()")
     }
@@ -312,7 +333,7 @@ impl Service<Uri> for PermissionedHttpConnector {
       if let Ok(ip) = bare_host.parse::<IpAddr>() {
         // IP literal: `HttpConnector` connects to it directly without
         // consulting the resolver.
-        check_resolved(permissions, this.deny_check_kind, &ip, port)?;
+        check_reached(permissions, this.deny_check_kind, this.to_proxy, &ip, port)?;
         let mut connector = this.http_connector(this.resolver.clone());
         return connector.call(uri).await.map_err(Into::into);
       }
@@ -328,7 +349,13 @@ impl Service<Uri> for PermissionedHttpConnector {
         .map_err(|e| -> BoxError { DnsError(e).into() })?
         .collect();
       for addr in &addrs {
-        check_resolved(permissions, this.deny_check_kind, &addr.ip(), port)?;
+        check_reached(
+          permissions,
+          this.deny_check_kind,
+          this.to_proxy,
+          &addr.ip(),
+          port,
+        )?;
       }
 
       let mut connector =
@@ -355,9 +382,25 @@ pub trait CheckDst {
     &self,
     uri: Uri,
   ) -> Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>>;
+
+  /// atomic: the connector for the connection to the proxy itself.
+  fn to_proxy(&self) -> Self
+  where
+    Self: Sized;
 }
 
 impl CheckDst for PermissionedHttpConnector {
+  /// The same connector, for the connection to a proxy: the address it
+  /// reaches is checked with [`PermissionsContainer::check_net_proxy`],
+  /// which passes the proxy the runtime was given and holds any other as a
+  /// direct connection is held.
+  fn to_proxy(&self) -> Self {
+    Self {
+      to_proxy: true,
+      ..self.clone()
+    }
+  }
+
   fn check_dst(
     &self,
     uri: Uri,

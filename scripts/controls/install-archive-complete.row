@@ -1,0 +1,1 @@
+install-archive-complete|crates/atomic-core/src/deno/lock.rs|        let Some(candidates) = archive.get(&file) else {|        if !archive.contains_key(&file) { continue; } let Some(candidates) = archive.get(&file) else { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::an_archive_that_differs_from_the_lockfile_installs_nothing
