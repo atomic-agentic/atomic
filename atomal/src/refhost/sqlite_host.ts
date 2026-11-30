@@ -118,16 +118,83 @@ function decodeEntry(row: EntryRow): JournalEntry {
   };
 }
 
-function transact<T>(db: DatabaseSync, begin: "BEGIN" | "BEGIN IMMEDIATE", operation: () => T): T {
-  try {
-    db.exec(begin);
+/** The write lock could not be acquired. The operation and COMMIT did not run. */
+export class WriteBusyError extends HostError {
+  constructor(error: Error) {
+    super("unavailable", `SQLite transaction failed: ${error}`);
+  }
+}
+
+const sqliteBusy = 5;
+const writeWait = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+const writerYieldMs = 1;
+
+function isSqliteBusy(error: unknown): error is Error {
+  if (!(error instanceof Error) || !("code" in error) || error.code !== "ERR_SQLITE_ERROR") return false;
+  if ("errcode" in error && typeof error.errcode === "number") {
+    // The low byte is the primary SQLite result code, also for extended BUSY codes.
+    return (error.errcode & 0xff) === sqliteBusy;
+  }
+  // Deno's SQLite binding reports the SQLite message without a numeric result code.
+  return error.message === "database is locked";
+}
+
+function beginImmediate(db: DatabaseSync, busyTimeoutMs: number): void {
+  const deadline = performance.now() + busyTimeoutMs;
+  while (true) {
     try {
-      const result = operation();
-      db.exec("COMMIT");
-      return result;
+      db.exec("BEGIN IMMEDIATE");
+      return;
     } catch (error) {
-      if (db.isTransaction) db.exec("ROLLBACK");
-      throw error;
+      if (!isSqliteBusy(error)) throw error;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new WriteBusyError(error);
+      // SQLite's growing poll interval can repeatedly miss the brief gap between writers.
+      // Keep polling intervals short and jittered so different processes spread out their attempts.
+      Atomics.wait(writeWait, 0, 0, Math.min(0.1 + Math.random() * 0.7, remaining));
+      if (performance.now() >= deadline) throw new WriteBusyError(error);
+    }
+  }
+}
+
+function transact<T>(
+  db: DatabaseSync,
+  begin: "BEGIN" | "BEGIN IMMEDIATE",
+  operation: () => T,
+  { busyTimeoutMs = 0, promoteToFull = false, yieldAfterFullCommit = false } = {},
+): T {
+  try {
+    if (promoteToFull) db.exec("PRAGMA synchronous = FULL");
+    try {
+      let began = false;
+      try {
+        if (begin === "BEGIN IMMEDIATE") {
+          // Limit the custom polling to lock acquisition and keep SQLite's timeout for other SQL.
+          if (busyTimeoutMs > 0) db.exec("PRAGMA busy_timeout = 0");
+          try {
+            beginImmediate(db, busyTimeoutMs);
+            began = true;
+          } finally {
+            if (busyTimeoutMs > 0) db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+          }
+        } else {
+          db.exec(begin);
+          began = true;
+        }
+        const result = operation();
+        const commitStarted = yieldAfterFullCommit ? performance.now() : undefined;
+        db.exec("COMMIT");
+        if (commitStarted !== undefined && performance.now() - commitStarted >= 2 * writerYieldMs) {
+          // Leave a gap after a slow sync so a polling writer can acquire the released lock.
+          Atomics.wait(writeWait, 0, 0, writerYieldMs);
+        }
+        return result;
+      } catch (error) {
+        if (began && db.isTransaction) db.exec("ROLLBACK");
+        throw error;
+      }
+    } finally {
+      if (promoteToFull && !db.isTransaction) db.exec("PRAGMA synchronous = NORMAL");
     }
   } catch (error) {
     if (error instanceof HostError) throw error;
@@ -146,6 +213,10 @@ export function openReferenceHost(
   modules: readonly HostModule[] = defaultModules,
 ): ReferenceHost {
   const now = opts.now ?? Date.now;
+  const { synchronous = "normal" } = opts;
+  if (synchronous !== "normal" && synchronous !== "full") {
+    throw new HostError("invalid", "SQLite synchronous must be normal or full");
+  }
   const busyTimeoutMs = opts.busyTimeoutMs ?? 5_000;
   if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 2_147_483_647) {
     throw new HostError("invalid", "The SQLite busy timeout must be a nonnegative 32-bit integer");
@@ -156,7 +227,14 @@ export function openReferenceHost(
     if (db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode !== "wal") {
       throw new HostError("unavailable", "SQLite WAL mode is unavailable");
     }
-    transact(db, "BEGIN IMMEDIATE", () => {
+    db.exec(synchronous === "normal" ? "PRAGMA synchronous = NORMAL" : "PRAGMA synchronous = FULL");
+    const write: HostContext["write"] = (op, { durable = false } = {}) =>
+      transact(db, "BEGIN IMMEDIATE", op, {
+        busyTimeoutMs,
+        promoteToFull: durable && synchronous === "normal",
+        yieldAfterFullCommit: synchronous === "full" && busyTimeoutMs > 0,
+      });
+    write(() => {
       db.exec(`
         CREATE TABLE IF NOT EXISTS journals (
           id TEXT PRIMARY KEY,
@@ -245,7 +323,7 @@ export function openReferenceHost(
       options: opts,
       instance: crypto.randomUUID(),
       now,
-      write: (op) => transact(db, "BEGIN IMMEDIATE", op),
+      write,
       read: (op) => transact(db, "BEGIN", op),
       journal(id): JournalState {
         const row = loadJournal(id);
@@ -299,16 +377,16 @@ export function openReferenceHost(
       },
 
       async createBead(req) {
-        transact(db, "BEGIN IMMEDIATE", () => {
+        ctx.write(() => {
           if (getJournal.get(req.journal)) {
             throw new HostError("invalid", `Journal already exists: ${req.journal}`);
           }
           insertJournal.run(req.journal, JSON.stringify(req));
-        });
+        }, { durable: true });
       },
 
       async claim({ journal, worker, ttlMs }) {
-        return transact(db, "BEGIN IMMEDIATE", () => {
+        return write(() => {
           const row = loadJournal(journal);
           if (row.status === "closed") return { status: "closed" };
           const at = now();
@@ -323,7 +401,7 @@ export function openReferenceHost(
       },
 
       async heartbeat({ journal, epoch, ttlMs }) {
-        return transact(db, "BEGIN IMMEDIATE", () => {
+        return write(() => {
           checkEpoch(journal, epoch, loadJournal(journal));
           const leaseUntil = leaseDeadline(now(), ttlMs);
           renewLease.run(leaseUntil, journal);
@@ -332,7 +410,7 @@ export function openReferenceHost(
       },
 
       async append({ journal, epoch, entries }) {
-        return transact(db, "BEGIN IMMEDIATE", () => {
+        return write(() => {
           const row = loadJournal(journal);
           checkEpoch(journal, epoch, row);
           if (row.status === "closed") {
@@ -412,7 +490,7 @@ export function openReferenceHost(
       },
 
       async snapshot({ journal, epoch, upTo, state }) {
-        transact(db, "BEGIN IMMEDIATE", () => {
+        write(() => {
           checkEpoch(journal, epoch, loadJournal(journal));
           if (!Number.isSafeInteger(upTo) || upTo < 0 || upTo > head(journal)) {
             throw new HostError("invalid", `Snapshot sequence ${upTo} is outside the journal range`);
@@ -422,10 +500,10 @@ export function openReferenceHost(
       },
 
       async close({ journal, epoch, status, result }) {
-        transact(db, "BEGIN IMMEDIATE", () => {
+        ctx.write(() => {
           checkEpoch(journal, epoch, loadJournal(journal));
           closeJournal.run(JSON.stringify({ status, result }), journal);
-        });
+        }, { durable: true });
       },
     };
 
