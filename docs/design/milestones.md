@@ -40,7 +40,7 @@ flowchart LR
 | v0.1 · one developer | M0 to M4; M11a; M12; M23; M31a; M35a; M36a; M38a; M39a; M42a; M45 | Three file-defined atoms with a terminal gate between them run as one workflow. The process is killed once mid-run and once while the gate waits. `atomic runs resume <run-id>` brings the run back under its original ID, it completes, no finished step executes again, the budgets and the gate deadline are the ones it started with, and the evals pass |
 | v0.5 · a team | M5 to M7; M9; M11b; M13; M14; M15; M16; M18; M27a; M28; M29a; M33a; M34a; M38b; M39b; M44; M46 | Several people use a single `atomic serve` backed by Postgres. They take work from the graph and answer gates in Slack after signing in through SSO, and the audit log holds every decision. Some of atomic's own work is done by its atoms, counted against the work done by hand |
 | v0.7 · models and data | M17a; M34b; M40; M42b; M43a; M47; M48; M51; M52; M53; M54; M55; M56 | A single server running a local model of about 30B parameters, with the benchmark harness published, reports what the work graph changes. A document pipeline reads a folder of spreadsheets into typed records, and questions over a knowledge base are answered with retrieval filtered by the asker's permissions |
-| v1.0 · platform | M8; M10; M17b; M19; M20; M21; M22; M24; M25; M26; M27b; M29b; M30; M31b; M32; M33b; M35b; M36b; M37; M41; M43b; M49; M50 | A deployment on Agent Substrate runs with encryption on, carries out deletion requests, ships signed releases and sends nothing to hosts outside its allowlist |
+| v1.0 · platform | M8; M10; M17b; M19; M20; M21; M22; M24; M25; M26; M27b; M29b; M30; M31b; M32; M33b; M35b; M36b; M37; M41; M43b; M49b; M50 | A deployment on Agent Substrate runs with encryption on, carries out deletion requests, ships signed releases and sends nothing to hosts outside its allowlist |
 
 The v0.1 scope is settled. Inside each later phase, the order is worked out
 when that phase is planned, following these dependencies:
@@ -1395,6 +1395,34 @@ mermaid.js.
   title is shown as text.
 - Every loaded project appears in the fleet view with its owner and its spend
   over the past week; when one atom's cost jumps, the view says who owns it.
+
+### M49a
+
+**v0.3.** A local console, served on loopback by atomic's own process from
+pages built ahead of time and embedded in the binary. It shows runs with their
+steps, executions and usage; the decision queue (gates, questions and budget
+parks), decided in the browser as the enrolled local operator; the work graph
+and goals; atoms and workflows, evals and configuration; and a step timeline.
+Its read API answers in the CLI's `--json` shapes. It contacts no outside
+host.
+
+**Acceptance:**
+
+- With atomic started in a project and the network disabled, every console
+  page renders from the binary alone.
+- A killed and resumed run shows its checkpointed steps, both executions and
+  usage equal to `atomic runs show --json`.
+- A gate approved and a park released in the browser are recorded exactly as
+  the CLI records them, once.
+- A request from an atom's shell, or with a foreign Host or Origin, is
+  refused.
+- A prompt, title or output containing `<script>` is shown as text.
+
+### M49b
+
+**v1.0.** The console for a team and a fleet: SSO sign-in and approvals under
+it, read-only audit roles, live updates, the fleet view, filing a run as an
+eval case and the bundled diagrams. The full M49 acceptance applies.
 
 ## M50: Java and Spring example
 

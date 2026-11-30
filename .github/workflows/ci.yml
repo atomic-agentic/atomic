@@ -166,7 +166,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      # npm-installed code runs in its LSP steps: the checkout keeps no
+      # credential for it to find.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/rust-setup
         with:
           target-cache: test
@@ -197,16 +201,19 @@ jobs:
       - name: Stock Astro language-server smoke for both review project forms
         env:
           ATOMIC_BIN: ${{ github.workspace }}/target/debug/atomic
+        # npm sees only authoring/, which it installs into; the language
+        # server, offline, only the packages it installed, read-only, and the
+        # test's projects under /tmp. Neither sees the rest of the checkout.
         run: |
           docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}" -w "${GITHUB_WORKSPACE}/authoring" \
+            -v "${GITHUB_WORKSPACE}/authoring:${GITHUB_WORKSPACE}/authoring" -w "${GITHUB_WORKSPACE}/authoring" \
             node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
             npm ci --ignore-scripts --no-audit --no-fund
           cat > "${RUNNER_TEMP}/atomic-node-lsp" <<'SH'
           #!/bin/sh
-          exec docker run --rm -i --network none \
-            -v "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}" -v /tmp:/tmp \
-            -w "${GITHUB_WORKSPACE}" \
+          exec docker run --rm -i --network none -u "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "${GITHUB_WORKSPACE}/authoring/node_modules:${GITHUB_WORKSPACE}/authoring/node_modules:ro" \
+            -v /tmp:/tmp -w /tmp \
             node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
             node "$@"
           SH
@@ -425,6 +432,9 @@ jobs:
       - name: M45 acceptance
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 scripts/acceptance.py m45
+      - name: M49a acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/acceptance.py m49a
       - name: Pin SQLite-capable bd for M5 acceptance
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -581,7 +591,7 @@ jobs:
       # run them under bubblewrap.
       - name: Sandbox tests (macOS)
         if: ${{ !cancelled() }}
-        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test exec_private_state --test exec_scratch --test inherited_fds --test argument_area --test keychain_reach
+        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test exec_private_state --test exec_scratch --test inherited_fds --test argument_area --test keychain_reach --test shell_env
       # A writing turn walks to its own home inside the denied scratch/.
       - name: Turn home tests (macOS)
         if: ${{ !cancelled() }}
