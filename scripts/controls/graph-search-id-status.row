@@ -1,0 +1,1 @@
+graph-search-id-status|crates/atomic-graph/src/sqlite/search.rs|AND projected_gate_id IS NULL AND (? IS NULL OR status=?)|AND projected_gate_id IS NULL AND (? IS NULL OR ? IS NOT NULL) /* CONTROL_OFF */|-p atomic-agentic --test console_cli -- the_console_finds_a_closed_item_by_id_or_description_only_in_its_state

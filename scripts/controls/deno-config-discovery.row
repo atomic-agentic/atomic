@@ -1,0 +1,1 @@
+deno-config-discovery|crates/atomic-core/src/deno/child.rs|            config_discovery: ConfigDiscoveryOption::Disabled,|            config_discovery: ConfigDiscoveryOption::DiscoverCwd, // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::project_configuration_files_are_not_read

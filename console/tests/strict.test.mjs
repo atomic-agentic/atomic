@@ -52,9 +52,11 @@ test('an allowed URL passes only exactly, and only in its own file', () => {
   assert.deepEqual(problems(client, 'e.namespaceURI===`http://www.w3.org/2000/svg`'), []);
   assert.deepEqual(problems(client, 'x=`http://www.w3.org/2000/svgs`'), [`${client}: names another host: http://www.w3.org/2000/svgs`]);
   assert.deepEqual(problems('_astro/other.Dnm24enK.js', 'x=`http://www.w3.org/2000/svg`'), ['_astro/other.Dnm24enK.js: names another host: http://www.w3.org/2000/svg']);
-  assert.deepEqual(problems('config/index.html', '<code>http://127.0.0.1:11434/v1</code>'), []);
+  assert.deepEqual(problems('favicon.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>'), []);
   assert.deepEqual(problems('index.html', '<code>http://127.0.0.1:11434/v1</code>'), ['index.html: names another host: http://127.0.0.1:11434/v1']);
-  assert.deepEqual(problems('config/index.html', '<code>http://127.0.0.1:8080/</code>'), ['config/index.html: names another host: http://127.0.0.1:8080/']);
+  // The configuration page shows the project's settings from the API, so its
+  // built page holds no URL of its own.
+  assert.deepEqual(problems('config/index.html', '<code>http://127.0.0.1:11434/v1</code>'), ['config/index.html: names another host: http://127.0.0.1:11434/v1']);
 });
 
 test('a stylesheet may not load a data: URL, which the policy blocks', () => {

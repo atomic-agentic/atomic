@@ -1,0 +1,1 @@
+deno-policy-check|third_party/deno/deno_permissions/lib.rs|      && !policy.allows(*resolved_ip, port)|      && !policy.allows(*resolved_ip, port) && false // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_declared_address_grants_only_its_own_port_to_a_name deno::tests::every_connect_path_holds_a_name_to_its_resolved_address

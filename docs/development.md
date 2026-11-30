@@ -729,8 +729,13 @@ in turn:
 | Test (1/3), Test (2/3), Test (3/3) | The workspace's tests, with Postgres and the sandbox, one shard each |
 | Crash suite | `crates/atomic/tests/crash.rs`, the shard `crash` |
 | Acceptance and backends | Builds every test, checks that the shards run each test exactly once, runs the M42a, M12, M35a, M39a and M45 acceptance checks, and runs the Postgres and sandbox suites without their backends |
-| Build, lockfile and SBOM | `cargo build`; the doctests without the test features, which must include the compile-fail doctest showing that `ExecSandbox`'s loopback method is absent without its feature; `scripts/v8-archive-test.sh`, `scripts/lock-resolves.sh`, `scripts/lock-check.sh v8-built` and `scripts/sbom.sh` |
+| Build, lockfile and SBOM | `cargo build`; the doctests without the test features, which must include the compile-fail doctest showing that `ExecSandbox`'s loopback method is absent without its feature; `scripts/v8-archive-test.sh`, `scripts/lock-resolves.sh`, `scripts/lock-check.sh v8-built`, `scripts/lock-check.sh kept-out` and `scripts/sbom.sh` |
 | Rust (ubuntu-24.04) | Passes only when every job above passes |
+
+Every pull request and merge group also runs "Check (macos-15)": Clippy over
+the whole workspace on macOS, every target, with the test features, and no
+tests. Code that only Linux builds, such as a call into a module
+`cfg(target_os = "linux")` keeps off macOS, fails it before it merges.
 
 Pushes to main also run two macOS jobs in parallel. "Clippy (macos-15)" runs
 formatting and Clippy while "Rust (macos-15)" builds and tests the workspace.
@@ -899,10 +904,12 @@ twice against a local scripted Responses endpoint. Each time, the sandboxed
 `cmd.exe` must copy a fixture file in its worktree, hash the copy and receive
 access denied when reading private Atomic state.
 
-To package a build locally:
+To package a build locally, build it as `release.yml` does, with the
+checkout's and cargo's home's paths remapped; `scripts/release-package.sh`
+refuses a binary that holds the checkout's path:
 
 ```bash
-scripts/dev.sh cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu
+scripts/dev.sh bash -c 'RUSTFLAGS="--remap-path-prefix=$PWD=/atomic --remap-path-prefix=$CARGO_HOME=/cargo" cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu'
 scripts/dev.sh python3 scripts/release-helper-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-exec-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-client-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
@@ -1064,14 +1071,20 @@ refuses an output that still holds an inline script or style, a style or
 event-handler attribute, a stylesheet `data:` URL, or any absolute URL but the
 few `console/tools/strict.mjs` lists exactly, each in its own file and with
 why nothing fetches it (XML namespace names and React's error link in the React
-DOM chunk, the icon's namespace, and a sample loopback endpoint shown as text):
-the console is served under a Content-Security-Policy without
-`'unsafe-inline'`, and contacts no outside host. CI's Console job mounts only
+DOM chunk, and the icon's namespace): the console is served under a
+Content-Security-Policy without `'unsafe-inline'`, and contacts no outside
+host. `npm test` includes `console/tests/escaping.test.mjs`, which bundles
+every screen's view but the Work graph's and Goals' with rolldown, renders each from the test fixtures with
+markup added to every string they hold, and fails when any of it comes out as
+an element, a handler or a link off the console, or when a console source
+writes HTML from a string. CI's Console job mounts only
 `console/` and `crates/atomic/assets` into the Node container, with no
 credential left in the checkout, and compares the result with git's diff
 drivers, text conversion and hooks off. It writes `crates/atomic/assets/console-manifest.json`, the
 hashes of every source and built file and the versions and licences of the
-npm packages the pages ship, which the SBOM lists, and copies those packages'
+npm packages the pages ship, which the SBOM lists (the build derives those
+packages from the modules and assets that end up in its output and fails,
+naming them, when they differ from the list in `console/tools/shipped.mjs`), and copies those packages'
 licence files to `crates/atomic/assets/console-licenses`, which release
 archives carry under `licenses/console/`. Dependencies are pinned to exact
 versions in `console/package.json` and locked in `console/package-lock.json`.

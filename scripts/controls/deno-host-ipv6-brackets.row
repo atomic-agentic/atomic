@@ -1,0 +1,1 @@
+deno-host-ipv6-brackets|crates/atomic-core/src/deno.rs|host.matches(':').count() > 1|host.matches(':').count() > usize::MAX|-p atomic-agentic-core --lib -- deno::tests::wildcards_and_empty_names_are_refused

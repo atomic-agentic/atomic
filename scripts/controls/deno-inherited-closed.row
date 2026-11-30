@@ -1,0 +1,1 @@
+deno-inherited-closed|crates/atomic-core/src/deno/child.rs|    if let Err(e) = close_inherited(keep) {|    if let Err(e) = Ok::<(), std::io::Error>(()) { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_descriptor_the_child_was_started_with_is_closed

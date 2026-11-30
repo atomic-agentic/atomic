@@ -1904,6 +1904,99 @@ fn a_codex_atom_cannot_approve_a_gate_through_the_cli() {
     rt.shutdown_background();
 }
 
+/// An `atomic-admin` stand-in that answers every call that it is stopping,
+/// having done nothing, and keeps the command id each call named.
+struct Stopping(std::sync::Mutex<Vec<String>>);
+
+impl atomic_core::admin::AdminHost for Stopping {
+    fn call<'a>(
+        &'a self,
+        _tool: &'a str,
+        arguments: Value,
+        _credential: atomic_core::admin::Presented,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = atomic_core::admin::Reply> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let id = arguments["command_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            self.0.lock().unwrap().push(id);
+            atomic_core::admin::Reply::refused(atomic_core::admin::STOPPED)
+        })
+    }
+}
+
+/// When the process serving `atomic-admin` answers that it is stopping and
+/// did nothing, `atomic gates approve` decides in its own process, under
+/// the very command id it sent: the decision is made once, whichever
+/// process records it.
+#[test]
+fn a_decision_atomic_admin_did_not_make_is_made_here_under_the_same_id() {
+    support::require_sandbox();
+    let p = Project::new("admin-stopping");
+    p.enroll();
+    let mut first = Waiting::start(
+        &p,
+        &[
+            "run",
+            "approval",
+            "--run-id",
+            "stopping",
+            "--data",
+            r#"{"text": "v7"}"#,
+        ],
+    );
+    first.until("decide it from a terminal with");
+    // The process stops; its run stays unfinished, waiting at its gate.
+    drop(first);
+    let private = p.private();
+    on_codex_runtime(async move {
+        // This process holds the execution lock and serves the stand-in,
+        // as the lock's holder serves atomic-admin.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(private.join("runtime.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        std::fs::write(
+            private.join("runtime.lock.owner"),
+            format!(
+                "pid {} (a stopping atomic)\ntoken {}\n",
+                std::process::id(),
+                "0123456789abcdef0123456789abcdef"
+            ),
+        )
+        .unwrap();
+        let host = std::sync::Arc::new(Stopping(std::sync::Mutex::new(Vec::new())));
+        let _served = atomic_core::admin::serve(&private, host.clone()).unwrap();
+        let approved =
+            tokio::task::spawn_blocking(move || p.atomic(&["gates", "approve", "stopping:pick"]))
+                .await
+                .unwrap();
+        let said = text(&approved);
+        assert!(approved.status.success(), "{said}");
+        assert!(
+            said.contains(
+                "atomic: atomic-admin is stopping and did nothing; deciding in this process \
+                 instead"
+            ),
+            "{said}"
+        );
+        let sent = host.0.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "one call reached atomic-admin: {sent:?}");
+        assert!(
+            said.contains(&format!("stopping:pick approve by local:dev ({})", sent[0])),
+            "the decision recorded here carries the id sent ({}): {said}",
+            sent[0]
+        );
+        drop(lock);
+    });
+}
+
 /// Connections that say nothing hold every place atomic-admin has, and
 /// `atomic gates approve` still decides: refused a place before it sent
 /// anything, it decides in its own process instead, on the same path.

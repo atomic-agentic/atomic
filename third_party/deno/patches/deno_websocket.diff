@@ -1,0 +1,14 @@
+diff --git a/deno_websocket/Cargo.toml b/deno_websocket/Cargo.toml
+index 5d55665..19809c7 100644
+--- a/deno_websocket/Cargo.toml
++++ b/deno_websocket/Cargo.toml
+@@ -77,7 +77,8 @@ version = "1.11.1"
+ features = ["full"]
+ 
+ [dependencies.hyper-util]
+-version = "0.1.21"
++# atomic: relaxed to Codex's 0.1.20.
++version = "0.1.20"
+ features = [
+     "tokio",
+     "client",
