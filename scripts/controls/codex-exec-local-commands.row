@@ -1,0 +1,1 @@
+codex-exec-local-commands|crates/atomic-core/src/codex_client/exec.rs|    if prepared.default_environment_is_remote() {|    if false { // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_commands_on_another_machine

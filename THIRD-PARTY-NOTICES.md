@@ -183,6 +183,14 @@ The MIT License, as it applies to the projects above that use it:
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
 
+## Codex's non-interactive mode
+
+- Upstream: <https://github.com/openai/codex> (`codex-rs/exec`, the crate
+  `codex-exec`), from the same revision as the rest of Codex (see above)
+- Licence: Apache License 2.0
+- Use: atomic links Codex's non-interactive mode into the `atomic` binary,
+  unmodified, as `atomic exec`. It brings no crate the build did not already
+  hold.
 
 ## Bundled Astro authoring compiler
 
