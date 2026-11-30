@@ -897,6 +897,8 @@ fn the_production_source_is_the_recorded_set() {
             "lib.rs",
             "proposal.rs",
             "publication.rs",
+            "renderer_admission.rs",
+            "renderer_lifecycle.rs",
             "sqlite.rs",
             "sqlite/goals.rs",
             "sqlite/search.rs",
