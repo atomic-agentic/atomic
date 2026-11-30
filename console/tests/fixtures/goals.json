@@ -1,0 +1,34 @@
+{
+  "goals": [
+    {"id": "goal-review", "title": "Review regressions", "active": true},
+    {"id": "goal-paused", "title": "A paused goal", "active": false}
+  ],
+  "brief": {
+    "id": "goal-review",
+    "definition": {
+      "title": "Review regressions",
+      "description": "Keep new failures visible",
+      "measure": {"kind": "cel", "expr": "1 + 1"},
+      "budget": {"period": "day", "tokens": 100, "runs": 3},
+      "atoms": [],
+      "toolsets": [],
+      "approvers": [],
+      "wake": []
+    },
+    "active": true,
+    "revision": 1,
+    "measure": {"wake_id": "w-2", "sampled_at": 1795046400000, "value": 2},
+    "feedback": [{"kind": "note", "text": "Try <b>this</b>", "principal": "local:operator", "written_at": 1795046300000}],
+    "ignores": [],
+    "wakes": [
+      {"wake_id": "w-2", "happened_at": 1795046400000, "outcome": "act", "reason": "two new failures", "spent_tokens": 40},
+      {"wake_id": "w-1", "happened_at": 1795040000000, "outcome": "no_action", "reason": "nothing new", "spent_tokens": 5}
+    ],
+    "open_children": [{"id": "bd-child-1", "status": "open"}],
+    "closed_children": [{"id": "bd-child-0", "status": "closed"}],
+    "total_children": 2,
+    "children_truncated": false,
+    "tokens_remaining": 55,
+    "runs_remaining": 1
+  }
+}

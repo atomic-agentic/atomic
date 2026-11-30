@@ -237,11 +237,14 @@ charged what its requests reported and an estimate for the request that reported
 nothing: one request's bound, or the size of the turn's last reported request if
 that was larger, since a turn's requests grow and can pass the configured input
 maximum. It is never charged less than its reservation. A turn interrupted when
-its time ran out is taken to be in flight unless it had completed: a tool that
-yields back to the model while it runs leaves no sign of the requests made
-meanwhile, so a turn interrupted while a tool ran may be charged one request too
-many, never one too few. A turn that failed is in flight when a response began
-and broke off, including a stream that Codex retried before giving up, or one
+its time ran out is taken to be in flight unless it had completed without an
+error: a tool that yields back to the model while it runs leaves no sign of the
+requests made meanwhile, so a turn interrupted while a tool ran may be charged
+one request too many, never one too few. A turn that did not complete is
+settled only after its thread has stopped, so each request it completed before
+then is charged, including those of a turn that ran on because its interrupt
+reached Codex before the turn began. A turn that failed is in flight when a
+response began and broke off, including a stream that Codex retried before giving up, or one
 that ended incomplete; one whose request the provider refused outright, without
 retrying, is charged what it reported. A turn's reported tokens can exceed its
 reservation, since every request sends the conversation again; the ledger

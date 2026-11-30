@@ -83,12 +83,12 @@ cd reading-list
 atomic
 ```
 
-The planned session uses your configured model connection and coding permissions.
-This entry path is designed to work without a manifest, an atom library or a
-running Atomic server. What is built in v0.3 is narrower: in a project that has
-a manifest, `atomic` on a terminal opens Codex's terminal client on the
-project's own runtime (see [the local console](../reference/cli.md#the-local-console));
-in a directory with no manifest it still prints help.
+The session uses your configured model connection and coding permissions, and
+needs no manifest, atom library or running Atomic server. In v0.3, on Linux and
+macOS, `atomic` on a terminal opens Codex's terminal client on a runtime of the
+directory's own, in a project or in a directory with no manifest (see [the
+local console](../reference/cli.md#the-local-console)); piped, or on Windows,
+in a directory with no manifest it prints help.
 
 ### 2. Ask for a small, useful result
 

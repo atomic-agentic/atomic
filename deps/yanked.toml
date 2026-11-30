@@ -1,0 +1,10 @@
+# Yanked crate versions Cargo.lock holds, each with its reason. Cargo keeps a
+# yanked version that a lockfile already holds but never picks one for a
+# fresh resolution, so scripts/lock-resolves.sh seeds its fresh resolution
+# with exactly these, taken from the committed Cargo.lock, and fails on one
+# the lockfile no longer holds. cargo deny reports each as a yanked crate.
+
+[[yanked]]
+crate = "hipstr"
+version = "0.6.0"
+reason = "deno_semver 0.10.1 (npm version requirements in the embedded Deno runtime) and capacity_builder 0.5.0 require hipstr ^0.6, and every 0.6 release is yanked; no deno_semver release takes a later hipstr"

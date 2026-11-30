@@ -1,0 +1,14 @@
+diff --git a/deno_crypto_provider/Cargo.toml b/deno_crypto_provider/Cargo.toml
+index f2ea000..3b3f710 100644
+--- a/deno_crypto_provider/Cargo.toml
++++ b/deno_crypto_provider/Cargo.toml
+@@ -31,7 +31,8 @@ name = "deno_crypto_provider"
+ path = "lib.rs"
+ 
+ [dependencies.aws-lc-sys]
+-version = "0.40.0"
++# atomic: 0.40 relaxed to Codex's 0.45, so one AWS-LC is built.
++version = "0.45.0"
+ features = ["prebuilt-nasm"]
+ 
+ [dependencies.ed448-goldilocks]

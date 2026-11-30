@@ -64,13 +64,17 @@ fn above_stdio(socket: UnixStream) -> io::Result<UnixStream> {
     Ok(unsafe { UnixStream::from_raw_fd(fd) })
 }
 
-/// Starts the lifetime check before the worker reads or executes its request.
-pub(crate) fn watch_supervisor() -> io::Result<()> {
-    let fd = std::env::var(WORKER_SUPERVISOR_FD)
+/// The worker's end of its lifetime socket, as its supervisor named it.
+pub(crate) fn supervisor_fd() -> Option<RawFd> {
+    std::env::var(WORKER_SUPERVISOR_FD)
         .ok()
         .and_then(|value| value.parse::<RawFd>().ok())
         .filter(|fd| *fd >= 3)
-        .ok_or_else(|| io::Error::other("missing worker supervisor socket"))?;
+}
+
+/// Starts the lifetime check before the worker reads or executes its request.
+pub(crate) fn watch_supervisor() -> io::Result<()> {
+    let fd = supervisor_fd().ok_or_else(|| io::Error::other("missing worker supervisor socket"))?;
     let parent = std::env::var(WORKER_SUPERVISOR_PID)
         .ok()
         .and_then(|value| value.parse::<libc::pid_t>().ok())

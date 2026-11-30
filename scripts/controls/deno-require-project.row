@@ -1,0 +1,1 @@
+deno-require-project|crates/atomic-core/src/deno/child.rs|        let resolved = inside(&path, &self.project, "the project")?;|        let resolved = path.into_owned(); // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::require_loads_modules_only_from_the_project

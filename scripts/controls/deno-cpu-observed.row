@@ -1,0 +1,1 @@
+deno-cpu-observed|crates/atomic-core/src/deno.rs|    if cpu >= Duration::from_secs(script.cpu_seconds) {|    if false { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_script_cannot_fake_or_hide_a_limit

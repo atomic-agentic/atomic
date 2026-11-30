@@ -1,0 +1,1 @@
+eval-reports-kept-before-shown|crates/atomic/src/evals.rs|    crate::eval_reports::save(&state, source.word(), &reports)?;|    let _ = crate::eval_reports::save(&state, source.word(), &reports); // CONTROL_OFF|-p atomic-agentic --test eval_cli -- an_eval_whose_report_cannot_be_kept_fails
