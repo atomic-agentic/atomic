@@ -2315,6 +2315,7 @@ fn api_fixture(dir: &Path, project: &Path) {
             r#"{"_type":"issue","id":"bd-epic","title":"One epic","description":"Parent","status":"open","priority":1,"issue_type":"epic","created_at":"2026-01-01T00:00:00Z","labels":["v0.2"]}"#,
             r#"{"id":"bd-open","title":"Clear blocker","description":"First body","status":"open","priority":1,"issue_type":"task","created_at":"2026-01-01T00:00:00Z"}"#,
             r#"{"id":"bd-blocked","title":"Held item","description":"Implementation body","acceptance_criteria":"Acceptance text","status":"open","priority":2,"issue_type":"task","created_at":"2026-01-01T00:00:00Z","dependencies":[{"issue_id":"bd-blocked","depends_on_id":"bd-open","type":"blocks"}]}"#,
+            r#"{"id":"bd-done","title":"Finished <b>work</b>","description":"Closed body","status":"closed","priority":3,"issue_type":"task","created_at":"2026-01-01T00:00:00Z","closed_at":"2026-01-02T00:00:00Z"}"#,
         ]
         .join("\n")
             + "\n",
@@ -2327,7 +2328,37 @@ fn api_fixture(dir: &Path, project: &Path) {
         let (ok, doc) = cli_json(dir, project, &args);
         assert!(ok, "{args:?}: {doc}");
     }
+    // The closed item's committed handoff, as a release records it, whose
+    // phrase is in no item's title or description.
+    let database = private_dir(dir, project).join("atomic.db");
+    atomic_core::testing::on_codex_runtime(async move {
+        use sqlx::Connection;
+        let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", database.display()))
+            .await
+            .expect("the store");
+        let record = serde_json::json!({
+            "attempted": HANDOFF_ATTEMPTED,
+            "failed": HANDOFF_FAILED,
+            "learned": HANDOFF_LEARNED,
+            "files": [],
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO atomic_graph_handoffs (item_id,release_epoch,record_json) VALUES ('bd-done',1,?)",
+        )
+        .bind(record)
+        .execute(&mut conn)
+        .await
+        .expect("the closed item's handoff");
+        conn.close().await.expect("closed");
+    });
 }
+
+/// What the closed item `bd-done`'s handoff says: a phrase nothing else in
+/// the fixture says, and markup a page must show as text.
+const HANDOFF_ATTEMPTED: &str = "Traced the quartz lantern regression";
+const HANDOFF_FAILED: &str = "<img src=x onerror=alert(1)> broke the <b>preview</b>";
+const HANDOFF_LEARNED: &str = "Escape & keep";
 
 /// `GET path` with `browser`'s session, as its page asks: its status, its
 /// `ETag` and its JSON.
@@ -2642,6 +2673,100 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         assert_eq!(response.status, 401, "{path}");
         assert_eq!(error_kind(&response), "console.no_session", "{path}");
     }
+    bare.stop();
+    drop(lock);
+}
+
+// Its fixture enrolls an operator, whose credential store only Linux opens.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_console_finds_a_closed_item_by_its_handoff_and_its_state_filter_hides_it() {
+    let dir = scratch("api-search");
+    let project = dir.join("project");
+    api_fixture(&dir, &project);
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(private_dir(&dir, &project).join("runtime.lock"))
+        .expect("the lock file");
+    lock.try_lock().expect("the execution lock");
+    let mut bare = Running::on_a_terminal(as_operator(command(&dir, &project, &[])));
+    let addr = bare.console("serving the console only, without executing runs, at http://");
+    let (_, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &link);
+
+    // The list the Work graph screen loads first does not hold the item.
+    let (status, _, ready) = api_get(&browser, "/api/v0/graph/ready");
+    assert_eq!(status, 200, "{ready}");
+    let listed: Vec<&str> = ready
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|r| r["id"].as_str().expect("an id"))
+        .collect();
+    assert!(!listed.is_empty(), "{ready}");
+    assert!(!listed.contains(&"bd-done"), "{ready}");
+
+    // A phrase only its handoff says finds it, with an excerpt that is the
+    // handoff's own text: the markup in it as characters, none added. The
+    // console's tests read this record (console/tests/fixtures/graph.json).
+    let excerpt = format!("{HANDOFF_ATTEMPTED} {HANDOFF_FAILED} {HANDOFF_LEARNED}");
+    let hit = serde_json::json!({
+        "id": "bd-done",
+        "title": "Finished <b>work</b>",
+        "status": "closed",
+        "excerpt": excerpt,
+    });
+    let graph: serde_json::Value =
+        serde_json::from_str(include_str!("../../../console/tests/fixtures/graph.json"))
+            .expect("the console's graph records");
+    assert_eq!(graph["search"]["results"][1], hit, "the console's record");
+    for path in [
+        "/api/v0/graph/search?q=quartz+lantern",
+        "/api/v0/graph/search?q=quartz+lantern&status=closed",
+    ] {
+        let (status, _, found) = api_get(&browser, path);
+        assert_eq!(status, 200, "{path}: {found}");
+        assert_eq!(found, serde_json::json!({"results": [hit]}), "{path}");
+    }
+    // As the CLI finds it, on the same store.
+    let (ok, printed) = cli_json(&dir, &project, &["graph", "search", "quartz lantern"]);
+    assert!(ok, "{printed}");
+    assert_eq!(printed, serde_json::json!({"results": [hit]}));
+    // Its body is that JSON, as JSON a browser does not sniff as a page.
+    let raw = browser.get(
+        "/api/v0/graph/search?q=quartz+lantern",
+        &[("Sec-Fetch-Site", "same-origin")],
+    );
+    assert_eq!(raw.header("content-type"), "application/json");
+    assert_eq!(raw.header("x-content-type-options"), "nosniff");
+    let body = String::from_utf8(raw.body).expect("UTF-8");
+    assert!(
+        body.contains(r#"<img src=x onerror=alert(1)> broke the <b>preview</b>"#),
+        "{body}"
+    );
+
+    // The result opens that item.
+    let (status, _, item) = api_get(&browser, "/api/v0/graph/items/bd-done");
+    assert_eq!(status, 200, "{item}");
+    assert_eq!(item["id"], "bd-done", "{item}");
+    assert_eq!(item["status"], "closed", "{item}");
+
+    // Open only, it is not found, as the CLI does not find it.
+    let (status, _, open) = api_get(
+        &browser,
+        "/api/v0/graph/search?q=quartz+lantern&status=open",
+    );
+    assert_eq!(status, 200, "{open}");
+    assert_eq!(open, serde_json::json!({"results": []}));
+    let (ok, printed) = cli_json(
+        &dir,
+        &project,
+        &["graph", "search", "quartz lantern", "--status", "open"],
+    );
+    assert!(ok, "{printed}");
+    assert_eq!(printed, open);
     bare.stop();
     drop(lock);
 }
