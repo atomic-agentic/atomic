@@ -13,7 +13,7 @@ import { queue } from '../data/decisions';
         <span class="panel-count" data-pending-count={queue.length}>{queue.length}</span>
       </div>
       {queue.map((item) => (
-        <a class="attention-row record-link" href={`/decisions/${item.panel}/`} data-pending-decision={item.panel}>
+        <a class="attention-row record-link" href="/decisions/" data-pending-decision={item.panel}>
           <span class="attention-icon" data-kind={item.panel} aria-hidden="true">{item.panel === 'approval' ? '✓' : item.panel === 'question' ? '?' : 'Ⅱ'}</span>
           <span class="record-stack">
             <strong>{item.title}</strong>

@@ -44,98 +44,299 @@ fn kill_group(group: u32) {
 /// macOS refuses an `RLIMIT_DATA` or `RLIMIT_AS` below the size of a
 /// process's whole address map, and an arm64 process starts with hundreds of
 /// gigabytes mapped, so a command cannot be given a limit near the memory it
-/// may hold. While it waits, the parent reads the physical footprint of each
-/// process in the command's group, the memory in use that macOS itself
-/// limits processes by, and stops the command when one holds more than its
-/// limit. As on Linux the limit is each process's own, not the group's
-/// total. The kernel does not hold it, so between two readings a process
-/// can go past it by what it writes in that time. A process that left the
-/// command's group is not read. A process in the group whose memory cannot
-/// be read stops the command.
-#[cfg(target_os = "macos")]
+/// may hold. While it waits, the parent reads the physical footprint, the
+/// memory in use that macOS itself limits processes by, of every process it
+/// finds of the command's, and stops the command when one holds more than
+/// its limit. As on Linux the limit is each process's own, not the total.
+///
+/// The command's processes are found again at each reading: the command
+/// itself, the members of its process group when it has one, every process
+/// found at an earlier reading that is still the same process (by its start
+/// time), and every descendant of those, through their children. So a
+/// process the command started in a runner's group, or one that left the
+/// command's group, is read as well once it has been found. When the watch
+/// stops, because the command ended, ran out of time or was stopped, every
+/// process it found that is still running is killed: none is left running
+/// without its limit. A process that cannot be listed, identified or read
+/// stops the command.
+///
+/// The kernel does not hold the limit, so between two readings a process
+/// can go past it by what it writes in that time; and a process whose parent
+/// ended before any reading found it, as a double fork can make one between
+/// two readings, is no longer a descendant of any process the watch knows,
+/// and is not found.
+#[cfg(any(target_os = "macos", test))]
 mod memory {
-    /// Why the command must stop: a process in `group`, or `child` where it
-    /// has none of its own, holds more than `limit` bytes or cannot be read.
-    pub(super) fn over(limit: u64, child: u32, group: Option<u32>) -> Option<String> {
-        let pids = match group {
-            Some(group) => match members(group) {
-                Ok(pids) => pids,
-                Err(e) => {
-                    return Some(format!(
-                        "atomic stopped it: its processes could not be listed to hold its \
-                         memory limit ({e})"
-                    ));
+    /// A process id.
+    pub(super) type Pid = i32;
+
+    /// When a process started, which no later process with its id shares.
+    pub(super) type Started = (u64, u64);
+
+    /// What the watch asks the system about processes.
+    pub(super) trait Processes {
+        /// When `pid` started, or `None` for a process that has ended or is
+        /// ending.
+        fn started(&self, pid: Pid) -> std::io::Result<Option<Started>>;
+        /// The processes whose parent is `pid`.
+        fn children(&self, pid: Pid) -> std::io::Result<Vec<Pid>>;
+        /// The processes in process group `group`.
+        fn members(&self, group: Pid) -> std::io::Result<Vec<Pid>>;
+        /// The physical footprint of `pid` in bytes, or `None` for a process
+        /// that has ended or is ending.
+        fn footprint(&self, pid: Pid) -> std::io::Result<Option<u64>>;
+        /// Send `pid` SIGKILL.
+        fn kill(&self, pid: Pid);
+    }
+
+    /// The watch over one command's processes (see the module's
+    /// documentation). Dropped, it looks once more and kills every process
+    /// it found that is still running.
+    pub(super) struct Watch<P: Processes> {
+        limit: u64,
+        procs: P,
+        /// Every process found at the last reading, with when it started.
+        seen: Vec<(Pid, Started)>,
+    }
+
+    impl<P: Processes> Watch<P> {
+        pub(super) fn new(limit: u64, procs: P) -> Self {
+            Self {
+                limit,
+                procs,
+                seen: Vec::new(),
+            }
+        }
+
+        /// Why the command must stop: one of its processes holds more than
+        /// the limit, or cannot be listed, identified or read. `child` is the
+        /// command's process, not yet reaped, and `group` its process group,
+        /// when it has one of its own.
+        pub(super) fn over(&mut self, child: u32, group: Option<u32>) -> Option<String> {
+            let pid = |id: u32| {
+                Pid::try_from(id).map_err(|_| format!("process {id} has no valid process id"))
+            };
+            let found = pid(child).and_then(|child| {
+                let group = group.map(pid).transpose()?;
+                self.find(Some(child), group)
+            });
+            match found.and_then(|()| self.read()) {
+                Ok(()) => None,
+                Err(why) => Some(format!("atomic stopped it: {why}")),
+            }
+        }
+
+        /// Find the command's processes: `child` and the members of `group`
+        /// when given, the processes found before that are still the same,
+        /// and the descendants of all of them.
+        fn find(&mut self, child: Option<Pid>, group: Option<Pid>) -> Result<(), String> {
+            let mut queue: Vec<Pid> = child.into_iter().collect();
+            if let Some(group) = group {
+                let members = self.procs.members(group).map_err(|e| {
+                    format!("its processes could not be listed to hold its memory limit ({e})")
+                })?;
+                queue.extend(members.into_iter().filter(|p| *p > 0));
+            }
+            let mut found: Vec<(Pid, Started)> = Vec::new();
+            for &(pid, started) in &self.seen {
+                let same = self.identify(pid)? == Some(started);
+                if same {
+                    found.push((pid, started));
                 }
-            },
-            None => libc::pid_t::try_from(child).into_iter().collect(),
-        };
-        for pid in pids {
-            match footprint(pid) {
-                Ok(Some(held)) if held > limit => {
-                    return Some(format!(
-                        "atomic stopped it: process {pid} held {held} bytes, more than its \
-                         memory limit of {limit}"
-                    ));
+            }
+            queue.extend(found.iter().map(|(pid, _)| *pid));
+            let mut at = 0;
+            while let Some(&pid) = queue.get(at) {
+                at += 1;
+                if !found.iter().any(|(p, _)| *p == pid) {
+                    let Some(started) = self.identify(pid)? else {
+                        // Ended: what it started is no longer its child.
+                        continue;
+                    };
+                    found.push((pid, started));
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    return Some(format!(
-                        "atomic stopped it: the memory of process {pid} could not be read to \
-                         hold its limit ({e})"
-                    ));
+                let children = self.children_of(pid)?;
+                for child in children {
+                    if child > 0 && !queue.contains(&child) {
+                        queue.push(child);
+                    }
+                }
+            }
+            self.seen = found;
+            Ok(())
+        }
+
+        /// The processes whose parent is `pid`.
+        fn children_of(&self, pid: Pid) -> Result<Vec<Pid>, String> {
+            self.procs.children(pid).map_err(|e| {
+                format!(
+                    "the processes process {pid} started could not be listed to hold its memory \
+                     limit ({e})"
+                )
+            })
+        }
+
+        /// When `pid` started, or `None` once it has ended.
+        fn identify(&self, pid: Pid) -> Result<Option<Started>, String> {
+            self.procs.started(pid).map_err(|e| {
+                format!("process {pid} could not be identified to hold its memory limit ({e})")
+            })
+        }
+
+        /// Read the footprint of every process found.
+        fn read(&self) -> Result<(), String> {
+            for &(pid, _) in &self.seen {
+                match self.procs.footprint(pid) {
+                    Ok(Some(held)) if held > self.limit => {
+                        return Err(format!(
+                            "process {pid} held {held} bytes, more than its memory limit of {}",
+                            self.limit
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "the memory of process {pid} could not be read to hold its limit \
+                             ({e})"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl<P: Processes> Drop for Watch<P> {
+        fn drop(&mut self) {
+            // Once more, from what it found alone: the command's own id may
+            // be another process's by now. Where that fails, what it found
+            // before is killed.
+            let _ = self.find(None, None);
+            for &(pid, started) in &self.seen {
+                // Killed unless it is known to have ended or to be another
+                // process: one that cannot be identified is killed too.
+                match self.procs.started(pid) {
+                    Ok(Some(now)) if now != started => {}
+                    Ok(None) => {}
+                    _ => self.procs.kill(pid),
                 }
             }
         }
-        None
     }
 
-    /// The processes in process group `group`, as libproc lists them.
-    fn members(group: u32) -> std::io::Result<Vec<libc::pid_t>> {
-        let group = libc::pid_t::try_from(group).map_err(std::io::Error::other)?;
-        let mut room = 64usize;
-        loop {
-            let mut pids: Vec<libc::pid_t> = vec![0; room];
-            let bytes = libc::c_int::try_from(room * std::mem::size_of::<libc::pid_t>())
-                .map_err(|_| std::io::Error::other("too many processes to list"))?;
-            // SAFETY: the buffer holds `bytes` bytes, which is all
-            // proc_listpgrppids writes.
+    /// The system's processes, through libproc.
+    #[cfg(target_os = "macos")]
+    pub(super) struct System;
+
+    #[cfg(target_os = "macos")]
+    impl System {
+        /// The processes `listing` lists for `id`, with more room until
+        /// the list fits.
+        fn listed(
+            id: Pid,
+            listing: unsafe extern "C" fn(Pid, *mut libc::c_void, libc::c_int) -> libc::c_int,
+        ) -> std::io::Result<Vec<Pid>> {
+            let mut room = 64usize;
+            loop {
+                let mut pids: Vec<Pid> = vec![0; room];
+                let bytes = libc::c_int::try_from(room * std::mem::size_of::<Pid>())
+                    .map_err(|_| std::io::Error::other("too many processes to list"))?;
+                // SAFETY: the buffer holds `bytes` bytes, which is all the
+                // listing writes; it returns how many ids it wrote.
+                #[allow(unsafe_code)]
+                let listed = unsafe { listing(id, pids.as_mut_ptr().cast(), bytes) };
+                let Ok(listed) = usize::try_from(listed) else {
+                    return Err(std::io::Error::last_os_error());
+                };
+                // A full buffer may have left some out: look again with more.
+                if listed < room {
+                    pids.truncate(listed);
+                    pids.retain(|p| *p > 0);
+                    return Ok(pids);
+                }
+                room *= 4;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Processes for System {
+        #[allow(unsafe_code)]
+        fn started(&self, pid: Pid) -> std::io::Result<Option<Started>> {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+            let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
+                .map_err(std::io::Error::other)?;
+            // SAFETY: `info` is writable storage of `size` bytes, the
+            // structure this flavor fills, and lives until the call returns.
+            let wrote = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            if wrote != size {
+                let error = std::io::Error::last_os_error();
+                return if error.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(None)
+                } else if wrote > 0 {
+                    Err(std::io::Error::other(format!(
+                        "it gave {wrote} bytes of {size}"
+                    )))
+                } else {
+                    Err(error)
+                };
+            }
+            // SAFETY: the call filled the structure, whose fields are plain
+            // numbers that zeroed storage is valid for in any case.
+            let info = unsafe { info.assume_init() };
+            Ok(Some((info.pbi_start_tvsec, info.pbi_start_tvusec)))
+        }
+
+        fn children(&self, pid: Pid) -> std::io::Result<Vec<Pid>> {
+            Self::listed(pid, libc::proc_listchildpids)
+        }
+
+        fn members(&self, group: Pid) -> std::io::Result<Vec<Pid>> {
+            Self::listed(group, libc::proc_listpgrppids)
+        }
+
+        #[allow(unsafe_code)]
+        fn footprint(&self, pid: Pid) -> std::io::Result<Option<u64>> {
+            let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::zeroed();
+            // SAFETY: `usage` is writable storage with the size and alignment
+            // of the structure the V0 flavor fills, and it lives until the
+            // call returns.
+            let result = unsafe {
+                libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, usage.as_mut_ptr().cast())
+            };
+            if result != 0 {
+                let error = std::io::Error::last_os_error();
+                return if error.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(None)
+                } else {
+                    Err(error)
+                };
+            }
+            // SAFETY: the call filled the structure, whose fields are plain
+            // numbers that zeroed storage is valid for in any case.
+            Ok(Some(unsafe { usage.assume_init() }.ri_phys_footprint))
+        }
+
+        fn kill(&self, pid: Pid) {
+            // SAFETY: kill only sends a signal; a process that is gone is
+            // ESRCH.
             #[allow(unsafe_code)]
-            let listed = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), bytes) };
-            let Ok(listed) = usize::try_from(listed) else {
-                return Err(std::io::Error::last_os_error());
-            };
-            // A full buffer may have left some out: look again with more.
-            if listed < room {
-                pids.truncate(listed);
-                pids.retain(|p| *p > 0);
-                return Ok(pids);
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
             }
-            room *= 4;
         }
     }
 
-    /// The physical footprint of `pid` in bytes, or `None` for a process
-    /// that has ended or is ending.
-    #[allow(unsafe_code)]
-    fn footprint(pid: libc::pid_t) -> std::io::Result<Option<u64>> {
-        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::zeroed();
-        // SAFETY: `usage` is writable storage with the size and alignment of
-        // the structure the V0 flavor fills, and it lives until the call
-        // returns.
-        let result =
-            unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, usage.as_mut_ptr().cast()) };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            return if error.raw_os_error() == Some(libc::ESRCH) {
-                Ok(None)
-            } else {
-                Err(error)
-            };
-        }
-        // SAFETY: the call filled the structure, whose fields are plain
-        // numbers that zeroed storage is valid for in any case.
-        Ok(Some(unsafe { usage.assume_init() }.ri_phys_footprint))
-    }
+    #[cfg(test)]
+    mod tests;
 }
 
 /// For a process that is about to exit, not to recover: kill every process
@@ -1847,9 +2048,14 @@ fn finish(
     let stdout = Output::read(stdout, limits.stdout as u64 + 1, false);
     let stderr = Output::read(stderr, limits.stderr as u64, true);
     let started = Instant::now();
-    // Why the parent stopped it, where it holds the memory limit itself.
+    // Why the parent stopped it, where it holds the memory limit itself,
+    // and its watch over the command's processes.
     #[cfg(target_os = "macos")]
     let mut breach: Option<String> = None;
+    #[cfg(target_os = "macos")]
+    let mut watch = limits
+        .data_bytes
+        .map(|limit| memory::Watch::new(limit, memory::System));
     let status = loop {
         match exited(&mut child).map_err(io)? {
             Some(true) => {
@@ -1884,8 +2090,8 @@ fn finish(
             None => {
                 #[cfg(target_os = "macos")]
                 if breach.is_none()
-                    && let Some(limit) = limits.data_bytes
-                    && let Some(why) = memory::over(limit, child.id(), group)
+                    && let Some(watch) = watch.as_mut()
+                    && let Some(why) = watch.over(child.id(), group)
                 {
                     // Everything it started; the next look collects it.
                     if let Some(group) = group {
@@ -1899,6 +2105,10 @@ fn finish(
             }
         }
     };
+    // Every process the watch found goes with the command: none runs on
+    // without its memory limit.
+    #[cfg(target_os = "macos")]
+    drop(watch);
     // Its output ends when every process holding it has let go. One that
     // left its group, or shares a runner's, may hold it for good: what came
     // within the grace after the exit is the output.

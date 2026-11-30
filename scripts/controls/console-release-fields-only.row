@@ -1,0 +1,1 @@
+console-release-fields-only|crates/atomic/src/console/api.rs|#[serde(deny_unknown_fields)] // a release's own fields only|// CONTROL_OFF|-p atomic-agentic --test console_cli -- the_console_decides_and_releases_as_the_cli_does

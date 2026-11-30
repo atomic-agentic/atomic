@@ -333,7 +333,10 @@ async fn open(
             StatusCode::SEE_OTHER,
             [
                 (header::SET_COOKIE, opened.set_cookie),
-                (header::LOCATION, "/".to_owned()),
+                // The page key in the fragment, which the browser keeps and
+                // sends to no server; the page moves it into session storage
+                // and takes it out of the address.
+                (header::LOCATION, format!("/#k={}", opened.key)),
             ],
         )
             .into_response(),
@@ -393,12 +396,10 @@ fn origin_is_ours(headers: &HeaderMap, bound: SocketAddr) -> bool {
 /// Everything under `/api/v0`: refused without an open session, and a
 /// `POST` refused unless it comes from the console's own origin with the
 /// session's CSRF token.
-async fn api(
-    State(served): State<Served>,
-    method: Method,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-) -> Response {
+async fn api(State(served): State<Served>, request: Request) -> Response {
+    // The body stays unread until the request has passed every check.
+    let (parts, body) = request.into_parts();
+    let (method, uri, headers) = (parts.method, parts.uri, parts.headers);
     let headers = &headers;
     let Some(csrf) = served.sessions.csrf(headers) else {
         return no_session();
@@ -443,11 +444,32 @@ async fn api(
     let path = uri.path().to_owned();
     match (write, path.as_str()) {
         (false, "/api/v0/session") => match api::parameters(uri.query(), &[]) {
-            Ok(_) => api::polled(headers, &serde_json::json!({"csrf": csrf})),
+            Ok(_) => {
+                // Whether this process can decide, and if not why, so the
+                // page shows its controls disabled with the reason.
+                let decisions = match served.api.decisions_lately() {
+                    Ok(()) => serde_json::json!({"available": true}),
+                    Err(why) => serde_json::json!({
+                        "available": false,
+                        "reason": atomic_core::redact::text(&why),
+                    }),
+                };
+                api::polled(
+                    headers,
+                    &serde_json::json!({"csrf": csrf, "decisions": decisions}),
+                )
+            }
             Err(refused) => {
                 let (status, document) = refused.answer();
                 json_response(status, &document)
             }
+        },
+        (true, "/api/v0/session/key") => match served.sessions.rotate(headers) {
+            // The page key the link's address carried, which a browser
+            // records in its history, is dead from now on: the page keeps
+            // this one, which never was in an address.
+            Some(key) => json_response(StatusCode::OK, &serde_json::json!({"key": key})),
+            None => no_session(),
         },
         (true, "/api/v0/session/close") => match served.sessions.close(headers) {
             Some(cleared) => (
@@ -468,12 +490,35 @@ async fn api(
                 json_response(status, &document)
             }
         },
-        (true, _) => (
-            StatusCode::METHOD_NOT_ALLOWED,
-            [(header::ALLOW, "GET, HEAD")],
-            "this endpoint is read with GET and HEAD only\n",
-        )
-            .into_response(),
+        (true, _) => match api::decision_target(&path) {
+            Ok(Some(target)) => match axum::body::to_bytes(body, api::MAX_BODY).await {
+                Err(_) => api_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &Failure::new(
+                        "console.too_large",
+                        format!("a decision takes at most {} bytes", api::MAX_BODY),
+                        "send a shorter comment or answer",
+                    ),
+                ),
+                Ok(body) => match served.api.decide(target, &body).await {
+                    Ok(done) => json_response(StatusCode::OK, &done),
+                    Err(refused) => {
+                        let (status, document) = refused.answer();
+                        json_response(status, &document)
+                    }
+                },
+            },
+            Ok(None) => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, "GET, HEAD")],
+                "this endpoint is read with GET and HEAD only\n",
+            )
+                .into_response(),
+            Err(refused) => {
+                let (status, document) = refused.answer();
+                json_response(status, &document)
+            }
+        },
     }
 }
 
@@ -798,6 +843,43 @@ mod tests {
             );
         }
         headers
+    }
+
+    /// The records the Decisions screen's tests read
+    /// (`console/tests/fixtures/decisions.json`) are what `atomic gates list
+    /// --json --all` and `atomic parks list --json` print: each reads into
+    /// the store's own record and writes back the same JSON, no field added
+    /// or missing.
+    #[test]
+    fn the_decisions_screens_fixture_is_in_the_clis_shapes() {
+        let text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../console/tests/fixtures/decisions.json"
+        ));
+        let doc: serde_json::Value = serde_json::from_str(text).expect("JSON");
+        let gates: Vec<atomic_durable::gate::Gate> =
+            serde_json::from_value(doc["gates"].clone()).expect("gates as the CLI prints them");
+        assert_eq!(serde_json::to_value(&gates).expect("JSON"), doc["gates"]);
+        let parks: Vec<atomic_durable::publication::Park> =
+            serde_json::from_value(doc["parks"].clone()).expect("parks as the CLI prints them");
+        assert_eq!(serde_json::to_value(&parks).expect("JSON"), doc["parks"]);
+        // Each kind the screen tells apart is there: approvals and questions
+        // waiting, each resolution, and a park.
+        let resolutions: Vec<&str> = gates
+            .iter()
+            .map(|g| match &g.resolution {
+                None if g.question.is_some() => "question",
+                None => "approval",
+                Some(atomic_durable::gate::Resolution::Decided(_)) => "decided",
+                Some(atomic_durable::gate::Resolution::Expired { .. }) => "expired",
+                Some(atomic_durable::gate::Resolution::Defaulted { .. }) => "defaulted",
+            })
+            .collect();
+        assert_eq!(
+            resolutions,
+            ["approval", "question", "decided", "expired", "defaulted"]
+        );
+        assert_eq!(parks.len(), 1);
     }
 
     #[test]

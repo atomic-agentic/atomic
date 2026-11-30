@@ -35,6 +35,7 @@
 
 use super::atomic_mcp::{AtomicMcp, Binding};
 use super::*;
+use crate::codex::locked_permissions;
 use codex_app_server::{
     AppServerExit, AppServerHost, AppServerHostHandle, AppServerRuntimeOptions, AppServerTransport,
     PluginStartupTasks, RemoteControlStartupMode, ThreadApproval,
@@ -300,10 +301,315 @@ fn link_as(_dir: &Path, _socket: &Path) -> std::io::Result<()> {
     ))
 }
 
+/// Why `thread/fork`, and `thread/resume` of a thread that is not running,
+/// are refused on atomic's server.
+const RELOAD_REFUSED: &str = "atomic builds the configuration of every thread on its app-server \
+     itself: no thread is forked here, and one that is not running is not loaded again; start a \
+     new one";
+
+/// Why a thread another client starts on atomic's server, without atomic's
+/// key, is refused.
+const KEYLESS_REFUSED: &str =
+    "atomic refuses a thread another client starts on its app-server here";
+
+/// What atomic builds a session's configuration from: a thread another
+/// client starts on the server without atomic's key, such as the person's
+/// own session in Codex's terminal client, or one a stock `codex --remote`
+/// starts.
+pub(super) struct SessionPlan {
+    paths: CodexPaths,
+    codex_home: PathBuf,
+    /// Where Codex keeps what it records of threads (see [`ServerPlan`]).
+    records: Option<PathBuf>,
+    endpoint: ModelEndpoint,
+    guard: StateGuard,
+    /// The project's root: a session works there, or in a directory inside it.
+    project: PathBuf,
+    /// What every backend of the project denies its commands, as atoms'
+    /// workspaces deny it (the scratch roots); one that is surely gone is
+    /// left out when each session starts.
+    denied: Vec<PathBuf>,
+    /// Each session's own temporary directory, kept while the server runs.
+    temps: Mutex<Vec<TurnTemp>>,
+}
+
+/// How a thread another client starts is configured.
+pub(super) enum Sessions {
+    /// atomic builds its configuration as it builds an atom's ([`session_config`]).
+    Built(Box<SessionPlan>),
+    /// The server's own, as for a thread of a server with no project state,
+    /// whose atom threads are denied nothing either.
+    Derived,
+    /// It is refused, for this reason.
+    Refused(String),
+}
+
+/// How the server for `plan` configures threads other clients start.
+fn sessions(plan: &ServerPlan<'_>) -> Sessions {
+    let StateGuard::Deny(_) = plan.guard else {
+        return Sessions::Derived;
+    };
+    if cfg!(windows) {
+        return Sessions::Refused(
+            "on Windows atomic cannot deny it what atoms' commands are denied".into(),
+        );
+    }
+    let Some(project) = plan.project else {
+        return Sessions::Refused(
+            "this process started its app-server for an atom's turn, and knows no project \
+             directory for a session to work in"
+                .into(),
+        );
+    };
+    Sessions::Built(Box::new(SessionPlan {
+        paths: plan.paths.clone(),
+        codex_home: plan.codex_home.to_owned(),
+        records: plan.records.map(Path::to_owned),
+        endpoint: plan.endpoint.clone(),
+        guard: plan.guard.clone(),
+        project: project.to_owned(),
+        denied: plan.denied.to_vec(),
+        temps: Mutex::new(Vec::new()),
+    }))
+}
+
+/// The directory a session works in: the one its `thread/start` names, when
+/// that resolves to a directory inside the project, else the project's root.
+fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
+    let root = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_owned());
+    let Some(asked) = asked.map(Path::new).filter(|p| p.is_absolute()) else {
+        return root;
+    };
+    // `scripts/controls/session-dir-in-project.row` switches this off.
+    match std::fs::canonicalize(asked) {
+        Ok(dir) if dir.starts_with(&root) && dir.is_dir() => dir,
+        _ => root,
+    }
+}
+
+/// The configuration of a thread another client starts, built by atomic as
+/// it builds an atom's (see `converse_async`), every time one starts, from
+/// the same inputs: atomic decides the session's policy, and takes from the
+/// request only what cannot widen it.
+///
+/// - Its commands run under workspace-write on its directory ([`session_dir`])
+///   and a temporary directory of its own, with the network restricted (no
+///   sockets), and everything atoms' commands are denied denied:
+///   [`permission_profile_with`] under the project's guard, which refuses a
+///   writable root a denial could be moved out of or a link a command could
+///   point, and the project's scratch roots as atoms' workspaces deny them.
+/// - It asks the person for approvals (`on-request`); with denials in its
+///   sandbox, Codex never offers to run a refused command outside it.
+/// - Its commands get atomic's command environment (`HOME` that does not
+///   exist, no login shell, no snapshot).
+/// - From the request: the model (the project's when it names none), and its
+///   reasoning effort, service tier, personality, base and developer
+///   instructions and whether it is ephemeral. A request naming a model
+///   provider other than the project's endpoint is refused.
+async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyhow::Result<Config> {
+    use crate::typed::Sandbox;
+    if let Some(provider) = params.model_provider.as_deref()
+        && provider != ENDPOINT_PROVIDER_ID
+    {
+        bail!(
+            "its sessions run on the project's model endpoint ({ENDPOINT_PROVIDER_ID}), not on \
+             {provider:?}"
+        );
+    }
+    let cwd = session_dir(&plan.project, params.cwd.as_deref());
+    let denied: Vec<PathBuf> = plan
+        .denied
+        .iter()
+        .filter(|d| {
+            !matches!(std::fs::symlink_metadata(d), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .cloned()
+        .collect();
+    #[cfg(not(windows))]
+    refuse_denied_without_helper(&plan.paths, &denied, cfg!(target_os = "macos"))?;
+    shell_home_absent().map_err(|why| anyhow::Error::new(HomeThere(why)))?;
+    let mut endpoint = plan.endpoint.clone();
+    if let Some(model) = &params.model {
+        endpoint.model = model.clone();
+    }
+    let mut config = new_config(&endpoint, &plan.codex_home, &cwd, plan.paths.0.clone()).await?;
+    if let Some(records) = &plan.records {
+        config.sqlite = SqliteConfig::from_sqlite_home_with_nfs_enforcement(
+            AbsolutePathBuf::from_absolute_path(records)
+                .context("resolve the Codex records' directory")?,
+            /*enforce_delete_on_nfs*/ false,
+        );
+        config.log_dir = records.join("log");
+    }
+    config.developer_instructions = params.developer_instructions.clone();
+    config.base_instructions = params.base_instructions.clone();
+    config.personality = params.personality;
+    if let Some(tier) = &params.service_tier {
+        config.service_tier = tier.clone();
+    }
+    if let Some(effort) = params
+        .config
+        .as_ref()
+        .and_then(|c| c.get("model_reasoning_effort"))
+    {
+        config.model_reasoning_effort = Some(
+            serde_json::from_value(effort.clone())
+                .with_context(|| format!("read the reasoning effort {effort}"))?,
+        );
+    }
+    config.ephemeral = params.ephemeral.unwrap_or(false);
+    let writable = vec![cwd.clone()];
+    // `scripts/controls/session-denials.row` switches this off.
+    let denying = &plan.guard;
+    let profile = deny_also(
+        permission_profile_with(
+            Sandbox::WorkspaceWrite,
+            denying,
+            &plan.codex_home,
+            Some(&cwd),
+            &writable,
+            &denied,
+        )?,
+        &denied,
+    )?;
+    // `scripts/controls/session-asks.row` switches this off.
+    config.permissions = locked_permissions(AskForApproval::OnRequest, profile)?;
+    refuse_uncovered_store(Sandbox::WorkspaceWrite, &plan.guard, &writable)?;
+    let temp = TurnTemp::create(&plan.guard)?;
+    let mut env = BTreeMap::new();
+    if cfg!(target_os = "linux")
+        && let Some(places) = places_text(&plan.guard)?
+    {
+        env.insert(PLACES.to_owned(), places);
+    }
+    // As an atom's turn: on Linux its own directory reaches its commands as
+    // their TMPDIR through atomic's sandbox helper, beside the backend's
+    // shared one in which Codex's sandbox keeps its registry of mount points.
+    match std::env::var_os("TMPDIR").filter(|_| cfg!(target_os = "linux")) {
+        Some(shared) => {
+            env.insert(
+                "TMPDIR".to_owned(),
+                Path::new(&shared).display().to_string(),
+            );
+            env.insert(TURN_TMPDIR.to_owned(), temp.0.display().to_string());
+        }
+        None => {
+            env.insert("TMPDIR".to_owned(), temp.0.display().to_string());
+        }
+    }
+    let mut roots = vec![config.cwd.clone()];
+    let temp_root = AbsolutePathBuf::from_absolute_path(&temp.0)
+        .with_context(|| format!("resolve the writable root {}", temp.0.display()))?;
+    roots.push(temp_root);
+    config.permissions.set_workspace_roots(roots.clone());
+    config.workspace_roots = roots;
+    config.workspace_roots_explicit = true;
+    config.permissions.shell_environment_policy = command_environment(&env);
+    config.permissions.allow_login_shell = false;
+    config
+        .features
+        .set_enabled(Feature::ShellSnapshot, false)
+        .context("turn shell snapshots off")?;
+    // Nothing denied would leave the session reading what atoms may not.
+    if !config
+        .permissions
+        .file_system_sandbox_policy()
+        .has_denied_read_restrictions()
+    {
+        bail!("its sandbox would deny nothing");
+    }
+    plan.temps
+        .lock()
+        .expect("session temporary directories")
+        .push(temp);
+    Ok(config)
+}
+
+/// Why a request that moves a thread's environments is refused.
+const ENVIRONMENT_KEPT: &str = "atomic keeps every thread on its app-server where it started";
+
+/// Where a thread works as it starts.
+struct Placed {
+    cwd: AbsolutePathBuf,
+    environments: Vec<codex_protocol::protocol::TurnEnvironmentSelection>,
+}
+
+/// Whether every one of `asked` resolves to the same directory as one of
+/// `had`; one that cannot be resolved does not.
+fn roots_within(asked: &[Option<AbsolutePathBuf>], had: &[Option<AbsolutePathBuf>]) -> bool {
+    let real = |root: &Option<AbsolutePathBuf>| {
+        root.as_ref()
+            .and_then(|root| std::fs::canonicalize(root.as_path()).ok())
+    };
+    let had: Vec<PathBuf> = had.iter().filter_map(real).collect();
+    asked
+        .iter()
+        .all(|root| real(root).is_some_and(|root| had.contains(&root)))
+}
+
+/// Why a request that names `cwd` and `environments` would move a thread
+/// placed as `placed`; `None` when it stays where it is: the same working
+/// directory, and each environment one it started with, in the same
+/// directory, with workspace roots among those it had. A directory that
+/// cannot be resolved is a move.
+fn moved(
+    placed: &Placed,
+    cwd: Option<&AbsolutePathBuf>,
+    environments: &[codex_protocol::protocol::TurnEnvironmentRequest],
+) -> Option<String> {
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    // `scripts/controls/environment-cwd-kept.row` switches this off.
+    if let Some(cwd) = cwd
+        && !same(cwd.as_path(), placed.cwd.as_path())
+    {
+        return Some(format!("it started in {}", placed.cwd.display()));
+    }
+    for request in environments {
+        let Some(kept) = placed
+            .environments
+            .iter()
+            .find(|kept| kept.environment_id == request.environment_id)
+        else {
+            return Some(format!(
+                "it started with no environment {}",
+                request.environment_id
+            ));
+        };
+        let in_place = match (request.cwd.to_abs_path().ok(), kept.cwd.to_abs_path().ok()) {
+            (Some(asked), Some(kept)) => same(asked.as_path(), kept.as_path()),
+            _ => false,
+        };
+        let asked: Vec<_> = request
+            .workspace_roots
+            .iter()
+            .map(|root| root.to_abs_path().ok())
+            .collect();
+        let had: Vec<_> = kept
+            .workspace_roots
+            .iter()
+            .map(|root| root.to_abs_path().ok())
+            .collect();
+        // `scripts/controls/environment-roots-kept.row` switches this off.
+        let roots_kept = roots_within(&asked, &had);
+        if !in_place || !roots_kept {
+            return Some(format!(
+                "its environment {} started where it is",
+                request.environment_id
+            ));
+        }
+    }
+    None
+}
+
 /// What one thread's turns hear, and what atomic decides of its approvals,
 /// while it runs.
 struct ThreadHooks {
-    events: mpsc::UnboundedSender<Event>,
+    /// Where the thread's events go, to the turn that waits on them; `None`
+    /// for a session, whose turns no one in atomic waits on.
+    events: Option<mpsc::UnboundedSender<Event>>,
     /// Whether a person on a client may answer the thread's approvals.
     attended: bool,
     /// Each tool call the model has made in the thread's current turn, by
@@ -542,6 +848,13 @@ pub(super) struct AtomHost {
     /// Every atom's thread this server has run, running or stopped, whose
     /// approvals are atomic's to decide.
     atoms: Mutex<std::collections::HashSet<ThreadId>>,
+    /// Where each thread the server started works, as it started: its
+    /// working directory and its environments, which no later request moves
+    /// (see [`AppServerHost::thread_environment_refused`]).
+    placed: Mutex<HashMap<ThreadId, Placed>>,
+    /// How a thread another client starts, without atomic's key, is
+    /// configured.
+    sessions: Sessions,
 }
 
 impl AppServerHost for AtomHost {
@@ -584,8 +897,23 @@ impl AppServerHost for AtomHost {
             .and_then(Value::as_str)
             .and_then(|key| self.pending.lock().expect("pending threads").remove(key));
         let answer = match (key, waiting) {
-            // A thread some other client starts is the server's to configure.
-            (None, _) => None,
+            // A thread some other client starts, such as the person's own
+            // session, atomic configures as it configures an atom's, every
+            // time one starts; refused where it cannot.
+            (None, _) => {
+                return Box::pin(async move {
+                    match &self.sessions {
+                        Sessions::Built(plan) => Some(
+                            session_config(plan, params)
+                                .await
+                                .map_err(|e| format!("{KEYLESS_REFUSED}: {e:#}")),
+                        ),
+                        Sessions::Derived => None,
+                        // `scripts/controls/keyless-thread-refused.row` switches this off.
+                        Sessions::Refused(why) => Some(Err(format!("{KEYLESS_REFUSED}: {why}"))),
+                    }
+                });
+            }
             (Some(_), Some(config)) => Some(Ok(config)),
             // Never a thread on Codex's own configuration in its place.
             // `scripts/controls/hosted-thread-key.row` switches this off.
@@ -594,10 +922,64 @@ impl AppServerHost for AtomHost {
         Box::pin(std::future::ready(answer))
     }
 
+    fn thread_reload_refused(&self, _thread_id: Option<ThreadId>) -> Option<String> {
+        // A fork, or a reload of a thread that is not running, would run on
+        // a configuration atomic did not build.
+        // `scripts/controls/thread-reload-refused.row` switches this off.
+        Some(RELOAD_REFUSED.to_owned())
+    }
+
     fn on_thread_started(&self, thread_id: ThreadId, thread: &Arc<CodexThread>) {
-        let mut started = self.started.lock().expect("started threads");
-        started.retain(|_, thread| thread.strong_count() > 0);
-        started.insert(thread_id, Arc::downgrade(thread));
+        {
+            let mut started = self.started.lock().expect("started threads");
+            started.retain(|_, thread| thread.strong_count() > 0);
+            started.insert(thread_id, Arc::downgrade(thread));
+        }
+        // Where it works now is where it stays. Read before the thread is
+        // handed to any client: the server answers `thread/start` only once
+        // this returns, so no request can move it first.
+        // With none, nothing is placed, and every move is refused.
+        if let Some(placed) = placed_now(thread) {
+            self.placed
+                .lock()
+                .expect("placed threads")
+                .insert(thread_id, placed);
+        }
+        // A session atomic configured has its approvals decided as an
+        // attended atom's are: a person answers a command, never one that
+        // asks past the sandbox, and no file change is put to anyone. An
+        // atom's thread, handed over here before its turn knows it, is
+        // given its own hooks as soon as it does.
+        // `scripts/controls/session-approvals.row` switches this off.
+        if matches!(self.sessions, Sessions::Built(_)) {
+            self.atoms.lock().expect("atom threads").insert(thread_id);
+            self.threads
+                .lock()
+                .expect("hosted threads")
+                .entry(thread_id)
+                .or_insert_with(|| ThreadHooks {
+                    events: None,
+                    attended: true,
+                    calls: HashMap::new(),
+                    roots: Vec::new(),
+                });
+        }
+    }
+
+    fn thread_environment_refused(
+        &self,
+        thread_id: ThreadId,
+        cwd: Option<&AbsolutePathBuf>,
+        environments: &[codex_protocol::protocol::TurnEnvironmentRequest],
+    ) -> Option<String> {
+        let placed = self.placed.lock().expect("placed threads");
+        // `scripts/controls/environment-unplaced.row` switches this off.
+        let Some(placed) = placed.get(&thread_id) else {
+            return Some(format!(
+                "{ENVIRONMENT_KEPT}: atomic does not know where this thread started"
+            ));
+        };
+        moved(placed, cwd, environments).map(|why| format!("{ENVIRONMENT_KEPT}: {why}"))
     }
 
     fn installs_tracing(&self) -> bool {
@@ -621,7 +1003,9 @@ impl AppServerHost for AtomHost {
                 _ => {}
             }
             // A turn that stopped listening has nothing left to hear.
-            let _ = hooks.events.send(event.clone());
+            if let Some(events) = &hooks.events {
+                let _ = events.send(event.clone());
+            }
         }
     }
 
@@ -678,6 +1062,15 @@ pub(super) struct ServerPlan<'a> {
     /// Where the server's socket is advertised: the project's state
     /// directory, or, with no project state, the Codex home.
     pub(super) socket_dir: &'a Path,
+    /// What atom threads' commands are denied, which a thread another
+    /// client starts is denied too (see [`session_config`]).
+    pub(super) guard: &'a StateGuard,
+    /// The project's root, where such a thread works; `None` when the
+    /// server is started for an atom's turn, and then such threads are
+    /// refused.
+    pub(super) project: Option<&'a Path>,
+    /// What every backend of the project denies its commands.
+    pub(super) denied: &'a [PathBuf],
     /// Where, on Windows, the server's socket is: in the directory
     /// `WINDOWS_SOCKET_DIR` here, the atomic home's private directory,
     /// which every project's commands are denied whole, or, with no project
@@ -781,6 +1174,7 @@ impl Hosted {
         // Its MCP server, on this runtime, which the server runs on too: the
         // two stop together.
         let atomic_mcp = AtomicMcp::start().await.map_err(|e| format!("{e:#}"));
+        let sessions = sessions(plan);
         let host = Arc::new(AtomHost {
             config,
             auth,
@@ -790,6 +1184,8 @@ impl Hosted {
             threads: Arc::new(Mutex::new(HashMap::new())),
             started: Mutex::new(HashMap::new()),
             atoms: Mutex::new(std::collections::HashSet::new()),
+            placed: Mutex::new(HashMap::new()),
+            sessions,
         });
         let options = AppServerRuntimeOptions {
             plugin_startup_tasks: PluginStartupTasks::Skip,
@@ -955,7 +1351,7 @@ impl Hosted {
         self.host.threads.lock().expect("hosted threads").insert(
             thread_id,
             ThreadHooks {
-                events,
+                events: Some(events),
                 attended,
                 calls: HashMap::new(),
                 // A root that cannot be resolved lets nothing be written.
@@ -1326,6 +1722,32 @@ impl Drop for HostedThread {
     }
 }
 
+/// Where `thread` works as it is, read from a hook that is not async
+/// and runs on a worker of the runtime: on a multi-thread runtime, by
+/// handing the worker's other tasks to another worker
+/// (`block_in_place`) while this one waits, so that none queued behind
+/// this hook, such as one holding the thread's state, waits on it; on any
+/// other runtime, only if it can be read without waiting. `None` when it
+/// cannot be read, which leaves the thread placed nowhere, so every move
+/// of it is refused.
+fn placed_now(thread: &Arc<CodexThread>) -> Option<Placed> {
+    let placed = async {
+        let snapshot = thread.config_snapshot().await;
+        Placed {
+            cwd: snapshot.cwd().clone(),
+            environments: snapshot.environment_selections().to_vec(),
+        }
+    };
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+        return placed.now_or_never();
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::task::block_in_place(|| handle.block_on(placed))
+    }))
+    .ok()
+}
+
 /// Shut down `thread`, whose step was abandoned before it stopped it, and
 /// wait for it as [`HostedThread::stop`] does, before going on: on a
 /// multi-thread runtime, by blocking this worker; on any other, the
@@ -1571,6 +1993,9 @@ pub async fn person_shell_command(
         endpoint: &endpoint,
         instructions: Arc::new(NoHostInstructions),
         socket_dir: home,
+        guard: &StateGuard::NoProjectState,
+        project: None,
+        denied: &[],
         windows_sockets_in: home,
     })
     .await?;
@@ -1744,6 +2169,9 @@ mod tests {
             endpoint: &endpoint,
             instructions: Arc::new(NoHostInstructions),
             socket_dir: home,
+            guard: &StateGuard::NoProjectState,
+            project: None,
+            denied: &[],
             windows_sockets_in: home,
         })
         .await
@@ -1775,6 +2203,9 @@ mod tests {
                 endpoint: &endpoint,
                 instructions: Arc::new(NoHostInstructions),
                 socket_dir: &home,
+                guard: &StateGuard::NoProjectState,
+                project: None,
+                denied: &[],
                 windows_sockets_in: &home,
             })
             .await;
@@ -2398,6 +2829,283 @@ mod tests {
         });
     }
 
+    /// A server as a project's process hosts it, for a project whose state
+    /// is under `dir`: its Codex home, private state and a credential place
+    /// denied, and a project directory.
+    async fn hosted_denying(dir: &Path, model: &FakeModel) -> Arc<Hosted> {
+        for sub in [
+            "state/codex",
+            "state/records",
+            "private",
+            "secrets",
+            "project",
+        ] {
+            std::fs::create_dir_all(dir.join(sub)).expect("a directory");
+        }
+        let endpoint = ModelEndpoint {
+            base_url: model.base_url(),
+            model: "synthetic".into(),
+            api_key_env: None,
+            sign_in: None,
+        };
+        let paths = CodexPaths::without_helpers();
+        let guard = StateGuard::Deny(PrivateState {
+            state_dir: dir.join("state"),
+            private: dir.join("private"),
+            also: vec![dir.join("secrets")],
+        });
+        Hosted::for_plan(ServerPlan {
+            paths: &paths,
+            codex_home: &dir.join("state/codex"),
+            records: Some(&dir.join("state/records")),
+            endpoint: &endpoint,
+            instructions: Arc::new(NoHostInstructions),
+            socket_dir: &dir.join("state"),
+            windows_sockets_in: &dir.join("state"),
+            guard: &guard,
+            project: None,
+            denied: &[],
+        })
+        .await
+        .expect("a hosted app-server")
+    }
+
+    /// A server started for an atom's turn knows no project directory, and
+    /// refuses a thread another client starts there, before it starts.
+    #[test]
+    fn a_thread_another_client_starts_is_refused_where_it_cannot_be_built() {
+        crate::testing::on_codex_runtime(async {
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let dir = scratch("keyless-no-project");
+            let hosted = hosted_denying(&dir, &model).await;
+            let client = Client::connect(&hosted.socket, Answers::Refuse)
+                .await
+                .expect("a client");
+            let refused = client
+                .request("thread/start", json!({ "ephemeral": true }))
+                .await
+                .expect_err("refused");
+            let why = format!("{refused:#}");
+            assert!(
+                why.contains(&format!(
+                    "{KEYLESS_REFUSED}: this process started its app-server for an atom's \
+                     turn, and knows no project directory for a session to work in"
+                )),
+                "{why}"
+            );
+            let loaded = client
+                .request("thread/loaded/list", json!({}))
+                .await
+                .expect("loaded threads");
+            assert_eq!(loaded["data"], json!([]), "no thread was started");
+        });
+    }
+
+    /// A session works in the directory its request names only when that
+    /// resolves to a directory inside the project; anything else, a relative
+    /// path, a directory outside, a link inside that leads outside, a file
+    /// or nothing, puts it in the project's root.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_works_inside_the_project_only() {
+        let dir = scratch("session-dir");
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join("src")).expect("a directory");
+        std::fs::create_dir_all(dir.join("outside")).expect("a directory");
+        std::fs::write(project.join("file"), "").expect("a file");
+        std::os::unix::fs::symlink(dir.join("outside"), project.join("out")).expect("a link");
+        let root = std::fs::canonicalize(&project).expect("the root");
+        let src = project.join("src");
+        assert_eq!(session_dir(&project, src.to_str()), root.join("src"));
+        for asked in [
+            Some("src".to_owned()),
+            Some(dir.join("outside").display().to_string()),
+            Some(project.join("out").display().to_string()),
+            Some(project.join("file").display().to_string()),
+            Some(project.join("gone").display().to_string()),
+            None,
+        ] {
+            assert_eq!(session_dir(&project, asked.as_deref()), root, "{asked:?}");
+        }
+    }
+
+    /// A session's configuration, as atomic builds it for a thread another
+    /// client starts: workspace-write in the directory asked for inside the
+    /// project, no network, approvals asked of the person, what atoms'
+    /// commands are denied denied, the project's model unless the request
+    /// names one, and the request's reasoning effort; whatever sandbox and
+    /// approvals the request asks for. A request naming another model
+    /// provider is refused.
+    #[test]
+    fn a_session_is_configured_as_atomic_decides() {
+        use codex_protocol::permissions::{
+            FileSystemAccessMode, FileSystemPath, NetworkSandboxPolicy,
+        };
+        crate::testing::on_codex_runtime(async {
+            let dir = scratch("session-config");
+            for sub in [
+                "state/codex",
+                "state/records",
+                "private",
+                "secrets",
+                "project/src",
+            ] {
+                std::fs::create_dir_all(dir.join(sub)).expect("a directory");
+            }
+            let dir = std::fs::canonicalize(&dir).expect("the scratch directory");
+            let plan = SessionPlan {
+                paths: CodexPaths::without_helpers(),
+                codex_home: dir.join("state/codex"),
+                records: Some(dir.join("state/records")),
+                endpoint: ModelEndpoint {
+                    base_url: "http://127.0.0.1:9/v1".into(),
+                    model: "synthetic".into(),
+                    api_key_env: None,
+                    sign_in: None,
+                },
+                guard: StateGuard::Deny(PrivateState {
+                    state_dir: dir.join("state"),
+                    private: dir.join("private"),
+                    also: vec![dir.join("secrets")],
+                }),
+                project: dir.join("project"),
+                denied: Vec::new(),
+                temps: Mutex::new(Vec::new()),
+            };
+            let asked: ThreadStartParams = serde_json::from_value(json!({
+                "cwd": dir.join("project/src"),
+                "sandbox": "danger-full-access",
+                "approvalPolicy": "never",
+                "config": { "model_reasoning_effort": "high" },
+            }))
+            .expect("params");
+            let config = session_config(&plan, &asked).await.expect("a session");
+            assert_eq!(config.cwd.as_path(), dir.join("project/src").as_path());
+            assert_eq!(config.model.as_deref(), Some("synthetic"));
+            assert_eq!(
+                config.model_reasoning_effort,
+                Some(codex_protocol::openai_models::ReasoningEffort::High)
+            );
+            assert_eq!(
+                config.permissions.approval_policy.value(),
+                AskForApproval::OnRequest
+            );
+            let profile = config.permissions.effective_permission_profile();
+            let (files, network) = profile.to_runtime_permissions();
+            assert_eq!(network, NetworkSandboxPolicy::Restricted);
+            assert!(
+                files.can_write_local_path_with_cwd(
+                    &dir.join("project/src"),
+                    &dir.join("project/src")
+                ),
+                "it writes its directory"
+            );
+            assert!(
+                !files
+                    .can_write_local_path_with_cwd(&dir.join("project"), &dir.join("project/src")),
+                "and not the rest of the project"
+            );
+            let denied: Vec<PathBuf> = files
+                .entries
+                .iter()
+                .filter(|e| e.access == FileSystemAccessMode::Deny)
+                .filter_map(|e| match &e.path {
+                    FileSystemPath::Path { path } => Some(path.to_path_buf()),
+                    _ => None,
+                })
+                .collect();
+            for path in [
+                dir.join("private"),
+                dir.join("secrets"),
+                dir.join("state/codex/config.toml"),
+            ] {
+                assert!(
+                    denied.contains(&path),
+                    "{} denied: {denied:?}",
+                    path.display()
+                );
+            }
+            let named: ThreadStartParams =
+                serde_json::from_value(json!({ "model": "another" })).expect("params");
+            let config = session_config(&plan, &named).await.expect("a session");
+            assert_eq!(config.model.as_deref(), Some("another"));
+            assert_eq!(config.cwd.as_path(), dir.join("project").as_path());
+            let elsewhere: ThreadStartParams =
+                serde_json::from_value(json!({ "modelProvider": "openai" })).expect("params");
+            let refused = session_config(&plan, &elsewhere)
+                .await
+                .expect_err("another provider");
+            assert!(
+                format!("{refused:#}").contains("not on \"openai\""),
+                "{refused:#}"
+            );
+        });
+    }
+
+    /// A request that would move a thread atomic does not know the start of
+    /// is refused, as one that would move a known thread out of where it
+    /// started, or to a directory that cannot be resolved; one that leaves it
+    /// where it is goes on.
+    #[test]
+    fn a_move_of_a_thread_is_refused() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("moves");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let unknown = hosted
+                .host
+                .thread_environment_refused(ThreadId::new(), None, &[])
+                .expect("refused");
+            assert!(
+                unknown.contains("atomic does not know where this thread started"),
+                "{unknown}"
+            );
+            let here =
+                AbsolutePathBuf::from_absolute_path(std::fs::canonicalize(&home).expect("home"))
+                    .expect("absolute");
+            let placed = Placed {
+                cwd: here.clone(),
+                environments: Vec::new(),
+            };
+            assert_eq!(moved(&placed, Some(&here), &[]), None);
+            let elsewhere = home.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).expect("a directory");
+            let elsewhere = AbsolutePathBuf::from_absolute_path(&elsewhere).expect("absolute");
+            assert!(moved(&placed, Some(&elsewhere), &[]).is_some());
+            let gone = AbsolutePathBuf::from_absolute_path(home.join("gone")).expect("absolute");
+            assert!(
+                moved(&placed, Some(&gone), &[]).is_some(),
+                "unresolved is a move"
+            );
+        });
+    }
+
+    /// A fork of a thread is refused, since the server would build its
+    /// configuration itself: here a fork of a running thread another client
+    /// started. (A resume of a thread that ran and stopped is refused too:
+    /// `app_server_socket` shows it, on an atom's finished thread.)
+    #[test]
+    fn a_fork_or_a_reload_is_refused() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("reload");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let client = Client::connect(&hosted.socket, Answers::Refuse)
+                .await
+                .expect("a client");
+            let started = client
+                .request("thread/start", json!({ "ephemeral": true }))
+                .await
+                .expect("another client's thread");
+            let id = started["thread"]["id"].as_str().expect("a thread id");
+            let forked = client
+                .request("thread/fork", json!({ "threadId": id }))
+                .await
+                .expect_err("a fork");
+            assert!(format!("{forked:#}").contains(RELOAD_REFUSED), "{forked:#}");
+        });
+    }
+
     /// A thread another client starts on the server, configured by the
     /// server itself, has no `atomic` server, even while an atom's thread
     /// is bound to it.
@@ -2912,7 +3620,7 @@ mod tests {
             serde_json::from_value(event).expect("an approval request")
         };
         let hooks = |attended: bool, calls: &[(&str, bool)]| ThreadHooks {
-            events: mpsc::unbounded_channel().0,
+            events: Some(mpsc::unbounded_channel().0),
             attended,
             calls: calls.iter().map(|(c, p)| ((*c).to_owned(), *p)).collect(),
             roots: vec![PathBuf::from("/")],

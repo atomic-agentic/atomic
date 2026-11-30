@@ -73,6 +73,14 @@ impl StockClient {
 
     /// `method` with `params`, and its result; a panic on an error.
     pub async fn request(&self, method: &str, params: Value) -> Value {
+        self.try_request(method, params)
+            .await
+            .unwrap_or_else(|e| panic!("{method} failed: {e}"))
+    }
+
+    /// `method` with `params`, and its result, or the server's error as
+    /// text.
+    pub async fn try_request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.client
             .request_handle()
@@ -84,7 +92,7 @@ impl StockClient {
             })
             .await
             .expect("the request was sent")
-            .unwrap_or_else(|e| panic!("{method} failed: {e:?}"))
+            .map_err(|e| format!("{e:?}"))
     }
 
     /// The id of the thread named `name`, as `thread/list` lists it, within

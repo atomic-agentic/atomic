@@ -2,10 +2,11 @@
 
 The local web console `atomic serve` serves on loopback: an Astro static site
 with React islands, built ahead of time and embedded in the atomic binary.
-Every page still shows sample records; the sidebar says so ("Sample data").
-Approving, rejecting, answering and releasing a cap change only the decision
-queue and history of the current browser tab; **Decisions → History → Reset
-sample decisions** restores the examples.
+The Decisions screen shows the project's own gates, questions and parked runs,
+read in the browser from the console's API with the tab's session, and decides
+them there through the API where the console can (see the CLI reference,
+"Deciding in the console"); every other
+page still shows sample records, and the sidebar says so ("Sample data").
 
 ## Building
 
@@ -30,7 +31,7 @@ you work on them.
 | --- | --- | --- |
 | Overview | `/` | Open a waiting decision or recent run |
 | Runs | `/runs/`, `/runs/<run>/` | Inspect steps, execution history and recorded turns; follow a run's decision or trace |
-| Decisions | `/decisions/`, `/decisions/<panel>/` | Review one approval, question or cap release at a time; `/decisions/history/` lists resolved items |
+| Decisions | `/decisions/`, `/decisions/?item=<id>` | Review what waits, one approval, question or parked run at a time; `/decisions/history/` lists resolved gates |
 | Work graph | `/graph/` | Select an item to inspect blockers, checks and handoffs |
 | Goals | `/goals/` | Inspect the trend, wakes, work items, feedback and limits |
 | Atoms and workflows | `/atoms/` | Select a definition and inspect its workflow steps or atom permissions |
@@ -38,16 +39,18 @@ you work on them.
 | Configuration | `/config/` | Switch profiles, search settings and expand the source explanation |
 | Traces | `/traces/`, `/traces/<trace>/` | Select a trace and span; follow the link back to its run |
 
-The islands are `GateActions`, `QuestionActions`, `ParkActions` and
-`ProfileSelect` in `src/components/react/`. A fleet view across projects is
+The islands are `Decisions` and `ProfileSelect` in `src/components/react/`.
+`src/lib/session.ts` keeps the tab's page key and asks the API with it;
+`src/lib/decision-view.ts` turns what the API answers into the Decisions
+screen's queue and history, and `tests/fixtures/decisions.json` holds records
+in the CLI's shapes for its tests. A fleet view across projects is
 not part of this single-project console: its page is kept in `later/fleet/`
 and is not built.
 
 Sample records live in `src/data/`. `run-record.ts` uses the CLI's run and
 gate JSON shapes, defined in `src/lib/atomic.ts`; `run-view.ts` maps durable
 checkpoints to run rows, and `decisions.ts` derives the queue, details and
-history. Sample decision outcomes use the browser's session storage through
-`src/lib/demo-decisions.ts`.
+history for the sample pages that still link to decisions.
 
 Funnel Display, Funnel Sans and JetBrains Mono are bundled through their
 `@fontsource-variable` packages, so no page requests an outside host. No page

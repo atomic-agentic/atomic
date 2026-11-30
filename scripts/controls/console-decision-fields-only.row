@@ -1,0 +1,1 @@
+console-decision-fields-only|crates/atomic/src/console/api.rs|#[serde(deny_unknown_fields)] // a decision's own fields only|// CONTROL_OFF|-p atomic-agentic --test console_cli -- the_console_decides_and_releases_as_the_cli_does

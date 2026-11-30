@@ -1,0 +1,1 @@
+codex-client-no-tracing|crates/atomic-core/src/codex_client.rs|    let _ = tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default());|    // CONTROL_OFF: the client's own tracing sinks are installed|-p atomic-agentic --test codex_client -- terminal_client_runs_on_its_in_process_app_server
