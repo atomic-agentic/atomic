@@ -200,6 +200,9 @@ export const effectsModule: HostModule = {
       outcome_id TEXT UNIQUE,
       UNIQUE (journal, key, kind)
     );
+    CREATE TABLE IF NOT EXISTS ask_holds (
+      gate_id TEXT PRIMARY KEY REFERENCES request_gates(gate_id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS effect_requests (
       journal TEXT NOT NULL REFERENCES journals(id),
       key TEXT NOT NULL,
@@ -249,6 +252,10 @@ export const effectsModule: HostModule = {
     const getAsk = ctx.db.prepare(
       "SELECT * FROM request_gates WHERE journal = ? AND key = ? AND kind = 'ask'",
     );
+    const holdAsk = ctx.db.prepare(
+      "INSERT INTO ask_holds (gate_id) VALUES (?) ON CONFLICT (gate_id) DO NOTHING",
+    );
+    const resumeAsk = ctx.db.prepare("DELETE FROM ask_holds WHERE gate_id = ?");
     const getApproval = ctx.db.prepare(`
       SELECT * FROM request_gates WHERE journal = ? AND kind = 'ask' AND status = 'done' AND outcome_id = ?
     `);
@@ -338,6 +345,7 @@ export const effectsModule: HostModule = {
       if (answerGate.run(outcome.status, storedAnswer, outcomeId, gate.gate_id).changes !== 1) {
         throw new HostError("invalid", `Gate has already been answered: ${gate.gate_id}`);
       }
+      resumeAsk.run(gate.gate_id);
       ctx.appendHostEntry(gate.journal, {
         key: ctx.decodeKey(gate.key),
         kind: "outcome",
@@ -630,7 +638,15 @@ export const effectsModule: HostModule = {
             ctx.checkEpoch(ctx.journal(journal), epoch);
             const storedKey = ctx.encodeKey(key, journal);
             const effect = getEffect.get(journal, storedKey) as EffectRow | undefined;
-            if (!effect) throw new HostError("not-found", "Unknown effect request");
+            if (!effect) {
+              const ask = getAsk.get(journal, storedKey) as GateRow | undefined;
+              if (!ask) throw new HostError("not-found", "Unknown request");
+              // Detachment leaves the published operator gate and its deadline in force.
+              if (ask.status !== null) return { stage: "done" as const };
+              if (held) holdAsk.run(ask.gate_id);
+              else resumeAsk.run(ask.gate_id);
+              return { stage: held ? "held" as const : "gated" as const };
+            }
             if (held && (effect.stage === "gated" || effect.stage === "proposed")) {
               const now = ctx.now();
               if (!Number.isFinite(now)) throw new HostError("invalid", "Effect hold time must be finite");

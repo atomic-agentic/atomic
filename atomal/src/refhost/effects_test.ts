@@ -450,10 +450,23 @@ Deno.test("ask replay keeps its deadline across reclaims and the first answer wi
     ) {
       assertEquals(await host.ask(changed), { ...opened, status: "conflict" });
     }
+    const hold = { journal, epoch, key: ask.key, held: true };
+    assertEquals(await host.hold(hold), { stage: "held" });
+    assertEquals(await host.hold(hold), { stage: "held" });
     setTime(111);
     const other = reopen();
     try {
       const newEpoch = await claim(other);
+      await rejects(
+        () => host.hold({ ...hold, held: false }),
+        "stale-epoch",
+        `Epoch ${epoch} is stale for journal ${journal}`,
+      );
+      await rejects(
+        () => other.hold({ ...hold, epoch: newEpoch, key: key("missing") }),
+        "not-found",
+        "Unknown request",
+      );
       assertEquals(
         await other.ask({
           ...ask,
@@ -468,13 +481,19 @@ Deno.test("ask replay keeps its deadline across reclaims and the first answer wi
       await other.tick();
       const [expired] = await outcomes(other);
       assertEquals([expired.key, expired.status], [ask.key, "timeout"]);
+      assertEquals(await other.hold({ ...hold, epoch: newEpoch }), { stage: "done" });
       await rejects(
         () => other.answer({ gateId: opened.gateId, status: "done", by: "alice" }),
         "invalid",
         `Gate has already been answered: ${opened.gateId}`,
       );
 
-      const waiting = await other.ask({ ...ask, epoch: newEpoch, key: key("waiting") });
+      const waitingKey = key("waiting");
+      const waiting = await other.ask({ ...ask, epoch: newEpoch, key: waitingKey });
+      const waitingHold = { ...hold, key: waitingKey, epoch: newEpoch };
+      assertEquals(await other.hold(waitingHold), { stage: "held" });
+      assertEquals(await other.hold({ ...waitingHold, held: false }), { stage: "gated" });
+      assertEquals(await other.hold(waitingHold), { stage: "held" });
       await rejects(
         () => other.answer({ gateId: waiting.gateId, status: "done", by: "bob" }),
         "invalid",
