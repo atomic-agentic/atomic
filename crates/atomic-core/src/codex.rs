@@ -11488,7 +11488,7 @@ mod tests {
             ..Default::default()
         };
         let Err(atomic_exec::ExecError::Start { program, message }) =
-            sandbox.confine_seatbelt(&command)
+            sandbox.confine_seatbelt(Path::new("/opt/atomic"), &command)
         else {
             panic!("a command handed secrets was confined under Seatbelt");
         };
