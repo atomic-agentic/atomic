@@ -24,9 +24,9 @@ The dependencies are pinned exactly in `deno.json` and locked in `deno.lock`: `r
 `@std/assert`.
 
 ```sh
-deno task test      # the unit and reference-host tests under src/, spike/ and lint/
+deno task test      # the unit, reference-host and example tests under src/, spike/, lint/ and examples/
 deno task spike     # the ten spike tests, spike/test_NN_*.ts, with real worker processes (slow)
-deno task check     # type-check src/, spike/ and lint/
+deno task check     # type-check src/, spike/, lint/ and examples/
 ```
 
 The spike tests are named `test_NN_*.ts`, which Deno's default test pattern does not match, so

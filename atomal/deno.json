@@ -20,8 +20,8 @@
   "lock": { "path": "./deno.lock", "frozen": true },
   "fmt": { "lineWidth": 110 },
   "tasks": {
-    "test": "deno test --cached-only --allow-env=NODE_ENV --allow-read --allow-write --allow-run src/ spike/ lint/",
+    "test": "deno test --cached-only --allow-env=NODE_ENV --allow-read --allow-write --allow-run src/ spike/ lint/ examples/",
     "spike": "deno test --cached-only --allow-env=NODE_ENV,ATOMAL_KILLS,ATOMAL_KILL_SEED --allow-read --allow-write --allow-run spike/test_*.ts",
-    "check": "deno check --cached-only src/ spike/ lint/"
+    "check": "deno check --cached-only src/ spike/ lint/ examples/"
   }
 }
