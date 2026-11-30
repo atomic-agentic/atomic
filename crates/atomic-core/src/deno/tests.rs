@@ -1902,7 +1902,7 @@ fn a_confined_script_writes_only_scratch_and_is_denied_its_state() {
         &fixture.declaration,
         b"in",
         LIMIT,
-        &[other.clone()],
+        std::slice::from_ref(&other),
     )
     .expect("command");
     assert_eq!(confined.writable, [fixture.declaration.scratch.clone()]);

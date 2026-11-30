@@ -924,12 +924,12 @@ fn finished(code: Option<i32>, stdout: Vec<u8>, stderr: &[u8]) -> Result<Finishe
                 &format!(
                     "the script ended with exit status {code}, the status its runtime gives when the script reaches its memory limit"
                 ),
-                &stderr,
+                stderr,
             ));
         }
         Some(code) => code,
         None => {
-            return Err(with_stderr("the script was stopped by a signal", &stderr));
+            return Err(with_stderr("the script was stopped by a signal", stderr));
         }
     };
     Ok(Finished {
