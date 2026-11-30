@@ -25,9 +25,9 @@ bill of materials.
 - Fork: <https://github.com/atomic-agentic/codex>
 - Licence: Apache License 2.0, unchanged from upstream
 - Use: the upstream release tag in [`deps/codex.toml`](deps/codex.toml) plus
-  two `utils/pty` commits that make the parent-death signal best effort where
-  `prctl` is refused or unsupported. Codex core is unmodified. The commits are
-  listed in [`deps/README.md`](deps/README.md).
+  changes to process handling, the app-server, networking and platform
+  sandboxes. The fork changes are recorded in [`deps/README.md`](deps/README.md)
+  and [`deps/forks.toml`](deps/forks.toml).
 
 ## durare
 
