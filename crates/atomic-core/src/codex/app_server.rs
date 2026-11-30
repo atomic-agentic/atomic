@@ -129,6 +129,16 @@ pub(super) struct Hosted {
 /// when it has one, since one server has one authentication.
 type ServerKey = (PathBuf, Option<PathBuf>);
 
+fn server_key(codex_home: &Path, endpoint: &ModelEndpoint) -> ServerKey {
+    (
+        codex_home.to_owned(),
+        endpoint
+            .sign_in
+            .as_ref()
+            .map(|s| s.auth_home().to_path_buf()),
+    )
+}
+
 static SERVERS: Mutex<Option<HashMap<ServerKey, Arc<Hosted>>>> = Mutex::new(None);
 
 /// The runtime one hosted server runs on, and nothing else: a thread of
@@ -1271,15 +1281,47 @@ pub(super) struct ServerPlan<'a> {
 }
 
 impl Hosted {
+    pub(super) fn running_for(codex_home: &Path, endpoint: &ModelEndpoint) -> Option<Arc<Self>> {
+        Self::running_for_key(&server_key(codex_home, endpoint))
+    }
+
+    fn running_for_key(key: &ServerKey) -> Option<Arc<Self>> {
+        SERVERS
+            .lock()
+            .expect("hosted servers")
+            .as_ref()?
+            .get(key)
+            .filter(|server| server.running())
+            .cloned()
+    }
+
+    /// Read a recorded turn without following or loading the target thread.
+    pub(super) async fn observe_turn(
+        &self,
+        thread_id: &str,
+        input_id: &str,
+    ) -> anyhow::Result<Option<HostedTurnObservation>> {
+        ThreadId::from_string(thread_id).context("invalid recorded Codex thread id")?;
+        if input_id.is_empty() {
+            bail!("missing recorded Codex client input id");
+        }
+        tokio::time::timeout(RESYNC_PATIENCE, async {
+            let client = Client::connect(&self.socket, Answers::Refuse).await?;
+            let read = client
+                .request(
+                    "thread/read",
+                    json!({ "threadId": thread_id, "includeTurns": true }),
+                )
+                .await?;
+            observed_turn(&read, thread_id, input_id)
+        })
+        .await
+        .context("timed out inspecting the hosted Codex transcript")?
+    }
+
     /// The running server for `plan`, started if there is none.
     pub(super) async fn for_plan(plan: ServerPlan<'_>) -> anyhow::Result<Arc<Self>> {
-        let key: ServerKey = (
-            plan.codex_home.to_owned(),
-            plan.endpoint
-                .sign_in
-                .as_ref()
-                .map(|s| s.auth_home().to_path_buf()),
-        );
+        let key = server_key(plan.codex_home, plan.endpoint);
         let starting = Arc::clone(
             STARTING
                 .lock()
@@ -1289,13 +1331,7 @@ impl Hosted {
                 .or_default(),
         );
         let _starting = starting.lock().await;
-        let running = SERVERS
-            .lock()
-            .expect("hosted servers")
-            .get_or_insert_with(HashMap::new)
-            .get(&key)
-            .filter(|s| s.running())
-            .cloned();
+        let running = Self::running_for_key(&key);
         if let Some(running) = running {
             publish(plan.socket_dir, &running);
             return Ok(running);
@@ -1692,7 +1728,95 @@ fn asks(turn: &Value, input_id: &str) -> bool {
         .as_array()
         .into_iter()
         .flatten()
-        .any(|item| item["type"] == "userMessage" && item["clientId"] == input_id)
+        .any(|item| is_client_input(item, input_id))
+}
+
+fn is_client_input(item: &Value, input_id: &str) -> bool {
+    item["type"] == "userMessage" && item["clientId"] == input_id
+}
+
+fn observed_turn(
+    read: &Value,
+    thread_id: &str,
+    input_id: &str,
+) -> anyhow::Result<Option<HostedTurnObservation>> {
+    let thread = &read["thread"];
+    if thread["id"] != thread_id {
+        bail!("Codex reported a different thread for the recorded input");
+    }
+    let turns = thread["turns"]
+        .as_array()
+        .context("Codex did not report the thread's turns")?;
+    let mut found = None;
+    for turn in turns {
+        let items = turn["items"]
+            .as_array()
+            .context("Codex did not report the turn's items")?;
+        let matches = items
+            .iter()
+            .filter(|item| is_client_input(item, input_id))
+            .count();
+        if matches == 0 {
+            continue;
+        }
+        if matches != 1 || found.is_some() {
+            bail!("more than one hosted Codex message matches the recorded input");
+        }
+        let turn_id = turn["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("the matching Codex turn has no id")?;
+        let status = serde_json::from_value::<HostedTurnStatus>(turn["status"].clone())
+            .context("the matching Codex turn has an unknown status")?;
+        found = Some(HostedTurnObservation {
+            thread_id: thread_id.to_owned(),
+            input_id: input_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            status,
+        });
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+#[test]
+fn a_hosted_observation_requires_one_exact_client_input() {
+    let user = json!({ "type": "userMessage", "clientId": "original" });
+    let mut read = json!({"thread": {"id": "thread", "turns": [
+        {"id": "different", "status": "completed", "items":[{"type": "agentMessage", "clientId": "original"}]},
+        {"id": "matched", "status": "interrupted", "items": [user]},
+    ]}});
+    let observation = observed_turn(&read, "thread", "original")
+        .expect("read the matching turn")
+        .expect("find the input");
+    assert_eq!(observation.turn_id, "matched");
+    assert_eq!(observation.status, HostedTurnStatus::Interrupted);
+    assert!(
+        observed_turn(&read, "thread", "missing")
+            .expect("scan for missing input")
+            .is_none()
+    );
+    assert_eq!(
+        observed_turn(&read, "other", "original")
+            .expect_err("different thread")
+            .to_string(),
+        "Codex reported a different thread for the recorded input"
+    );
+    read["thread"]["turns"][0]["items"][0] = user;
+    assert_eq!(
+        observed_turn(&read, "thread", "original")
+            .expect_err("ambiguous input")
+            .to_string(),
+        "more than one hosted Codex message matches the recorded input"
+    );
+    read["thread"]["turns"][0]["items"] = json!([]);
+    read["thread"]["turns"][1]["status"] = json!("new-status");
+    assert_eq!(
+        observed_turn(&read, "thread", "original")
+            .expect_err("unknown status")
+            .to_string(),
+        "the matching Codex turn has an unknown status"
+    );
 }
 
 /// A configuration waiting under its key for the `thread/start` that names

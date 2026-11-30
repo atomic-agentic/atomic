@@ -1289,6 +1289,18 @@ pub async fn run_turn(
     backend: &atomic_exec::Backend,
     spec: &TurnSpec,
 ) -> Result<String, AtomError> {
+    run_turn_with_report(runtime, backend, spec)
+        .await
+        .map(|(answer, _)| answer)
+}
+
+/// Run one hosted turn with the same workspace lifecycle as [`run_turn`],
+/// retaining Codex's report so its caller can journal the completed identity.
+pub async fn run_turn_with_report(
+    runtime: &CodexRuntime,
+    backend: &atomic_exec::Backend,
+    spec: &TurnSpec,
+) -> Result<(String, codex::ThreadReport), AtomError> {
     let place = Place::unrecorded("turn");
     let opening = Open {
         label: "turn".into(),
@@ -1314,7 +1326,6 @@ pub async fn run_turn(
             |_| std::future::ready(None),
         )
         .await
-        .map(|(answer, _)| answer)
         .map_err(|e| turn_failure(&e)),
         Err(e) => Err(e),
     };

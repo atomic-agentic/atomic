@@ -174,13 +174,12 @@ impl ScriptedHost {
         &mut self,
         params: &Value,
         output: &str,
+        (thread_id, turn_id): (&str, &str),
     ) -> Result<Value, &'static str> {
         if self.entries.iter().any(|entry| entry["kind"] == "turn") {
             return Err("only one fixture turn is available");
         }
-        // This fixture tests one turn. Use sample checkpoint IDs independently
-        // of the source of the final message; only the recovery test can
-        // establish IDs that a subsequent fork may use.
+        // This first-turn fixture does not create a recoverable Git commit.
         self.record(
             params,
             json!({
@@ -188,8 +187,8 @@ impl ScriptedHost {
                 "kind": "turn",
                 "payload": {
                     "status": "completed",
-                    "threadId": "scripted-thread",
-                    "turnId": "scripted-turn",
+                    "threadId": thread_id,
+                    "turnId": turn_id,
                     "baseCommit": "scripted-base",
                     "commit": "scripted-commit",
                     "output": output,
@@ -234,7 +233,11 @@ impl ScriptedHost {
                     .collect();
                 Ok(json!({ "entries": recorded }))
             }
-            Some("turn") => self.complete_fixture_turn(params, CODEX_FIXTURE_REPLY),
+            Some("turn") => self.complete_fixture_turn(
+                params,
+                CODEX_FIXTURE_REPLY,
+                ("scripted-thread", "scripted-turn"),
+            ),
             Some("propose") => Ok(json!({
                 "status": "new",
                 "stage": "proposed",
@@ -740,13 +743,15 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
     use atomic_app::metering::RunBudget;
     use atomic_core::Sandbox;
     use atomic_core::budget::{Budget, BudgetSettings, CallBound};
-    use atomic_core::codex::{CodexPaths, ModelEndpoint, StateGuard, TurnSpec};
+    use atomic_core::codex::{
+        CodexPaths, HostedTurnStatus, ModelEndpoint, StateGuard, TurnSpec, observe_hosted_turn,
+    };
     use atomic_core::renderer_child::CHANNEL_MESSAGE_LIMIT;
-    use atomic_core::runtime::{Artifacts, CodexRuntime, run_turn};
+    use atomic_core::runtime::{Artifacts, CodexRuntime, run_turn_with_report};
     use atomic_core::testing::{FakeModel, Reply, on_codex_runtime};
     use atomic_durable::{DurableRuntime, renderer_journal::FoldPage};
     use atomic_exec::{Backend, LocalBackend};
-    use atomic_graph::renderer_admission::{DispatchState, TurnAuthority};
+    use atomic_graph::renderer_admission::{DispatchState, ObservedTurn, TurnAuthority};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -826,10 +831,10 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
                 // entirely from committed history, and replies are read after Durare commits.
                 let mut host = ScriptedHost { entries: projection.entries().to_vec() };
                 let existing_entries = host.entries.len();
-                let turn = match method {
+                let completed = match method {
                     Some("append") => {
                         host.answer(call)?;
-                        false
+                        None
                     }
                     Some("turn") => {
                         assert!(host.entries.iter().all(|entry| entry["kind"] != "turn"));
@@ -869,34 +874,67 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
                             ..TurnSpec::default()
                         };
                         let backend = backend.clone();
+                        let inspection = runtime.clone();
                         // The hosted Codex turn runs on the dedicated runtime's large stacks.
-                        let task = handle.spawn(async move { run_turn(&runtime, &backend, &spec).await });
+                        let task = handle.spawn(async move { run_turn_with_report(&runtime, &backend, &spec).await });
                         let result = handle.block_on(task).expect("join the hosted Codex turn");
                         assert_eq!(admitted.decline(), None);
-                        let output = result.expect("actual metered Codex turn");
+                        let (output, report) = result.expect("actual metered Codex turn");
                         assert_eq!(output, CODEX_FIXTURE_REPLY);
+                        assert_eq!(report.turns, 1);
+                        let turn_id = report.last_turn_id.filter(|id| !id.is_empty())
+                            .expect("Codex reported its completed turn ID");
                         let dispatch = handle.block_on(authority.dispatch_state(recorder.as_ref()))
                             .expect("read the durable hosted dispatch marker");
-                        let Some(DispatchState::MayHaveSent { attempt: 1, thread_id, input_id }) = dispatch else {
+                        let Some(DispatchState::MayHaveSent {
+                            attempt: 1, thread_id: dispatched_thread, input_id,
+                        }) = dispatch else {
                             panic!("the hosted turn did not fence its first submission: {dispatch:?}");
                         };
+                        let thread_id = report.thread_id;
                         assert!(!thread_id.is_empty() && !input_id.is_empty());
+                        assert_eq!(thread_id, dispatched_thread, "the completed thread matches the dispatched thread");
                         let attempts = handle.block_on(recorder.ledger().attempts(CODEX_FIXTURE_JOURNAL))
                             .expect("read the hosted usage ticket");
                         let [attempt] = attempts.as_slice() else {
                             panic!("expected exactly one hosted attempt: {attempts:#?}");
                         };
+                        let observed = handle.block_on(observe_hosted_turn(&inspection, &thread_id, &input_id))
+                            .expect("read the hosted transcript after the thread stopped")
+                            .expect("find the exact client input in its transcript");
+                        assert_eq!(observed.turn_id, turn_id);
+                        assert_eq!(observed.status, HostedTurnStatus::Completed);
+                        assert!(handle.block_on(observe_hosted_turn(&inspection, &thread_id, "unobserved-client-input"))
+                            .expect("inspect missing evidence without starting another turn").is_none());
+                        let evidence = ObservedTurn {
+                            attempt: attempt.attempt,
+                            thread_id: observed.thread_id,
+                            input_id: observed.input_id,
+                            turn_id: observed.turn_id,
+                        };
+                        assert!(handle.block_on(authority.record_observed_turn(recorder.as_ref(), &attempt.request, &evidence))
+                            .expect("record the reconciled turn under the current claim"));
+                        assert_eq!(handle.block_on(authority.dispatch_state(recorder.as_ref()))
+                            .expect("read the reconciled marker"), Some(DispatchState::Observed(evidence)));
                         let (input, output_tokens) = attempt.usage.expect("recorded provider usage");
-                        host.complete_fixture_turn(params, &output)?;
+                        assert_eq!((report.input_tokens, report.output_tokens), (input, output_tokens));
+                        host.complete_fixture_turn(params, &output, (&thread_id, &turn_id))?;
                         host.entries.last_mut().expect("the hosted turn entry")["payload"]["usage"] =
                             json!({"inputTokens": input, "outputTokens": output_tokens});
-                        true
+                        Some((thread_id, turn_id))
                     }
                     _ => return Err("the hosted fixture does not serve this method"),
                 };
                 let entries = host.entries.split_off(existing_entries);
                 let reply = handle.block_on(hosted_journal::append(&recorder, &lease, call, before, entries));
-                if turn { Ok(json!({"status": "started"})) } else { Ok(reply) }
+                if let Some((thread_id, turn_id)) = completed {
+                    let recorded = &reply["entries"][0]["entry"]["payload"];
+                    assert_eq!(recorded["threadId"], thread_id);
+                    assert_eq!(recorded["turnId"], turn_id);
+                    Ok(json!({"status": "started"}))
+                } else {
+                    Ok(reply)
+                }
             })
         })
         .await
