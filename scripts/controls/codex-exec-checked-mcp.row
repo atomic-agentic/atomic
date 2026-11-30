@@ -1,0 +1,1 @@
+codex-exec-checked-mcp|crates/atomic-core/src/codex_client/exec.rs|        if !config.mcp_servers.get().is_empty() {|        if false { // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- codex_client::exec::tests::a_configuration_that_differs_from_session_permissions_is_refused

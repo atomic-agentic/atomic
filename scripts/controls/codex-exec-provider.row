@@ -1,0 +1,1 @@
+codex-exec-provider|crates/atomic-core/src/codex_client/exec.rs|                "model_provider={}",|                "atomic_off_model_provider={}", // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test codex_exec -- exec_answers_on_atomics_endpoint_and_exits_zero

@@ -100,6 +100,13 @@ codex-process-hardening = { workspace = true }
 codex-tui = { workspace = true }
 codex-utils-cli = { workspace = true }
 codex-config = { workspace = true }
+# Codex's non-interactive mode (codex_client::exec), unforked, with the
+# configuration builder it is checked against, the provider type and the
+# stages of Codex's features.
+codex-exec = { workspace = true }
+codex-core = { workspace = true }
+codex-model-provider-info = { workspace = true }
+codex-features = { workspace = true }
 # The `atomic` MCP server (src/codex/atomic_mcp.rs), on the versions Codex locks.
 rmcp = { workspace = true }
 axum = { version = "=0.8.8", default-features = false, features = ["tokio", "http1"] }
@@ -115,7 +122,6 @@ seccompiler = { workspace = true }
 # Package the service binary from the same locked Codex graph as atomic.exe.
 codex-windows-sandbox-service = { workspace = true }
 codex-windows-sandbox = { workspace = true }
-codex-core = { workspace = true }
 dunce = "1"
 windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
