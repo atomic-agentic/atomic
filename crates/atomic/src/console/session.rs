@@ -16,11 +16,19 @@
 //! puts it in the environment, the project or anything else on disk, and
 //! this process keeps only its SHA-256.
 //!
-//! What this does not keep out, said in the CLI reference: a browser sends
-//! the cookie to every port of `127.0.0.1`, so another server there that the
-//! operator opens in it receives it; a browser keeps cookies and its cache
-//! on disk, in directories atoms' commands can read today; and on macOS an
-//! exec atom's commands run unconfined, so they can write a link file.
+//! The cookie alone is no session: a browser sends it to every port of
+//! `127.0.0.1`, so another server there that the operator opens receives it.
+//! The link redirects to `/#k=<page key>`, a fragment no browser sends to a
+//! server; the page keeps the key in the tab's session storage, which only
+//! the console's own origin can read, and every API request must carry it in
+//! [`KEY_HEADER`] beside the cookie. A browser records the address, key and
+//! all, in its history, so the page exchanges that key at once for a new one
+//! ([`Sessions::rotate`]), and the recorded one opens nothing.
+//!
+//! What this does not keep out, said in the CLI reference: a browser can keep
+//! its cookies and session storage on disk, which on Linux atoms' commands are
+//! denied only for the browsers atomic lists; and on macOS an exec atom's
+//! commands run unconfined, so they can write a link file.
 //!
 //! A second `atomic` that finds this process holding the execution lock and
 //! serving the console gives its own terminal a link to this console the
@@ -48,6 +56,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The request header a write carries its session's CSRF token in.
 pub const CSRF_HEADER: &str = "x-atomic-csrf";
+
+/// The request header every API request carries its session's page key in.
+/// The key reaches the browser only in the fragment of the address the link
+/// redirects to, which no browser sends to any server; the console's page
+/// keeps it in the tab's session storage, which only pages of the console's
+/// own origin (its port included) can read, so a server on another port of
+/// `127.0.0.1` that the browser sends the cookie to has no key to send with
+/// it.
+pub const KEY_HEADER: &str = "x-atomic-key";
 
 /// How long a link opens the console after it is made.
 pub const LINK_LIFETIME: Duration = Duration::from_secs(10 * 60);
@@ -194,6 +211,10 @@ impl Grants {
 #[derive(Debug)]
 struct Open {
     csrf: String,
+    key: String,
+    /// Whether the page key the link's address carried, which a browser
+    /// records, has been exchanged for one that never was in an address.
+    rotated: bool,
     last: Instant,
 }
 
@@ -219,6 +240,9 @@ pub struct Sessions {
 #[derive(Debug)]
 pub struct Opened {
     pub set_cookie: String,
+    /// The session's page key, for the fragment of the address the link
+    /// redirects to.
+    pub key: String,
 }
 
 impl Sessions {
@@ -282,17 +306,28 @@ impl Sessions {
         if !printed && !left {
             return None;
         }
-        let (session, csrf) = (fresh_token().ok()?, fresh_token().ok()?);
+        let (session, csrf, key) = (
+            fresh_token().ok()?,
+            fresh_token().ok()?,
+            fresh_token().ok()?,
+        );
         let last = Instant::now();
-        self.open
-            .lock()
-            .ok()?
-            .insert(digest(&session), Open { csrf, last });
+        let page_key = key.clone();
+        self.open.lock().ok()?.insert(
+            digest(&session),
+            Open {
+                csrf,
+                key,
+                rotated: false,
+                last,
+            },
+        );
         Some(Opened {
             set_cookie: format!(
                 "{}={session}; HttpOnly; SameSite=Strict; Path=/",
                 self.cookie
             ),
+            key: page_key,
         })
     }
 
@@ -318,24 +353,73 @@ impl Sessions {
         Some(Sha256::digest(found?).into())
     }
 
-    /// The CSRF token of the open session `headers` carry, if they carry
-    /// one (see [`Self::presented`]) used within its idle limit; using it
-    /// starts that limit again. Sessions that have lapsed go.
-    pub fn csrf(&self, headers: &axum::http::HeaderMap) -> Option<String> {
-        let session = self.presented(headers)?;
+    /// The open session in `open` that `headers` carry: its cookie (see
+    /// [`Self::presented`]) and, in [`KEY_HEADER`], its page key, used
+    /// within its idle limit, which this use starts again. Sessions that
+    /// have lapsed go. Called with the sessions' lock held, so what is
+    /// checked is what the caller then reads or changes.
+    fn checked<'a>(
+        &self,
+        open: &'a mut HashMap<Digest32, Open>,
+        headers: &axum::http::HeaderMap,
+    ) -> Option<&'a mut Open> {
+        let session = self.presented(headers);
+        let given = keyed(headers);
         let idle = self.lifetimes.idle;
-        let mut open = self.open.lock().ok()?;
         open.retain(|_, s| fresh(s.last, idle));
-        let found = open.get_mut(&session)?;
+        let found = match session {
+            Some(session) => open.get_mut(&session)?,
+            None => return None, // the page key alone is no session
+        };
+        // The cookie alone is no session: a server on another port of this
+        // host receives it too. Its page key, which only the console's own
+        // pages hold, must come with it.
+        if !same(given?, found.key.as_bytes()) {
+            return None;
+        }
         found.last = Instant::now();
-        Some(found.csrf.clone())
+        Some(found)
     }
 
-    /// End the open session `headers` carry. Returns the cookie that clears
-    /// it in the browser.
+    /// The CSRF token of the open session `headers` carry (see
+    /// [`Self::checked`]), whether or not its page key has been exchanged
+    /// yet (see [`Self::rotated`]).
+    pub fn csrf(&self, headers: &axum::http::HeaderMap) -> Option<String> {
+        let mut open = self.open.lock().ok()?;
+        Some(self.checked(&mut open, headers)?.csrf.clone())
+    }
+
+    /// Whether the open session `headers` carry has exchanged the page key
+    /// the link's address carried for a new one. Until it has, the API
+    /// answers it only the session itself and that exchange.
+    pub fn rotated(&self, headers: &axum::http::HeaderMap) -> bool {
+        let Ok(mut open) = self.open.lock() else {
+            return false;
+        };
+        self.checked(&mut open, headers).is_some_and(|s| s.rotated)
+    }
+
+    /// Give the open session `headers` carry, with its page key, a new page
+    /// key in place of that one, which opens nothing from now on: checked
+    /// and changed under one hold of the sessions' lock. The page asks for
+    /// one as soon as it has taken the key out of the address the link
+    /// redirected to, since a browser records that address.
+    pub fn rotate(&self, headers: &axum::http::HeaderMap) -> Option<String> {
+        let key = fresh_token().ok()?;
+        let mut open = self.open.lock().ok()?;
+        let found = self.checked(&mut open, headers)?;
+        found.key = key.clone();
+        found.rotated = true;
+        Some(key)
+    }
+
+    /// End the open session `headers` carry, with its page key. Returns the
+    /// cookie that clears it in the browser.
     pub fn close(&self, headers: &axum::http::HeaderMap) -> Option<String> {
         let session = self.presented(headers)?;
-        self.open.lock().ok()?.remove(&session)?;
+        let mut open = self.open.lock().ok()?;
+        self.checked(&mut open, headers)?;
+        open.remove(&session)?;
         Some(format!(
             "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
             self.cookie
@@ -345,6 +429,15 @@ impl Sessions {
     /// Whether `given`, from a request, is the CSRF token `csrf`.
     pub fn csrf_matches(given: Option<&str>, csrf: &str) -> bool {
         given.is_some_and(|given| same(given.as_bytes(), csrf.as_bytes()))
+    }
+}
+
+/// The page key `headers` carry: exactly one [`KEY_HEADER`].
+fn keyed(headers: &axum::http::HeaderMap) -> Option<&[u8]> {
+    let mut keys = headers.get_all(KEY_HEADER).iter();
+    match (keys.next(), keys.next()) {
+        (Some(key), None) => Some(key.as_bytes()),
+        _ => None,
     }
 }
 
@@ -451,6 +544,7 @@ mod tests {
         let pair = opened.set_cookie.split(';').next().expect("a cookie");
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(axum::http::header::COOKIE, pair.parse().expect("a header"));
+        headers.insert(KEY_HEADER, opened.key.parse().expect("a header"));
         assert!(pair.starts_with(&sessions.cookie));
         headers
     }

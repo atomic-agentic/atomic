@@ -1,0 +1,1 @@
+codex-client-stderr-log-emptied|crates/atomic-core/src/codex_client/aside.rs|        .truncate(true)|        .truncate(false) // CONTROL_OFF: an earlier client's lines stay|-p atomic-agentic --test codex_client -- standard_error_while_the_client_is_open_is_set_aside_redacted

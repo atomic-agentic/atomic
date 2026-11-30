@@ -1,0 +1,1 @@
+session-denials|crates/atomic-core/src/codex/app_server.rs|    let denying = &plan.guard;|    let denying = &StateGuard::NoProjectState; // CONTROL_OFF: a session is denied nothing of atomic's|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_session_is_configured_as_atomic_decides

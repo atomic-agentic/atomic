@@ -235,12 +235,24 @@ address space. They are not aggregate quotas for the command's process tree.
 macOS refuses an `RLIMIT_DATA` below the size of a process's whole address
 map, so there the process that waits on the command holds `data_bytes`
 instead (`crates/atomic-exec/src/process.rs`, `mod memory`). About every ten
-milliseconds it reads the physical footprint of each process in the
-command's group, and it kills the group when one process is over the
-limit, or when a process's memory cannot be read. The kill is reported on
-the command's stderr. As on Linux, the limit applies to each process on its
-own. A process can exceed it briefly between two readings, and a process
-that left the command's group is not watched.
+milliseconds it finds the command's processes, the command itself, the
+members of its process group (for a runner's command, of the runner's group,
+which the runner leads and which holds that one command; never the runner
+itself), each process found before that is still the same process, and their
+descendants, and reads the physical footprint of each. A process is known by
+the unique identifier macOS gives it, which no later process shares and which
+it gives for any user's process, and a listed process counts only while
+macOS still says it is a child of the parent, or a member of the group, it
+was listed under. It stops the command when one process is over the limit,
+or when one cannot be listed, identified or read, and reports why on the
+command's stderr; it finds the rest first, and keeps one it cannot identify
+among them. So a process the command starts, one that leaves its group
+included, is held too once a reading has found it. When the watch ends,
+every process it found that is still running and not known to be another
+process now is killed. As on Linux, the limit applies to each process on
+its own. A process can exceed it briefly between two readings, and one
+outside the command's group whose parent ended before any reading found it,
+as a double fork and `setsid` can make between two readings, is not found.
 The fields are optional and default to no OS limit; a caller that requires
 these bounds must set them. Non-Unix backends refuse a command that sets either
 field. The command's existing wall time and output limits still apply.
@@ -820,7 +832,21 @@ A release starts from a tag `v<version>` whose version equals the
    the binary, and checks that each binary, run with `PATH` empty, checks a
    copy of `examples/08-templating` and renders its two helper layouts exactly
    as their tracked snapshots (`scripts/release-helper-smoke.py`; on Windows
-   the fresh-machine test runs it on the extracted `atomic.exe`);
+   the fresh-machine test runs it on the extracted `atomic.exe`). Each binary
+   also runs `atomic exec` against a scripted Responses endpoint on loopback
+   (`scripts/release-exec-smoke.py`). On Linux and macOS the session's one
+   command, in Codex's sandbox, must write a file in its working directory, be
+   refused reading atomic's private state and writing outside the working
+   directory, and the session must exit 0 with the model's answer;
+   `--dangerously-bypass-approvals-and-sandbox` must exit 2 before any request
+   reaches the model. On Windows, where `atomic exec` does not run yet, it must
+   refuse with that reason and reach no model. Bare `atomic` then opens Codex's
+   terminal client in a scratch project (`scripts/release-client-smoke.py`): on
+   Linux and macOS, on a pseudo-terminal, the client must draw its composer,
+   send a typed prompt to the project's model on the same kind of endpoint,
+   draw the answer and close on Ctrl-C twice, with atomic exiting 0; on a
+   Windows console, where the client does not open yet, atomic must say so and
+   serve with no client;
 2. packages each binary with `LICENSE`, `NOTICE` and
    `THIRD-PARTY-NOTICES.md` into a deterministic archive. Windows uses a ZIP
    containing `atomic.exe` and the three sandbox helpers built from the Codex pin.
@@ -851,6 +877,8 @@ To package a build locally:
 ```bash
 scripts/dev.sh cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu
 scripts/dev.sh python3 scripts/release-helper-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
+ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-exec-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
+ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-client-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 scripts/dev.sh scripts/release-package.sh x86_64-unknown-linux-gnu   # writes target/dist/
 ```
 

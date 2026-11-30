@@ -1,0 +1,1 @@
+codex-client-stderr-log-private|crates/atomic-core/src/codex_client/aside.rs|    file.set_permissions(std::fs::Permissions::from_mode(0o600))|    Ok::<(), std::io::Error>(()) // CONTROL_OFF: a log made earlier keeps its mode|-p atomic-agentic --test codex_client -- standard_error_while_the_client_is_open_is_set_aside_redacted
