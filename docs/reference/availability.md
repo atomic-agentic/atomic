@@ -254,7 +254,7 @@ process, with declared hosts or none, all run under Codex's sandbox, which
 hides `/tmp/codex-daemon-<uid>/` from them, so the socket can be neither
 looked up nor connected to, through its link or by its own path. The sandbox
 suites check this on Linux, and on macOS, where Seatbelt hides the directory,
-for exec atoms.
+for exec atoms and for a Codex atom's turn.
 A Codex atom given atomic's graph tools (a step that claims a graph item and
 runs in a worktree, narrowed to the ones its file's `tools.atomic` names when
 it names any; see [atomic tools](atom-files.md#atomic-tools)) reaches them through atomic's `atomic` MCP server, not as
@@ -329,7 +329,7 @@ thread that is not running, are refused there. Codex's client fetches an
 announcement as it starts. It would also ask the model for each session's
 title and for recaps of it; atomic's server refuses the hidden threads it
 starts for those, so neither model call is made. The server stops when its
-process does. On Linux, an atom that declares
+process does. On Linux and macOS, an atom that declares
 `approvals: attended` asks before each command its turn runs that Codex's own
 rules do not allow, and waits, an hour at most when its budget sets no time
 limit, for a client to answer; atomic's own connection answers none. Attended
@@ -342,7 +342,8 @@ that one command, a refusal or a cancellation, so an
 approved command still runs in the atom's sandbox and no rule is kept. An
 attended turn is refused on other systems, on a server the project's link
 does not name and with a sandbox that denies nothing. Any process of the same
-user that reaches the socket can answer; on Linux no atom's command can.
+user that reaches the socket can answer; on Linux and macOS no atom's command
+can.
 Approvals are not recorded in the step's human actions yet. Windows has no
 such link: a client there needs the server's own socket.
 `--profile` on `config`, `check`, `run`, `eval`, `serve` and `runs resume`
