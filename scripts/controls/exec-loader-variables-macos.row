@@ -1,0 +1,1 @@
+exec-loader-variables-macos|crates/atomic-core/src/atom.rs|    macos && kind == "exec"|    { let _ = (macos, kind); false } // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- runtime::tests::loader_variables_are_refused_where_they_could_load_code_outside_the_sandbox

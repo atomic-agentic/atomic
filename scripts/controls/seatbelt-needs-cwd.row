@@ -1,0 +1,1 @@
+seatbelt-needs-cwd|crates/atomic-core/src/codex.rs|    needed.push(cwd.to_owned());|    let _ = cwd; // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- codex::tests::the_seatbelt_launcher_denies_what_a_late_link_points_at

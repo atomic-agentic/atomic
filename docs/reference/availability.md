@@ -600,7 +600,10 @@ turn or an exec step starts: a place on it that appears while a command runs
 is denied only to the commands that start after it, and so is what a link
 made after the list inside a denied place points at: each command looks for
 such links again as it starts, and one made while a command runs is followed
-from the next. Credentials kept
+from the next. On macOS atomic starts every Seatbelt-confined command, a
+turn's and an exec atom's, through a launcher of its own, which looks for such
+links the same way before it starts `sandbox-exec`, and adds a rule denying
+what each points at to the command's policy. Credentials kept
 anywhere else are not covered. An
 exec atom's command may write only its scratch directory and its run's own
 build caches, which no other run's command may write, though one can still read them by their path, and which go when the run ends, and only read the artifacts it is given there; `--runner process` confines it the same way. It runs in a process
