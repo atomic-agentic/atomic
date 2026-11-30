@@ -2827,6 +2827,51 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         assert_eq!(error_kind(&response), "console.no_session", "{path}");
     }
 
+    // The definitions and eval reports the API keeps between polls are
+    // read again once their files change.
+    let atom = project.join("atoms/classify-note.atom.astro");
+    let source = std::fs::read_to_string(&atom).expect("the atom");
+    std::fs::write(
+        &atom,
+        source.replace(
+            "Classify one team-curated engineering note.",
+            "Classify one note, as changed since the last poll.",
+        ),
+    )
+    .expect("an edited atom");
+    let (_, _, definitions) = api_get(&browser, "/api/v0/definitions");
+    assert_eq!(
+        definitions["atoms"][0]["description"],
+        "Classify one note, as changed since the last poll.",
+        "{definitions}"
+    );
+    let report = serde_json::json!({
+        "atom": "classify-note", "revision": "r3", "cases": [], "pass_rate": 1.0,
+        "threshold": 1.0, "scorers": [], "not_scored": [], "passed": true, "failures": [],
+    });
+    std::fs::write(
+        private_dir(&dir, &project).join("evals/3000-1-0-0.json"),
+        serde_json::json!({
+            "id": "3000-1-0-0", "eval": "3000-1-0", "at": 3000, "atom": "classify-note",
+            "revision": "r3", "source": "recorded", "passed": true, "pass_rate": 1.0,
+            "threshold": 1.0, "report": report,
+        })
+        .to_string(),
+    )
+    .expect("a third report");
+    let (_, _, evals) = api_get(&browser, "/api/v0/evals?atom=classify-note&limit=1");
+    assert_eq!(evals["reports"][0]["revision"], "r3", "{evals}");
+    // A listing kept for one question does not answer another: another
+    // atom, or another limit, of the same records.
+    let (_, _, all) = api_get(&browser, "/api/v0/evals");
+    assert_eq!(all["reports"].as_array().map(Vec::len), Some(3), "{all}");
+    let (_, _, theirs) = api_get(&browser, "/api/v0/evals?atom=send-note");
+    assert_eq!(theirs["reports"], serde_json::json!([]), "{theirs}");
+    let (_, _, all) = api_get(&browser, "/api/v0/evals");
+    assert_eq!(all["reports"].as_array().map(Vec::len), Some(3), "{all}");
+    let (_, _, one) = api_get(&browser, "/api/v0/evals?limit=1");
+    assert_eq!(one["reports"].as_array().map(Vec::len), Some(1), "{one}");
+
     // A store that cannot say whether an item is there is the process's
     // error, not a missing item: its criteria and policy answer 500.
     let database = private_dir(&dir, &project).join("atomic.db");
