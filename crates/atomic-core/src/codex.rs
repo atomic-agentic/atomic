@@ -9323,8 +9323,11 @@ mod tests {
             None,
             &[PathBuf::from("/w")],
         );
+        // Its first entry there: the terminal client's prompt history,
+        // which is denied by name.
         assert!(
-            message.contains("/w/a/b is a second mount") && message.contains("two or more levels"),
+            message.contains("/w/a/b/history.jsonl is a second mount")
+                && message.contains("two or more levels"),
             "{message}"
         );
         // Too many second mounts of Codex's home alone: they count too.
