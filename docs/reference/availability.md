@@ -286,9 +286,26 @@ start that server when they start, before any atom runs. A second bare
 decides: refused it, bare `atomic` starts no control plane of its own, says
 where the running one's server answers, names its console and exits (or
 serves the console alone when that process serves none); given it, it runs the
-project, whatever answered at the link. Attaching to a remote control plane,
-and opening Codex's terminal client from bare `atomic`, are not built yet. The
-server stops when its process does. On Linux, an atom that declares
+project, whatever answered at the link. On a terminal, on Linux and macOS,
+bare `atomic` opens Codex's terminal client, linked from Codex unforked, on
+the server at the project's link: its own in all-in-one mode, where closing
+the client stops the runtime and releases the lock, or the holder's when it
+attached, where closing the client leaves the holder running. The client opens
+a new session in the directory atomic was started in; while it is open, the
+process's standard error goes, redacted, to a private log, and atomic keeps
+its redacting panic hook in place of the one Codex's client installs. Off a
+terminal and on Windows, bare `atomic` opens no client. Attaching to a remote
+control plane is not built yet. A thread a client starts on that server
+without atomic's key, the person's own session among them, is configured by
+atomic as an atom's thread is, each time one starts: workspace-write in the
+project, no network, approvals asked of the person, and everything atoms'
+commands are denied denied (private state, credential places, scratch
+directories, the Codex home's files); such threads are refused on Windows and
+on a server an atom's turn started. `thread/fork`, and `thread/resume` of a
+thread that is not running, are refused there. Codex's client fetches an
+announcement as it starts and asks the model for each session's title; the
+title call is not counted in usage records yet. The server stops when its
+process does. On Linux, an atom that declares
 `approvals: attended` asks before each command its turn runs that Codex's own
 rules do not allow, and waits, an hour at most when its budget sets no time
 limit, for a client to answer; atomic's own connection answers none. Attended
@@ -445,8 +462,10 @@ a command, or another program atomic starts. On Linux, atomic uses
 `close_range`, or, on a kernel before 5.11, the list in `/proc/self/fd`; where
 it has neither, atomic does not start, and the helper does not start the
 command. Codex's process launcher also marks, as far as it can, what a turn's
-commands would inherit close-on-exec. On macOS atomic relies on
-the list in `/dev/fd`, which is not verified. Windows, where a process
+commands would inherit close-on-exec. On macOS atomic marks them from
+the list in `/dev/fd`. Tests on macOS show that an exec atom's command
+holds none of them, run on atomic's own backend or through a runner. That a
+turn's commands hold none on macOS is not yet tested. Windows, where a process
 inherits handles rather than descriptors, is not covered. A turn's commands run with no
 login shell; a `workspace-write` turn's `HOME` (and `ZDOTDIR`) is a private
 scratch directory of the attempt's own, a `read-only` turn's `HOME` is
@@ -562,8 +581,11 @@ the run goes on once the sandbox starts. A sandbox that fails in a way that may 
 on a full disk, makes the step wait, as a backend with no room does. Atoms that run no commands run as usual. When atomic
 stops with commands still running, on Linux it ends every process they
 started, inside their sandboxes too, before it exits and frees the project's
-execution lock. On macOS it kills each command's process group and does not wait, so a
-process that left its group may outlive atomic and the lock. On macOS a
+execution lock. On macOS it does the same for every process that still
+descends from atomic, one in another process group or session included, and
+waits for each to end. macOS has no process namespace and no subreaper, so a
+process whose parent ended before atomic stopped has gone to launchd, and it
+may outlive atomic and the lock. On macOS a
 standalone exec command runs under Seatbelt, the macOS sandbox, with the
 policy Codex writes for the same permissions as on Linux. The macOS sandbox
 suite shows such a command cannot read a project's database or write a gate
