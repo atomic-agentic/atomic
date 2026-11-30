@@ -6,7 +6,7 @@
 // They find their place through `use(ScopeContext)` and `use(RuntimeContext)`, which React allows
 // anywhere in render, not only at the top of a component.
 
-import { createContext, createElement, type ReactNode, use } from "react";
+import { createContext, createElement, type ReactNode, use, useState } from "react";
 import type { Epoch, Host, JournalEntry, JournalId, Key, Segment } from "../host.ts";
 import type { Container } from "./host_config.ts";
 import type { JournalStore } from "./journal_store.ts";
@@ -27,11 +27,10 @@ export interface ChaosHooks {
 }
 
 /**
- * Runs a callback for a journal entry exactly once, across re-renders, remounts and recovery, and
- * records the state it set as one delivery entry. Call it from the commit phase only (a layout or
- * passive effect), never from render.
+ * Resolves once a delivery answering `entry.seq` is in the store, now or already recorded.
+ * Rejects with the error that stopped its append. Call it from the commit phase only.
  */
-export type Deliver = (entry: JournalEntry, callback: () => void) => void;
+export type Deliver = (entry: JournalEntry, callback: () => void) => Promise<void>;
 
 /** One root's runtime: one journal, under the claim epoch the root holds. */
 export interface Runtime {
@@ -139,6 +138,16 @@ export function namedKey(
 
 // ---------------------------------------------------------------------------------------------------
 // Errors the renderer throws into boundaries
+
+/** Turns a commit-phase rejection into an error on the caller's next render. */
+export function useFailure(): [fail: (error: unknown) => void, rethrow: () => void] {
+  const [failure, setFailure] = useState<{ error: unknown } | null>(null);
+  const fail = (error: unknown) => setFailure({ error });
+  const rethrow = () => {
+    if (failure !== null) throw failure.error;
+  };
+  return [fail, rethrow];
+}
 
 /** The host refused a request whose tool, binding or input changed under a key it already recorded. */
 export class EffectConflict extends Error {

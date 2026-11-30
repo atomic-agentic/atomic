@@ -160,12 +160,7 @@ async function assertRecovers(host: ScriptedTurns, element: (counts: Counts) => 
     root?.unmount();
     await root?.idle();
   }
-  // Known gap, as in composition_test: the harness's mounted `<Result>` appends its settlement again
-  // on every mount, and the host answers with the entry it holds. The agent itself calls nothing.
-  const repeats = host.requests("append").slice(appends).map((r) =>
-    r.entries.map((e) => `${e.kind} ${encodeKey(e.key)}`)
-  );
-  assertEquals(repeats, [[`settle ${journal}/$settle`]], "recovery repeats only the harness's settlement");
+  assertEquals(host.requests("append").slice(appends), [], "recovery makes no append call");
   const others = host.calls.slice(calls).filter((c) => c.method !== "fold" && c.method !== "append");
   assertEquals(others.map((c) => c.method), [], "no turn, read or other host call on recovery");
   assertEquals(host.journalEntries(journal).length, before, "recovery adds no entry");

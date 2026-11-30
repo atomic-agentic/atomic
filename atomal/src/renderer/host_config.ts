@@ -6,9 +6,9 @@
 // which React calls in the layout phase of a commit, once for each new instance that is attached to
 // the committed tree. `finalizeInitialChildren` returns true for request elements to ask for it.
 //
-// Proposals and asks are held on removal and reissued when relevant props change. Cancel records
-// a command on mount and when its target changes. Result records a settlement on mount and checks
-// changed values against the first settlement. Hiding through Suspense leaves a request in force.
+// Proposals and asks are held on removal and reissued when relevant props change. Cancel requests
+// a command if the target has no recorded cancellation. Result records a settlement or checks
+// the value against the first recorded settlement. Hiding through Suspense leaves a request in force.
 //
 // Host calls are queued per key and run outside the reconciler callbacks. Conflicts and duplicate
 // keys notify the affected wrapper so it can throw into a boundary on its next render.
@@ -18,6 +18,7 @@ import { DefaultEventPriority, NoEventPriority } from "react-reconciler/constant
 import type {
   AskRequest,
   AskResult,
+  CommandPayload,
   CommandRequest,
   Epoch,
   Host,
@@ -405,6 +406,12 @@ function sendRequest(inst: RequestInstance, mounting: boolean): void {
       break;
     case CANCEL:
       c.enqueue("command", key, async () => {
+        const commands = c.runtime?.store.entries(key, "command");
+        if (
+          commands?.some((entry) =>
+            (entry.payload as unknown as CommandPayload).command === operation.args.command
+          )
+        ) return;
         await c.call("command", key, () => c.host.command({ ...address, ...operation.args }));
       });
       break;
@@ -412,7 +419,9 @@ function sendRequest(inst: RequestInstance, mounting: boolean): void {
       c.enqueue("append", key, async () => {
         const recorded = await c.call("append", key, async () => {
           if (!c.runtime) throw new Error("settlement requires an atomal runtime");
-          const [entry] = await c.runtime.store.append([{ key, kind: "settle", payload: operation.args }]);
+          const { store } = c.runtime;
+          const entry = store.first(key, "settle") ??
+            (await store.append([{ key, kind: "settle", payload: operation.args }]))[0];
           const payload = entry?.payload;
           if (!payload || typeof payload !== "object" || Array.isArray(payload) || !("output" in payload)) {
             throw new TypeError("settlement append did not return an output");

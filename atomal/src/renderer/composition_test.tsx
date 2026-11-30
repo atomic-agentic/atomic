@@ -58,7 +58,7 @@ function Fetch({ counts }: { counts: Counts; onDone?: (output: Json) => void }):
 
 function Send({ value, pause }: { value: number | null; pause?: number }): ReactNode {
   if (pause !== undefined) sleep("pause", pause);
-  if (value === null) return null; // The step's delivery has not landed yet.
+  // The sequence waits for Fetch's delivery before it renders Send.
   return (
     <>
       <Effect name="send" tool={sink} input={{ value }} />
@@ -163,16 +163,7 @@ Deno.test("scope, sequence, read, agent state, request and delivery compose, and
     assertEquals(counts.fetchRenders, fetchRenders, "a settled scope's content is not rendered again");
     assertEquals(counts.loadedDeliveries, 1, "the step's onDone is not delivered again");
     assertEquals(counts.doneDeliveries, 1, "the scope's onDone is not delivered again");
-    // Known gap: a mounted `<Result>` appends its settlement on every mount, recovery included. The
-    // host answers with the entry it already holds, so the journal does not change, but it is a
-    // write on a path that should make none. Once `<Result>` checks the store first, this is zero.
-    assertEquals(
-      host.requests("append").slice(appends).map((r) =>
-        r.entries.map((e) => `${e.kind} ${encodeKey(e.key)}`)
-      ),
-      [[`settle ${journal}/$settle`]],
-      "recovery repeats only the root's settlement",
-    );
+    assertEquals(host.requests("append").slice(appends), [], "recovery makes no append call");
     assertEquals(host.journalEntries(journal).length, before, "recovery adds no entry");
     assertEquals(
       host.requests("propose").length,

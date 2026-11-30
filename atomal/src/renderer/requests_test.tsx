@@ -2,7 +2,7 @@ import { assert, assertEquals, assertInstanceOf } from "@std/assert";
 import { Activity, Component, type ReactNode, StrictMode, Suspense, use } from "react";
 import type { Key } from "../host.ts";
 import { Ask, Cancel, Effect, Prompt, Result } from "./elements.tsx";
-import { type AtomalRoot, createRoot } from "./root.ts";
+import { type AtomalRoot, createRoot, openRoot } from "./root.ts";
 import { DuplicateKey, EffectConflict, NotAllowed, ScopePath } from "./runtime.ts";
 import { RequestsHost } from "./testing/requests_host.ts";
 
@@ -143,6 +143,7 @@ Deno.test("Suspense hides an Ask without holding it, and removal holds it", asyn
 
 Deno.test("Cancel addresses relative and absolute targets and only updates for a new target", async () => {
   const { host, root } = setup();
+  let recovered: AtomalRoot | undefined;
   const render = (scope: string | Key | Key[number], reason?: string, target?: Key, reactKey = "first") =>
     root.render(
       <ScopePath segment={{ name: "race" }}>
@@ -182,9 +183,18 @@ Deno.test("Cancel addresses relative and absolute targets and only updates for a
     ]);
     assertEquals(host.holds(), []);
     assertEquals(root.issues, []);
+
+    host.setEpoch(journal, 2);
+    recovered = await openRoot(host, journal, 2);
+    recovered.render(<Cancel scope="ignored" target={key("peer")} reason="recovered" />);
+    await settle(recovered);
+    assertEquals(host.requests("command").length, 4, "recovery sends no command for the recorded cancel");
+    assertEquals(recovered.issues, []);
   } finally {
     root.unmount();
     await root.idle();
+    recovered?.unmount();
+    await recovered?.idle();
   }
 });
 
@@ -208,7 +218,7 @@ Deno.test("Result uses the first settlement on re-render and remount", async () 
     assertEquals(root.issues, [{ kind: "resettled", key: settleKey }]);
     render("remount", { b: 2, a: 1 });
     await settle(root);
-    assertEquals(host.requests("append").length, 3);
+    assertEquals(host.requests("append").length, 1, "the recorded settlement handles updates and remounts");
     assertEquals(host.journalEntries(journal).map(({ key, kind, payload }) => ({ key, kind, payload })), [
       { key: settleKey, kind: "settle", payload: { status: "done", output: { a: 1, b: 2 } } },
     ]);
