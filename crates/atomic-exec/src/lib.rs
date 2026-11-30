@@ -399,6 +399,17 @@ pub enum ExecError {
 }
 
 impl ExecError {
+    /// The refusal of `command`, which runs only confined, by a backend
+    /// that cannot confine it here.
+    fn unconfined(command: &Command) -> Self {
+        Self::Unconfinable {
+            message: format!(
+                "{} runs only under an OS sandbox, and this backend cannot confine commands here",
+                command.program
+            ),
+        }
+    }
+
     fn criterion_unconfined() -> Self {
         Self::Unconfinable {
             message: "executable criteria require a confined backend".into(),
@@ -436,6 +447,16 @@ pub trait ExecutionBackend: Send + Sync {
     /// criterion in a host-prepared directory. Backends must explicitly support it.
     fn criterion_exclusions(&self, _cwd: &std::path::Path) -> Result<Vec<PathBuf>, ExecError> {
         Err(ExecError::criterion_unconfined())
+    }
+
+    /// Run `command` as [`run`](Self::run) does, but only under this
+    /// backend's confinement: one that cannot confine it here refuses it
+    /// with [`ExecError::Unconfinable`], and nothing runs. For a command that
+    /// must never run unconfined, such as a script on atomic's embedded
+    /// runtime. A backend that does not say it confines, the default,
+    /// refuses.
+    fn run_confined(&self, command: &Command) -> Result<Completed, ExecError> {
+        Err(ExecError::unconfined(command))
     }
 
     /// Release `workspace`. Closing one that is closed already succeeds.
@@ -524,6 +545,10 @@ impl ExecutionBackend for Backend {
 
     fn criterion_exclusions(&self, cwd: &std::path::Path) -> Result<Vec<PathBuf>, ExecError> {
         self.inner.criterion_exclusions(cwd)
+    }
+
+    fn run_confined(&self, command: &Command) -> Result<Completed, ExecError> {
+        self.inner.run_confined(command)
     }
 
     fn close(&self, workspace: &Workspace) -> Result<(), ExecError> {
@@ -634,6 +659,17 @@ impl LocalBackend {
             #[cfg(not(windows))]
             None => Ok((command.clone(), None)),
         }
+    }
+
+    /// Refuse `command`, which runs only confined, unless this backend
+    /// confines commands and its confinement has been seen to work here
+    /// ([`Confine::check`]).
+    pub fn verified_confinement(&self, command: &Command) -> Result<(), ExecError> {
+        let confine = self
+            .confine
+            .as_deref()
+            .ok_or_else(|| ExecError::unconfined(command))?;
+        self.verify_confinement(confine, &command.program)
     }
 
     fn verify_confinement(&self, confine: &dyn Confine, label: &str) -> Result<(), ExecError> {
@@ -795,6 +831,13 @@ impl ExecutionBackend for LocalBackend {
     fn run(&self, command: &Command) -> Result<Completed, ExecError> {
         let (command, _held) = self.prepare(command)?;
         Self::run_in(process::Group::Own, &command)
+    }
+
+    /// As [`run`](ExecutionBackend::run), once its confinement has been
+    /// seen to work here ([`Confine::check`]); a backend with none refuses.
+    fn run_confined(&self, command: &Command) -> Result<Completed, ExecError> {
+        self.verified_confinement(command)?;
+        self.run(command)
     }
 }
 

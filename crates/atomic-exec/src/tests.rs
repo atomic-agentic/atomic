@@ -1097,3 +1097,70 @@ fn a_secret_socket_is_past_the_standard_three_and_a_socket() {
     assert!(!process::is_socket_mode(libc::S_IFIFO | 0o600));
     assert!(!process::is_socket_mode(libc::S_IFREG | 0o600));
 }
+
+/// A confinement that runs `echo confined` in its command's place.
+struct Echoing;
+
+impl crate::Confine for Echoing {
+    fn confine(&self, command: &Command, _tmp: &std::path::Path) -> Result<Command, ExecError> {
+        Ok(Command {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo confined".into()],
+            ..command.clone()
+        })
+    }
+
+    fn check(&self, _tmp: &std::path::Path) -> Result<(), ExecError> {
+        Ok(())
+    }
+}
+
+// A command that runs only confined is refused by a backend that cannot
+// confine it, local or through a runner process, and nothing starts; a
+// backend that confines runs it confined.
+#[test]
+fn a_command_that_runs_only_confined_never_runs_unconfined() {
+    let marker = std::env::temp_dir().join(format!("atomic-confined-only-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    let command = Command {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("touch '{}'", marker.display())],
+        cwd: std::env::temp_dir(),
+        time_limit: Duration::from_secs(10),
+        output_limit: 1024,
+        ..Default::default()
+    };
+    let refused = ExecError::Unconfinable {
+        message:
+            "/bin/sh runs only under an OS sandbox, and this backend cannot confine commands here"
+                .into(),
+    };
+    assert_eq!(
+        LocalBackend::default().run_confined(&command),
+        Err(refused.clone())
+    );
+    assert_eq!(
+        Backend::default().run_confined(&command),
+        Err(refused.clone())
+    );
+    let runner = crate::runner::ProcessRunner {
+        workspaces: LocalBackend::default(),
+        ..crate::runner::ProcessRunner::atomic(PathBuf::from("/bin/false"))
+    };
+    assert_eq!(runner.run_confined(&command), Err(refused.clone()));
+    // A backend that does not say how it confines refuses too.
+    let silent = Stating {
+        statement: serde_json::json!({}),
+        asked: Default::default(),
+    };
+    assert_eq!(silent.run_confined(&command), Err(refused));
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        other => panic!("the command ran: {other:?}"),
+    }
+    let done = LocalBackend::default()
+        .confined(std::sync::Arc::new(Echoing))
+        .run_confined(&command)
+        .expect("runs confined");
+    assert_eq!(done.stdout, b"confined\n");
+}

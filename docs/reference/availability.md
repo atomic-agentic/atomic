@@ -637,8 +637,13 @@ scratch directory it may write; Deno's permissions refuse atomic's state
 directory), under a frozen lockfile, with no import from a URL and nothing
 downloaded at run time. Those checks run inside the child and are not a
 boundary against links made by other processes; the OS sandbox around the
-child is, and no atom can name a script until it lands. No Deno executable
-is downloaded or called. A plain
+child is. A script runs through the exec backend under Codex's Linux
+sandbox, which keeps it out of atomic's private state and its declared state
+directory, lets it write only its scratch directory and gives it no network,
+whatever Deno's permissions allow; a backend that cannot confine it, as on
+macOS and Windows today, refuses to run it, and a script that declares hosts
+does not run under the sandbox yet. No atom can name a script yet. No Deno
+executable is downloaded or called. A plain
 `exec.command` is v0.1.
 TypeScript workflows follow in v1.0.
 

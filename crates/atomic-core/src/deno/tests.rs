@@ -1846,3 +1846,69 @@ fn child_permissions_keep_the_resolved_address_policy() {
         "{refused}"
     );
 }
+
+// A script runs through an execution backend only under its OS sandbox: a
+// backend that cannot confine it, as one with no sandbox for this platform,
+// refuses it, and the script never starts.
+#[test]
+fn a_script_runs_on_a_backend_only_under_its_os_sandbox() {
+    let fixture = Fixture::new("unconfined-backend");
+    let marker = fixture.path("scratch/ran.txt");
+    fixture.script(&format!(
+        "Deno.writeTextFileSync({:?}, \"ran\");\n",
+        marker.to_string_lossy()
+    ));
+    let script = command(&fixture.declaration, LIMIT).expect("command");
+    let confined = confined(&script, &fixture.declaration, b"", LIMIT, &[]).expect("command");
+    let error = run_confined(&atomic_exec::LocalBackend::default(), &confined)
+        .expect_err("refused unconfined");
+    assert_eq!(
+        error,
+        format!(
+            "the script cannot run under the OS sandbox: {} runs only under an OS sandbox, and this backend cannot confine commands here",
+            script.program.display()
+        )
+    );
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        other => panic!("the script ran: {other:?}"),
+    }
+}
+
+// The OS sandbox gives a confined script no network; one that declares a
+// host is refused rather than run with hosts the sandbox would not reach.
+#[test]
+fn a_script_that_declares_hosts_is_not_confined_without_its_network() {
+    let fixture = Fixture::new("confined-hosts");
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec!["api.example.com".into()];
+    let script = command(&declaration, LIMIT).expect("command");
+    assert_eq!(
+        confined(&script, &declaration, b"", LIMIT, &[]).expect_err("refused"),
+        "the script declares the host api.example.com, and a script that reaches the network cannot run under the OS sandbox yet"
+    );
+}
+
+// The sandbox's terms come from the declaration: scratch is the one
+// writable place, and the declaration's state directory is denied beside
+// what the caller denies.
+#[test]
+fn a_confined_script_writes_only_scratch_and_is_denied_its_state() {
+    let fixture = Fixture::new("confined-terms");
+    let script = command(&fixture.declaration, LIMIT).expect("command");
+    let other = fixture.root.join("outside");
+    let confined = confined(
+        &script,
+        &fixture.declaration,
+        b"in",
+        LIMIT,
+        &[other.clone()],
+    )
+    .expect("command");
+    assert_eq!(confined.writable, [fixture.declaration.scratch.clone()]);
+    assert_eq!(confined.denied, [other, fixture.declaration.state.clone()]);
+    assert!(confined.network.is_empty());
+    assert_eq!(confined.cwd, fixture.declaration.project);
+    assert_eq!((confined.args, confined.env), (script.args, script.env));
+    assert_eq!(confined.stdin, b"in");
+}

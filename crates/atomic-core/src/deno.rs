@@ -55,10 +55,15 @@
 //! These checks run in the child's own process, between a path's check and
 //! its use. They are not a boundary against a link another process makes
 //! while the script runs, or against a hard link to a state file placed in
-//! the project beforehand: the OS sandbox around the child is, and it is
-//! the caller's. An exec step runs this command through its execution
-//! backend as it runs any other, and no atom runs a script before that
-//! sandbox confines the child.
+//! the project beforehand: the OS sandbox around the child is. [`confined`]
+//! and [`run_confined`] run the child through an execution backend's
+//! sandbox (Codex's Linux sandbox, on the local backend), which keeps it out
+//! of atomic's private state, the declaration's state directory and the
+//! places the caller denies, lets it write only scratch and gives it no
+//! network, whatever Deno's permissions allow. A backend that cannot confine
+//! it, as on a platform atomic has no sandbox for, refuses to run it.
+//! [`run`] and [`run_command`] start the child unconfined, for tests and for
+//! a caller that confines it itself.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -907,7 +912,13 @@ pub fn run_command(
             &stderr,
         ));
     }
-    let code = match status.code() {
+    finished(status.code(), stdout, &stderr)
+}
+
+/// What a script's child that ended with exit code `code` (`None` for a
+/// signal) returns: a [`Finished`] unless it reported a limit or was stopped.
+fn finished(code: Option<i32>, stdout: Vec<u8>, stderr: &[u8]) -> Result<Finished, String> {
+    let code = match code {
         Some(code @ (crate::child_exit::HEAP | crate::child_exit::BUFFERS)) => {
             return Err(with_stderr(
                 &format!(
@@ -924,8 +935,72 @@ pub fn run_command(
     Ok(Finished {
         code,
         stdout,
-        stderr: passed_on(&String::from_utf8_lossy(&stderr)).into_bytes(),
+        stderr: passed_on(&String::from_utf8_lossy(stderr)).into_bytes(),
     })
+}
+
+/// The command that runs `script`, which [`command`] made for
+/// `declaration`, through an execution backend's OS sandbox
+/// ([`run_confined`]): in the project, writing only scratch, kept out of
+/// `denied` (the workspace's, such as other attempts' scratch) and the
+/// declaration's state directory, with no network. The sandbox's terms come
+/// from `declaration`, not from the request in `script`, which only Deno's
+/// own permissions read.
+///
+/// The child limits its own memory, CPU time and open files, as it does
+/// however it is started, so the command asks the backend for none of them; a child
+/// stopped at its CPU limit is reported as stopped by a signal.
+///
+/// A script that declares hosts is refused: its traffic would have to go
+/// through the sandbox's proxy, which the runtime does not use yet.
+pub fn confined(
+    script: &ScriptCommand,
+    declaration: &Declaration,
+    stdin: &[u8],
+    time_limit: Duration,
+    denied: &[PathBuf],
+) -> Result<atomic_exec::Command, String> {
+    if let Some(host) = declaration.network.first() {
+        return Err(format!(
+            "the script declares the host {host}, and a script that reaches the network cannot run under the OS sandbox yet"
+        ));
+    }
+    let mut denied = denied.to_vec();
+    denied.push(declaration.state.clone());
+    Ok(atomic_exec::Command {
+        program: path_text(&script.program)?,
+        args: script.args.clone(),
+        cwd: declaration.project.clone(),
+        env: script.env.clone(),
+        stdin: stdin.to_vec(),
+        time_limit,
+        output_limit: STDOUT_LIMIT,
+        writable: vec![declaration.scratch.clone()],
+        denied,
+        ..Default::default()
+    })
+}
+
+/// Run `command`, which [`confined`] made, on `backend`, only under its OS
+/// sandbox: a backend that cannot confine it here, such as one on a
+/// platform atomic has no sandbox for, refuses it and nothing runs (see
+/// [`atomic_exec::ExecutionBackend::run_confined`]). Its outcome is read as
+/// [`run`] reads one.
+pub fn run_confined(
+    backend: &dyn atomic_exec::ExecutionBackend,
+    command: &atomic_exec::Command,
+) -> Result<Finished, String> {
+    let done = backend.run_confined(command);
+    let done = done.map_err(|e| match e {
+        atomic_exec::ExecError::TooLarge { .. } => {
+            format!("the script wrote more than {STDOUT_LIMIT} bytes on its standard output")
+        }
+        atomic_exec::ExecError::TimedOut { seconds, .. } => {
+            format!("the script exceeded its time limit of {seconds} seconds")
+        }
+        other => format!("the script cannot run under the OS sandbox: {other}"),
+    })?;
+    finished(done.code, done.stdout, &done.stderr)
 }
 
 fn with_stderr(message: &str, stderr: &[u8]) -> String {
