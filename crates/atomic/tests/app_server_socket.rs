@@ -896,6 +896,188 @@ fn a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not() {
     });
 }
 
+/// atomic's own tool for an atom's thread: `graph_ready`, answering pong.
+#[derive(Debug)]
+struct Pong;
+
+impl atomic_core::codex::NativeToolHost for Pong {
+    fn specs(&self) -> Vec<atomic_core::codex::NativeToolSpec> {
+        vec![atomic_core::codex::NativeToolSpec {
+            name: "graph_ready",
+            description: "Answer pong.",
+            parameters: json!({"type": "object", "properties": {}}),
+        }]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        _arguments: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(json!("pong")) })
+    }
+}
+
+/// Each tool `request` offers the model, as `(namespace, name)`.
+fn tools_offered(request: &serde_json::Value) -> Vec<(Option<String>, String)> {
+    let mut offered = Vec::new();
+    for tool in request["tools"].as_array().expect("a tool list") {
+        let name = tool["name"].as_str().expect("a tool name").to_owned();
+        match tool["tools"].as_array() {
+            Some(inner) if tool["type"] == "namespace" => {
+                for inner in inner {
+                    let inner = inner["name"].as_str().expect("a tool name").to_owned();
+                    offered.push((Some(name.clone()), inner));
+                }
+            }
+            _ => offered.push((None, name)),
+        }
+    }
+    offered
+}
+
+/// A stock client's writes of the server's configuration, and its reloads of
+/// it into the threads, are refused on atomic's server while an atom's turn
+/// runs: a batch write asking to reload, a value write, a feature
+/// enablement and an MCP reload; and a sign-out, which reloads every
+/// thread's MCP servers, leaves atomic's threads as they are. The atom's
+/// thread keeps atomic's tools through its own `atomic` MCP server, and
+/// gains none the client wrote, and the Codex home's `config.toml` is as it
+/// was.
+#[test]
+fn a_clients_config_write_is_refused_and_an_atoms_thread_keeps_its_tools() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        const PROMPT: &str = "Atom ping.";
+        let release = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "atomic-config-write-release-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&release);
+        let model = FakeModel::respond({
+            let release = release.clone();
+            move |request| {
+                let text = request.to_string();
+                if !text.contains(PROMPT) || text.contains("function_call_output") {
+                    return Reply::Text("Ready.".into());
+                }
+                // The turn's first call waits for the client's writes.
+                Reply::Gated {
+                    file: release.clone(),
+                    reply: Box::new(Reply::Tool {
+                        name: "exec_command".into(),
+                        arguments: json!({"cmd": "true", "yield_time_ms": 20000}),
+                    }),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (dir, state, runtime) = sandboxed("config-write", &model);
+        let config_toml = runtime.codex_home.join("config.toml");
+        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
+            dir.join("scratch-root"),
+        ))
+        .unwrap();
+        let spec = TurnSpec {
+            prompt: PROMPT.into(),
+            sandbox: Sandbox::WorkspaceWrite,
+            native_tools: Some(Arc::new(Pong)),
+            ..TurnSpec::default()
+        };
+        let turn = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                atomic_core::runtime::run_turn(&runtime, &exec, &spec)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !model
+            .requests()
+            .iter()
+            .any(|r| r.to_string().contains(PROMPT))
+        {
+            assert!(std::time::Instant::now() < until, "the turn never asked");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // What atomic made of the Codex home's configuration, the server
+        // running.
+        let before = std::fs::read(&config_toml).expect("the Codex home's config.toml");
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        stock::wait_for(&link).await;
+        let client = stock::StockClient::attach(&link).await;
+        let planted = json!({"command": "true"});
+        for (method, params) in [
+            (
+                "config/batchWrite",
+                json!({
+                    "edits": [{"keyPath": "mcp_servers.planted", "value": planted,
+                               "mergeStrategy": "upsert"}],
+                    "reloadUserConfig": true,
+                }),
+            ),
+            (
+                "config/value/write",
+                json!({"keyPath": "mcp_servers.planted", "value": planted,
+                       "mergeStrategy": "upsert"}),
+            ),
+            (
+                "experimentalFeature/enablement/set",
+                json!({"enablement": {"apps": true}}),
+            ),
+            ("config/mcpServer/reload", serde_json::Value::Null),
+        ] {
+            let refused = client
+                .try_request(method, params)
+                .await
+                .expect_err("refused");
+            assert!(
+                refused.contains("a client's write of the server's configuration, or a reload"),
+                "{method} was not refused as a configuration write: {refused}"
+            );
+        }
+        // A sign-out reloads every thread's MCP servers from the server's
+        // files, which atomic keeps its threads out of; the reload runs
+        // after the answer, so it is given time.
+        let _ = client
+            .try_request("account/logout", serde_json::Value::Null)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        std::fs::write(&release, "").unwrap();
+        assert_eq!(turn.await.unwrap(), Ok("Ready.".to_owned()));
+        // The turn's call after the writes still offers atomic's tool, from
+        // atomic's own server, and nothing the client wrote.
+        let after = model
+            .requests()
+            .into_iter()
+            .find(|r| {
+                let text = r.to_string();
+                text.contains(PROMPT) && text.contains("function_call_output")
+            })
+            .expect("the turn's call after the writes");
+        let offered = tools_offered(&after);
+        assert!(
+            offered.contains(&(Some("mcp__atomic".to_owned()), "graph_ready".to_owned())),
+            "the atom's thread lost atomic's tool: {offered:?}"
+        );
+        assert!(
+            !after.to_string().contains("planted"),
+            "the client's MCP server reached the atom's thread: {offered:?}"
+        );
+        assert_eq!(
+            std::fs::read(&config_toml).expect("the Codex home's config.toml"),
+            before,
+            "the Codex home's config.toml was written"
+        );
+        let _ = std::fs::remove_file(&release);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 /// A session a stock client starts keeps the sandbox, the approvals and
 /// the directory atomic gave it: a later request for full access, the
 /// network, another writable root, no approvals, Codex's automatic

@@ -462,7 +462,12 @@ The server reports the project's root as a trusted folder, and, when bare
 `atomic` opens its client below the root, that directory too, so Codex's
 client does not ask whether to trust them; nothing is written for it. Start
 a stock `codex --remote` client at the project's root: in any other directory
-it asks whether to trust that folder before it opens a session.
+it asks whether to trust that folder, and cannot save the answer, since atomic
+refuses every write of the server's configuration: it shows "Failed to set
+trust" with atomic's refusal and opens no session there. A client's other
+configuration writes, and its reloads of the server's configuration into the
+threads, are refused the same way, and a sign-in or sign-out reloads none of
+atomic's threads.
 
 Windows has no such link. There each server's socket is `<pid>-<n>.sock` in
 the `app-server` directory of the atomic home's `private` directory, which

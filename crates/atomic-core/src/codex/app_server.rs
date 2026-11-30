@@ -440,6 +440,12 @@ const RELOAD_REFUSED: &str = "atomic builds the configuration of every thread on
 
 /// Why a thread another client starts on atomic's server, without atomic's
 /// key, is refused.
+/// Why a client's request to write the server's configuration, or to apply
+/// it to the server's threads, is refused on atomic's server.
+const CONFIG_WRITE_REFUSED: &str = "atomic sets the configuration of every thread on \
+     its app-server, an atom's and a session's alike: a client's write of the server's \
+     configuration, or a reload of it into the threads, is refused here";
+
 const KEYLESS_REFUSED: &str =
     "atomic refuses a thread another client starts on its app-server here";
 
@@ -1165,6 +1171,24 @@ impl AppServerHost for AtomHost {
         // a configuration atomic did not build.
         // `scripts/controls/thread-reload-refused.row` switches this off.
         Some(RELOAD_REFUSED.to_owned())
+    }
+
+    fn config_write_refused(&self) -> Option<String> {
+        // A write would land in the Codex home atomic keeps for the server,
+        // which its own configuration is built from, and a reload would put
+        // what it says, MCP servers included, into every running thread.
+        // `scripts/controls/config-write-refused.row` switches this off.
+        Some(CONFIG_WRITE_REFUSED.to_owned())
+    }
+
+    fn thread_config_refresh_refused(&self, _thread_id: ThreadId) -> bool {
+        // Every thread here is one atomic built: an atom's, or a session's
+        // under atomic's sandbox and denials. A refresh from the server's
+        // files would replace its MCP servers with theirs, dropping an
+        // atom's `atomic` server, and give a session servers that run
+        // outside its sandbox.
+        // `scripts/controls/thread-refresh-refused.row` switches this off.
+        true // every thread here is one atomic built
     }
 
     fn on_thread_started(&self, thread_id: ThreadId, thread: &Arc<CodexThread>) {
