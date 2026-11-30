@@ -11,6 +11,7 @@ import {
   type HostErrorCode,
   type Json,
   type Key,
+  MAX_FOLD_PAGE_ENTRIES,
   type RendererKind,
 } from "../host.ts";
 import { openReferenceHost, type ReferenceHost } from "./sqlite_host.ts";
@@ -516,4 +517,47 @@ Deno.test("SQLite write contention refuses an append and leaves the connection u
     } finally {
       contender.closeDatabase();
     }
+  }));
+
+Deno.test("paged fold bounds entry count and advances a sparse terminal cursor", () =>
+  withHost(async (host) => {
+    const epoch = await claimEpoch(host);
+    const rows = (await append(
+      host,
+      epoch,
+      ...Array.from({ length: MAX_FOLD_PAGE_ENTRIES }, (_, i) => state(i)),
+    ))
+      .entries.map(({ entry }) => entry);
+    await host.createBead({ journal: "gap", effects: {} });
+    const gap = await host.claim({ journal: "gap", worker: "gap", ttlMs: 100 });
+    assert(gap.status === "held");
+    const other = (await host.append({
+      journal: "gap",
+      epoch: gap.epoch,
+      entries: [{ key: [{ name: "gap" }], kind: "state", payload: "gap" }],
+    })).entries[0].entry;
+    const last = (await append(host, epoch, state("last"))).entries[0].entry;
+
+    const first = await host.fold({ journal, page: {} });
+    assertEquals(first.entries, rows);
+    assertEquals(first.page, { through: last.seq, nextAfter: rows.at(-1)!.seq });
+    const tail = await host.fold({ journal, after: first.page!.nextAfter, page: { through: last.seq } });
+    assertEquals(tail.entries, [last]);
+    assertEquals(tail.page, { through: last.seq, nextAfter: last.seq });
+
+    const sparse = await host.fold({ journal, after: rows.at(-1)!.seq, page: { through: other.seq } });
+    assertEquals(sparse.entries, []);
+    assertEquals(sparse.head, last.seq);
+    assertEquals(sparse.page, { through: other.seq, nextAfter: other.seq });
+  }));
+
+Deno.test("paged fold rejects an oversized single retained entry without a retryable failure", () =>
+  withHost(async (host) => {
+    const epoch = await claimEpoch(host);
+    await append(host, epoch, state("🧪".repeat(2_100_000)));
+    await rejects(
+      () => host.fold({ journal, page: {} }),
+      "invalid",
+      "Journal entry exceeds the fold frame limit",
+    );
   }));

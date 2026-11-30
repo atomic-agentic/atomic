@@ -23,7 +23,15 @@
 // whose subtree suspended again) runs no layout effect and starts nothing. A scope or an ancestor
 // with a recorded `cancel`, or a `pause` not followed by a `resume`, starts nothing either.
 
-import { createContext, createElement, type ReactNode, use, useLayoutEffect, useRef } from "react";
+import {
+  createContext,
+  createElement,
+  type ReactNode,
+  use,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import {
   type AppendEntry,
   type CodexAgentSpec,
@@ -32,6 +40,7 @@ import {
   type JournalEntry,
   type Json,
   type Key,
+  type Seq,
   type SettlePayload,
   type TurnPayload,
   type TurnRequest,
@@ -263,24 +272,64 @@ function UntilCheck(props: BodyProps & { view: AgentView }): ReactNode {
   );
 }
 
-// Turn requests and settlements already sent from this process, per root, so a re-render, a
-// StrictMode replay or a remount does not send them twice. Not state: recovery starts empty and asks
-// the host again, which answers with what it holds.
-const sent = new WeakMap<JournalStore, Set<string>>();
+// Request state is local to a root. Recovery starts empty and asks the host again using the
+// recorded input and key. A paused reply waits for its blocking command to appear in the fold.
+class TurnRequests {
+  readonly sent = new Set<string>();
+  readonly paused = new Map<string, Seq>();
+  #version = 0;
+  readonly #listeners = new Set<() => void>();
 
-function sentFor(store: JournalStore): Set<string> {
-  let set = sent.get(store);
-  if (set === undefined) {
-    set = new Set();
-    sent.set(store, set);
+  version = (): number => this.#version;
+
+  subscribe = (listener: () => void): () => void => {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  };
+
+  wake(): void {
+    this.#version++;
+    for (const listener of this.#listeners) listener();
   }
-  return set;
+}
+
+const requestsByStore = new WeakMap<JournalStore, TurnRequests>();
+
+function requestsFor(store: JournalStore): TurnRequests {
+  let requests = requestsByStore.get(store);
+  if (requests === undefined) {
+    requests = new TurnRequests();
+    requestsByStore.set(store, requests);
+  }
+  return requests;
+}
+
+function observedPause(store: JournalStore, scope: Key, commandSeq: Seq): boolean {
+  for (let i = 1; i <= scope.length; i++) {
+    if (
+      store.entries(scope.slice(0, i), "command").some((entry) =>
+        entry.seq === commandSeq && (entry.payload as unknown as CommandPayload).command === "pause"
+      )
+    ) return true;
+  }
+  return false;
+}
+
+function beginRequest(store: JournalStore, scope: Key, requests: TurnRequests, text: string): boolean {
+  if (requests.sent.has(text)) return false;
+  const pause = requests.paused.get(text);
+  if (pause !== undefined && !observedPause(store, scope, pause)) return false;
+  requests.paused.delete(text);
+  requests.sent.add(text);
+  return true;
 }
 
 function AgentCore(props: BodyProps & { view: AgentView; untilValue: Json }): ReactNode {
   const { scope, maxTurns, maxTokens, children } = props;
   const runtime = currentRuntime();
   journalVersion();
+  const requests = requestsFor(runtime.store);
+  useSyncExternalStore(requests.subscribe, requests.version);
   const root = useRef<PromptInstance | null>(null);
   const [fail, rethrow] = useFailure();
 
@@ -288,7 +337,7 @@ function AgentCore(props: BodyProps & { view: AgentView; untilValue: Json }): Re
   // the agent is hidden, so a hidden agent starts nothing.
   useLayoutEffect(() => {
     try {
-      act(runtime, props, root.current, fail);
+      act(runtime, props, root.current, requests, fail);
     } catch (error) {
       fail(error);
     }
@@ -306,20 +355,20 @@ function act(
   runtime: Runtime,
   props: BodyProps & { view: AgentView; untilValue: Json },
   root: PromptInstance | null,
+  requests: TurnRequests,
   fail: (error: unknown) => void,
 ): void {
   const { scope, view } = props;
   const { store } = runtime;
   if (root === null || root.hidden) return;
   if (settlementOf(runtime, scope) !== undefined || stopped(store, scope)) return;
-  const done = sentFor(store);
+  const done = requests.sent;
 
   // A request recorded before a crash, or by another render, whose turn has not arrived.
   if (view.inFlight !== undefined) {
     const text = encodeKey(view.inFlight.key);
-    if (done.has(text) || view.spec === undefined) return;
-    done.add(text);
-    send(runtime, view.inFlight.key, view.spec, view.inFlight.record, props.maxTokens, view).catch(
+    if (view.spec === undefined || !beginRequest(store, scope, requests, text)) return;
+    send(runtime, view.inFlight.key, view.spec, view.inFlight.record, props.maxTokens, view, requests).catch(
       (error) => {
         done.delete(text);
         fail(error);
@@ -378,8 +427,7 @@ function act(
 
   const { key, input, after } = plan.request;
   const text = encodeKey(key);
-  if (done.has(text)) return;
-  done.add(text);
+  if (!beginRequest(store, scope, requests, text)) return;
   const record: InputRecord = {
     input,
     turn: prompt.turn,
@@ -395,7 +443,7 @@ function act(
     // On a repeat the host hands back what it recorded first: send that, not what this render made.
     const frozen = view.spec ?? (recorded[0].payload as { value: unknown }).value as CodexAgentSpec;
     const sentRecord = (recorded[recorded.length - 1].payload as { value: unknown }).value as InputRecord;
-    return send(runtime, key, frozen, sentRecord, props.maxTokens, view);
+    return send(runtime, key, frozen, sentRecord, props.maxTokens, view, requests);
   }).catch((error) => {
     done.delete(text);
     fail(error);
@@ -419,7 +467,17 @@ async function send(
   record: InputRecord,
   maxTokens: number | undefined,
   view: AgentView,
+  requests: TurnRequests,
 ): Promise<void> {
+  const { store } = runtime;
+  const scope = key.slice(0, -1);
+  const text = encodeKey(key);
+  if (store.first(key, "turn") !== undefined) return;
+  // The input append reply can arrive after a pause or cancel has already been folded.
+  if (stopped(store, scope)) {
+    requests.sent.delete(text);
+    return;
+  }
   const reservation = record.reserveTokens === undefined
     ? tokenReservation(maxTokens, view.turns)
     : record.reserveTokens;
@@ -432,9 +490,16 @@ async function send(
     ...(record.after === undefined ? {} : { after: record.after }),
     ...(reservation == null ? {} : { reserveTokens: reservation }),
   };
-  // "parked": the bead's own cap was reached. Nothing in agent code acts on it; a person raises it.
   try {
-    await runtime.host.turn(request);
+    const result = await runtime.host.turn(request);
+    // Started, existing, parked and cancelled requests keep their same-key latch. Only a
+    // paused reply can be re-armed in this root, once the renderer has seen its command.
+    if (result.status === "paused") {
+      requests.paused.set(text, result.commandSeq);
+      requests.sent.delete(text);
+      // A resume can fold before the pause reply arrives. It will not produce another store update.
+      if (observedPause(store, scope, result.commandSeq) && !stopped(store, scope)) requests.wake();
+    }
   } catch (error) {
     // A host result can be folded while the acknowledgement is still in flight.
     if (

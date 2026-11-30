@@ -1,4 +1,12 @@
-import { type Host, type HostCall, HostError, type HostMethod, type HostReply, type Json } from "../host.ts";
+import {
+  type Host,
+  type HostCall,
+  HostError,
+  type HostMethod,
+  type HostReply,
+  type Json,
+  RENDERER_CHECKPOINT_FORMAT,
+} from "../host.ts";
 import { line, lines, type RendererResult } from "./wire.ts";
 
 type Pending = { resolve(result: Json): void; reject(error: HostError): void };
@@ -88,8 +96,11 @@ function connectTransport(transport: Transport, receiveWhenIdle: boolean) {
       try {
         // A method and its parameters stay paired at the typed call site.
         void Promise.resolve(transport.send({ id, method: name, params } as HostCall)).catch(writeFailed);
-      } catch {
-        writeFailed();
+      } catch (error) {
+        if (error instanceof HostError && error.code === "invalid") {
+          pending.delete(id);
+          reply.reject(error);
+        } else writeFailed();
       }
       if (!receiving && !disconnected) void receive();
       return await reply.promise as Result<M>;
@@ -103,7 +114,13 @@ function connectTransport(transport: Transport, receiveWhenIdle: boolean) {
     append: method("append"),
     fold: method("fold"),
     async snapshot(req) {
-      await snapshot(req);
+      const { state } = req;
+      if (
+        state !== null && typeof state === "object" && !Array.isArray(state) &&
+        state.format === RENDERER_CHECKPOINT_FORMAT
+      ) {
+        await snapshot({ ...req, state: { format: RENDERER_CHECKPOINT_FORMAT } });
+      } else await snapshot(req);
     },
     ready: method("ready"),
     claim: method("claim"),
@@ -132,7 +149,12 @@ export interface HostObjectChannel {
 /** Connects over native object ops. Each pending call keeps the receive loop running. */
 export function connectHostObjects(channel: HostObjectChannel): Host & { closed: Promise<void> } {
   const { host, closed } = connectTransport({
-    send: (message) => channel.send(message),
+    send(message) {
+      // The native op reports a generic write error. Apply the same classified
+      // frame check as stdio before submitting the object.
+      line(message);
+      return channel.send(message);
+    },
     async receive() {
       const value = await channel.receive();
       return value === null ? { done: true, value: undefined } : { done: false, value };
