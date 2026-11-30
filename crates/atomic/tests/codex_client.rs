@@ -1237,6 +1237,26 @@ fn own_links(state: &Path, pid: u32) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `command` with SIGINT and SIGTERM at their defaults, as a terminal gives
+/// them: a test run as a background job inherits SIGINT ignored, and atomic
+/// keeps ignoring a stop signal it was started ignoring.
+fn with_stop_signals(mut command: Command) -> Command {
+    // SAFETY: signal is async-signal-safe, and only resets two dispositions
+    // in the child before it executes atomic.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            for signal in [libc::SIGINT, libc::SIGTERM] {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
 /// Whether nothing is at `path`, not even a dangling link.
 fn gone(path: &Path) -> bool {
     matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
@@ -1264,7 +1284,7 @@ fn serve_and_bare_atomic_stop_their_app_server_on_a_signal() {
         let lock = private.join("runtime.lock");
         let record = private.join("console.json");
         let (pid, socket, links, held, recorded, code, said) = if bare {
-            let mut session = Session::start(p.atomic(&model, &[]));
+            let mut session = Session::start(with_stop_signals(p.atomic(&model, &[])));
             let opening = "atomic: opening Codex's terminal client on this project's app-server";
             let ready = session.wait_until(Duration::from_secs(90), |text| {
                 text.find(opening).is_some_and(|at| {
@@ -1283,14 +1303,13 @@ fn serve_and_bare_atomic_stop_their_app_server_on_a_signal() {
             let code = session.status.and_then(|s| s.code());
             (pid, socket, links, held, recorded, code, session.text())
         } else {
-            let mut serve = p
-                .atomic(&model, &["serve"])
+            let mut serve = with_stop_signals(p.atomic(&model, &["serve"]))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let guard = watchdog(serve.id(), Duration::from_secs(300));
+            let guard = watchdog(serve.id(), Duration::from_secs(120));
             let mut reader = std::io::BufReader::new(serve.stderr.take().unwrap());
             let mut said = String::new();
             while !said.contains("serving until stopped") {
