@@ -83,3 +83,32 @@ Deno.test({
     }
   },
 });
+
+Deno.test({
+  name: "harness: a named kill point stops the worker right after the entry it names is recorded",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const db = await tempDb();
+    try {
+      await db.host.createBead({ journal: "smoke", effects: {} });
+      const args = { db: db.path, journal: "smoke", agent, props: { pauseMs: 0 }, ttlMs: 300 };
+      const first = startWorker({
+        ...args,
+        worker: "w1",
+        kill: { when: "after", kind: "read", keyPrefix: "smoke/main/second" },
+      });
+      assertEquals((await first.exit).signal, "SIGKILL");
+      assertEquals(rows(db.sql, "smoke").filter((r) => !r.startsWith("timer")), [
+        "read smoke/main/first @1",
+        "read smoke/main/second @1",
+      ]);
+      const second = startWorker({ ...args, worker: "w2" });
+      assertEquals((await second.exit).code, 0, await second.stderr());
+      assertEquals(settledOutput(second), { first: 1, second: 2 });
+      assertEquals(rows(db.sql, "smoke").filter((r) => r.startsWith("read")).length, 2, "no read ran twice");
+    } finally {
+      await db.close();
+    }
+  },
+});

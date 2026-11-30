@@ -11,7 +11,15 @@
 // (timers, signal delivery) on a short tick, as the host process would.
 
 import { createElement } from "react";
-import { HostError, type Json, type Key } from "../src/host.ts";
+import {
+  type AppendRequest,
+  type EntryKind,
+  type Host,
+  HostError,
+  type Json,
+  type Key,
+} from "../src/host.ts";
+import { encodeKey } from "../src/keys.ts";
 import { openReferenceHost } from "../src/refhost/sqlite_host.ts";
 import { createDeliverer } from "../src/renderer/delivery.ts";
 import { openRoot } from "../src/renderer/root.ts";
@@ -28,6 +36,40 @@ export interface WorkerArgs {
   ttlMs: number;
   /** How often to run the host's due work. Default 20 ms. */
   tickMs?: number;
+  /** A named kill point: the worker SIGKILLs itself at the first matching append. */
+  kill?: KillPoint;
+}
+
+/**
+ * Kill the worker just before, or just after, the first append that holds an entry of this kind
+ * (and, if given, whose encoded key starts with `keyPrefix`). "Before" means the entry was never
+ * recorded; "after" means it was recorded and nothing the worker would do next has happened.
+ */
+export interface KillPoint {
+  when: "before" | "after";
+  kind: EntryKind;
+  keyPrefix?: string;
+}
+
+function withKillPoint(host: Host, point: KillPoint | undefined): Host {
+  if (point === undefined) return host;
+  const matches = (req: AppendRequest) =>
+    req.entries.some((e) =>
+      e.kind === point.kind && (point.keyPrefix === undefined || encodeKey(e.key).startsWith(point.keyPrefix))
+    );
+  const die = () => {
+    emit({ event: "killing", at: point });
+    Deno.kill(Deno.pid, "SIGKILL");
+  };
+  return {
+    ...host,
+    async append(req) {
+      if (point.when === "before" && matches(req)) die();
+      const result = await host.append(req);
+      if (point.when === "after" && matches(req)) die();
+      return result;
+    },
+  };
 }
 
 export type WorkerEvent =
@@ -38,7 +80,8 @@ export type WorkerEvent =
   | { event: "settled"; seq: number; output: Json }
   | { event: "closed"; status: "done" | "failed" }
   | { event: "lost"; reason: string }
-  | { event: "already-closed" };
+  | { event: "already-closed" }
+  | { event: "killing"; at: KillPoint };
 
 function emit(event: WorkerEvent): void {
   Deno.stdout.writeSync(new TextEncoder().encode(`${JSON.stringify(event)}\n`));
@@ -78,7 +121,7 @@ async function main(args: WorkerArgs): Promise<number> {
     }
 
     let uncaught: unknown;
-    const root = await openRoot(host, args.journal, epoch, {
+    const root = await openRoot(withKillPoint(host, args.kill), args.journal, epoch, {
       deliver: createDeliverer,
       watchMs: 50,
       onIssue: (issue) => emit({ event: "issue", issue: issue as unknown as Json }),

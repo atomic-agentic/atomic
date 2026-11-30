@@ -10,6 +10,7 @@ import { createElement, type ReactNode, useEffect, useState } from "react";
 import Reconciler from "react-reconciler";
 import { ConcurrentRoot } from "react-reconciler/constants";
 import type { Epoch, Host, JournalEntry, JournalId, Key, Seq } from "../host.ts";
+import { createDeliverer } from "./delivery.ts";
 import { Container, hostConfig, type Issue } from "./host_config.ts";
 import { JournalStore } from "./journal_store.ts";
 import {
@@ -43,8 +44,8 @@ interface ReconcilerApi {
 const reconciler = (Reconciler as (config: unknown) => ReconcilerApi)(hostConfig);
 
 /**
- * The delivery function a root uses until the delivery module provides the real one: it runs each
- * callback once per process and records nothing, so it is not exactly once across recovery.
+ * A delivery function that runs each callback once per process and records nothing, so it is not
+ * exactly once across recovery. For tests that want callbacks without delivery entries.
  */
 export function deliverOncePerProcess(): Deliver {
   const delivered = new Set<Seq>();
@@ -79,7 +80,7 @@ export interface RootOptions {
   onCaughtError?: (error: unknown) => void;
   /** An error React recovered from by rendering again. Default: ignored. */
   onRecoverableError?: (error: unknown) => void;
-  /** Builds the root's delivery function. Default: `deliverOncePerProcess()`. */
+  /** Builds the root's delivery function. Default: `createDeliverer`, which records a delivery per callback. */
   deliver?: (store: JournalStore) => Deliver;
   /** Default: none. */
   chaos?: ChaosHooks;
@@ -123,7 +124,7 @@ export function createRoot(
     epoch,
     store,
     container,
-    deliver: (options.deliver ?? (() => deliverOncePerProcess()))(store),
+    deliver: (options.deliver ?? createDeliverer)(store),
     chaos: options.chaos ?? {},
   };
   container.runtime = runtime;
