@@ -84,7 +84,7 @@ pub use app_server::{APP_SERVER_LINK, advertise_app_server, app_server_answers};
 pub use app_server::person_shell_command;
 
 /// The provider id atomic registers for its model endpoint.
-const ENDPOINT_PROVIDER_ID: &str = "atomic-endpoint";
+pub(crate) const ENDPOINT_PROVIDER_ID: &str = "atomic-endpoint";
 
 /// An OpenAI-compatible Responses API endpoint and the model to use there.
 #[derive(Clone, Debug)]
@@ -2272,7 +2272,7 @@ fn planted_never(path: &Path) -> anyhow::Result<()> {
 }
 
 /// The network every sandbox has: none, local sockets included.
-const SANDBOX_NETWORK: codex_protocol::permissions::NetworkSandboxPolicy =
+pub(crate) const SANDBOX_NETWORK: codex_protocol::permissions::NetworkSandboxPolicy =
     codex_protocol::permissions::NetworkSandboxPolicy::Restricted;
 
 /// Codex's permission profile for a sandbox: read-only, or writes confined
@@ -2544,7 +2544,7 @@ fn require_windows_helpers() -> anyhow::Result<()> {
 /// attempts' scratch directories; atomic refuses it before the thread starts
 /// rather than run it with less denied. On macOS the denial is not verified.
 #[cfg(any(not(windows), test))]
-fn refuse_denied_without_helper(
+pub(crate) fn refuse_denied_without_helper(
     paths: &CodexPaths,
     denied: &[PathBuf],
     macos: bool,
@@ -2599,7 +2599,7 @@ fn refuse_uncovered_store(
 /// such as its database URL, project secrets and telemetry settings. The
 /// core inheritance already leaves them out; this keeps them out if it ever
 /// widens.
-const ATOMIC_OWN: [&str; 3] = ["ATOMIC_*", "DBOS__*", "OTEL_*"];
+pub(crate) const ATOMIC_OWN: [&str; 3] = ["ATOMIC_*", "DBOS__*", "OTEL_*"];
 
 /// The environment of every command a thread runs: the platform's core
 /// variables from this process (`PATH`, `USER` and the like), except any
@@ -3276,7 +3276,7 @@ pub(crate) const PLACES: &str = "ATOMIC_SANDBOX_PLACES";
 
 /// The places of `guard`'s list, as [`PLACES`] carries them; `None` when it
 /// denies nothing, and an error when a place is not UTF-8.
-fn places_text(guard: &StateGuard) -> anyhow::Result<Option<String>> {
+pub(crate) fn places_text(guard: &StateGuard) -> anyhow::Result<Option<String>> {
     let StateGuard::Deny(private) = guard else {
         return Ok(None);
     };
@@ -4659,7 +4659,7 @@ pub(crate) fn sandbox_refused(stderr: &str) -> bool {
 
 /// A thread's own temporary directory, `<state>/tmp/turn-…`, writable from
 /// its commands and named by their `TMPDIR`. Removed when dropped.
-struct TurnTemp(PathBuf);
+pub(crate) struct TurnTemp(PathBuf);
 
 /// The prefix of a turn's temporary directory, followed by the pid of the
 /// process that made it.
@@ -4669,7 +4669,7 @@ impl TurnTemp {
     /// A new temporary directory for one thread: in the state directory's
     /// `tmp/` under [`StateGuard::Deny`], in the system temporary directory
     /// otherwise. Readable by its owner only.
-    fn create(guard: &StateGuard) -> anyhow::Result<Self> {
+    pub(crate) fn create(guard: &StateGuard) -> anyhow::Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
@@ -4689,6 +4689,11 @@ impl TurnTemp {
             .create(&dir)
             .with_context(|| format!("create the turn's temporary directory {}", dir.display()))?;
         Ok(Self(dir))
+    }
+
+    /// The directory.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
     }
 }
 
@@ -5729,22 +5734,7 @@ async fn new_config_reading(
             // skip proxies: the turn is refused, saying how to fix it.
             // Elsewhere than Linux, or told to respect the system's proxy
             // settings, Codex's client finds its proxy by other rules.
-            let rules =
-                crate::lite::ProxyRules::for_codex(cfg!(target_os = "linux"), respect_system_proxy);
-            if endpoint.api_key_env.is_some()
-                && let Some(why) = crate::lite::proxied_key(&endpoint.base_url, &var, rules)
-            {
-                anyhow::bail!(why);
-            }
-            model_provider.name = "atomic endpoint".to_string();
-            model_provider.base_url = Some(endpoint.base_url.clone());
-            model_provider.env_key = endpoint.api_key_env.clone();
-            // The configured key must not follow an endpoint redirect,
-            // including a same-host HTTPS-to-HTTP downgrade.
-            model_provider.reject_redirects = endpoint.api_key_env.is_some();
-            model_provider.requires_openai_auth = false;
-            model_provider.supports_websockets = false;
-            env_headers_for(&endpoint.base_url, &mut model_provider.env_http_headers);
+            point_at_endpoint(&mut model_provider, endpoint, var, respect_system_proxy)?;
             ENDPOINT_PROVIDER_ID.to_string()
         }
     };
@@ -5965,6 +5955,75 @@ async fn new_config_reading(
     Ok(config)
 }
 
+/// `model_provider`, the built-in OpenAI provider, pointed at `endpoint`, an
+/// OpenAI-compatible Responses endpoint with no ChatGPT sign-in: another base
+/// URL, no OpenAI sign-in and no websockets.
+///
+/// A key to an endpoint on this machine over plain http would go to a proxy
+/// in cleartext, and Codex's client cannot be told to skip proxies: that is
+/// refused, saying how to fix it. Elsewhere than Linux, or told to respect
+/// the system's proxy settings, Codex's client finds its proxy by other
+/// rules.
+pub(crate) fn point_at_endpoint(
+    model_provider: &mut codex_model_provider_info::ModelProviderInfo,
+    endpoint: &ModelEndpoint,
+    var: fn(&str) -> Option<String>,
+    respect_system_proxy: bool,
+) -> anyhow::Result<()> {
+    let rules = crate::lite::ProxyRules::for_codex(cfg!(target_os = "linux"), respect_system_proxy);
+    if endpoint.api_key_env.is_some()
+        && let Some(why) = crate::lite::proxied_key(&endpoint.base_url, &var, rules)
+    {
+        anyhow::bail!(why);
+    }
+    model_provider.name = "atomic endpoint".to_string();
+    model_provider.base_url = Some(endpoint.base_url.clone());
+    model_provider.env_key = endpoint.api_key_env.clone();
+    // The configured key must not follow an endpoint redirect,
+    // including a same-host HTTPS-to-HTTP downgrade.
+    model_provider.reject_redirects = endpoint.api_key_env.is_some();
+    model_provider.requires_openai_auth = false;
+    model_provider.supports_websockets = false;
+    env_headers_for(&endpoint.base_url, &mut model_provider.env_http_headers);
+    Ok(())
+}
+
+/// The provider atomic registers for `endpoint`, which has no sign-in, as
+/// [`point_at_endpoint`] makes it, with the proxy rules `codex_home`'s
+/// configuration and the machine's requirements set, and whether those
+/// rules follow the system's proxy settings.
+pub(crate) async fn endpoint_provider(
+    endpoint: &ModelEndpoint,
+    codex_home: &Path,
+) -> anyhow::Result<(codex_model_provider_info::ModelProviderInfo, bool)> {
+    let bootstrap = load_config_toml_with_layer_stack(
+        codex_home,
+        None,
+        Vec::new(),
+        ConfigLoadOptions::default(),
+    )
+    .await
+    .context("load the Codex home's configuration")?;
+    let respect_system_proxy = resolve_bootstrap_respect_system_proxy(
+        &bootstrap.config_toml,
+        bootstrap
+            .config_layer_stack
+            .requirements()
+            .feature_requirements
+            .as_ref(),
+    )?;
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)
+        .remove(OPENAI_PROVIDER_ID)
+        .context("OpenAI model provider should be available")?;
+    point_at_endpoint(
+        &mut provider,
+        endpoint,
+        |name| std::env::var(name).ok(),
+        respect_system_proxy,
+    )?;
+    Ok((provider, respect_system_proxy))
+}
+
 /// Codex's login settings for a sign-in kept in `codex_home`, as a
 /// thread's configuration resolves them: how it reaches the network, and
 /// the login restrictions of the machine and of `codex_home`'s own
@@ -5989,7 +6048,7 @@ pub(crate) async fn auth_policy(codex_home: &Path) -> anyhow::Result<codex_login
 /// Codex features atomic's threads never have: ChatGPT apps and connectors
 /// (the codex_apps MCP server), plugins and their suggestions, hosted image
 /// generation, browser and computer use, realtime and in-app surfaces.
-const ATOMIC_OFF: &[Feature] = &[
+pub(crate) const ATOMIC_OFF: &[Feature] = &[
     Feature::Collab,
     Feature::MultiAgentV2,
     Feature::Apps,

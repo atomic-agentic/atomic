@@ -1,0 +1,1 @@
+codex-exec-path-relative|crates/atomic-core/src/codex_client/exec.rs|        if !entry.is_absolute() {|        if false { // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_a_path_a_command_could_plant_a_program_on
