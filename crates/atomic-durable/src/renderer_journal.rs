@@ -18,6 +18,7 @@ const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FoldPage {
+    /// Pin a continuation to this sequence. An initial fold uses the current head.
     pub through: Option<u64>,
 }
 
@@ -288,10 +289,11 @@ mod tests {
                 json!({"snapshot_up_to": 3, "state": {"format": SNAPSHOT_FORMAT, "entries": []}}),
             ),
         ];
-        let projection = Projection::from_steps(JOURNAL, &steps, APPEND).unwrap();
+        let projection = Projection::from_steps(JOURNAL, &steps, APPEND)
+            .expect("project committed fixture steps");
         let legacy = projection
             .fold(2, None, None, MAX_FOLD_FRAME_BYTES)
-            .unwrap();
+            .expect("fold the legacy checkpoint and its suffix");
         assert_eq!(legacy["head"], 4);
         assert_eq!(
             legacy["snapshot"],
@@ -306,7 +308,7 @@ mod tests {
                 Some(FoldPage { through: Some(3) }),
                 MAX_FOLD_FRAME_BYTES,
             )
-            .unwrap();
+            .expect("advance a sparse fold to its horizon");
         assert_eq!(tail["head"], 4);
         assert_eq!(tail["entries"], json!([]));
         assert_eq!(tail["page"], json!({"through": 3, "nextAfter": 3}));
@@ -320,11 +322,18 @@ mod tests {
             .map(|seq| entry(seq * 2, "read", json!({"value": seq})))
             .collect();
         let mut steps = vec![step(1, APPEND, append(&initial))];
-        let projection = Projection::from_steps(JOURNAL, &steps, APPEND).unwrap();
+        let projection = Projection::from_steps(JOURNAL, &steps, APPEND)
+            .expect("project committed fixture steps");
         let first = projection
             .fold(1, None, Some(FoldPage::default()), MAX_FOLD_FRAME_BYTES)
-            .unwrap();
-        assert_eq!(first["entries"].as_array().unwrap().len(), MAX_PAGE_ENTRIES);
+            .expect("fold the first page at the entry limit");
+        assert_eq!(
+            first["entries"]
+                .as_array()
+                .expect("first page entries")
+                .len(),
+            MAX_PAGE_ENTRIES
+        );
         assert_eq!(
             first["page"],
             json!({"through": (count + 1) * 2, "nextAfter": count * 2})
@@ -335,7 +344,8 @@ mod tests {
             APPEND,
             append(&[entry((count + 2) * 2, "read", Value::Null)]),
         ));
-        let projection = Projection::from_steps(JOURNAL, &steps, APPEND).unwrap();
+        let projection = Projection::from_steps(JOURNAL, &steps, APPEND)
+            .expect("project committed fixture steps");
         let final_page = projection
             .fold(
                 1,
@@ -345,9 +355,12 @@ mod tests {
                 }),
                 MAX_FOLD_FRAME_BYTES,
             )
-            .unwrap();
+            .expect("finish the pinned horizon after a later append");
         assert_eq!(final_page["head"], (count + 2) * 2);
-        assert_eq!(final_page["entries"], json!([initial.last().unwrap()]));
+        assert_eq!(
+            final_page["entries"],
+            json!([initial.last().expect("final entry of the first horizon")])
+        );
         assert_eq!(
             final_page["page"],
             json!({"through": (count + 1) * 2, "nextAfter": (count + 1) * 2})
@@ -377,10 +390,11 @@ mod tests {
                 big,
             ]),
         )];
-        let projection = Projection::from_steps(JOURNAL, &steps, APPEND).unwrap();
+        let projection = Projection::from_steps(JOURNAL, &steps, APPEND)
+            .expect("project committed fixture steps");
         let first = projection
             .fold(1, None, Some(FoldPage::default()), MAX_FOLD_FRAME_BYTES)
-            .unwrap();
+            .expect("fold the first page within the UTF-8 limit");
         assert_eq!(first["page"], json!({"through": 4, "nextAfter": 2}));
         assert!(frame_bytes(&first) <= MAX_FOLD_FRAME_BYTES);
         let second = projection
@@ -390,7 +404,7 @@ mod tests {
                 Some(FoldPage { through: Some(4) }),
                 MAX_FOLD_FRAME_BYTES,
             )
-            .unwrap();
+            .expect("fold the remaining representable entry");
         assert_eq!(second["page"], json!({"through": 4, "nextAfter": 3}));
         assert!(frame_bytes(&second) <= MAX_FOLD_FRAME_BYTES);
         let invalid = projection
@@ -400,7 +414,7 @@ mod tests {
                 Some(FoldPage { through: Some(4) }),
                 MAX_FOLD_FRAME_BYTES,
             )
-            .unwrap_err();
+            .expect_err("one entry exceeds the entire frame budget");
         assert_eq!(invalid.0, "invalid");
     }
 }

@@ -947,7 +947,7 @@ async fn native_renderer_pages_checkpointed_history_after_worker_death() {
             Some(FoldPage::default()),
             CHANNEL_MESSAGE_LIMIT,
         )
-        .unwrap();
+        .expect("fold the first page with its recovered checkpoint watermark");
     assert_eq!(
         initial["page"],
         json!({"through": 5, "nextAfter": 3, "snapshotUpTo": 5})
@@ -960,7 +960,7 @@ async fn native_renderer_pages_checkpointed_history_after_worker_death() {
             Some(FoldPage { through: Some(5) }),
             CHANNEL_MESSAGE_LIMIT,
         )
-        .unwrap();
+        .expect("fold the remaining committed entries at the pinned horizon");
     assert_eq!(resumed["entries"][1]["kind"], "command");
     assert_eq!(resumed["page"], json!({"through": 5, "nextAfter": 5}));
 
