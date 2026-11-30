@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Tests for the V8, git-source and registry-version rules in scripts/lock-check.sh,
-# against small lockfiles.
+# Tests for the V8, SQLite, git-source and registry-version rules in scripts/lock-check.sh.
+# The cases use small lockfiles and the repository's own lockfile.
 #
 #   scripts/lock-check-test.sh
 set -euo pipefail
@@ -48,6 +48,61 @@ expect pass "a patch Cargo.lock records as unused is not built" "$(package v8 15
 expect pass "a second version listed as unbuilt" "$(package v8 150.4.0)$(package v8x 149.4.0-rc.4)" "$(unbuilt v8x 149.4.0-rc.4)"
 expect fail "an unbuilt entry the lockfile no longer holds" "$(package v8 150.4.0)" "$(unbuilt v8x 149.4.0-rc.4)"
 expect pass "the repository's own Cargo.lock and deps/v8.toml" "$(cat "${ROOT}/Cargo.lock")" "$(cat "${ROOT}/deps/v8.toml")"
+
+# expect_sqlite EXIT-STATUS NAME LOCKFILE EXPECTED-OUTPUT-LINE...
+expect_sqlite() {
+    local want="$1" name="$2" lockfile="$3" got=0 matched=1 line
+    shift 3
+    "${ROOT}/scripts/lock-check.sh" sqlite "${lockfile}" >"${WORK}/out" 2>&1 || got=$?
+    for line in "$@"; do
+        grep -Fxq -- "${line}" "${WORK}/out" || matched=0
+    done
+    if [ "${got}" -eq "${want}" ] && [ "${matched}" -eq 1 ]; then
+        echo "ok   ${name}"
+    else
+        echo "FAIL ${name}: expected status ${want} and matching output, got status ${got}"
+        sed 's/^/    /' "${WORK}/out"
+        failures=$((failures + 1))
+    fi
+}
+
+sqlite_lock="${WORK}/Cargo.lock"
+sqlite_registry="registry+https://github.com/rust-lang/crates.io-index"
+sqlite_fork="git+https://example.invalid/sqlite.git"
+sqlite="$(package libsqlite3-sys 0.39.1)"
+sqlite_pass="SQLite: one libsqlite3-sys version (0.39.1) in"
+sqlite_failure="scripts/lock-check.sh: ${sqlite_lock} must hold exactly one SQLite provider (libsqlite3-sys); found:"
+
+expect_sqlite 0 "SQLite in the repository's own Cargo.lock" "${ROOT}/Cargo.lock" "${sqlite_pass} ${ROOT}/Cargo.lock"
+
+printf '%s' "${sqlite}$(package rusqlite 0.39.0)$(unused sqlite3-src 0.7.0)" >"${sqlite_lock}"
+expect_sqlite 0 "one SQLite provider with rusqlite and an unused provider patch" "${sqlite_lock}" "${sqlite_pass} ${sqlite_lock}"
+
+printf '%s' "$(package serde 1.0.0)" >"${sqlite_lock}"
+expect_sqlite 1 "no SQLite provider" "${sqlite_lock}" "${sqlite_failure}" "    (none)"
+
+printf '%s' "${sqlite}$(package libsqlite3-sys 0.38.0)$(package rusqlite 0.39.0)" >"${sqlite_lock}"
+expect_sqlite 1 "two libsqlite3-sys versions, with rusqlite" "${sqlite_lock}" "${sqlite_failure}" \
+    "    libsqlite3-sys 0.38.0 ${sqlite_registry}" "    libsqlite3-sys 0.39.1 ${sqlite_registry}"
+
+printf '%s' "${sqlite}$(package libsqlite3-sys 0.39.1 "${sqlite_fork}")" >"${sqlite_lock}"
+expect_sqlite 1 "one libsqlite3-sys version from two sources" "${sqlite_lock}" "${sqlite_failure}" \
+    "    libsqlite3-sys 0.39.1 ${sqlite_fork}" "    libsqlite3-sys 0.39.1 ${sqlite_registry}"
+
+for provider in sqlite3-src sqlite3-sys sqlite-wasm-rs libsql-ffi; do
+    printf '%s' "${sqlite}$(package "${provider}" 0.7.0)" >"${sqlite_lock}"
+    expect_sqlite 1 "libsqlite3-sys plus ${provider}" "${sqlite_lock}" "${sqlite_failure}" \
+        "    libsqlite3-sys 0.39.1 ${sqlite_registry}" "    ${provider} 0.7.0 ${sqlite_registry}"
+done
+
+printf '%s' "$(package sqlite3-src 0.7.0)" >"${sqlite_lock}"
+expect_sqlite 1 "another SQLite provider alone" "${sqlite_lock}" "${sqlite_failure}" "    sqlite3-src 0.7.0 ${sqlite_registry}"
+
+printf '[[package]]\nname = "libsqlite3-sys"\n' >"${sqlite_lock}"
+expect_sqlite 1 "libsqlite3-sys without a version" "${sqlite_lock}" "${sqlite_failure}"
+
+expect_sqlite 1 "SQLite lockfile path through a regular file" "${sqlite_lock}/child" \
+    "scripts/lock-check.sh: cannot read SQLite package entries from ${sqlite_lock}/child"
 
 # expect_git pass|fail NAME CODEX-LOCKFILE-CONTENT LOCKFILE-CONTENT
 expect_git() {
@@ -104,5 +159,5 @@ expect_registry fail "a second version beside Codex's, unlisted" "${codex_lock}"
 expect_registry fail "a listed replacement of another version than the one locked" "${codex_lock}" "$(package libz-sys 1.1.34)" "$(exception libz-sys 1.1.33)"
 expect_registry fail "an exception that no longer differs" "${codex_lock}" "$(package libz-sys 1.1.29)" "$(exception libz-sys 1.1.33)"
 
-[ "${failures}" -eq 0 ] && echo "lock-check V8, git-source and registry rules: all cases pass"
+[ "${failures}" -eq 0 ] && echo "lock-check V8, SQLite, git-source and registry rules: all cases pass"
 exit "$([ "${failures}" -eq 0 ] && echo 0 || echo 1)"

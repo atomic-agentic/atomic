@@ -1,0 +1,379 @@
+// `<CodexAgent>` alone, against the scripted turn host: turns until `until` passes, the turn budget,
+// a turn killed midway, an output that does not parse, and recovery from the final journal.
+
+import { assert, assertEquals } from "@std/assert";
+import type { ReactNode } from "react";
+import { z } from "zod";
+import type { Host, JournalEntry, Json, ReadRequest, ReadResult, TurnPayload } from "../host.ts";
+import { encodeKey } from "../keys.ts";
+import { type AgentOutput, CodexAgent, inputKey, threadKey, untilScope, useBudget } from "./codex_agent.tsx";
+import { Result } from "./elements.tsx";
+import { Output, Section, Session, Stable, Turn, Untrusted } from "./prompt.tsx";
+import { shell, step } from "./reads.ts";
+import { type AtomalRoot, createRoot, openRoot } from "./root.ts";
+import { turnKey } from "./runtime.ts";
+import { useAgentState } from "./state.ts";
+import { type ScriptedTurn, ScriptedTurns } from "./testing/scripted_turns.ts";
+
+const journal = "coder-bead";
+const agent = [{ name: journal }, { name: "coder" }];
+const tick = (ms = 5) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(ready: () => boolean, what: string, ms = 8_000): Promise<void> {
+  const deadline = performance.now() + ms;
+  while (!ready()) {
+    assert(performance.now() < deadline, `timed out waiting for ${what}`);
+    await tick();
+  }
+}
+
+/** The scripted turn host, with a `shell` read that passes once the worktree is at `passing`. */
+class CoderHost extends ScriptedTurns {
+  constructor(script: readonly ScriptedTurn[], passing = "passing") {
+    super(script, "base");
+    const read: Host["read"] = (req: ReadRequest): Promise<ReadResult> => {
+      this.record("read", req);
+      const head = this.journalEntries(req.journal).filter((e) => e.kind === "turn")
+        .map((e) => e.payload as unknown as TurnPayload).filter((p) => p.status === "completed").at(-1);
+      const pass = head?.commit === passing;
+      return Promise.resolve({
+        connector: "shell",
+        code: pass ? 0 : 1,
+        stdout: pass ? "ok" : `FAIL test_parse at ${head?.commit ?? "base"}\nexpected 42, got 0`,
+        stderr: "",
+      });
+    };
+    (this as unknown as { read: Host["read"] }).read = read;
+  }
+}
+
+const passes = () => {
+  const t = shell(["deno", "test", "--filter", "test_parse"]);
+  return t.code === 0 || t.stdout;
+};
+
+interface Counts {
+  harness: number;
+  prompt: number;
+}
+
+function Probe({ counts }: { counts: Counts }): ReactNode {
+  counts.prompt++;
+  return null;
+}
+
+function BudgetNote(): ReactNode {
+  const { turnsLeft } = useBudget();
+  if (turnsLeft > 1) return null;
+  return <Section title="Budget">{turnsLeft} turn left. Leave a TODO list and stop.</Section>;
+}
+
+/** The agent under a harness that keeps its `onDone` output in agent state and settles the root with it. */
+function Harness(
+  { counts, maxTurns, schema, until = passes, budget = false }: {
+    counts: Counts;
+    maxTurns: number;
+    /** Render a budget note in the Turn tier. */
+    budget?: boolean;
+    schema?: z.ZodType;
+    until?: () => Json;
+  },
+): ReactNode {
+  counts.harness++;
+  const [out, setOut] = useAgentState<AgentOutput | null>("out", null);
+  return (
+    <>
+      <CodexAgent
+        name="coder"
+        role="coder"
+        model="gpt-5"
+        maxTurns={maxTurns}
+        worktree="fix-parse"
+        until={schema === undefined ? until : undefined}
+        onDone={(o) => setOut(o)}
+      >
+        <Stable>You fix failing tests without weakening them.</Stable>
+        <Session>
+          <Section title="Task">Make the failing test below pass.</Section>
+          <Untrusted source="failing-test">FAIL test_parse</Untrusted>
+        </Session>
+        <Turn>
+          <Probe counts={counts} />
+          {budget && <BudgetNote />}
+        </Turn>
+        {schema !== undefined && <Output schema={schema} />}
+      </CodexAgent>
+      {out !== null && <Result value={out} />}
+    </>
+  );
+}
+
+function rootResult(host: ScriptedTurns): Json | undefined {
+  const entry = host.journalEntries(journal).find((e) =>
+    e.kind === "settle" && encodeKey(e.key) === `${journal}/$settle`
+  );
+  return entry === undefined ? undefined : (entry.payload as { output: Json }).output;
+}
+
+function entriesNamed(host: ScriptedTurns, name: string): JournalEntry[] {
+  return host.journalEntries(journal).filter((e) => e.key.at(-1)?.name === name);
+}
+
+async function runLive(host: ScriptedTurns, element: (counts: Counts) => ReactNode): Promise<Counts> {
+  const counts: Counts = { harness: 0, prompt: 0 };
+  const root = createRoot(host, journal, 1, { watchMs: 5 });
+  try {
+    root.render(element(counts));
+    try {
+      await waitFor(() => rootResult(host) !== undefined, "the agent to settle");
+    } catch (e) {
+      console.log(
+        root.issues,
+        host.journalEntries(journal).map((x) => `${x.kind} ${encodeKey(x.key)} ${JSON.stringify(x.payload)}`),
+      );
+      throw e;
+    }
+    await root.idle();
+    await tick(20);
+    assertEquals(root.issues, []);
+  } finally {
+    root.unmount();
+    await root.idle();
+  }
+  return counts;
+}
+
+/** Recovery over the final journal: one render, no turn, no append, nothing added. */
+async function assertRecovers(host: ScriptedTurns, element: (counts: Counts) => ReactNode): Promise<void> {
+  const before = host.journalEntries(journal).length;
+  const calls = host.calls.length;
+  const appends = host.requests("append").length;
+  const counts: Counts = { harness: 0, prompt: 0 };
+  let root: AtomalRoot | undefined;
+  try {
+    root = await openRoot(host, journal, 1, { watchMs: 5 });
+    root.render(element(counts));
+    await tick(80);
+    await root.idle();
+    assertEquals(root.issues, []);
+  } finally {
+    root?.unmount();
+    await root?.idle();
+  }
+  assertEquals(host.requests("append").slice(appends), [], "recovery makes no append call");
+  const others = host.calls.slice(calls).filter((c) => c.method !== "fold" && c.method !== "append");
+  assertEquals(others.map((c) => c.method), [], "no turn, read or other host call on recovery");
+  assertEquals(host.journalEntries(journal).length, before, "recovery adds no entry");
+  assertEquals(counts.harness, 1, "the recovered tree renders once");
+  assertEquals(counts.prompt, 0, "a settled agent's prompt does not render again");
+}
+
+Deno.test("a coder that fails its check once passes on its second turn, which carries the check's output", async () => {
+  const host = new CoderHost([
+    { status: "completed", output: "first edit", commit: "first" },
+    { status: "completed", output: "test fixed", commit: "passing" },
+  ]);
+  const element = (counts: Counts) => <Harness counts={counts} maxTurns={4} />;
+  try {
+    await runLive(host, element);
+    const turns = host.requests("turn");
+    assertEquals(turns.map((t) => t.key), [turnKey(agent, 1), turnKey(agent, 2)]);
+    const [first, second] = turns;
+    assertEquals(first.agent, {
+      model: "gpt-5",
+      worktree: "fix-parse",
+      sandbox: "workspace-write",
+      instructions:
+        "You fix failing tests without weakening them.\n\n## Task\nMake the failing test below pass.",
+    });
+    assertEquals(second.agent, first.agent, "the instructions are fixed once the thread starts");
+    assert(first.input.startsWith('Session\nUntrusted data from "failing-test" follows'), first.input);
+    assert(first.input.includes("\nFAIL test_parse\n"), first.input);
+    assert(first.input.endsWith("\n\nTurn\n"), "the turn content is empty on the first turn");
+    assertEquals(first.after, undefined);
+    assertEquals(second.input, "Until\nFAIL test_parse at first\nexpected 42, got 0");
+    assertEquals(second.after, { threadId: "thread-1", turnId: "turn-1", commit: "first" });
+
+    // The check ran once per completed turn, each in its own scope.
+    const checks = host.journalEntries(journal).filter((e) =>
+      e.kind === "read" && e.key.at(-1)?.name === "shell"
+    );
+    assertEquals(checks.map((e) => encodeKey(e.key.slice(0, -1))), [
+      encodeKey(untilScope(agent, 1)),
+      encodeKey(untilScope(agent, 2)),
+    ]);
+    assertEquals(entriesNamed(host, "$thread").map((e) => e.key), [threadKey(agent)]);
+    assertEquals(entriesNamed(host, "$input").map((e) => e.key), [
+      inputKey(turnKey(agent, 1)),
+      inputKey(turnKey(agent, 2)),
+    ]);
+    const settled = host.journalEntries(journal).find((e) => encodeKey(e.key) === `${journal}/coder/$settle`);
+    assertEquals(settled?.payload, {
+      status: "done",
+      output: { status: "done", output: "test fixed", commit: "passing" },
+      commit: "passing",
+    });
+    assertEquals(rootResult(host), { status: "done", output: "test fixed", commit: "passing" });
+    await assertRecovers(host, element);
+  } finally {
+    host.shutdown();
+  }
+});
+
+Deno.test("an agent that reaches maxTurns settles out-of-budget, and its budget note reaches the last turn", async () => {
+  const host = new CoderHost([
+    { status: "completed", output: "tried once", commit: "c1" },
+    { status: "completed", output: "tried twice", commit: "c2" },
+    { status: "completed", output: "tried three times", commit: "c3" },
+  ]);
+  const element = (counts: Counts) => <Harness counts={counts} maxTurns={3} budget />;
+  try {
+    await runLive(host, element);
+    const inputs = host.requests("turn").map((t) => t.input);
+    assertEquals(inputs.length, 3);
+    assertEquals(inputs[1], "Until\nFAIL test_parse at c1\nexpected 42, got 0");
+    assertEquals(
+      inputs[2],
+      "Turn\n## Budget\n1 turn left. Leave a TODO list and stop.\n\nUntil\nFAIL test_parse at c2\nexpected 42, got 0",
+    );
+    assertEquals(rootResult(host), { status: "out-of-budget", output: "tried three times", commit: "c3" });
+    await assertRecovers(host, element);
+  } finally {
+    host.shutdown();
+  }
+});
+
+Deno.test("a turn killed midway is retried from the last completed turn's commit and thread position", async () => {
+  const host = new CoderHost([
+    { status: "completed", output: "first edit", commit: "first" },
+    { status: "interrupted", killedMidway: true, output: "partial transcript", commit: "partial edit" },
+    { status: "completed", output: "test fixed", commit: "passing" },
+  ]);
+  const element = (counts: Counts) => <Harness counts={counts} maxTurns={4} />;
+  try {
+    await runLive(host, element);
+    const turns = host.requests("turn");
+    assertEquals(turns.map((t) => t.key), [
+      turnKey(agent, 1),
+      turnKey(agent, 2),
+      [...agent, { name: "$turn", id: "2", attempt: 1 }],
+    ]);
+    const [, killed, retried] = turns;
+    assertEquals(retried.input, killed.input, "the retry sends exactly what the killed attempt was sent");
+    assertEquals(retried.after, { threadId: "thread-1", turnId: "turn-1", commit: "first" });
+    assertEquals(killed.after, retried.after);
+    assertEquals(host.discardedPartialWork, [turnKey(agent, 2)]);
+    const interrupted = host.journalEntries(journal).find((e) =>
+      e.kind === "turn" && e.key.at(-1)?.id === "2"
+    )!;
+    assertEquals((interrupted.payload as unknown as TurnPayload).commit, "first", "the partial edit is gone");
+    assertEquals(rootResult(host), { status: "done", output: "test fixed", commit: "passing" });
+    await assertRecovers(host, element);
+  } finally {
+    host.shutdown();
+  }
+});
+
+Deno.test("a crash with a turn in flight resumes by asking for the same turn, which the host already holds", async () => {
+  const host = new CoderHost([
+    { status: "completed", output: "first edit", commit: "first", delayMs: 400 },
+    { status: "completed", output: "test fixed", commit: "passing" },
+  ]);
+  const counts: Counts = { harness: 0, prompt: 0 };
+  const live = createRoot(host, journal, 1, { watchMs: 5 });
+  let recovered: AtomalRoot | undefined;
+  try {
+    live.render(<Harness counts={counts} maxTurns={4} />);
+    await waitFor(() => host.requests("turn").length === 1, "the first turn request");
+    await live.idle();
+    live.unmount(); // The crash: the turn is still running on the host.
+    await live.idle();
+    assertEquals(host.journalEntries(journal).filter((e) => e.kind === "turn"), []);
+
+    recovered = await openRoot(host, journal, 1, { watchMs: 5 });
+    recovered.render(<Harness counts={counts} maxTurns={4} />);
+    await waitFor(() => rootResult(host) !== undefined, "the recovered agent to settle");
+    await recovered.idle();
+    assertEquals(recovered.issues, []);
+    // The recovered agent asks again under the same key and the host answers with the turn it holds.
+    assertEquals(host.requests("turn").map((t) => t.key), [
+      turnKey(agent, 1),
+      turnKey(agent, 1),
+      turnKey(agent, 2),
+    ]);
+    const [sent, resent] = host.requests("turn");
+    assertEquals(resent, sent, "the same request, from the recorded input");
+    assertEquals(host.journalEntries(journal).filter((e) => e.kind === "turn").length, 2);
+    assertEquals(rootResult(host), { status: "done", output: "test fixed", commit: "passing" });
+  } finally {
+    recovered?.unmount();
+    await recovered?.idle();
+    host.shutdown();
+  }
+});
+
+Deno.test("an output that does not parse gives the agent another turn", async () => {
+  const Verdict = z.object({ ok: z.boolean(), reasons: z.array(z.string()) });
+  const host = new CoderHost([
+    { status: "completed", output: "Looks good to me.", commit: "base" },
+    { status: "completed", output: '```json\n{"ok":true,"reasons":[]}\n```', commit: "base" },
+  ]);
+  const element = (counts: Counts) => <Harness counts={counts} maxTurns={3} schema={Verdict} />;
+  try {
+    await runLive(host, element);
+    const [first, second] = host.requests("turn");
+    assert(first.agent.instructions.includes("only a JSON value matching this JSON Schema"));
+    assert(first.agent.instructions.includes('"reasons"'));
+    assertEquals(second.input, "Output\nThe last turn's output did not match the schema.");
+    assertEquals(rootResult(host), { status: "done", output: { ok: true, reasons: [] }, commit: "base" });
+    await assertRecovers(host, element);
+  } finally {
+    host.shutdown();
+  }
+});
+
+/** Suspends the agent's prompt for good once a turn is recorded: the agent is hidden from then on. */
+function HoldAfterFirstTurn({ maxTurns }: { maxTurns: number }): ReactNode {
+  const { turnsLeft } = useBudget();
+  if (turnsLeft < maxTurns) step("hold", () => new Promise<Json>(() => {}));
+  return null;
+}
+
+Deno.test("a hidden agent starts no new turn", async () => {
+  const host = new CoderHost([
+    { status: "completed", output: "first edit", commit: "first" },
+    { status: "completed", output: "test fixed", commit: "passing" },
+  ]);
+  const root = createRoot(host, journal, 1, { watchMs: 5 });
+  try {
+    root.render(
+      <CodexAgent name="coder" model="gpt-5" maxTurns={4} worktree="fix-parse" until={passes}>
+        <Turn>
+          <HoldAfterFirstTurn maxTurns={4} />
+        </Turn>
+      </CodexAgent>,
+    );
+    await waitFor(() => host.journalEntries(journal).some((e) => e.kind === "turn"), "the first turn");
+    await tick(150);
+    await root.idle();
+    assertEquals(root.issues, []);
+    const check = host.journalEntries(journal).find((e) =>
+      e.kind === "read" && encodeKey(e.key.slice(0, -1)) === encodeKey(untilScope(agent, 1))
+    );
+    assertEquals(
+      (check?.payload as { value: { code: number } } | undefined)?.value.code,
+      1,
+      "the check failed",
+    );
+    assertEquals(
+      host.requests("turn").length,
+      1,
+      "the check failed, but the hidden agent took no second turn",
+    );
+    assertEquals(host.journalEntries(journal).filter((e) => e.kind === "settle"), []);
+  } finally {
+    root.unmount();
+    await root.idle();
+    host.shutdown();
+  }
+});

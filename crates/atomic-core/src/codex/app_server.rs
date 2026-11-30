@@ -1032,6 +1032,10 @@ pub(super) struct AtomHost {
     /// How a thread another client starts, without atomic's key, is
     /// configured.
     sessions: Sessions,
+    /// The threads a test lets be forked, which atomic otherwise refuses
+    /// (see `thread_reload_refused`).
+    #[cfg(test)]
+    forkable: Mutex<std::collections::HashSet<ThreadId>>,
 }
 
 impl AppServerHost for AtomHost {
@@ -1099,9 +1103,19 @@ impl AppServerHost for AtomHost {
         Box::pin(std::future::ready(answer))
     }
 
-    fn thread_reload_refused(&self, _thread_id: Option<ThreadId>) -> Option<String> {
+    fn thread_reload_refused(&self, thread_id: Option<ThreadId>) -> Option<String> {
         // A fork, or a reload of a thread that is not running, would run on
-        // a configuration atomic did not build.
+        // a configuration atomic did not build. Only a test lets a thread
+        // through, to fork it at a recorded turn (see `tests::fork_at`).
+        #[cfg(test)]
+        {
+            let forkable = self.forkable.lock().expect("forkable threads");
+            if thread_id.is_some_and(|id| forkable.contains(&id)) {
+                return None;
+            }
+        }
+        #[cfg(not(test))]
+        let _ = thread_id;
         // `scripts/controls/thread-reload-refused.row` switches this off.
         Some(RELOAD_REFUSED.to_owned())
     }
@@ -1408,6 +1422,19 @@ impl Hosted {
         // echoes back stays off the disk, as it did before atoms ran here.
         // `scripts/controls/hosted-thread-store.row` switches this off.
         config.experimental_thread_store = in_memory_store(n);
+        // A test may keep a server's threads in Codex's local store instead,
+        // on disk in the server's home, to fork them after the server is gone.
+        #[cfg(test)]
+        {
+            let on_disk = ON_DISK
+                .lock()
+                .expect("homes kept on disk")
+                .iter()
+                .any(|kept| kept.as_path() == home);
+            if on_disk {
+                config.experimental_thread_store = ThreadStoreConfig::Local;
+            }
+        }
         let auth = server_auth(plan.endpoint, &config).await?;
         let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
             config.codex_self_exe.clone(),
@@ -1429,6 +1456,8 @@ impl Hosted {
             atoms: Mutex::new(std::collections::HashSet::new()),
             placed: Mutex::new(HashMap::new()),
             sessions,
+            #[cfg(test)]
+            forkable: Mutex::new(std::collections::HashSet::new()),
         });
         let options = AppServerRuntimeOptions {
             plugin_startup_tasks: PluginStartupTasks::Skip,
@@ -1700,6 +1729,11 @@ fn in_memory_store(n: u64) -> ThreadStoreConfig {
         id: format!("atomic-{}-{n}", std::process::id()),
     }
 }
+
+/// The homes whose servers a test has asked to keep their threads in Codex's
+/// local store, on disk, rather than in memory.
+#[cfg(test)]
+static ON_DISK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Remove the links, in `dir`, of servers that are gone: a link
 /// `app-server-<pid>-<n>.sock` of another process whose socket no longer
@@ -5231,5 +5265,502 @@ mod tests {
                 .await
                 .expect("the server answers by the project's link");
         });
+    }
+
+    /// Where the fork tests keep a server's threads.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Store {
+        /// In memory, as the hosted server keeps them.
+        Memory,
+        /// In Codex's local store, on disk in the server's home.
+        Disk,
+    }
+
+    /// The developer instructions of the thread the fork tests fork.
+    const DEVELOPER_MARK: &str = "fork-probe developer instructions.";
+
+    /// How long a fork test waits for a turn, or for its model call.
+    const TURN_PATIENCE: Duration = Duration::from_secs(60);
+
+    /// The turns of the fork tests, by name.
+    const FORK_TURNS: &[&str] = &["one", "two", "stalled", "retry-one", "retry-two"];
+
+    fn prompt_of(turn: &str) -> String {
+        format!("fork-probe prompt {turn}.")
+    }
+
+    fn answer_of(turn: &str) -> String {
+        format!("fork-probe answer {turn}.")
+    }
+
+    /// What the fork tests' model answers a call: the answer of the turn
+    /// whose prompt comes last in it, and, for the stalled turn, nothing
+    /// until `gate` exists, which no test makes.
+    fn fork_model_reply(request: &Value, gate: &Path) -> Reply {
+        let sent = request.to_string();
+        let last = FORK_TURNS
+            .iter()
+            .filter_map(|turn| sent.rfind(&prompt_of(turn)).map(|at| (at, *turn)))
+            .max();
+        match last {
+            Some((_, "stalled")) => Reply::Gated {
+                file: gate.to_owned(),
+                reply: Box::new(Reply::Text(answer_of("stalled"))),
+            },
+            Some((_, turn)) => Reply::Text(answer_of(turn)),
+            None => Reply::Text("fork-probe answer to no prompt.".into()),
+        }
+    }
+
+    /// The checks a fork test makes, each said as it is made, so that one
+    /// run reports every check that failed and what was seen on the way.
+    #[derive(Default)]
+    struct Checks(Vec<String>);
+
+    impl Checks {
+        fn check(&mut self, holds: bool, what: impl std::fmt::Display) {
+            let said = if holds { "ok" } else { "FAILED" };
+            eprintln!("fork-probe: {said}: {what}");
+            if !holds {
+                self.0.push(what.to_string());
+            }
+        }
+
+        fn all_held(self) {
+            assert!(
+                self.0.is_empty(),
+                "checks that failed:\n{}",
+                self.0.join("\n")
+            );
+        }
+    }
+
+    /// Run `turn` on an atom's thread to its end, as atomic runs a turn, and
+    /// return its id as `turn/start` answered it.
+    async fn run_source_turn(thread: &mut HostedThread, turn: &str) -> String {
+        thread
+            .await_idle(TURN_PATIENCE)
+            .await
+            .expect("the thread is idle");
+        let id = thread
+            .start_turn(&TurnSpec {
+                prompt: prompt_of(turn),
+                ..TurnSpec::default()
+            })
+            .await
+            .expect("turn/start");
+        let mut errors = Vec::new();
+        loop {
+            let event = tokio::time::timeout(TURN_PATIENCE, thread.next_event())
+                .await
+                .unwrap_or_else(|_| panic!("turn {turn} did not end: {errors:?}"))
+                .expect("the thread's next event");
+            match event.msg {
+                EventMsg::TurnComplete(done) => {
+                    assert_eq!(done.turn_id, id, "turn {turn}'s id where it ends");
+                    assert_eq!(
+                        done.last_agent_message,
+                        Some(answer_of(turn)),
+                        "turn {turn}'s answer: {errors:?}"
+                    );
+                    return id;
+                }
+                EventMsg::TurnAborted(_) => panic!("turn {turn} was aborted: {errors:?}"),
+                EventMsg::Error(error) => errors.push(error.message),
+                _ => {}
+            }
+        }
+    }
+
+    /// Run `turn` on `thread`, a thread atomic did not start (a fork), on
+    /// `server` through `client`, to its end: its id and its answer.
+    async fn run_turn_on(
+        server: &Arc<Hosted>,
+        client: &Client,
+        thread: &str,
+        turn: &str,
+    ) -> (String, Option<String>) {
+        let thread_id = ThreadId::from_string(thread).expect("the thread's id");
+        let (events, mut received) = mpsc::unbounded_channel();
+        server.host.threads.lock().expect("hosted threads").insert(
+            thread_id,
+            ThreadHooks {
+                events: Some(events),
+                attended: false,
+                calls: HashMap::new(),
+                roots: Vec::new(),
+            },
+        );
+        let started = client
+            .request(
+                "turn/start",
+                json!({
+                    "threadId": thread,
+                    "input": [{ "type": "text", "text": prompt_of(turn) }],
+                }),
+            )
+            .await
+            .expect("turn/start on the fork");
+        let id = started["turn"]["id"]
+            .as_str()
+            .expect("the turn's id")
+            .to_owned();
+        let mut errors = Vec::new();
+        let answer = loop {
+            let event: Event = tokio::time::timeout(TURN_PATIENCE, received.recv())
+                .await
+                .unwrap_or_else(|_| panic!("turn {turn} did not end: {errors:?}"))
+                .expect("the fork's events");
+            match event.msg {
+                EventMsg::TurnComplete(done) => {
+                    assert_eq!(done.turn_id, id, "turn {turn}'s id where it ends");
+                    break done.last_agent_message;
+                }
+                EventMsg::TurnAborted(_) => panic!("turn {turn} was aborted: {errors:?}"),
+                EventMsg::Error(error) => errors.push(error.message),
+                _ => {}
+            }
+        };
+        server
+            .host
+            .threads
+            .lock()
+            .expect("hosted threads")
+            .remove(&thread_id);
+        (id, answer)
+    }
+
+    /// Fork `source` on `server`, through `client`, with its history through
+    /// the turn `last_turn_id` (`thread/fork` with `lastTurnId`), letting
+    /// this one thread be forked: the fork's id, or why it was refused.
+    async fn fork_at(
+        server: &Arc<Hosted>,
+        client: &Client,
+        source: &str,
+        last_turn_id: &str,
+    ) -> anyhow::Result<String> {
+        let source_id = ThreadId::from_string(source).context("the source's id")?;
+        server
+            .host
+            .forkable
+            .lock()
+            .expect("forkable threads")
+            .insert(source_id);
+        let forked = client
+            .request(
+                "thread/fork",
+                json!({ "threadId": source, "lastTurnId": last_turn_id, "model": "synthetic" }),
+            )
+            .await?;
+        let (id, from) = (&forked["thread"]["id"], &forked["thread"]["forkedFromId"]);
+        eprintln!("fork-probe: fork of {source} through {last_turn_id}: {id}, from {from}");
+        forked["thread"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .context("thread/fork answered with no thread id")
+    }
+
+    /// The ids of the turns `thread/read` gives for `thread`, and its whole
+    /// reply as text.
+    async fn turns_of(client: &Client, thread: &str) -> (Vec<String>, String) {
+        let read = client
+            .request(
+                "thread/read",
+                json!({ "threadId": thread, "includeTurns": true }),
+            )
+            .await
+            .expect("thread/read");
+        let ids = read["thread"]["turns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|turn| turn["id"].as_str().map(str::to_owned))
+            .collect();
+        (ids, read.to_string())
+    }
+
+    /// The first model call, from call `from` on, that carries `turn`'s
+    /// prompt.
+    fn call_of(model: &FakeModel, from: usize, turn: &str) -> Option<Value> {
+        model
+            .requests()
+            .into_iter()
+            .skip(from)
+            .find(|call| call.to_string().contains(&prompt_of(turn)))
+    }
+
+    /// The kind and role of each input item of a model call.
+    fn shape_of(call: &Value) -> Vec<String> {
+        call["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                format!(
+                    "{}/{}",
+                    item["type"].as_str().unwrap_or("?"),
+                    item["role"].as_str().unwrap_or("-")
+                )
+            })
+            .collect()
+    }
+
+    /// Stop the hosted runtime with the turn still in flight.
+    async fn lose(server: &Hosted) {
+        assert!(server.stop(TURN_PATIENCE).await, "the server stopped");
+    }
+
+    /// Two turns of an atom's thread run, each id kept; the thread is forked
+    /// at the first, as a turn to be run again would be, and a turn on the
+    /// fork runs; then a turn is left midway and the thread is forked at the
+    /// last turn that completed. Each fork, and the model call of its turn,
+    /// carries the turns before the fork and nothing after.
+    async fn fork_at_a_recorded_turn(store: Store) {
+        let home = scratch(match store {
+            Store::Memory => "fork-memory",
+            Store::Disk => "fork-disk",
+        });
+        if store == Store::Disk {
+            ON_DISK
+                .lock()
+                .expect("homes kept on disk")
+                .push(home.clone());
+        }
+        let gate = home.join("never");
+        let reply = move |request: &Value| fork_model_reply(request, &gate);
+        let model = FakeModel::respond(reply).await.expect("fake model");
+        let server = hosted(&home, &model).await;
+        let endpoint = endpoint_of(&model);
+        let mut config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+            .await
+            .expect("a thread's configuration");
+        // As `converse_async` keeps an atom's thread.
+        config.developer_instructions = Some(DEVELOPER_MARK.to_owned());
+        config.ephemeral = false;
+        config.thread_unload_delay = Duration::ZERO;
+        let mut source = server
+            .start_thread(config, None, None, false, &[])
+            .await
+            .expect("an atom's thread");
+        let source_id = source.id.clone();
+        let mut checks = Checks::default();
+
+        // Two turns, each id kept as `turn/start` answers it.
+        let one = run_source_turn(&mut source, "one").await;
+        let two = run_source_turn(&mut source, "two").await;
+        eprintln!("fork-probe: {store:?}: thread {source_id}, turn one {one}, turn two {two}");
+        checks.check(one != two, "each turn has an id of its own");
+        let n = model.calls();
+        checks.check(n == 2, format!("one model call a turn, {n} in all"));
+        let first_call = model.requests()[0].clone();
+
+        // A fork at turn one, and a turn on it.
+        let client = Client::connect(&server.socket, Answers::Refuse)
+            .await
+            .expect("a client");
+        let calls = model.calls();
+        let fork = fork_at(&server, &client, &source_id, &one)
+            .await
+            .expect("a fork at turn one");
+        let (retry, answer) = run_turn_on(&server, &client, &fork, "retry-one").await;
+        let answered = answer == Some(answer_of("retry-one"));
+        checks.check(answered, format!("the fork's turn answers: {answer:?}"));
+        eprintln!(
+            "fork-probe: {store:?}: the fork's turn made {} model call(s)",
+            model.calls() - calls
+        );
+        match call_of(&model, calls, "retry-one") {
+            None => checks.check(false, "the fork's turn calls the model"),
+            Some(call) => {
+                let sent = call.to_string();
+                let (called, input) = (&call["model"], &call["input"]);
+                eprintln!("fork-probe: {store:?}: the fork's call: model {called}, input {input}");
+                checks.check(
+                    sent.contains(&prompt_of("one")) && sent.contains(&answer_of("one")),
+                    "the fork's call carries turn one",
+                );
+                checks.check(
+                    !sent.contains(&prompt_of("two")) && !sent.contains(&answer_of("two")),
+                    "the fork's call carries nothing of turn two",
+                );
+                checks.check(
+                    sent.matches(&prompt_of("retry-one")).count() == 1,
+                    "the fork's call carries its own prompt once",
+                );
+                eprintln!(
+                    "fork-probe: {store:?}: the fork's base instructions are turn one's: {}",
+                    call["instructions"] == first_call["instructions"]
+                );
+                eprintln!(
+                    "fork-probe: {store:?}: the developer instructions, in turn one's call {} \
+                     time(s), in the fork's {}",
+                    first_call.to_string().matches(DEVELOPER_MARK).count(),
+                    sent.matches(DEVELOPER_MARK).count()
+                );
+                eprintln!(
+                    "fork-probe: {store:?}: turn one's call {:?}; the fork's {:?}",
+                    shape_of(&first_call),
+                    shape_of(&call)
+                );
+            }
+        }
+        let (turns, read) = turns_of(&client, &fork).await;
+        eprintln!("fork-probe: {store:?}: the fork's turns {turns:?}");
+        checks.check(
+            read.contains(&prompt_of("one")) && read.contains(&answer_of("one")),
+            "the fork's history holds turn one",
+        );
+        checks.check(
+            !read.contains(&prompt_of("two"))
+                && !read.contains(&answer_of("two"))
+                && !turns.contains(&two),
+            "the fork's history holds nothing of turn two",
+        );
+        checks.check(
+            turns.contains(&retry),
+            "the fork's history holds its own turn",
+        );
+
+        // A turn left midway: its model call never answers.
+        let calls = model.calls();
+        source
+            .await_idle(TURN_PATIENCE)
+            .await
+            .expect("the thread is idle");
+        let stalled = source
+            .start_turn(&TurnSpec {
+                prompt: prompt_of("stalled"),
+                ..TurnSpec::default()
+            })
+            .await
+            .expect("turn/start");
+        let until = std::time::Instant::now() + TURN_PATIENCE;
+        while call_of(&model, calls, "stalled").is_none() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the stalled turn calls the model"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        eprintln!("fork-probe: {store:?}: turn {stalled} waits on the model");
+        let resumed = match store {
+            // Interrupted, its server still running.
+            Store::Memory => {
+                source.interrupt().await.expect("interrupt the turn");
+                loop {
+                    let event = tokio::time::timeout(TURN_PATIENCE, source.next_event())
+                        .await
+                        .expect("the stalled turn stops")
+                        .expect("the thread's next event");
+                    match event.msg {
+                        EventMsg::TurnAborted(aborted) => {
+                            eprintln!("fork-probe: {store:?}: {:?} aborted", aborted.turn_id);
+                            break;
+                        }
+                        EventMsg::TurnComplete(_) => panic!("the stalled turn completed"),
+                        _ => {}
+                    }
+                }
+                Arc::clone(&server)
+            }
+            // Its server lost with the model call in flight, and a server
+            // started afresh on the same home.
+            Store::Disk => {
+                lose(&server).await;
+                hosted(&home, &model).await
+            }
+        };
+        let client = Client::connect(&resumed.socket, Answers::Refuse)
+            .await
+            .expect("a client");
+        let at_stalled = fork_at(&resumed, &client, &source_id, &stalled).await;
+        eprintln!(
+            "fork-probe: {store:?}: a fork through the turn left midway: {:?}",
+            at_stalled.map_err(|e| format!("{e:#}"))
+        );
+        let calls = model.calls();
+        let fork = fork_at(&resumed, &client, &source_id, &two)
+            .await
+            .expect("a fork at turn two");
+        let (retry, answer) = run_turn_on(&resumed, &client, &fork, "retry-two").await;
+        let answered = answer == Some(answer_of("retry-two"));
+        checks.check(
+            answered,
+            format!("the second fork's turn answers: {answer:?}"),
+        );
+        match call_of(&model, calls, "retry-two") {
+            None => checks.check(false, "the second fork's turn calls the model"),
+            Some(call) => {
+                let sent = call.to_string();
+                let input = &call["input"];
+                eprintln!("fork-probe: {store:?}: the second fork's call: input {input}");
+                checks.check(
+                    ["one", "two"]
+                        .iter()
+                        .all(|t| sent.contains(&prompt_of(t)) && sent.contains(&answer_of(t))),
+                    "the second fork's call carries turns one and two",
+                );
+                checks.check(
+                    !sent.contains(&prompt_of("stalled")) && !sent.contains("turn_aborted"),
+                    "the second fork's call carries nothing of the turn left midway",
+                );
+                checks.check(
+                    !sent.contains(&prompt_of("retry-one")),
+                    "the second fork's call carries nothing of the first fork",
+                );
+                checks.check(
+                    sent.matches(&prompt_of("retry-two")).count() == 1,
+                    "the second fork's call carries its own prompt once",
+                );
+            }
+        }
+        let (turns, read) = turns_of(&client, &fork).await;
+        eprintln!("fork-probe: {store:?}: the second fork's turns {turns:?}");
+        checks.check(
+            read.contains(&prompt_of("two")) && turns.contains(&retry),
+            "the second fork's history holds turn two and its own turn",
+        );
+        checks.check(
+            !read.contains(&prompt_of("stalled")) && !turns.contains(&stalled),
+            "the second fork's history holds nothing of the turn left midway",
+        );
+
+        // Kept in memory, a thread is gone with its server: a server started
+        // afresh has nothing to fork.
+        if store == Store::Memory {
+            lose(&resumed).await;
+            let fresh = hosted(&home, &model).await;
+            let client = Client::connect(&fresh.socket, Answers::Refuse)
+                .await
+                .expect("a client");
+            let lost = fork_at(&fresh, &client, &source_id, &two).await;
+            eprintln!(
+                "fork-probe: {store:?}: a fork on a server started afresh: {:?}",
+                lost.as_ref().map_err(|e| format!("{e:#}"))
+            );
+            checks.check(
+                lost.is_err(),
+                "a thread kept in memory cannot be forked once its server is gone",
+            );
+        }
+        checks.all_held();
+    }
+
+    /// An atom's thread on the hosted server, its threads kept in memory, is
+    /// forked at a recorded turn: the fork holds that turn and those before
+    /// it and nothing after, and so does the model call of a turn on it; a
+    /// fork at the last completed turn holds nothing of a turn interrupted
+    /// midway. Once the server is gone, nothing is left to fork.
+    #[test]
+    fn a_thread_forked_at_a_recorded_turn_holds_only_what_came_before() {
+        crate::testing::on_codex_runtime(fork_at_a_recorded_turn(Store::Memory));
+    }
+
+    /// The same with the threads written to Codex's local store: its server
+    /// stops with the model call in flight, and a server started afresh on
+    /// the same home forks the thread at the last completed turn.
+    #[test]
+    fn a_thread_written_down_is_forked_at_a_recorded_turn_by_a_new_server() {
+        crate::testing::on_codex_runtime(fork_at_a_recorded_turn(Store::Disk));
     }
 }
