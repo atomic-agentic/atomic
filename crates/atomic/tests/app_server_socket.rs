@@ -774,6 +774,83 @@ async fn all_refused(client: &stock::StockClient, thread: &str, cwd: &Path, outs
     }
 }
 
+/// The request that carries `marker`, once one reaches `model`, within a
+/// minute.
+async fn request_with(model: &FakeModel, marker: &str) -> String {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let found = model
+            .requests()
+            .iter()
+            .map(serde_json::Value::to_string)
+            .find(|r| r.contains(marker));
+        if let Some(found) = found {
+            return found;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "no request carried {marker}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// On one server, a session a stock client starts in the project is sent the
+/// project's `AGENTS.md`, as Codex sends it, and an atom's thread working in
+/// the same directory is not.
+#[test]
+fn a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        const CANARY: &str = "SESSION-AGENTS-MD-CANARY";
+        let model = FakeModel::respond(|_| Reply::Text("Ready.".into()))
+            .await
+            .unwrap();
+        let (dir, state, runtime) = sandboxed("agents-md", &model);
+        let project = dir.join("project");
+        std::fs::write(project.join("AGENTS.md"), CANARY).unwrap();
+        atomic_core::runtime::host_app_server(&runtime, &[])
+            .await
+            .unwrap();
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        let started = client
+            .request("thread/start", json!({ "cwd": project, "ephemeral": true }))
+            .await;
+        let id = started["thread"]["id"].as_str().unwrap().to_owned();
+        client
+            .request(
+                "turn/start",
+                json!({ "threadId": id, "input": [{ "type": "text", "text": "Session ping." }] }),
+            )
+            .await;
+        let session = request_with(&model, "Session ping.").await;
+        assert!(
+            session.contains(CANARY),
+            "the session was not sent the project's AGENTS.md: {session}"
+        );
+        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
+            dir.join("scratch-root"),
+        ))
+        .unwrap();
+        let spec = TurnSpec {
+            prompt: "Atom ping.".into(),
+            sandbox: Sandbox::WorkspaceWrite,
+            ..TurnSpec::default()
+        };
+        let answer = atomic_core::runtime::run_turn(&runtime, &exec, &spec)
+            .await
+            .unwrap();
+        assert_eq!(answer, "Ready.");
+        let atom = request_with(&model, "Atom ping.").await;
+        assert!(
+            !atom.contains(CANARY),
+            "the atom's thread was sent the project's AGENTS.md: {atom}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 /// A session a stock client starts keeps the sandbox, the approvals and
 /// the directory atomic gave it: a later request for full access, the
 /// network, another writable root, no approvals, Codex's automatic

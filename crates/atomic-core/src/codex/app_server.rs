@@ -373,6 +373,20 @@ fn sessions(plan: &ServerPlan<'_>) -> Sessions {
     }))
 }
 
+/// What lets a session read the repository's instruction files, where an
+/// atom's thread reads none ([`no_repository_instructions`]): Codex's own
+/// default budget, and the project's trust left unset, as Codex has it for a
+/// project its configuration does not name. Codex then reads, in each
+/// directory from the project root down to the session's directory, the first
+/// of `AGENTS.override.md` and `AGENTS.md` it finds there. The person works in
+/// their own checkout, whose instructions are theirs.
+fn session_repository_instructions() -> (usize, Option<TrustLevel>) {
+    (
+        codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES,
+        None,
+    )
+}
+
 /// The directory a session works in: the one its `thread/start` names, when
 /// that resolves to a directory inside the project, else the project's root.
 fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
@@ -406,6 +420,11 @@ fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
 ///   reasoning effort, service tier, personality, base and developer
 ///   instructions and whether it is ephemeral. A request naming a model
 ///   provider other than the project's endpoint is refused.
+/// - Unlike an atom's thread, it reads the repository's own instruction
+///   files as Codex does ([`session_repository_instructions`]). It still
+///   gets no skills, no instructions from a Codex home, none of Codex's
+///   usual extensions (the server's registry is atom threads') and none of
+///   the features atomic turns off for every thread ([`ATOMIC_OFF`]).
 async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyhow::Result<Config> {
     use crate::typed::Sandbox;
     if let Some(provider) = params.model_provider.as_deref()
@@ -458,6 +477,10 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
         );
     }
     config.ephemeral = params.ephemeral.unwrap_or(false);
+    // `scripts/controls/session-repository-instructions.row` switches this off.
+    let (project_doc_max_bytes, project_trust) = session_repository_instructions();
+    config.project_doc_max_bytes = project_doc_max_bytes;
+    config.active_project.trust_level = project_trust;
     let writable = vec![cwd.clone()];
     // `scripts/controls/session-denials.row` switches this off.
     let denying = &plan.guard;
@@ -892,6 +915,9 @@ impl AppServerHost for AtomHost {
         &'a self,
         params: &'a ThreadStartParams,
     ) -> futures_util::future::BoxFuture<'a, Option<Result<Config, String>>> {
+        // Only atomic's key makes a thread an atom's; without it, it is a
+        // session. `scripts/controls/thread-key-decides-session.row` switches
+        // this off.
         let key = params.config.as_ref().and_then(|c| c.get(THREAD_KEY));
         let waiting = key
             .and_then(Value::as_str)
@@ -2980,6 +3006,13 @@ mod tests {
             }))
             .expect("params");
             let config = session_config(&plan, &asked).await.expect("a session");
+            // It reads the repository's instruction files, as Codex does,
+            // where an atom's thread reads none.
+            assert_eq!(
+                config.project_doc_max_bytes,
+                codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES
+            );
+            assert_eq!(config.active_project.trust_level, None);
             assert_eq!(config.cwd.as_path(), dir.join("project/src").as_path());
             assert_eq!(config.model.as_deref(), Some("synthetic"));
             assert_eq!(

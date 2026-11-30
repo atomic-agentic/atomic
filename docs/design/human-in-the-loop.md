@@ -64,7 +64,13 @@ each thread it starts, and shuts down any thread whose turn it stops waiting
 for, so no turn runs on unseen. The server writes no log of its own, and keeps
 its threads in memory, never on disk. Atom threads carry the session source of
 Codex's terminal client, so its resume list shows them; Codex's memories and
-the skills bundled with Codex are off for them.
+the skills bundled with Codex are off for them. A thread another client starts
+without atomic's key, a person's session, atomic configures too, with the
+sandbox and denials of an atom's thread; it reads the repository's `AGENTS.md`
+files as Codex does, but the server's extensions and instructions provider are
+atom threads', so it has no skills, no instructions from a Codex home and none
+of Codex's usual extensions. Giving it those needs the server to answer per
+thread, a change to Codex itself.
 
 Hosting the app-server gives atomic what Codex's terminal client already relies
 on:

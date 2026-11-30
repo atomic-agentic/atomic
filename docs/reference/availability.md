@@ -316,7 +316,18 @@ atomic as an atom's thread is, each time one starts: workspace-write in the
 project, no network, approvals asked of the person, and everything atoms'
 commands are denied denied (private state, credential places, scratch
 directories, the Codex home's files); such threads are refused on Windows and
-on a server an atom's turn started. `thread/fork`, and `thread/resume` of a
+on a server an atom's turn started. Unlike an atom's thread, such a session
+reads the repository's own instruction files as Codex does: in each directory
+from the project root down to its working directory, the first of
+`AGENTS.override.md` and `AGENTS.md` there. It still gets no skills (neither a
+repository's `.agents/skills` nor those bundled with Codex), no global
+instructions from a Codex home, none of the extensions Codex's own app-server
+installs (its skills catalog, goals, history notes, git attribution, automatic
+reviewer, memories, MCP plugins, web search and image generation among them),
+since the server's extensions are atom threads', and none of the Codex features
+atomic turns off for every thread: subagents, ChatGPT apps and connectors,
+plugins and tool suggestions, image generation, browser and computer use,
+realtime and in-app surfaces, remote control, web search and memories. `thread/fork`, and `thread/resume` of a
 thread that is not running, are refused there. Codex's client fetches an
 announcement as it starts and asks the model for each session's title; the
 title call is not counted in usage records yet. The server stops when its

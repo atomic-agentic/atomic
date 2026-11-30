@@ -5832,7 +5832,7 @@ where
 /// the way, reads the first file it finds named `AGENTS.override.md` or
 /// `AGENTS.md` (a configured fallback name next, and atomic configures
 /// none), sending their text to the model as user instructions. An
-/// atom's inputs are what its file declares, so no thread atomic starts gets
+/// atom's inputs are what its file declares, so no atom's thread gets
 /// any of that text: a checkout's or worktree's instruction files are
 /// untrusted input that nothing has pinned or recorded the provenance of. At
 /// the pinned rev Codex stops discovery on either of the two values below
