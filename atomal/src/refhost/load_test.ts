@@ -23,6 +23,8 @@ const minFullRateFraction = 0.5;
 const maxFullAppendMs = 2_000;
 const maxFullFoldMs = 2_000;
 const maxSnapshotEntries = 300;
+const checkFullPerformance = Deno.permissions.querySync({ name: "env", variable: "ATOMAL_LOAD" }).state ===
+    "granted" && Deno.env.get("ATOMAL_LOAD") === "1";
 
 function verifyEntries(
   entries: JournalEntry[],
@@ -81,11 +83,35 @@ function measureBareFullRate(path: string): number {
   }
 }
 
+function reportFullTail(appends: LoadResult["appends"]) {
+  const timings = appends.map(({ elapsedMs, timing }) => {
+    assert(timing, "Missing FULL append timing");
+    const { lockWaitMs, transactionMs, commitMs } = timing;
+    assert(Number.isFinite(lockWaitMs) && lockWaitMs >= 0, `Invalid lock wait: ${lockWaitMs}`);
+    assert(Number.isFinite(commitMs) && commitMs >= 0, `Invalid COMMIT duration: ${commitMs}`);
+    assert(
+      Number.isFinite(transactionMs) && transactionMs >= commitMs && lockWaitMs + transactionMs <= elapsedMs,
+      `Invalid transaction duration: ${transactionMs} for append of ${elapsedMs} ms`,
+    );
+    return { elapsedMs, lockWaitMs, transactionMs, commitMs };
+  });
+  const slowest = timings.slice(-Math.ceil(timings.length * 0.01)).reverse();
+  const maxCommitMs = Math.max(...timings.map(({ commitMs }) => commitMs));
+  console.log(`FULL tail slowest=${slowest.length}/${timings.length} maxCOMMIT=${maxCommitMs.toFixed(3)}ms`);
+  for (const { elapsedMs, lockWaitMs, transactionMs, commitMs } of slowest) {
+    console.log(
+      `  append=${elapsedMs.toFixed(3)}ms lockWait=${lockWaitMs.toFixed(3)}ms ` +
+        `throughCOMMIT=${transactionMs.toFixed(3)}ms COMMIT=${commitMs.toFixed(3)}ms`,
+    );
+  }
+}
+
 function measureAppends(processes: number, shared: boolean, synchronous?: "full") {
   return withWorkers("append-load-", 120_000, async ({ dir, path, signal, spawn }) => {
     const workers = Array.from({ length: processes }, (_, index) => `writer-${index + 1}`);
     const journals = shared ? ["shared"] : workers;
     const count = synchronous === "full" ? fullAppendsPerWorker : appendsPerWorker;
+    const measureFull = synchronous === "full" && checkFullPerformance;
     const host = openReferenceHost({ path, synchronous });
     try {
       for (const journal of journals) await host.createBead({ journal, effects: {} });
@@ -102,7 +128,7 @@ function measureAppends(processes: number, shared: boolean, synchronous?: "full"
           worker,
           shared ? journals[0] : worker,
           String(count),
-          synchronous ?? "default",
+          measureFull ? "full-timed" : synchronous ?? "default",
           ...(sharedEpoch === undefined ? [] : [String(sharedEpoch)]),
         ])
       );
@@ -115,7 +141,7 @@ function measureAppends(processes: number, shared: boolean, synchronous?: "full"
         await delay(2, undefined, { signal });
       }
 
-      const bareRate = synchronous === "full" ? measureBareFullRate(`${dir}/bare.db`) : undefined;
+      const bareRate = measureFull ? measureBareFullRate(`${dir}/bare.db`) : undefined;
       // All connections and claims are ready. Timing starts at the release of the writers.
       const started = performance.now();
       await Deno.writeTextFile(loadStart(dir), "");
@@ -127,12 +153,16 @@ function measureAppends(processes: number, shared: boolean, synchronous?: "full"
 
       const results = await Promise.all(workers.map(async (worker) => {
         const result = JSON.parse(await Deno.readTextFile(loadResult(dir, worker))) as LoadResult;
-        assertEquals(result.latencies.length, count, worker);
-        assert(result.latencies.every((latency) => Number.isFinite(latency) && latency >= 0), worker);
+        assertEquals(result.appends.length, count, worker);
+        assert(
+          result.appends.every(({ elapsedMs }) => Number.isFinite(elapsedMs) && elapsedMs >= 0),
+          worker,
+        );
         assert(Number.isSafeInteger(result.retries) && result.retries >= 0, worker);
         return result;
       }));
-      const latencies = results.flatMap(({ latencies }) => latencies).sort((a, b) => a - b);
+      const appends = results.flatMap(({ appends }) => appends).sort((a, b) => a.elapsedMs - b.elapsedMs);
+      const latencies = appends.map(({ elapsedMs }) => elapsedMs);
       const retries = results.reduce((sum, result) => sum + result.retries, 0);
       const rate = (latencies.length * 1_000) / elapsed;
       const maxLatency = latencies[latencies.length - 1];
@@ -150,10 +180,11 @@ function measureAppends(processes: number, shared: boolean, synchronous?: "full"
         verifyEntries(fold.entries, journal, fold.epoch, shared ? workers : [journal], count);
       }
       if (bareRate !== undefined) {
+        reportFullTail(appends);
         const minimum = bareRate * minFullRateFraction;
         assert(rate >= minimum, `FULL append rate ${rate}/s is below ${minimum}/s`);
         assert(maxLatency <= maxFullAppendMs, `Slowest FULL append took ${maxLatency} ms`);
-      } else if (!shared && processes === 4) {
+      } else if (synchronous !== "full" && !shared && processes === 4) {
         assert(rate >= minFourWorkerRate, `Four-worker append rate ${rate}/s`);
       }
     } finally {
@@ -175,14 +206,14 @@ Deno.test({
   fn: () => measureAppends(4, true),
 });
 
-// Held out of the default run: its rate and latency bounds depend on how busy the disk is, and on a
-// loaded machine they often fail. It returns once measurement is split from correctness.
+const fullLoadName = `four FULL writers record ${
+  4 * fullAppendsPerWorker
+} unique, ordered appends under their epochs`;
 Deno.test({
-  name: `FULL append load with 4 writers, ${fullAppendsPerWorker} appends each ` +
-    `(≥ ${
-      minFullRateFraction * 100
-    }% of bare FULL rate over ${bareCommits} commits, max ≤ ${maxFullAppendMs} ms)`,
-  ignore: true,
+  name: checkFullPerformance
+    ? `${fullLoadName} (≥ ${minFullRateFraction * 100}% of bare FULL rate over ${bareCommits} commits, ` +
+      `max ≤ ${maxFullAppendMs} ms)`
+    : fullLoadName,
   fn: () => measureAppends(4, false, "full"),
 });
 

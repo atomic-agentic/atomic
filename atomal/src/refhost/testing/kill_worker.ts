@@ -1,8 +1,9 @@
 import { dirname } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { type Epoch, HostError } from "../../host.ts";
-import { openReferenceHost, WriteBusyError } from "../sqlite_host.ts";
+import { defaultModules, openReferenceHost, WriteBusyError } from "../sqlite_host.ts";
 import { type Computation, makePlan, runAgent } from "./scripted_agent.ts";
 
 export const computationLog = (dir: string, worker: string) => `${dir}/${worker}.computations`;
@@ -64,9 +65,49 @@ export async function fileExists(path: string): Promise<boolean> {
   }
 }
 
+interface WriteTiming {
+  lockWaitMs: number;
+  transactionMs: number;
+  commitMs: number;
+}
+
 export interface LoadResult {
-  latencies: number[];
+  appends: { elapsedMs: number; timing?: WriteTiming }[];
   retries: number;
+}
+
+function observeWriteTiming(db: DatabaseSync): () => WriteTiming {
+  const exec = db.exec.bind(db);
+  let lockStarted: number | undefined;
+  let lockAcquired: number | undefined;
+  let timing: WriteTiming | undefined;
+  // Wrap the worker's connection so the host uses its usual polling, SQL and post-commit pause.
+  db.exec = (sql) => {
+    if (sql === "BEGIN IMMEDIATE") {
+      lockStarted ??= performance.now();
+      exec(sql);
+      lockAcquired = performance.now();
+    } else if (sql === "COMMIT" && lockStarted !== undefined && lockAcquired !== undefined) {
+      const commitStarted = performance.now();
+      exec(sql);
+      const committed = performance.now();
+      timing = {
+        lockWaitMs: lockAcquired - lockStarted,
+        transactionMs: committed - lockAcquired,
+        commitMs: committed - commitStarted,
+      };
+    } else {
+      exec(sql);
+    }
+  };
+  return () => {
+    if (timing === undefined) throw new Error("Missing BEGIN IMMEDIATE or COMMIT timing for append");
+    const measured = timing;
+    lockStarted = undefined;
+    lockAcquired = undefined;
+    timing = undefined;
+    return measured;
+  };
 }
 
 async function load(
@@ -74,11 +115,21 @@ async function load(
   worker: string,
   journal: string,
   count: number,
-  synchronous?: "full",
+  mode: "default" | "full" | "full-timed",
   sharedEpoch?: Epoch,
 ) {
   const dir = dirname(path);
-  const host = openReferenceHost({ path, synchronous });
+  let timingDb: DatabaseSync | undefined;
+  const modules = mode === "full-timed"
+    ? [...defaultModules, {
+      name: "load-timing",
+      open({ db }) {
+        timingDb = db;
+        return { methods: {} };
+      },
+    }] satisfies typeof defaultModules
+    : defaultModules;
+  const host = openReferenceHost({ path, synchronous: mode === "default" ? undefined : "full" }, modules);
   try {
     let epoch = sharedEpoch;
     if (epoch === undefined) {
@@ -89,7 +140,8 @@ async function load(
     await Deno.writeTextFile(loadReady(dir, worker), "");
     while (!await fileExists(loadStart(dir))) await delay(2);
 
-    const result: LoadResult = { latencies: [], retries: 0 };
+    const takeTiming = timingDb && observeWriteTiming(timingDb);
+    const result: LoadResult = { appends: [], retries: 0 };
     for (let index = 0; index < count; index++) {
       const start = performance.now();
       for (let attempt = 0;; attempt++) {
@@ -110,7 +162,8 @@ async function load(
           await delay(3);
         }
       }
-      result.latencies.push(performance.now() - start);
+      const elapsedMs = performance.now() - start;
+      result.appends.push({ elapsedMs, timing: takeTiming?.() });
     }
     await Deno.writeTextFile(loadResult(dir, worker), JSON.stringify(result));
   } finally {
@@ -215,13 +268,15 @@ export async function withWorkers(
 if (import.meta.main) {
   if (Deno.args[0] === "--load") {
     const [, path, worker, journal, count, mode, sharedEpoch] = Deno.args;
-    if (mode !== "default" && mode !== "full") throw new Error(`Invalid load sync mode: ${mode}`);
+    if (mode !== "default" && mode !== "full" && mode !== "full-timed") {
+      throw new Error(`Invalid load sync mode: ${mode}`);
+    }
     await load(
       path,
       worker,
       journal,
       Number(count),
-      mode === "full" ? mode : undefined,
+      mode,
       sharedEpoch === undefined ? undefined : Number(sharedEpoch),
     );
   } else {
