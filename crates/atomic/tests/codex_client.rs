@@ -1210,6 +1210,160 @@ fn a_second_bare_atomic_opens_codexs_client_on_the_holders_app_server() {
     );
 }
 
+/// What of a running `atomic`'s app-server is in the project's state
+/// directory `state`: the socket the project's link names, which must be
+/// there, and the server's own links, `app-server-<pid>-<n>.sock`.
+fn app_server_files(state: &Path, pid: u32) -> (PathBuf, Vec<PathBuf>) {
+    let socket = std::fs::read_link(state.join("app-server.sock")).expect("the project's link");
+    assert!(
+        std::fs::symlink_metadata(&socket).is_ok(),
+        "the socket {} is there",
+        socket.display()
+    );
+    (socket, own_links(state, pid))
+}
+
+/// The links process `pid`'s app-servers keep in `state` by their own names.
+fn own_links(state: &Path, pid: u32) -> Vec<PathBuf> {
+    let own = format!("app-server-{pid}-");
+    std::fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&own))
+        })
+        .collect()
+}
+
+/// `command` with SIGINT and SIGTERM at their defaults, as a terminal gives
+/// them: a test run as a background job inherits SIGINT ignored, and atomic
+/// keeps ignoring a stop signal it was started ignoring.
+fn with_stop_signals(mut command: Command) -> Command {
+    // SAFETY: signal is async-signal-safe, and only resets two dispositions
+    // in the child before it executes atomic.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            for signal in [libc::SIGINT, libc::SIGTERM] {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+/// Whether nothing is at `path`, not even a dangling link.
+fn gone(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// `atomic serve` and bare `atomic` on a terminal stop on SIGTERM and on
+/// SIGINT by atomic's own shutdown, and exit 0: the execution lock released,
+/// the console's record removed, and nothing of the app-server left behind,
+/// neither its socket nor any link to it.
+#[test]
+fn serve_and_bare_atomic_stop_their_app_server_on_a_signal() {
+    let rt = runtime();
+    let model = rt
+        .block_on(FakeModel::respond(|_| Reply::Text(ANSWER.into())))
+        .unwrap();
+    for (name, bare, signal) in [
+        ("serve-term", false, libc::SIGTERM),
+        ("serve-int", false, libc::SIGINT),
+        ("bare-term", true, libc::SIGTERM),
+        ("bare-int", true, libc::SIGINT),
+    ] {
+        let p = Project::new(&format!("stop-{name}"));
+        let state = p.state(&model);
+        let private = p.private(&model);
+        let lock = private.join("runtime.lock");
+        let record = private.join("console.json");
+        let (pid, socket, links, held, recorded, code, said) = if bare {
+            let mut session = Session::start(with_stop_signals(p.atomic(&model, &[])));
+            let opening = "atomic: opening Codex's terminal client on this project's app-server";
+            let ready = session.wait_until(Duration::from_secs(90), |text| {
+                text.find(opening).is_some_and(|at| {
+                    text[at..].contains("synthetic") || text[at..].contains("To get started")
+                })
+            });
+            session.keep(&p.dir.join("screen.txt"));
+            assert!(ready, "{name}: the client opened: {}", session.text());
+            let pid = session.process.id();
+            let (socket, links) = app_server_files(&state, pid);
+            let (held, recorded) = (lock_held(&lock), record.exists());
+            // SAFETY: signalling a child this test started and has not reaped.
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+            session.wait_until(Duration::from_secs(60), |_| false);
+            session.keep(&p.dir.join("screen.txt"));
+            let code = session.status.and_then(|s| s.code());
+            (pid, socket, links, held, recorded, code, session.text())
+        } else {
+            let mut serve = with_stop_signals(p.atomic(&model, &["serve"]))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let guard = watchdog(serve.id(), Duration::from_secs(120));
+            let mut reader = std::io::BufReader::new(serve.stderr.take().unwrap());
+            let mut said = String::new();
+            while !said.contains("serving until stopped") {
+                let mut line = String::new();
+                let n = std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                assert!(
+                    n > 0,
+                    "{name}: atomic serve stopped before it served: {said}"
+                );
+                said.push_str(&line);
+            }
+            let pid = serve.id();
+            let (socket, links) = app_server_files(&state, pid);
+            let (held, recorded) = (lock_held(&lock), record.exists());
+            // SAFETY: signalling a child this test started and has not reaped.
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+            std::io::Read::read_to_string(&mut reader, &mut said).unwrap();
+            let status = serve.wait().unwrap();
+            guard.store(true, std::sync::atomic::Ordering::SeqCst);
+            (pid, socket, links, held, recorded, status.code(), said)
+        };
+        assert!(
+            held && recorded,
+            "{name}: while it ran, the lock was held and the console recorded"
+        );
+        assert!(!links.is_empty(), "{name}: the server's own link was there");
+        assert_eq!(code, Some(0), "{name}: {said}");
+        assert!(said.contains("atomic serve: stopping;"), "{name}: {said}");
+        assert!(!lock_held(&lock), "{name}: the lock was released");
+        assert!(gone(&record), "{name}: the console's record was removed");
+        assert!(
+            gone(&state.join("app-server.sock")),
+            "{name}: the project's link to the app-server is still there"
+        );
+        assert!(
+            gone(&socket),
+            "{name}: the socket {} is still there",
+            socket.display()
+        );
+        for link in &links {
+            assert!(
+                gone(link),
+                "{name}: the server's link {} is still there",
+                link.display()
+            );
+        }
+        assert!(
+            own_links(&state, pid).is_empty(),
+            "{name}: {:?}",
+            own_links(&state, pid)
+        );
+    }
+}
+
 /// Bare `atomic` whose standard input or output is not a terminal opens no
 /// client: it serves the project with the console until stopped, as before.
 #[test]

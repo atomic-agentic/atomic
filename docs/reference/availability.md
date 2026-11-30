@@ -118,7 +118,10 @@ and `criteria clear` removes the list. Imported Beads acceptance prose is
 stored separately and is never executed as a criterion. The staged graph work
 loop runs each executable item criterion after the author and before reviewers
 or publication. Test and HTTP criteria require a runner that has verified
-confinement and hides other projects’ scratch directories. A failed criterion
+confinement and hides other projects’ scratch directories. On macOS a test
+criterion runs under Seatbelt; an HTTP criterion is refused there before curl
+starts, as every command that declares hosts is on macOS for now, and
+counts as failed. A failed criterion
 enters a bounded repair round. Diagnostic text is redacted before atomic
 checkpoints it or passes it to the repair model.
 On criterion failure or before a human review gate, that loop records a
@@ -198,21 +201,23 @@ the operator starts a new run; completed review turns remain checkpointed.
 `atomic config --explain` and a local foreground `atomic serve` are built.
 For v0.3, `atomic serve`, and bare `atomic` in a project, serve the local web
 console from the binary on loopback (`atomic serve` not on a shared store unless
-`--console-addr` is given; bare `atomic` on any store), its Decisions screen
-on the project's own gates, questions and parks and its other pages on sample
-records for now
+`--console-addr` is given; bare `atomic` on any store), its Overview, Runs,
+Timeline, Decisions, Work graph and Goals screens on the project's own runs, gates, questions and parks and its
+other pages on sample records for now
 ([CLI reference](cli.md#the-local-console)). A link printed on atomic's own
 terminal opens a browser session once, within 10 minutes, and the session
 lapses after 12 idle hours; everything under `/api/v0/` needs that session's
 cookie and the page key the console's own tab holds, and a write also the
-console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (one at a time), gates, parks,
+console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (listed, and one at a time), gates, parks,
 the work graph (ready, show, search), goals and the resolved configuration in
 the matching `--json` commands' shapes, with conditional GET; there is no
-endpoint yet for a list of runs, definitions or eval reports. On Linux, with
+endpoint yet for definitions or eval reports; `atomic runs list` and
+`/api/v0/runs` list the project's runs. On Linux, with
 the operator's credential enrolled, its Decisions screen approves, rejects,
 answers and releases through the same path as `atomic gates` and `atomic parks
 release`; elsewhere its controls are shown disabled with the reason. Its
-screens other than Decisions on the project's own records are not built yet.
+Atoms and workflows, Evals and Configuration screens on the project's own
+records are not built yet; the timeline links to no trace backend yet.
 For v0.3, `atomic exec` is built on Linux and macOS: Codex's non-interactive
 mode, linked unmodified, on one prompt in the working directory under session
 permissions, with Codex's flags, `--json` event stream and exit codes
@@ -384,7 +389,7 @@ Windows until they keep an operator credential.
 
 Codex atoms can run on a ChatGPT sign-in (`atomic model login`, `model status`,
 `model logout`), kept in the OS keyring or the opt-in credential file store, on Linux
-only, for the developer's own runs: a shared store and `atomic serve` refuse it.
+and macOS, for the developer's own runs: a shared store and `atomic serve` refuse it.
 Lite atoms need a model endpoint and say so.
 
 A project's artifact store takes a lock in its private state while it is
@@ -473,8 +478,12 @@ a command, or another program atomic starts. On Linux, atomic uses
 it has neither, atomic does not start, and the helper does not start the
 command. Codex's process launcher also marks, as far as it can, what a turn's
 commands would inherit close-on-exec. On macOS atomic marks them from
-the list in `/dev/fd`. Tests on macOS show that an exec atom's command
-holds none of them, run on atomic's own backend or through a runner. That a
+the list in `/dev/fd`. With no sandbox helper there to close them, it also
+marks every descriptor its process holds close-on-exec in each exec command's
+child, before `sandbox-exec` starts, so a program that embeds atomic's
+libraries does not leak its own descriptors either.
+Tests on macOS show that an exec atom's command holds none of them, run on
+atomic's own backend or through a runner, or confined by a library caller. That a
 turn's commands hold none on macOS is not yet tested. Windows, where a process
 inherits handles rather than descriptors, is not covered. A turn's commands run with no
 login shell; a `workspace-write` turn's `HOME` (and `ZDOTDIR`) is a private
@@ -612,8 +621,11 @@ suite shows neither an exec atom's command nor a turn's finds atomic's
 credentials there. A command whose atom declares
 hosts is refused on macOS for now: there atomic cannot yet tell its
 connections from another command's, so it gives it no proxy. On Windows,
-atomic refuses standalone exec commands. Both platforms refuse credentialed
-gate decisions.
+atomic refuses standalone exec commands and credentialed gate decisions. On
+macOS, operator credentials are kept in the login keychain or the opt-in file
+store, and the macOS sandbox suites show that neither an exec command nor a
+turn's command can read a keychain item, the keychain files or the file
+store.
 
 An exec atom's command hands large results over by reference: it writes a
 file to its outputs directory and names it in its output, and the next step's

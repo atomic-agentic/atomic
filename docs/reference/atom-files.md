@@ -97,7 +97,11 @@ atomic stops before such a step runs, saying what it needs and recording
 nothing, so the run continues once resumed where the sandbox can start; atoms
 that run no commands, such as lite atoms, run as usual. On macOS an exec atom's
 command runs under Seatbelt, the macOS sandbox; on Windows exec commands are
-refused.
+refused. On macOS any process of your user, another atom's command among them,
+can read a running command's arguments and environment, and Seatbelt does not
+stop it: keep secrets out of an exec atom's `command` and `env`, which are in
+the atom file anyway. atomic itself hands a confined command no secret there,
+and refuses one it would have to.
 
 A step runs at least once, and Atomic cannot see what a command does to other
 systems. If execution is interrupted after the command started and before its
@@ -501,7 +505,8 @@ configuration directory, nor the file behind a link in it, nor the places in
 your real home directory where credentials are kept: `.ssh`, `.aws`, `.netrc`, `.codex`, `.config/gcloud`,
 `.azure`, `.kube`, `.docker/config.json`, `.gnupg`, `.npmrc`, `.pypirc`,
 `.git-credentials`, `.config/gh`, cargo's `credentials` files,
-`.password-store`, `.local/share/keyrings`, and the shell startup, logout
+`.password-store`, `.local/share/keyrings`, macOS's `Library/Keychains`, and
+the shell startup, logout
 and history files of bash, zsh and fish, among others; nor read or write
 your browsers' profiles and caches, which hold every site's cookies (the
 local console's session among them) and the pages they cached:
