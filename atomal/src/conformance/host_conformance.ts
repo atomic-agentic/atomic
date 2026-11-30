@@ -54,6 +54,8 @@ export interface HostFactory {
   create(opts: Options): Promise<HostUnderTest>;
   /** A group absent from this set is registered with `ignore`. */
   serves: ReadonlySet<Group>;
+  /** Cases of a served group this host is known to fail, by behavior, registered with `ignore`. */
+  skip?: ReadonlySet<string>;
 }
 
 const journal = "conformance";
@@ -199,7 +201,7 @@ export function hostConformance(factory: HostFactory): void {
     const groups = typeof group === "string" ? [group] : group;
     Deno.test({
       name: `${factory.name}: ${groups[0]}: ${behavior}`,
-      ignore: groups.some((group) => !factory.serves.has(group)),
+      ignore: groups.some((group) => !factory.serves.has(group)) || factory.skip?.has(behavior) === true,
       async fn(context) {
         const fixture = await factory.create(options);
         try {

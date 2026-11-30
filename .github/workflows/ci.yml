@@ -45,10 +45,11 @@ env:
   CARGO_NET_RETRY: "10"
 
 jobs:
-  # This branch runs only what the renderer child needs: its test, with the
-  # test build's features and cache, and Clippy over the workspace.
-  renderer-child:
-    name: Renderer child
+  # This branch runs only what the journal host needs: the renderer child's
+  # test and the host's, the conformance cases for the journal and claims
+  # against the built binary, and Clippy over the workspace.
+  rust-host:
+    name: Rust host
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -59,15 +60,36 @@ jobs:
           target-cache: test
       - name: Every test target in one shard
         run: scripts/test-shards.py check-table
-      - name: Renderer child test
+      - name: Renderer child and journal host tests
+        id: rust-tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: cargo test --workspace --locked --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests --no-fail-fast --test renderer_child -- --nocapture
+        run: cargo test --workspace --locked --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests --no-fail-fast --test renderer_child --test host_spike -- --nocapture
+      - name: Deno
+        if: ${{ !cancelled() }}
+        run: |
+          curl -fsSL -o "${RUNNER_TEMP}/deno.zip" https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-unknown-linux-gnu.zip
+          echo "e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609  ${RUNNER_TEMP}/deno.zip" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/deno"
+          unzip -o -q "${RUNNER_TEMP}/deno.zip" -d "${RUNNER_TEMP}/deno"
+          echo "${RUNNER_TEMP}/deno" >>"${GITHUB_PATH}"
+      - name: Conformance against the reference host as a process
+        if: ${{ !cancelled() }}
+        working-directory: atomal
+        run: deno test --allow-run --allow-read --allow-write --allow-env src/conformance/process_host_test.ts
+      - name: Conformance against atomic __atomic-host-spike
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: atomal
+        env:
+          ATOMIC_HOST_BIN: ${{ github.workspace }}/target/debug/atomic
+        run: |
+          test -x "${ATOMIC_HOST_BIN}" || cargo build --locked -p atomic-agentic --bin atomic
+          deno test --allow-run --allow-read --allow-write --allow-env src/conformance/process_host_test.ts
       - name: Formatting
         if: ${{ !cancelled() }}
         run: cargo fmt --all --check
 
-  renderer-child-clippy:
-    name: Renderer child Clippy
+  rust-host-clippy:
+    name: Rust host Clippy
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
