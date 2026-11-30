@@ -1,0 +1,1 @@
+bridge-ipv6-held|crates/atomic-core/src/network/bridge.rs|            Ok(other) => return Ok((listener, Some(other))),|            Ok(_other) => return Ok((listener, None)), // CONTROL_OFF: the port on ::1 is let go|-p atomic-agentic-core --lib -- network::bridge::tests::the_bridges_port_on_ipv6_loopback_passes_nothing
