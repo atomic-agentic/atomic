@@ -791,6 +791,44 @@ const HUMAN_ONLY: &[&str] = &[
     "trust_raise",
 ];
 
+/// Words in the name of every human-only action, under any namespace, as
+/// the graph tools' test checks an atom's thread for them.
+const ADMIN_WORDS: &[&str] = &[
+    "admin",
+    "gate",
+    "approve",
+    "reject",
+    "decide",
+    "cancel",
+    "retry",
+    "fork",
+    "pause",
+    "take_over",
+    "takeover",
+    "settle",
+    "outcome",
+    "resend",
+    "policy",
+    "trust",
+];
+
+/// [`offered_tools`] reads an MCP server's tools under its namespace and
+/// Codex's own under none, so the checks over its list see both.
+#[test]
+fn offered_tools_reads_namespaced_and_plain_tools() {
+    let request = json!({"tools": [
+        {"type": "function", "name": "exec_command"},
+        {"type": "namespace", "name": "mcp__atomic", "tools": [{"name": "graph_ready"}]},
+    ]});
+    assert_eq!(
+        offered_tools(&request),
+        vec![
+            (None, "exec_command".to_owned()),
+            (Some("mcp__atomic".to_owned()), "graph_ready".to_owned()),
+        ]
+    );
+}
+
 /// Each tool `request` offers the model, as `(namespace, name)`: an MCP
 /// server's tools under its namespace, Codex's own under none.
 fn offered_tools(request: &serde_json::Value) -> Vec<(Option<String>, String)> {
@@ -864,19 +902,29 @@ fn a_sessions_model_is_offered_no_admin_tool() {
                 || name == "shell"),
             "no shell tool in {offered:?}"
         );
+        for (namespace, name) in &offered {
+            let listed = format!("{}{name}", namespace.as_deref().unwrap_or_default());
+            for admin in ADMIN_WORDS {
+                assert!(
+                    !listed.contains(admin),
+                    "{listed} is offered to a session's model"
+                );
+            }
+            assert!(
+                namespace.as_deref() != Some("mcp__atomic"),
+                "atomic's tools are offered to a session's model: {offered:?}"
+            );
+        }
+        // Nor any tool atomic-admin serves, or will, by its own name.
         let names: Vec<&str> = atomic_core::admin::TOOLS
             .iter()
             .map(|tool| tool.name)
             .chain(HUMAN_ONLY.iter().copied())
             .collect();
-        for (namespace, name) in &offered {
+        for (_, name) in &offered {
             assert!(
                 !names.contains(&name.as_str()),
-                "{namespace:?} {name} is offered to a session's model"
-            );
-            assert!(
-                namespace.as_deref() != Some("mcp__atomic"),
-                "atomic's tools are offered to a session's model: {offered:?}"
+                "{name} is offered to a session's model"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

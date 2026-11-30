@@ -631,7 +631,7 @@ workflow whose Codex atom declares `approvals: attended` and runs a command:
    `atomic run <workflow>`, which hosts the project's app-server while it runs.
    In a second terminal, run `codex --remote unix://<state>/app-server.sock`,
    where `<state>` is what `atomic debug state-dir` prints. Open `/resume` and pick
-   the atom's thread, named `<step> · <item>`: its transcript so far is shown.
+   the atom's thread, named `<step> · <run id>`: its transcript so far is shown.
    When the command's approval appears, approve it once. The step finishes,
    `atomic runs show <run-id>` shows it done, and what the command wrote is in
    the atom's workspace only.

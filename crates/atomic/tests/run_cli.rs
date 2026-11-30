@@ -3654,10 +3654,11 @@ fn serve_started_after_a_kill_recovers_the_run_and_finishes_it() {
 
 /// A client attached to a supervised `atomic serve` exits while the serve
 /// runs a run's step, and the workflow carries on. The run is killed after
-/// its first model step; `atomic serve` recovers it, and the next step's
-/// model call is held. A stock Codex client attaches at the project's link,
-/// is answered there, and exits; only then is the held call answered, and
-/// the run finishes, the serve still running.
+/// its first model step; `atomic serve` recovers it, and the next step, a
+/// Codex atom, runs as a thread on the serve's app-server, its model call
+/// held. A stock Codex client attaches at the project's link, follows that
+/// thread, and closes its connection while the call is held; only then is
+/// the call answered, and the run finishes, the serve still running.
 // needs_sandbox
 #[cfg(any(not(target_os = "linux"), feature = "sandbox-tests"))]
 #[test]
@@ -3671,19 +3672,39 @@ fn a_client_attached_to_serve_exits_and_the_workflow_carries_on() {
         let model = FakeModel::respond({
             let release = release.clone();
             move |request| {
-                if request.to_string().contains(SUMMARIZE) {
+                let text = request.to_string();
+                if text.contains(SUMMARIZE) {
                     Reply::Gated {
                         file: release.clone(),
                         reply: Box::new(Reply::Text(SUMMARY.into())),
                     }
-                } else {
+                } else if text.contains("Rank the note") {
                     Reply::Text(RANK.into())
+                } else {
+                    Reply::Text("A title".into())
                 }
             }
         })
         .await
         .expect("fake model");
         let project = project(&dir);
+        // The held step as a Codex atom, so it runs as a thread a client can
+        // follow.
+        write_atom(
+            &project,
+            "summarize-thread",
+            "description: 'summarize-thread', kind: 'codex', sandbox: 'read-only'",
+            "Write one line for the triage board.\nTitle: {input.title}\nPriority: {input.priority}",
+            object(json!({"title": {"type": "string"}, "priority": {"type": "integer"}})),
+            object(json!({"line": {"type": "string"}})),
+        );
+        std::fs::write(
+            project.join("workflows/triage-thread.workflow.yaml"),
+            TRIAGE
+                .replace("name: triage", "name: triage-thread")
+                .replace("atom: summarize-note", "atom: summarize-thread"),
+        )
+        .expect("workflow");
         let state = state_dir(&dir, &project);
         let env = model_env(&model.base_url());
         let (d, p, e) = (dir.clone(), project.clone(), env.clone());
@@ -3691,7 +3712,14 @@ fn a_client_attached_to_serve_exits_and_the_workflow_carries_on() {
             atomic(
                 &d,
                 &p,
-                &["run", "triage", "--run-id", "attached-1", "--data", NOTE],
+                &[
+                    "run",
+                    "triage-thread",
+                    "--run-id",
+                    "attached-1",
+                    "--data",
+                    NOTE,
+                ],
                 &with(&e, &[("ATOMIC_FAILPOINT", "pipeline:after:rank")]),
                 "",
             )
@@ -3727,14 +3755,18 @@ fn a_client_attached_to_serve_exits_and_the_workflow_carries_on() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
-        // A client attaches to the serve's app-server, is answered, and
-        // exits while the step's model call is still held.
+        // A client attaches to the serve's app-server, follows the step's
+        // thread, and closes its connection while the thread's model call
+        // is still held.
         let link = state.join(atomic_core::codex::APP_SERVER_LINK);
         atomic_core::testing::stock::wait_for(&link).await;
         let client = atomic_core::testing::stock::StockClient::attach(&link).await;
-        let listed = client.request("thread/list", json!({})).await;
-        assert!(listed["data"].is_array(), "the serve answered: {listed}");
-        drop(client);
+        let followed = client.follow("summarize · attached-1").await;
+        assert!(
+            !followed.is_empty(),
+            "the client followed the step's thread"
+        );
+        client.close().await;
         let rt = project_store(&state).await;
         assert_ne!(
             rt.status("attached-1").await.expect("status"),
