@@ -7,11 +7,13 @@
 //! a host its atom does not declare, by name. A script outside the project
 //! does not run.
 //!
-//! Needs bubblewrap and unprivileged user namespaces, so it runs with the
-//! `sandbox-tests` feature; with the feature on, a sandbox that cannot start
-//! fails the test.
+//! With `sandbox-tests`, this uses bubblewrap on Linux and Seatbelt on macOS.
+//! A sandbox that cannot start fails the test.
 
-#![cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "sandbox-tests"
+))]
 #![recursion_limit = "512"]
 
 mod support;

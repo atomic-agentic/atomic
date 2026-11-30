@@ -1,0 +1,1 @@
+eval-reports-dir-private|crates/atomic/src/eval_reports.rs|        if mode & 0o077 != 0 {|        if false && mode & 0o077 != 0 { // CONTROL_OFF|-p atomic-agentic --test eval_cli -- an_eval_tightens_its_directory_and_sweeps_what_a_dead_eval_left

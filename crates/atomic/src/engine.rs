@@ -185,12 +185,13 @@ pub fn exec_backend(
     // backend states here is what runs plan on, and connecting reclaims
     // what attempts of dead processes left.
     let local = local_backend(state);
-    // Exec atoms' commands run under the same sandbox helper as turns'
-    // commands, denied atomic's private state. Elsewhere than Linux this is
-    // not verified, and they run unconfined (see the availability notes).
-    // They may write their scratch directory and their run's own build
-    // caches, which each workspace names, and nothing shared between runs.
-    #[cfg(target_os = "linux")]
+    // Exec atoms' commands run under Codex's sandbox, as turns' commands do,
+    // denied atomic's private state: on Linux through the sandbox helper,
+    // on macOS through Seatbelt. Elsewhere they run unconfined (see the
+    // availability notes). They may write their scratch directory and their
+    // run's own build caches, which each workspace names, and nothing
+    // shared between runs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let local = local.confined(std::sync::Arc::new(
         atomic_core::codex::ExecSandbox::new(
             paths,
@@ -200,7 +201,7 @@ pub fn exec_backend(
         .and_then(|sandbox| sandbox.limiting_connections(connections_per_command))
         .context("confine exec atoms' commands")?,
     ));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = (paths, connections_per_command);
     match runner {
         RunnerKind::Local => atomic_exec::Backend::connect(local),
@@ -466,6 +467,9 @@ pub struct Engine {
     /// The runtime its Codex atoms run on, whose app-server
     /// [`Engine::host_app_server`] starts.
     codex: CodexRuntime,
+    /// What every backend of the project denies its commands, which a
+    /// session another client starts on that server is denied too.
+    denied_scratch: Vec<std::path::PathBuf>,
 }
 
 impl Engine {
@@ -474,7 +478,12 @@ impl Engine {
     /// `atomic_core::codex::APP_SERVER_LINK`) for as long as this process
     /// runs.
     pub async fn host_app_server(&self) -> anyhow::Result<()> {
-        atomic_core::runtime::host_app_server(&self.codex).await
+        atomic_core::runtime::host_app_server(&self.codex, &self.denied_scratch).await
+    }
+
+    /// The model its Codex atoms, and the app-server it hosts, use.
+    pub fn model(&self) -> &str {
+        &self.codex.endpoint.model
     }
 
     /// Start running: dispatch the resumed runs it takes, so a run resumed
@@ -684,6 +693,7 @@ pub async fn open(
             // No context settings yet: a step whose atom declares a public
             // context is refused rather than resolved from nothing.
             context: None,
+            runs: None,
         },
     );
     crate::delivery::register_delivery(&mut rt, state.clone());
@@ -711,6 +721,7 @@ pub async fn open(
         lane_policy,
         artifacts: store,
         codex,
+        denied_scratch: state.denied_scratch(),
     })
 }
 

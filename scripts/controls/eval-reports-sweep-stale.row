@@ -1,0 +1,1 @@
+eval-reports-sweep-stale|crates/atomic/src/eval_reports.rs|    sweep(&dir)?;|    // CONTROL_OFF|-p atomic-agentic --test eval_cli -- an_eval_tightens_its_directory_and_sweeps_what_a_dead_eval_left

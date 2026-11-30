@@ -1,0 +1,1 @@
+codex-client-stderr-log-nofollow|crates/atomic-core/src/codex_client/aside.rs|        .custom_flags(libc::O_NOFOLLOW)|        .custom_flags(0) // CONTROL_OFF: a link is followed|-p atomic-agentic --test codex_client -- a_log_that_cannot_be_opened_privately_refuses_the_client

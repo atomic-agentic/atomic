@@ -1,0 +1,1 @@
+admin-stop-none-open|crates/atomic-core/src/admin.rs|        if self.shared.open.available_permits() == MAX_CONNECTIONS {|        if false { // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- admin::tests::a_server_with_no_connection_stops_at_once

@@ -1,0 +1,1 @@
+session-scratch-made|crates/atomic-core/src/codex/app_server.rs|    let denied: Vec<PathBuf> = make_denied(&plan.denied)?;|    let denied: Vec<PathBuf> = plan.denied.clone(); // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_session_makes_the_scratch_it_is_denied

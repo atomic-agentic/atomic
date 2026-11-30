@@ -1,0 +1,1 @@
+console-session-key-required|crates/atomic/src/console/session.rs|        if !same(given?, found.key.as_bytes()) {|        if given.is_none() && false { // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_on_a_terminal_prints_a_link_that_opens_one_session_once

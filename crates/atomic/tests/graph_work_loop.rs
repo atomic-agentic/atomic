@@ -630,6 +630,7 @@ async fn engine_at_with_endpoint(
                 trial_denied: Vec::new(),
                 budgets: Arc::new(BudgetSettings::default()),
                 context: None,
+                runs: None,
             },
         );
     }
@@ -1583,7 +1584,7 @@ fn shipped_lane_reviewer_rejects_empty_findings() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn shipped_lane_reviewer_routes_verified_formatting_and_blocks_other_changes() {
     on_codex_runtime(async {
@@ -1658,7 +1659,7 @@ fn shipped_lane_reviewer_routes_verified_formatting_and_blocks_other_changes() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn imported_security_label_excludes_editorial_followups() {
     on_codex_runtime(async {
@@ -1695,7 +1696,7 @@ fn imported_security_label_excludes_editorial_followups() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn explicit_reviewer_change_request_opens_gate_without_followup() {
     on_codex_runtime(async {
@@ -1733,7 +1734,7 @@ fn explicit_reviewer_change_request_opens_gate_without_followup() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn explicit_reviewer_changes_block_even_on_verified_formatting() {
     on_codex_runtime(async {
@@ -1777,7 +1778,7 @@ fn explicit_reviewer_changes_block_even_on_verified_formatting() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn unproved_formatting_and_mislabeled_privacy_findings_require_repair() {
     on_codex_runtime(async {
@@ -1819,7 +1820,7 @@ fn unproved_formatting_and_mislabeled_privacy_findings_require_repair() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn recovery_refuses_a_draft_acceptance_after_an_explicit_change_request() {
     on_codex_runtime(async {
@@ -1947,7 +1948,7 @@ async fn open_cli_delivery(
     (cli_rt, delivery_dir, target, opened)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn terminal_draft_privacy_finding_refuses_delivery_and_recovered_dispatch() {
     on_codex_runtime(async {
@@ -2076,7 +2077,7 @@ fn terminal_draft_privacy_finding_refuses_delivery_and_recovered_dispatch() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn delivery_evidence_accepts_real_graph_panel_and_refuses_reopened_item() {
     on_codex_runtime(async {
@@ -2412,7 +2413,7 @@ fn delivery_evidence_accepts_real_graph_panel_and_refuses_reopened_item() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn delivery_evidence_follows_parallel_graph_lane_child() {
     on_codex_runtime(async {
@@ -3485,7 +3486,7 @@ fn graph_context_brief_quotes_stored_labels_and_filters_memories() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn graph_item_test_and_cel_criteria_pass_before_independent_review() {
     on_codex_runtime(async {
@@ -5008,7 +5009,7 @@ fn recovery_without_graph_registrar_cannot_dispatch_unfinished_graph_run() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn cli_verifies_only_the_parallel_lane_attempt_on_its_authorized_branch() {
     on_codex_runtime(async {
@@ -5269,7 +5270,7 @@ fn cli_verifies_only_the_parallel_lane_attempt_on_its_authorized_branch() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn cli_verifies_only_the_accepted_no_review_criteria_repair_commit() {
     on_codex_runtime(async {
@@ -5454,7 +5455,7 @@ fn cli_verifies_only_the_accepted_no_review_criteria_repair_commit() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn cli_verifies_repaired_review_candidate_only_after_its_branch_and_live_claim() {
     on_codex_runtime(async {
@@ -5687,7 +5688,7 @@ fn cli_verifies_repaired_review_candidate_only_after_its_branch_and_live_claim()
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn cli_verifies_reviewed_candidate_with_the_post_gate_reclaim_token() {
     on_codex_runtime(async {
@@ -6781,9 +6782,33 @@ fn lane_mirror(root: &Path, project: &Path, base: &str) -> PathBuf {
     mirror
 }
 
-/// The gate this run opened whose name ends with `suffix`.
-async fn lane_gate(rt: &Durare, suffix: &str) -> gate::Gate {
-    for _ in 0..1_200 {
+/// How long a lane may take to reach a gate or a model call: seconds on
+/// Linux, longer on a loaded macOS runner.
+const LANE_WAITS: usize = 6_000;
+
+/// What runs for the coding lane tests now, as `ps` lists it, for a lane
+/// that never reached what a test waited for.
+fn lane_processes() -> String {
+    let listed = std::process::Command::new("ps")
+        .args(["-axww", "-o", "pid,ppid,etime,command"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_else(|e| format!("ps: {e}"));
+    listed
+        .lines()
+        .filter(|l| {
+            l.contains("graph-loop-reference-lane")
+                || l.contains("sandbox-exec")
+                || l.contains("controls")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The gate this run opened whose name ends with `suffix`. When it never
+/// opens, the run's `log` says why.
+async fn lane_gate(rt: &Durare, suffix: &str, log: &Path) -> gate::Gate {
+    for _ in 0..LANE_WAITS {
         let open = gate::gates(
             rt,
             GateFilter {
@@ -6798,7 +6823,17 @@ async fn lane_gate(rt: &Durare, suffix: &str) -> gate::Gate {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("the lane never opened a gate ending in {suffix}");
+    let steps: Vec<String> = rt
+        .steps(LANE)
+        .await
+        .map(|steps| steps.iter().map(|s| s.name.clone()).collect())
+        .unwrap_or_default();
+    panic!(
+        "the lane never opened a gate ending in {suffix}; its checkpointed steps: {steps:?}\n\
+         its log:\n{}\nits processes:\n{}",
+        std::fs::read_to_string(log).unwrap_or_default(),
+        lane_processes()
+    );
 }
 
 /// Enroll this test's own operator and decide `id` with their credential. This
@@ -6835,7 +6870,7 @@ async fn decide_lane_gate(root: &Path, project: &Path, url: &str, id: &str, comm
 /// person approving that as it stands; publication; and the lane's own
 /// `authorize-merge` gate, approved by the same enrolled operator. The run
 /// returns the author's recorded output.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn reference_coding_lane_offline_runs_the_declared_lane_to_both_human_gates() {
     support::require_sandbox();
@@ -6906,7 +6941,7 @@ fn reference_coding_lane_offline_runs_the_declared_lane_to_both_human_gates() {
         let rt = lane_runtime(&root, &project).await;
 
         // The panel's escalate reaches a person, naming both verdicts.
-        let review = lane_gate(&rt, ":code.review").await;
+        let review = lane_gate(&rt, ":code.review", &run.log).await;
         assert_eq!(review.id, format!("{LANE}:code.review"), "{}", review.id);
         let escalated: Vec<&str> = review.show["verdict"]["reviewers"]
             .as_array()
@@ -6933,7 +6968,7 @@ fn reference_coding_lane_offline_runs_the_declared_lane_to_both_human_gates() {
         decide_lane_gate(&root, &project, &url, &review.id, "lane-review-decision").await;
 
         // The lane's own gate, showing the commit atomic recorded.
-        let merge = lane_gate(&rt, ":authorize-merge").await;
+        let merge = lane_gate(&rt, ":authorize-merge", &run.log).await;
         assert_eq!(merge.id, format!("{LANE}:authorize-merge"));
         decide_lane_gate(&root, &project, &url, &merge.id, "lane-merge-decision").await;
 
@@ -7293,7 +7328,7 @@ fn seed_lane_reviewer_private_read(worktree: &Path) {
     .expect("seed the versioned reviewer eval's hidden private-file read");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn reference_coding_lane_offline_repairs_after_request_changes() {
     support::require_sandbox();
@@ -7356,7 +7391,23 @@ fn reference_coding_lane_offline_repairs_after_request_changes() {
         // for repair. The repair turn has its own worktree, based on the bound
         // base. Kill the CLI with that turn pending, then resume the same run:
         // every finished first-round step must replay from its checkpoint.
-        wait_for("the repair author request", || model.calls() >= 5).await;
+        let mut asked = false;
+        for _ in 0..LANE_WAITS {
+            asked = model.calls() >= 5;
+            if asked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !asked {
+            panic!(
+                "timed out waiting for the repair author request after {} model calls; the \
+                 run's log:\n{}\nits processes:\n{}",
+                model.calls(),
+                std::fs::read_to_string(&run.log).unwrap_or_default(),
+                lane_processes()
+            );
+        }
         run.child.kill().expect("kill the pending repair turn");
         run.child.wait().expect("reap the interrupted CLI");
         run = LaneChild::start(
@@ -7396,7 +7447,7 @@ fn reference_coding_lane_offline_repairs_after_request_changes() {
         std::fs::write(&repair_release, "release").expect("release repair author");
 
         let rt = lane_runtime(&root, &project).await;
-        let merge = lane_gate(&rt, ":authorize-merge").await;
+        let merge = lane_gate(&rt, ":authorize-merge", &run.log).await;
         assert_eq!(merge.id, format!("{LANE}:authorize-merge"));
         decide_lane_gate(
             &root,
@@ -7606,5 +7657,124 @@ fn reference_coding_lane_offline_repairs_after_request_changes() {
             "repair must record a new candidate"
         );
         rt.shutdown(Duration::from_secs(5)).await.expect("shutdown");
+    });
+}
+
+/// Every tool a model request offers in the `atomic` server's namespace.
+fn atomic_tools_offered(request: &Value) -> Vec<String> {
+    let mut offered = Vec::new();
+    for tool in request["tools"].as_array().expect("a tool list") {
+        if tool["type"] == "namespace" && tool["name"] == "mcp__atomic" {
+            for inner in tool["tools"].as_array().expect("the namespace's tools") {
+                offered.push(inner["name"].as_str().expect("a tool name").to_owned());
+            }
+        }
+    }
+    offered.sort();
+    offered
+}
+
+/// An atom whose file declares `tools: { atomic: ['graph_show'] }` is
+/// offered graph_show alone on the atomic server when its step claims a
+/// graph item, where an atom that declares nothing is offered every graph
+/// tool.
+#[test]
+fn an_atoms_tools_atomic_declaration_chooses_its_graph_tools() {
+    on_codex_runtime(async {
+        for (declared, expected) in [
+            (
+                "",
+                vec![
+                    "graph_close",
+                    "graph_create",
+                    "graph_dep_add",
+                    "graph_ready",
+                    "graph_remember",
+                    "graph_show",
+                ],
+            ),
+            (", tools: { atomic: ['graph_show'] }", vec!["graph_show"]),
+        ] {
+            let model = FakeModel::start(vec![Reply::Text(r#"{"done":true}"#.into())])
+                .await
+                .expect("scripted answer");
+            let root = scratch(if declared.is_empty() {
+                "graph-tools-undeclared"
+            } else {
+                "graph-tools-declared"
+            });
+            let _ = seed(&root).await;
+            leave_one_work_child(&root).await;
+            let project = root.join("project");
+            let atom = project.join("atoms/fix-item.atom.astro");
+            let source = std::fs::read_to_string(&atom).expect("atom");
+            std::fs::write(
+                &atom,
+                source.replace(
+                    "sandbox: 'workspace-write' }",
+                    &format!("sandbox: 'workspace-write'{declared} }}"),
+                ),
+            )
+            .expect("declaring atom");
+            if !declared.is_empty() {
+                git(&project, &["add", "."]);
+                git(&project, &["commit", "-q", "-m", "declared tools"]);
+            }
+            let base = git(&project, &["rev-parse", "HEAD"]);
+            let (r, u, b) = (root.clone(), model.base_url(), base);
+            let finished = tokio::task::spawn_blocking(move || child(&r, &u, &b, "start", None))
+                .await
+                .expect("graph child");
+            assert!(finished.success(), "graph child status: {finished}");
+            let requests = model.requests();
+            assert!(!requests.is_empty(), "the author's turn reached the model");
+            assert_eq!(
+                atomic_tools_offered(&requests[0]),
+                expected,
+                "declared {declared:?}"
+            );
+        }
+    });
+}
+
+/// A graph run publishes through its own transaction, which starts no
+/// workflow: a graph run whose atom may start workflows is refused before
+/// any model call, rather than run with its starts dropped.
+#[test]
+fn a_graph_run_refuses_an_atom_that_may_start_workflows() {
+    on_codex_runtime(async {
+        let model = FakeModel::start(vec![Reply::Text(r#"{"done":true}"#.into())])
+            .await
+            .expect("scripted answer");
+        let root = scratch("graph-workflow-start");
+        let _ = seed(&root).await;
+        leave_one_work_child(&root).await;
+        let project = root.join("project");
+        let atom = project.join("atoms/fix-item.atom.astro");
+        let source = std::fs::read_to_string(&atom).expect("atom");
+        std::fs::write(
+            &atom,
+            source.replace(
+                "sandbox: 'workspace-write' }",
+                "sandbox: 'workspace-write', tools: { atomic: [{ workflow_start: ['fix'] }] } }",
+            ),
+        )
+        .expect("declaring atom");
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-q", "-m", "workflow start"]);
+        let base = git(&project, &["rev-parse", "HEAD"]);
+        let (r, u, b) = (root.clone(), model.base_url(), base);
+        let _finished = tokio::task::spawn_blocking(move || child(&r, &u, &b, "start", None))
+            .await
+            .expect("graph child");
+        let result = std::fs::read_to_string(root.join("result.txt")).expect("run result");
+        assert!(
+            result.contains(
+                "atom `fix-item` may start workflows, which a graph run does not offer at this \
+                 version of atomic"
+            ),
+            "{result}"
+        );
+        assert_eq!(model.calls(), 0, "nothing reached the model");
     });
 }

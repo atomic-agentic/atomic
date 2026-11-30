@@ -1,0 +1,1 @@
+workflow-start-accepted|crates/atomic/src/pipeline.rs|            start_workflows(&ctx, &pipeline, &run_caps, &step.id, &published.metadata).await?;|            let _ = (&run_caps, &published.metadata); // CONTROL_OFF|-p atomic-agentic --test pipeline -- a_listed_workflow_starts_once_its_step_is_accepted
