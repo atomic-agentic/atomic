@@ -309,7 +309,10 @@ attached, where closing the client leaves the holder running. The client opens
 a new session in the directory atomic was started in; while it is open, the
 process's standard error goes, redacted, to a private log, and atomic keeps
 its redacting panic hook in place of the one Codex's client installs. Off a
-terminal and on Windows, bare `atomic` opens no client. Attaching to a remote
+terminal and on Windows, bare `atomic` opens no client. On a terminal in a
+directory with no manifest it does the same for that directory, whose state is
+kept under the atomic home as a project's is, so the session edits and runs
+the directory's code there; anywhere else it prints help there. Attaching to a remote
 control plane is not built yet. A thread a client starts on that server
 without atomic's key, the person's own session among them, is configured by
 atomic as an atom's thread is, each time one starts: workspace-write in the

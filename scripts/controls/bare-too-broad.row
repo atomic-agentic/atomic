@@ -1,0 +1,1 @@
+bare-too-broad|crates/atomic/src/main.rs|            too_broad::refuse(directory, "bare", true).map(Some)|            Ok::<_, anyhow::Error>(Some(directory.clone())) // CONTROL_OFF|-p atomic-agentic --test codex_client -- bare_atomic_refuses_a_directory_too_broad_to_work_in
