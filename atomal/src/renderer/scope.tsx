@@ -18,14 +18,15 @@
 // removal), nothing in it renders or starts work again, and a recovered tree mounts it hidden from
 // the start without rendering its content once. The parent removes it when it is done with it.
 //
-// How errors travel: with an `onError`, the scope records the error, delivers it, and renders
-// nothing. Without one, it records the error and throws it on to the next boundary up.
+// How agent errors travel: with an `onError`, the scope records the error, delivers it, and renders
+// nothing. Without one, it records the error and throws it on to the next boundary up. Host errors
+// go directly to the next boundary.
 //
 // A retry is new work and needs a new `attempt`. A finished scope that left the tree and is mounted
 // again under the same key is refused (`DuplicateKey`), because it would find the old scope's
 // settlement and do nothing.
 
-import { createElement, type ReactNode, Suspense, use, useEffect, useState } from "react";
+import { createElement, type ReactNode, Suspense, use, useEffect } from "react";
 import type { ErrorPayload, JournalEntry, Json, Key, Segment, SettlePayload } from "../host.ts";
 import { checkAuthorName, encodeKey } from "../keys.ts";
 import { Boundary } from "./error_boundary.tsx";
@@ -37,6 +38,7 @@ import {
   type Runtime,
   ScopeContext,
   settleKey,
+  useFailure,
 } from "./runtime.ts";
 import { type Slot, useRegistration, useRetirement } from "./scope_registry.ts";
 
@@ -100,19 +102,7 @@ export function settle(runtime: Runtime, scope: Key, payload: SettlePayload): Pr
   return runtime.store.append([{ key: settleKey(scope), kind: "settle", payload: { ...payload } }]);
 }
 
-/**
- * A failure in the commit phase (an append the host refused), turned into an error at the next
- * render so it reaches the boundary above the calling component. Returns `fail` and a function to
- * call last in render.
- */
-export function useFailure(): [fail: (error: unknown) => void, rethrow: () => void] {
-  const [failure, setFailure] = useState<{ error: unknown } | null>(null);
-  const fail = (error: unknown) => setFailure({ error });
-  const rethrow = () => {
-    if (failure !== null) throw failure.error;
-  };
-  return [fail, rethrow];
-}
+export { useFailure } from "./runtime.ts";
 
 const NEVER: Promise<never> = new Promise<never>(() => {});
 
@@ -146,7 +136,7 @@ export function ScopeNode({ scope, parent, onDone, onError, passUp, children }: 
     if (!registered || settled === undefined) return;
     if (onDone !== undefined) {
       const output = (settled.payload as unknown as SettlePayload).output;
-      runtime.deliver(settled, () => onDone(output));
+      runtime.deliver(settled, () => onDone(output)).catch(fail);
     } else if (passUp) {
       settle(runtime, parent, passedOn(settled)).catch(fail);
     }

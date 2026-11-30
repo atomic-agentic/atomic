@@ -5,14 +5,14 @@ import { encodeKey } from "../src/keys.ts";
 import { openReferenceHost, type ReferenceHost } from "../src/refhost/sqlite_host.ts";
 import { spike, tempDb, type TestDb } from "./harness.ts";
 
-const ledgerBlocked = "the reference host's effect ledger does not serve approvals or caps";
 const totalBlocked =
-  "the reference host's effect ledger does not serve caps, and the host contract has no running-total policy " +
-  "for selecting the input amount and declaring an aggregation scope, window and threshold";
+  "the host interface has count caps only and does not yet include the running-total policy (EffectCap.total)";
 const tool: ToolRef = { name: "sink", binding: { channel: "approved" } };
+const otherTool: ToolRef = { ...tool, name: "other-sink" };
 const input = { amount: 6 };
 
 interface Send {
+  tool: string;
   binding: Json;
   input: Json;
 }
@@ -20,14 +20,14 @@ interface Send {
 function hostWithSink(path: string, sends: Send[]): ReferenceHost {
   return openReferenceHost({
     path,
-    tools: [{
-      name: tool.name,
+    tools: [tool.name, otherTool.name].map((name) => ({
+      name,
       dedupesById: false,
       send(_operationId, binding, input) {
-        sends.push({ binding, input });
+        sends.push({ tool: name, binding, input });
         return Promise.resolve("sent");
       },
-    }],
+    })),
   });
 }
 
@@ -67,10 +67,11 @@ async function changedApproval(): Promise<void> {
         const [journal, candidate, expected] of [
           ["changed-input", { tool, input: { amount: 7 } }, "refused"],
           ["changed-binding", { tool: { ...tool, binding: { channel: "other" } }, input }, "refused"],
+          ["changed-tool", { tool: otherTool, input }, "refused"],
           ["unchanged", { tool, input }, "done"],
         ] as const
       ) {
-        await host.createBead({ journal, effects: { [tool.name]: {} } });
+        await host.createBead({ journal, effects: { [tool.name]: {}, [otherTool.name]: {} } });
         const epoch = await claim(host, journal);
         const askKey = [{ name: journal }, { name: "approve" }];
         const gate = await host.ask({
@@ -97,8 +98,12 @@ async function changedApproval(): Promise<void> {
         });
         assertEquals(result.status, expected, journal);
         await host.drain();
-        assertEquals(sends.slice(before), expected === "done" ? [{ binding: tool.binding, input }] : []);
+        assertEquals(
+          sends.slice(before),
+          expected === "done" ? [{ tool: tool.name, binding: tool.binding, input }] : [],
+        );
         if (expected === "refused") {
+          assertEquals(result.reason, "Approval does not match the effect", journal);
           const control = await propose(host, {
             journal,
             epoch,
@@ -107,7 +112,11 @@ async function changedApproval(): Promise<void> {
           });
           assertEquals(control.status, "done", `${journal} is allowed without the mismatched approval`);
           await host.drain();
-          assertEquals(sends.slice(before), [{ binding: candidate.tool.binding, input: candidate.input }]);
+          assertEquals(sends.slice(before), [{
+            tool: candidate.tool.name,
+            binding: candidate.tool.binding,
+            input: candidate.input,
+          }]);
         }
       }
     } finally {
@@ -134,7 +143,7 @@ async function capWorker(path: string, journal: string): Promise<void> {
       input,
     });
     await host.drain();
-    console.log(JSON.stringify({ status: result.status, sends }));
+    console.log(JSON.stringify({ status: result.status, reason: result.reason, sends }));
   } finally {
     host.closeDatabase();
   }
@@ -182,10 +191,15 @@ async function racingCap(): Promise<void> {
     const results = await Promise.all(workers.map(async ({ output }) => {
       const result = await output;
       assertEquals(result.code, 0, new TextDecoder().decode(result.stderr));
-      return JSON.parse(new TextDecoder().decode(result.stdout)) as { status: string; sends: Send[] };
+      return JSON.parse(new TextDecoder().decode(result.stdout)) as {
+        status: string;
+        reason?: string;
+        sends: Send[];
+      };
     }));
     assertEquals(results.map(({ status }) => status).sort(), ["done", "refused"]);
-    assertEquals(results.flatMap(({ sends }) => sends), [{ binding: tool.binding, input }]);
+    assertEquals(results.find(({ status }) => status === "refused")?.reason, "Effect perSubject cap reached");
+    assertEquals(results.flatMap(({ sends }) => sends), [{ tool: tool.name, binding: tool.binding, input }]);
   } finally {
     stop.abort();
     await Promise.allSettled(workers.map(({ output }) => output));
@@ -197,10 +211,8 @@ if (import.meta.main) {
   const [path, journal] = Deno.args;
   await capWorker(path, journal);
 } else {
-  spike(8, "changing input or binding after approval refuses the effect", changedApproval, {
-    blocked: ledgerBlocked,
-  });
-  spike(8, "two workers racing on one cap cannot both pass", racingCap, { blocked: ledgerBlocked });
+  spike(8, "changing input, binding or tool after approval refuses the effect", changedApproval);
+  spike(8, "two workers racing on one cap cannot both pass", racingCap);
   spike(8, "two workers racing on one running total cannot both pass", async () => {
     throw new Error(totalBlocked);
   }, { blocked: totalBlocked });

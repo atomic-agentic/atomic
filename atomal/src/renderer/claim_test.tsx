@@ -166,12 +166,13 @@ Deno.test("a busy bead's child is not rendered", async () => {
     await until("the busy claim", () => has(f.events, "claim-busy", "bead-1"));
     await delay(200);
     assertEquals(log, []);
-    assertEquals(claimPhase(f.host, "w1", "bead-1"), "busy");
+    const { host } = root.runtime;
+    assertEquals(claimPhase(host, "w1", "bead-1"), "busy");
     assertEquals(f.row("bead-1").holder, "other");
     assertEquals(f.entries("bead-1"), []);
 
     root.unmount();
-    await until("the claim to stop", () => claimPhase(f.host, "w1", "bead-1") === undefined);
+    await until("the claim to stop", () => claimPhase(host, "w1", "bead-1") === undefined);
   } finally {
     await f.close();
   }
@@ -187,7 +188,7 @@ Deno.test("a held bead's child settles and the bead closes done with its result"
   const f = await fixture(["bead-1"]);
   try {
     const log: string[] = [];
-    f.mount(
+    const root = f.mount(
       <Claim bead="bead-1" ttl="1s">
         <Scope name="main">
           <Counted log={log} />
@@ -211,7 +212,7 @@ Deno.test("a held bead's child settles and the bead closes done with its result"
       "settle bead-1/main/$settle @1",
       "settle bead-1/$settle @1",
     ]);
-    assertEquals(claimPhase(f.host, "w1", "bead-1"), "closed");
+    assertEquals(claimPhase(root.runtime.host, "w1", "bead-1"), "closed");
   } finally {
     await f.close();
   }
@@ -304,7 +305,7 @@ Deno.test("a refused heartbeat stops the child: it renders no more, and its late
       renders.push(`after second ${next}`);
       return <Result value={first + next} />;
     };
-    f.mount(
+    const root = f.mount(
       <Claim bead="bead-1" ttl={1_000}>
         <Scope name="main">
           <TwoSteps />
@@ -319,7 +320,7 @@ Deno.test("a refused heartbeat stops the child: it renders no more, and its late
     const stolen = await thief.claim({ journal: "bead-1", worker: "w2", ttlMs: 60_000 });
     assertEquals(stolen.status === "held" && stolen.epoch, 2);
     await until("the claim to be lost", () => has(f.events, "claim-lost", "bead-1"));
-    assertEquals(claimPhase(watched, "w1", "bead-1"), "lost");
+    assertEquals(claimPhase(root.runtime.host, "w1", "bead-1"), "lost");
     const rendered = renders.length;
 
     // The step that was in flight finishes: its append reaches the host, which refuses it.

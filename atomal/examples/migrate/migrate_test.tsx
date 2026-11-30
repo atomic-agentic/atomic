@@ -200,14 +200,10 @@ Deno.test("the migration runs three packages in dependency order, steered mid-ru
     assertEquals(commits, 1, "the recovered tree renders once");
     assertEquals(host.journalEntries(journal).length, before, "the replay adds no entry");
     const made = host.calls.slice(calls).filter((c) => c.method !== "fold");
-    // Known gap, outside this example's files: on mount, `signal` registers its reader again, each
-    // `<Cancel>` sends its command again, and the root's `<Result>` appends its settlement again. The
-    // host answers each with what it already holds. No turn, read, proposal or hold is made.
-    assertEquals(made.map((c) => c.method).sort(), ["append", "command", "readSignals"]);
-    assertEquals(
-      host.requests("append").at(-1)?.entries.map((e) => `${e.kind} ${encodeKey(e.key)}`),
-      [`settle ${journal}/$settle`],
-    );
+    // `signal` registers its reader again on mount (a host-side registration with no journal entry to
+    // check); `<Cancel>` and `<Result>` find their recorded entries and write nothing. No turn, read,
+    // proposal, hold, command or append is made.
+    assertEquals(made.map((c) => c.method).sort(), ["readSignals"]);
   } finally {
     replay?.unmount();
     await replay?.idle();

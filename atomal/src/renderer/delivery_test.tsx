@@ -1,10 +1,12 @@
-import { assert, assertEquals, assertInstanceOf } from "@std/assert";
+import { assert, assertEquals, assertInstanceOf, assertStrictEquals } from "@std/assert";
 import { Component, Suspense, use, useLayoutEffect } from "react";
 import { type AppendRequest, type FoldRequest, HostError, type JournalEntry } from "../host.ts";
 import { Advance } from "./advance.tsx";
 import { createDeliverer } from "./delivery.ts";
+import { ErrorBoundary } from "./error_boundary.tsx";
 import { type AtomalRoot, createRoot, openRoot } from "./root.ts";
-import { advanceKey, currentRuntime, stateKey } from "./runtime.ts";
+import { advanceKey, currentRuntime, settleKey, stateKey, useFailure } from "./runtime.ts";
+import { Scope } from "./scope.tsx";
 import { useAgentState } from "./state.ts";
 import { FakeHost } from "./testing/fake_host.ts";
 
@@ -30,17 +32,22 @@ function resultEntry(host: FakeHost): JournalEntry {
   });
 }
 
-function DeliveryCounter({ entry, seen, run }: {
+function DeliveryCounter({ entry, seen, run, submitted }: {
   entry: JournalEntry;
   seen: number[];
   run: (set: CounterSet) => void;
+  submitted?: Promise<void>[];
 }): null {
   const [count, set] = useAgentState<number>("count", 0);
   const { deliver } = currentRuntime();
+  const [fail, rethrow] = useFailure();
   useLayoutEffect(() => {
     seen.push(count);
-    deliver(entry, () => run(set));
+    const delivery = deliver(entry, () => run(set));
+    submitted?.push(delivery);
+    delivery.catch(fail);
   });
+  rethrow();
   return null;
 }
 
@@ -148,12 +155,16 @@ Deno.test("StrictMode and re-renders deliver one ordered batch; a later state en
 
 Deno.test("recovery applies a callback's state once after an interruption before its delivery append", async () => {
   const host = new FakeHost();
-  const first = createRoot(host, journal, 1, options);
+  const errors: unknown[] = [];
+  const first = createRoot(host, journal, 1, {
+    ...options,
+    retry: false,
+    onUncaughtError: (error) => errors.push(error),
+  });
   const entry = resultEntry(host);
   first.store.apply([entry]);
   const interrupted = new HostError("unavailable", "stopped before the delivery append");
   host.failNext("append", interrupted);
-  const errors = captureErrors();
   const seen: number[] = [];
   let calls = 0;
   const run = (set: CounterSet) => {
@@ -166,11 +177,10 @@ Deno.test("recovery applies a callback's state once after an interruption before
     await settle(first);
     assertEquals(calls, 1);
     assertEquals(seen, [0]);
-    assertEquals(errors.seen, [["Failed to append callback delivery", interrupted]]);
+    assertEquals(errors, [interrupted]);
     assertEquals(host.journalEntries(journal), [entry]);
   } finally {
     first.unmount();
-    errors.restore();
   }
 
   host.setEpoch(journal, 2);
@@ -204,6 +214,75 @@ Deno.test("recovery applies a callback's state once after an interruption before
     root.unmount();
   }
 });
+
+for (
+  const [code, failures, expectedAttempts] of [
+    ["stale-epoch", 1, 1],
+    ["unavailable", 5, 5],
+    ["unavailable", 2, 3],
+  ] as const
+) {
+  const succeeds = failures < expectedAttempts;
+  Deno.test(`scope delivery ${succeeds ? "recovers after retries" : `rejects on ${code} and reaches the root`}`, async () => {
+    const host = new FakeHost();
+    const source = host.hostAppend(journal, {
+      key: settleKey([...scope, { name: "source" }]),
+      kind: "settle",
+      payload: { status: "done", output: 42 },
+    });
+    const failure = new HostError(code, "injected delivery append failure");
+    for (let i = 0; i < failures; i++) host.failNext("append", failure);
+    const submitted = Promise.withResolvers<{ delivery: Promise<void> }>();
+    const uncaught: unknown[] = [];
+    const callbackErrors: unknown[] = [];
+    const outputs: unknown[] = [];
+    const root = await openRoot(host, journal, 1, {
+      onUncaughtError: (error) => uncaught.push(error),
+      deliver(store) {
+        const deliver = createDeliverer(store);
+        return (entry, callback) => {
+          const delivery = deliver(entry, callback);
+          submitted.resolve({ delivery });
+          return delivery;
+        };
+      },
+    });
+    try {
+      const onError = (error: unknown) => callbackErrors.push(error);
+      root.render(
+        <ErrorBoundary id="outer" onError={onError}>
+          <ErrorBoundary id="inner" onError={onError}>
+            <Scope name="source" onDone={(output) => outputs.push(output)} />
+          </ErrorBoundary>
+        </ErrorBoundary>,
+      );
+      await settle(root);
+      const result = await Promise.race([submitted.promise, Promise.resolve(undefined)]);
+      assert(result, "the scope must call Deliver on commit");
+      if (succeeds) {
+        await result.delivery;
+        const recorded = root.store.deliveryFor(source.seq);
+        assert(recorded);
+        assertEquals(host.journalEntries(journal), [source, recorded]);
+        assertEquals(uncaught, []);
+      } else {
+        const rejection = await result.delivery.then(() => undefined, (error) => error);
+        assertStrictEquals(rejection, failure);
+        await settle(root);
+        assertEquals(uncaught.length, 1, "the refusal must bypass both journaled boundaries");
+        assertStrictEquals(uncaught[0], failure);
+        assertEquals(host.journalEntries(journal), [source]);
+      }
+      assertEquals(outputs, [42], "the retries reuse the callback's staged output");
+      assertEquals(callbackErrors, []);
+      assertEquals(root.issues, []);
+      assertEquals(host.requests("append").length, expectedAttempts);
+      assert(host.requests("append").every((req) => req.entries.every((entry) => entry.kind === "delivery")));
+    } finally {
+      root.unmount();
+    }
+  });
+}
 
 class PausedHost extends FakeHost {
   readonly #pause = Promise.withResolvers<void>();
@@ -249,18 +328,34 @@ for (const shared of [true, false]) {
     const root = await openRoot(shared ? host : new HostClient(host), journal, 1, options);
     const firstSeen: number[] = [];
     const secondSeen: number[] = [];
+    const firstSubmitted: Promise<void>[] = [];
+    const secondSubmitted: Promise<void>[] = [];
     try {
-      first.render(<DeliveryCounter entry={entry} seen={firstSeen} run={(set) => set(17)} />);
+      first.render(
+        <DeliveryCounter entry={entry} seen={firstSeen} run={(set) => set(17)} submitted={firstSubmitted} />,
+      );
       await settle(first);
       assertEquals(host.attempts, 1);
-      root.render(<DeliveryCounter entry={entry} seen={secondSeen} run={(set) => set(99)} />);
+      root.render(
+        <DeliveryCounter
+          entry={entry}
+          seen={secondSeen}
+          run={(set) => set(99)}
+          submitted={secondSubmitted}
+        />,
+      );
       await settle(root);
       assertEquals(firstSeen, [0]);
       assertEquals(secondSeen, [0]);
       assertEquals(host.attempts, shared ? 1 : 2);
       assertEquals(host.journalEntries(journal), [entry]);
+      if (shared) {
+        assertStrictEquals(first.runtime.host, root.runtime.host);
+        assertStrictEquals(firstSubmitted[0], secondSubmitted[0]);
+      }
 
       host.release();
+      await Promise.all([firstSubmitted[0], secondSubmitted[0]]);
       await settle(first, root);
       const recorded = first.store.deliveryFor(entry.seq);
       assert(recorded);

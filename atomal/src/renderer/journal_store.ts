@@ -1,9 +1,9 @@
 // The renderer's view of one journal: every entry folded so far, indexed by key and kind.
 //
-// Entries reach the store three ways: `load` (recovery: fold from the start), `append` (what the
-// renderer computed, applied as the host recorded it, which on a repeat is the first entry and not
-// the one just sent), and `watch` (host-written entries, by long-polling `fold`). The store keeps one
-// copy of each seq however it arrived, and tells subscribers after each batch.
+// Entries reach the store three ways: `load` (recovery from a fold, including its snapshot),
+// `append` (the entry the host recorded, which on a repeat is the first entry), and `watch`
+// (host-written entries, by long-polling `fold`). The store keeps one copy of each seq however it
+// arrived, and tells subscribers after each batch.
 //
 // The fold cursor only advances on what `fold` returned, never on an append's seq, so a host entry
 // with a lower seq than an append that came back first is still fetched.
@@ -19,7 +19,78 @@ import type {
   Key,
   Seq,
 } from "../host.ts";
-import { encodeKey } from "../keys.ts";
+import { checkKey, encodeKey } from "../keys.ts";
+
+export const SNAPSHOT_FORMAT = "atomal.entries/1";
+
+export interface RendererSnapshot {
+  format: typeof SNAPSHOT_FORMAT;
+  entries: JournalEntry[];
+}
+
+/** The state to pass to `host.snapshot` for every entry with seq <= upTo that this store holds. */
+export function snapshotState(store: JournalStore, upTo: Seq): RendererSnapshot {
+  return { format: SNAPSHOT_FORMAT, entries: store.all().filter((entry) => entry.seq <= upTo) };
+}
+
+const ENTRY_KINDS = {
+  read: true,
+  state: true,
+  delivery: true,
+  settle: true,
+  error: true,
+  admission: true,
+  proposal: true,
+  ask: true,
+  outcome: true,
+  timer: true,
+  signal: true,
+  command: true,
+  turn: true,
+} satisfies Record<EntryKind, true>;
+
+function snapshotEntries(state: Json, upTo: Seq, journal: JournalId): JournalEntry[] {
+  if (!Number.isSafeInteger(upTo) || upTo < 0) {
+    throw new Error(`Invalid renderer snapshot: invalid upTo ${upTo}`);
+  }
+  if (
+    state === null || typeof state !== "object" || Array.isArray(state) ||
+    state.format !== SNAPSHOT_FORMAT || !Array.isArray(state.entries)
+  ) {
+    throw new Error(`Invalid renderer snapshot: expected ${SNAPSHOT_FORMAT} with entries`);
+  }
+  const entries = state.entries as unknown as JournalEntry[];
+  for (const entry of entries) {
+    if (
+      entry === null || typeof entry !== "object" ||
+      !Number.isSafeInteger(entry.seq) || entry.seq < 1
+    ) {
+      throw new Error("Invalid renderer snapshot: entry has no valid sequence");
+    }
+    if (entry.seq > upTo) {
+      throw new Error(`Invalid renderer snapshot: entry seq ${entry.seq} exceeds upTo ${upTo}`);
+    }
+    if (
+      entry.journal !== journal || typeof entry.kind !== "string" ||
+      !Object.hasOwn(ENTRY_KINDS, entry.kind) ||
+      !Number.isSafeInteger(entry.epoch) || entry.epoch < 0 || !Object.hasOwn(entry, "payload") ||
+      (entry.kind === "delivery"
+        ? entry.answers === undefined || !Number.isSafeInteger(entry.answers) || entry.answers < 1
+        : Object.hasOwn(entry, "answers"))
+    ) {
+      throw new Error(`Invalid renderer snapshot: invalid journal entry at seq ${entry.seq}`);
+    }
+    try {
+      checkKey(entry.key);
+    } catch (cause) {
+      throw new Error(`Invalid renderer snapshot: invalid key at seq ${entry.seq}`, { cause });
+    }
+    if (entry.key[0].name !== journal) {
+      throw new Error(`Invalid renderer snapshot: key at seq ${entry.seq} is outside journal ${journal}`);
+    }
+  }
+  return entries;
+}
 
 type Listener = () => void;
 
@@ -67,10 +138,16 @@ export class JournalStore {
   /** Recovery: folds the whole journal (from the latest snapshot, if any) into the store. */
   async load(): Promise<void> {
     const folded = await this.host.fold({ journal: this.journal });
-    this.#snapshot = folded.snapshot;
-    if (folded.snapshot) this.#cursor = Math.max(this.#cursor, folded.snapshot.upTo);
+    const snapshot = folded.snapshot;
+    let entries = folded.entries;
+    if (snapshot) {
+      const prefix = snapshotEntries(snapshot.state, snapshot.upTo, this.journal);
+      entries = [...prefix, ...entries];
+      this.#cursor = Math.max(this.#cursor, snapshot.upTo);
+    }
+    this.#snapshot = snapshot;
     this.#advance(folded.entries);
-    this.apply(folded.entries);
+    this.apply(entries);
   }
 
   /** Adds entries the store does not hold yet, then tells subscribers once. */

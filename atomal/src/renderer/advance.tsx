@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo } from "react";
 import { encodeKey } from "../keys.ts";
 import type { JournalStore } from "./journal_store.ts";
-import { advanceKey, currentRuntime, currentScope } from "./runtime.ts";
+import { advanceKey, currentRuntime, currentScope, useFailure } from "./runtime.ts";
 
 export interface AdvanceProps {
   name: string;
@@ -16,6 +16,7 @@ const marking = new WeakMap<JournalStore, Set<string>>();
 export function Advance({ name, set, id, attempt }: AdvanceProps): null {
   const runtime = currentRuntime();
   const scope = currentScope();
+  const [fail, rethrow] = useFailure();
   const { key, text } = useMemo(() => {
     const key = advanceKey(scope, name);
     const segment = id === undefined ? key[key.length - 1] : { name: "$id", id: String(id) };
@@ -28,7 +29,7 @@ export function Advance({ name, set, id, attempt }: AdvanceProps): null {
     const { store, deliver } = runtime;
     const recorded = store.first(key, "read");
     if (recorded) {
-      deliver(recorded, set);
+      deliver(recorded, set).catch(fail);
       return;
     }
 
@@ -36,13 +37,12 @@ export function Advance({ name, set, id, attempt }: AdvanceProps): null {
     if (pending.has(text)) return;
     pending.add(text);
     marking.set(store, pending);
-    void store.append([{ key, kind: "read", payload: { value: null } }]).then(([marker]) => {
-      deliver(marker, set);
-    }).finally(() => {
+    void store.append([{ key, kind: "read", payload: { value: null } }]).then(([marker]) =>
+      deliver(marker, set)
+    ).finally(() => {
       pending.delete(text);
-    }).catch((error) => {
-      console.error("Failed to advance agent state", error);
-    });
+    }).catch(fail);
   }, [runtime, key, text, set]);
+  rethrow();
   return null;
 }
