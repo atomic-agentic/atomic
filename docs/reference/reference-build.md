@@ -58,7 +58,8 @@ single locked `libsqlite3-sys`.
 | Durable execution | `atomic-agentic-durable` uses the SQLite-enabled durare fork, which uses the same SQLx driver | [crates/atomic-durable/Cargo.toml](../../crates/atomic-durable/Cargo.toml), [Cargo.toml](../../Cargo.toml), [Cargo.lock](../../Cargo.lock) |
 
 Run `scripts/lock-check.sh sqlite` to check that the workspace lockfile
-resolves a single `libsqlite3-sys` package and none of the alternate SQLite
-providers named in the script. Run `scripts/lock-check.sh v8` to check
+resolves one native SQLite provider, `libsqlite3-sys`. The lockfile also
+records rusqlite's target-specific `sqlite-wasm-rs` dependency for WebAssembly.
+Run `scripts/lock-check.sh v8` to check
 the V8 entries against the manifest.
 [scripts/lock-check.sh](../../scripts/lock-check.sh), [deps/v8.toml](../../deps/v8.toml).

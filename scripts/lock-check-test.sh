@@ -89,7 +89,13 @@ printf '%s' "${sqlite}$(package libsqlite3-sys 0.39.1 "${sqlite_fork}")" >"${sql
 expect_sqlite 1 "one libsqlite3-sys version from two sources" "${sqlite_lock}" "${sqlite_failure}" \
     "    libsqlite3-sys 0.39.1 ${sqlite_fork}" "    libsqlite3-sys 0.39.1 ${sqlite_registry}"
 
-for provider in sqlite3-src sqlite3-sys sqlite-wasm-rs libsql-ffi; do
+printf '%s' "${sqlite}$(package sqlite-wasm-rs 0.6.3)" >"${sqlite_lock}"
+expect_sqlite 0 "native SQLite alongside the Wasm provider" "${sqlite_lock}" "${sqlite_pass} ${sqlite_lock}"
+
+printf '%s' "$(package sqlite-wasm-rs 0.6.3)" >"${sqlite_lock}"
+expect_sqlite 1 "only the Wasm SQLite provider" "${sqlite_lock}" "${sqlite_failure}" "    (none)"
+
+for provider in sqlite3-src sqlite3-sys libsql-ffi; do
     printf '%s' "${sqlite}$(package "${provider}" 0.7.0)" >"${sqlite_lock}"
     expect_sqlite 1 "libsqlite3-sys plus ${provider}" "${sqlite_lock}" "${sqlite_failure}" \
         "    libsqlite3-sys 0.39.1 ${sqlite_registry}" "    ${provider} 0.7.0 ${sqlite_registry}"

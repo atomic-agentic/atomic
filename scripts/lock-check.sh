@@ -7,10 +7,10 @@
 # crate Codex's lockfile resolves from git, such as the forks Codex's patch
 # block pins, resolves here only to a version and source Codex's lockfile
 # has for it; that Cargo.lock holds at most one built V8 version
-# (deps/v8.toml); and that it holds one SQLite provider, libsqlite3-sys.
-# The SQLite check also counts sqlite3-src, sqlite3-sys, sqlite-wasm-rs and
-# libsql-ffi as providers. A second libsqlite3-sys, including one pulled in
-# by rusqlite, also fails the check.
+# (deps/v8.toml); and that it holds one native SQLite provider, libsqlite3-sys.
+# The SQLite check also counts sqlite3-src, sqlite3-sys and libsql-ffi as
+# native providers. rusqlite declares sqlite-wasm-rs for the unknown Wasm OS,
+# which Cargo includes in the lockfile alongside native dependencies.
 #
 #   scripts/lock-check.sh                 # all four checks
 #   scripts/lock-check.sh git CODEX_LOCK LOCKFILE
@@ -104,7 +104,7 @@ sqlite_check() {
         return 1
     fi
     awk -v lockfile="${lockfile}" '
-        $1 ~ /^(libsqlite3-sys|sqlite3-src|sqlite3-sys|sqlite-wasm-rs|libsql-ffi)$/ {
+        $1 ~ /^(libsqlite3-sys|sqlite3-src|sqlite3-sys|libsql-ffi)$/ {
             builds[++count] = $0
         }
         $1 == "libsqlite3-sys" && NF == 3 { version = $2 }

@@ -3,9 +3,10 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type ReactNode, useLayoutEffect } from "react";
 import type { DeliveryPayload, FoldRequest, Json, SnapshotRequest } from "../host.ts";
+import { createClaimedJournal, withHost } from "../refhost/testing/fixture.ts";
 import { createDeliverer } from "./delivery.ts";
 import { Result } from "./elements.tsx";
-import { JournalStore, SNAPSHOT_FORMAT, snapshotState } from "./journal_store.ts";
+import { JournalStore, SNAPSHOT_FORMAT } from "./journal_store.ts";
 import { type AtomalRoot, createRoot, openRoot } from "./root.ts";
 import { currentRuntime, currentScope, journalVersion, ScopePath, settleKey, stateKey } from "./runtime.ts";
 import { Scope } from "./scope.tsx";
@@ -36,12 +37,48 @@ Deno.test("openRoot replays a read at the snapshot boundary with no suffix", asy
   const [read] = await writer.append([{ key, kind: "read", payload: { value: 1 } }]);
   host.saveSnapshot({
     upTo: read.seq,
-    state: snapshotState(writer, read.seq) as unknown as Json,
+    state: await writer.snapshotState(read.seq) as unknown as Json,
   });
   const root = await openRoot(host, "j", 1);
   assertEquals(root.store.first(key, "read"), read);
   assertEquals(root.store.head, read.seq);
 });
+
+Deno.test("a snapshot keeps a host signal that preceded the renderer's latest append reply", () =>
+  withHost(async (host) => {
+    const journal = "snapshot-signal";
+    const channel = "inbox";
+    const epoch = await createClaimedJournal(host, journal);
+    const signalKey = [{ name: journal }, { name: channel }];
+    const writer = new JournalStore(host, journal, epoch);
+    await writer.load();
+    await host.readSignals({ journal, epoch, key: signalKey, channel });
+    await host.post({ channel, from: "operator", message: "reload" });
+    await host.tick();
+    const [read] = await writer.append([{
+      key: [{ name: journal }, { name: "read" }],
+      kind: "read",
+      payload: { value: 42 },
+    }]);
+    assertEquals(writer.all(), [read]);
+    const full = (await host.fold({ journal, after: 0 })).entries;
+    assertEquals(full.map(({ kind }) => kind), ["signal", "read"]);
+
+    const state = await writer.snapshotState(read.seq);
+    await host.snapshot({ journal, epoch, upTo: read.seq, state: state as unknown as Json });
+    const root = await openRoot(host, journal, epoch);
+    assertEquals(root.store.all(), full, "recovery must include the unseen host signal exactly once");
+    assertEquals(root.store.first(signalKey, "signal"), full[0]);
+
+    await host.snapshot({
+      journal,
+      epoch,
+      upTo: read.seq,
+      state: { format: "atomal.entries/1", entries: [read] } as unknown as Json,
+    });
+    const legacy = await openRoot(host, journal, epoch);
+    assertEquals(legacy.store.all(), full, "legacy snapshots must refold the retained history");
+  }, { channels: { inbox: { from: ["operator"] } } }));
 
 Deno.test("snapshot and full folds reconstruct the same journal indexes and agent state", async () => {
   const host = new SnapshotHost();
@@ -77,7 +114,7 @@ Deno.test("snapshot and full folds reconstruct the same journal indexes and agen
   const full = (await openRoot(host, "j", 1)).store;
   const prefix = full.all().slice(0, 5);
   const upTo = prefix[4].seq;
-  const snapshot = snapshotState(full, upTo);
+  const snapshot = await full.snapshotState(upTo);
   assertEquals(snapshot.entries, prefix);
   const saved = { upTo, state: snapshot as unknown as Json };
   host.saveSnapshot(saved);
@@ -158,7 +195,7 @@ Deno.test("a fresh root restores sibling state from snapshot and suffix after re
     const deliveries = entries.filter(({ kind }) => kind === "delivery");
     assertEquals(deliveries.length, 2);
     const upTo = deliveries[0].seq;
-    host.saveSnapshot({ upTo, state: snapshotState(live.store, upTo) as unknown as Json });
+    host.saveSnapshot({ upTo, state: await live.store.snapshotState(upTo) as unknown as Json });
 
     live.unmount();
     await live.idle();
@@ -252,7 +289,7 @@ Deno.test("load refuses snapshot entries past upTo", async () => {
   const host = new SnapshotHost();
   const writer = new JournalStore(host, "j", 1);
   const [read] = await writer.append([{ key: [{ name: "j" }], kind: "read", payload: { value: 1 } }]);
-  host.saveSnapshot({ upTo: 0, state: snapshotState(writer, read.seq) as unknown as Json });
+  host.saveSnapshot({ upTo: 0, state: await writer.snapshotState(read.seq) as unknown as Json });
   await assertRejects(
     () => openRoot(host, "j", 1),
     Error,

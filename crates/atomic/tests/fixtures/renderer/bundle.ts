@@ -10,7 +10,7 @@
 //   `react/jsx-runtime`, `react-reconciler`, `react-reconciler/constants`) as ES modules over
 //   react.mjs. The transpile here stands in for the host's check-time transpile.
 //
-// Regenerate both, from the repository root, with
+// Regenerate both and the CI freshness manifest from the repository root with
 //
 //   DENO_DIR=<a Deno cache holding the three packages> \
 //     deno run --allow-env --allow-read --allow-write --allow-run \
@@ -67,7 +67,8 @@ const FACADES: Record<string, string> = {
   "react-reconciler/constants": "ReconcilerConstants",
 };
 
-const ENTRY = "crates/atomic/tests/fixtures/renderer/agent.tsx";
+const FIXTURE = "crates/atomic/tests/fixtures/renderer";
+const ENTRY = `${FIXTURE}/agent.tsx`;
 const SOURCES = "atomal/src";
 
 const cache = Deno.env.get("DENO_DIR");
@@ -179,6 +180,16 @@ try {
     }
     modules[url] = code;
   }
+  const inputs: Record<string, string> = {};
+  const inputPaths = [
+    "atomal/deno.json",
+    "atomal/deno.lock",
+    `${FIXTURE}/bundle.ts`,
+    ...Object.keys(modules).map((url) => url.slice(SCHEME.length)),
+  ];
+  for (const path of inputPaths.sort()) {
+    inputs[path] = await sha256(await Deno.readTextFile(path));
+  }
   for (const [specifier, exported] of Object.entries(FACADES)) {
     const names = [...(used.get(specifier) ?? [])].filter((name) => name !== "default").sort();
     modules[`${SCHEME}npm/${specifier}.mjs`] = `import { ${exported} as module } from ${JSON.stringify(BUNDLE)};\n` +
@@ -186,7 +197,14 @@ try {
       (names.length > 0 ? `export const { ${names.join(", ")} } = module;\n` : "");
   }
   const graph = { entry: SCHEME + ENTRY, modules: Object.fromEntries(Object.entries(modules).sort()) };
-  await Deno.writeTextFile(new URL("./renderer-graph.json", here), JSON.stringify(graph, null, 1) + "\n");
+  const graphText = JSON.stringify(graph, null, 1) + "\n";
+  await Deno.writeTextFile(new URL("./renderer-graph.json", here), graphText);
+  const outputs = {
+    [`${FIXTURE}/react.mjs`]: await sha256(bundle),
+    [`${FIXTURE}/renderer-graph.json`]: await sha256(graphText),
+  };
+  const manifest = JSON.stringify({ inputs, outputs }, null, 2) + "\n";
+  await Deno.writeTextFile(new URL("./renderer-manifest.json", here), manifest);
   console.log(`wrote renderer-graph.json (${Object.keys(modules).length} modules, plus react.mjs)`);
 } finally {
   await Deno.remove(outdir, { recursive: true });

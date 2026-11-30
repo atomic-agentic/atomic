@@ -18,7 +18,7 @@ import { DatabaseSync } from "node:sqlite";
 import { type Host, HostError, type HostMethod, type Json } from "../src/host.ts";
 import { openReferenceHost } from "../src/refhost/sqlite_host.ts";
 import { createRoot } from "../src/renderer/root.ts";
-import { type ClaimEvent, sqliteWorkSource, WorkProvider } from "../src/renderer/work.ts";
+import { type ClaimEvent, hostWorkSource, WorkProvider } from "../src/renderer/work.ts";
 import { WorkerPool } from "./agents/pool_dispatcher.tsx";
 import { StepBead } from "./agents/pool_steps.tsx";
 
@@ -56,6 +56,7 @@ const methods = [
   "append",
   "fold",
   "snapshot",
+  "ready",
   "claim",
   "heartbeat",
   "close",
@@ -110,7 +111,7 @@ function guarded(host: Host): Host {
 async function main(args: PoolArgs): Promise<number> {
   const reference = openReferenceHost({ path: args.db });
   const host = guarded(reference);
-  const source = sqliteWorkSource(args.db);
+  const source = hostWorkSource(host);
   const open = new DatabaseSync(args.db, { readOnly: true });
   const remaining = open.prepare("SELECT count(*) AS n FROM journals WHERE status = 'open'");
   let fatal: unknown;
@@ -161,7 +162,6 @@ async function main(args: PoolArgs): Promise<number> {
     }
   } finally {
     root.unmount();
-    source.close();
     open.close();
     reference.closeDatabase();
   }
