@@ -148,6 +148,15 @@ runtime:
 | `allow_packages` | Any pinned package | When set, the only packages atom code may import, such as `npm:@aws-sdk/*` |
 | `audit_permissions` | `false` | Record each permission the code uses in the step's trace |
 
+This version reads `lock`, `minimum_dependency_age` and `allow_packages` for
+[exec scripts](atom-files.md#scripts-on-the-embedded-deno-runtime): every run
+of a script must match `lock`, and with `allow_packages` set, a script whose
+own file imports any other npm package fails to load, and any import of one
+from the project's modules fails when the script runs. `minimum_dependency_age`
+applies when `atomic runtimes lock` locks packages, which is not built yet.
+`binary`, `install_scripts` and `audit_permissions` are refused rather than
+ignored until they are built.
+
 No key here can widen what an atom's code may do beyond its own declaration.
 See [security defaults and settings](../guides/atom-code-runtime.md)
 and [the S3 example](../../examples/11-aws-s3/README.md).

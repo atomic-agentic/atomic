@@ -125,6 +125,11 @@ pub struct Declaration {
     /// The machine facts (Deno's `sys` names, `osRelease` say) it may read.
     #[serde(default)]
     pub sys: Vec<String>,
+    /// When set, the only npm packages the project's own modules may import
+    /// (the manifest's `runtime.deno.allow_packages`); packages those
+    /// import are theirs.
+    #[serde(default)]
+    pub allow_packages: Option<Vec<String>>,
 }
 
 fn default_lockfile() -> PathBuf {
@@ -145,6 +150,7 @@ impl Default for Declaration {
             network: Vec::new(),
             env: Vec::new(),
             sys: Vec::new(),
+            allow_packages: None,
         }
     }
 }
@@ -174,6 +180,7 @@ pub(crate) struct Checked {
     pub(crate) network: Vec<String>,
     pub(crate) env: Vec<String>,
     pub(crate) sys: Vec<String>,
+    pub(crate) allow_packages: Option<Vec<String>>,
 }
 
 /// The variable that always points at scratch.
@@ -343,6 +350,7 @@ impl Declaration {
             network: self.network.clone(),
             env,
             sys: self.sys.clone(),
+            allow_packages: self.allow_packages.clone(),
         })
     }
 }

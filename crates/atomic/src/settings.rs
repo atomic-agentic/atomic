@@ -152,6 +152,9 @@ pub struct Settings {
     pub generated: Value,
     /// See [`Settings::atomic`].
     pub workspace: Value,
+    /// See [`Settings::atomic`]: `runtime.deno`, which the project loader
+    /// reads and checks.
+    pub runtime: Value,
     /// The model endpoint.
     pub model: ModelSettings,
     /// atomic's store.
@@ -181,6 +184,7 @@ impl Default for Settings {
             ignore: Value::Null,
             generated: Value::Null,
             workspace: Value::Null,
+            runtime: Value::Null,
             model: ModelSettings::default(),
             database: DatabaseSettings::default(),
             runner: "local".into(),
@@ -248,6 +252,7 @@ const MANIFEST: &[&str] = &[
     "ignore",
     "generated",
     "workspace",
+    "runtime",
 ];
 
 /// The settings and where each came from.

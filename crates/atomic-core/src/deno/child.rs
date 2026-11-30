@@ -662,6 +662,8 @@ struct Loader {
     project: std::path::PathBuf,
     /// The package cache, resolved: npm files load only from inside it.
     packages: std::path::PathBuf,
+    /// The manifest's `runtime.deno.allow_packages`, when it sets one.
+    allow_packages: Option<Vec<String>>,
     project_url: Url,
 }
 
@@ -745,6 +747,19 @@ impl ModuleLoader for Loader {
         // never an install.
         let req_ref = deno_semver::npm::NpmPackageReqReference::from_specifier(&resolved.url)
             .map_err(JsErrorBox::from_err)?;
+        // The project's own modules import only the packages the manifest
+        // allows; what those packages import is theirs.
+        let name = req_ref.req().name.as_str();
+        if let Some(allowed) = &self.allow_packages
+            && referrer.as_str().starts_with(self.project_url.as_str())
+            && !allowed
+                .iter()
+                .any(|pattern| crate::project::package_allowed(pattern, name))
+        {
+            return Err(JsErrorBox::generic(format!(
+                "atomic: the script imports npm:{name}, which the manifest's runtime.deno.allow_packages does not allow"
+            )));
+        }
         let resolved = self
             .rf
             .npm_req_resolver()
@@ -1010,6 +1025,7 @@ async fn run(
         in_npm: in_npm.clone(),
         project: checked.project.clone(),
         packages: checked.packages.clone(),
+        allow_packages: checked.allow_packages.clone(),
         project_url: Url::from_directory_path(&checked.project).map_err(|()| {
             Stop::Failed(format!(
                 "atomic: the project {} is not a file URL",

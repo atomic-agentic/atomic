@@ -20,7 +20,19 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+/// The lockfile for left-pad 1.3.0.
+const LOCK: &str = r#"{
+  "version": "5",
+  "specifiers": { "npm:left-pad@1.3.0": "1.3.0" },
+  "npm": {
+    "left-pad@1.3.0": {
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQEm4RDyZ8xYrOZ8CrBK8KVYAEJ7SdUf7Om6uWs1JvhBcP3fpA=="
+    }
+  }
+}"#;
+
 const SCRIPT: &str = r#"
+import pad from "npm:left-pad@1.3.0";
 const attempt = async (f: () => unknown) => {
   try { return String(await f()); } catch (e) { return `${(e as Error).name}: ${(e as Error).message}`; }
 };
@@ -32,6 +44,7 @@ console.log(JSON.stringify({
   path: String(Deno.env.get("PATH")),
   fetch: await attempt(() => fetch("https://example.com/")),
   home: Deno.env.get("HOME") ?? "unset",
+  padded: pad("x"),
 }));
 "#;
 
@@ -58,9 +71,9 @@ fn script_atom(project: &Path, name: &str, script: &str) {
         project.join(format!("atoms/{name}.output.schema.yaml")),
         format!(
             "type: object\nadditionalProperties: false\n\
-             required: [doubled, region, effect, path, fetch, home]\n\
+             required: [doubled, region, effect, path, fetch, home, padded]\n\
              properties:\n  doubled: {{type: integer}}\n  region: {field}\n  effect: {field}\n\
-             \x20 path: {field}\n  fetch: {field}\n  home: {field}\n"
+             \x20 path: {field}\n  fetch: {field}\n  home: {field}\n  padded: {field}\n"
         ),
     )
     .expect("output");
@@ -104,7 +117,27 @@ fn an_exec_script_runs_on_the_embedded_runtime_under_its_atom() {
     for sub in ["atoms", "tools"] {
         std::fs::create_dir_all(project.join(sub)).expect("project");
     }
-    std::fs::write(project.join("atomic.yaml"), "atomic: 1\nname: scripts\n").expect("manifest");
+    // The lockfile scripts must match, and the one package they may import.
+    std::fs::write(
+        project.join("atomic.yaml"),
+        "atomic: 1\nname: scripts\nruntime:\n  deno:\n    lock: locks/scripts.lock\n    allow_packages: ['npm:left-pad']\n",
+    )
+    .expect("manifest");
+    std::fs::create_dir_all(project.join("locks")).expect("locks");
+    std::fs::write(project.join("locks/scripts.lock"), LOCK).expect("lock");
+    // The package, as `atomic runtimes lock` leaves it in the cache.
+    let package = dir.join("atomic-home/deno/npm/registry.npmjs.org/left-pad/1.3.0");
+    std::fs::create_dir_all(&package).expect("package");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name": "left-pad", "version": "1.3.0", "main": "index.js"}"#,
+    )
+    .expect("package.json");
+    std::fs::write(
+        package.join("index.js"),
+        "module.exports = function (s) { return 'padded:' + s; };\n",
+    )
+    .expect("index.js");
     std::fs::write(project.join("tools/probe.ts"), SCRIPT).expect("script");
     std::fs::write(dir.join("outside.ts"), SCRIPT).expect("script outside");
     script_atom(&project, "probe", "../tools/probe.ts");
@@ -117,6 +150,8 @@ fn an_exec_script_runs_on_the_embedded_runtime_under_its_atom() {
     let output = &result["output"];
     assert_eq!(output["doubled"], 42, "{result}");
     assert_eq!(output["region"], "eu", "{result}");
+    // Locked in the manifest's lockfile, cached, and allowed.
+    assert_eq!(output["padded"], "padded:x", "{result}");
     assert_eq!(output["effect"], "set", "{result}");
     // atomic's own environment has PATH; the script, which does not
     // declare it, reads it as unset.
@@ -136,8 +171,9 @@ fn an_exec_script_runs_on_the_embedded_runtime_under_its_atom() {
     let out = atomic(&dir, &["run", "outside", "--data", r#"{"n": 21}"#]);
     assert!(!out.status.success(), "{}", text(&out));
     assert!(
+        // Refused as the atom loads, before anything runs.
         String::from_utf8_lossy(&out.stderr).contains(&format!(
-            "the script {} is outside the project {}",
+            "/exec/script: the script {} is outside the project {}",
             dir.join("outside.ts").display(),
             project.display()
         )),

@@ -2143,3 +2143,41 @@ console.log(JSON.stringify({{ fetch: await attempt(() => fetch("http://192.0.2.7
         );
     }
 }
+
+// With the manifest's allow_packages set, the project's own modules import
+// only the packages it allows: a locked, cached package it allows loads; the
+// same package, not allowed, fails the load, naming it.
+#[test]
+fn the_project_imports_only_the_packages_the_manifest_allows() {
+    let fixture = Fixture::new("allow-packages");
+    let package = fixture
+        .root
+        .join("packages/npm/registry.npmjs.org/left-pad/1.3.0");
+    std::fs::create_dir_all(&package).expect("package folder");
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name": "left-pad", "version": "1.3.0", "main": "index.js"}"#,
+    )
+    .expect("package.json");
+    std::fs::write(
+        package.join("index.js"),
+        "module.exports = function (s) { return 'padded:' + s; };\n",
+    )
+    .expect("index.js");
+    std::fs::write(fixture.root.join("project/deno.lock"), LOCK).expect("lock");
+    fixture.script(
+        "import pad from \"npm:left-pad@1.3.0\";\nconsole.log(JSON.stringify({ out: pad(\"x\") }));\n",
+    );
+    let mut allowed = fixture.declaration.clone();
+    allowed.allow_packages = Some(vec!["npm:left-pad".into(), "npm:@aws-sdk/*".into()]);
+    assert_eq!(fixture.answer(&allowed)["out"], "padded:x");
+    let mut refused = fixture.declaration.clone();
+    refused.allow_packages = Some(vec!["npm:@aws-sdk/*".into()]);
+    let stderr = fixture.refusal(&refused);
+    assert!(
+        stderr.contains(
+            "atomic: the script imports npm:left-pad, which the manifest's runtime.deno.allow_packages does not allow"
+        ),
+        "{stderr}"
+    );
+}

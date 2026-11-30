@@ -260,6 +260,82 @@ pub(crate) fn script_path(script: &Value) -> Result<&str, String> {
     Ok(script)
 }
 
+/// Check an exec atom's script as it loads: it is there, inside the project
+/// where its links lead, and, against its manifest's
+/// `runtime.deno.allow_packages`, every `npm:` package the
+/// script's own file imports must be one the list allows. With no list,
+/// any locked package may be imported. The child refuses every import the
+/// list does not allow when the script runs, from any of the project's
+/// modules and however it is written; this is the same rule, met first.
+fn check_script_packages(file: &Path, root: &Path, script: &Value) -> Result<(), String> {
+    let script = script_path(script)?;
+    let dir = file
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", file.display()))?;
+    let path = std::fs::canonicalize(dir.join(script))
+        .map_err(|e| format!("cannot read the script {script}: {e}"))?;
+    if !path.starts_with(root) {
+        return Err(format!(
+            "the script {} is outside the project {}",
+            path.display(),
+            root.display()
+        ));
+    }
+    let manifest = crate::project::find_manifest(root).map_err(|e| e.to_string())?;
+    let settings = crate::project::load(&manifest)
+        .map_err(|e| e.to_string())?
+        .deno;
+    let Some(allowed) = settings.allow_packages else {
+        return Ok(());
+    };
+    let source = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read the script {}: {e}", path.display()))?;
+    for name in npm_imports(&source) {
+        if !allowed
+            .iter()
+            .any(|pattern| crate::project::package_allowed(pattern, &name))
+        {
+            return Err(format!(
+                "the script imports npm:{name}, which the manifest's runtime.deno.allow_packages does not allow"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The npm packages `source` names in an `npm:` specifier inside quotes,
+/// wherever it does: an import, an export, a dynamic import, or a comment
+/// or string that only looks like one, which is refused all the same.
+fn npm_imports(source: &str) -> Vec<String> {
+    static SPECIFIER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"["'`]npm:([^"'`\s]+)["'`]"#).expect("a valid pattern")
+    });
+    SPECIFIER
+        .captures_iter(source)
+        .filter_map(|captures| captures.get(1))
+        .map(|rest| package_name(rest.as_str()))
+        .collect()
+}
+
+/// The package an `npm:` specifier's rest names: `@scope/name` or `name`,
+/// less its version and subpath. One it cannot read is returned whole, which
+/// no `allow_packages` entry matches.
+fn package_name(rest: &str) -> String {
+    let bare = rest.strip_prefix('/').unwrap_or(rest);
+    let name = match bare.strip_prefix('@') {
+        Some(scoped) => scoped.split_once('/').and_then(|(scope, after)| {
+            let package = after.split(['/', '@']).next()?;
+            (!scope.is_empty() && !package.is_empty()).then(|| format!("@{scope}/{package}"))
+        }),
+        None => bare
+            .split(['/', '@'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+    };
+    name.unwrap_or_else(|| rest.to_owned())
+}
+
 /// Variables the dynamic loader reads. A codex atom's turn starts Codex's
 /// sandbox helper, outside the sandbox, with the environment its commands
 /// get, so one of these would load code there. (An exec atom's command gets
@@ -642,6 +718,10 @@ pub fn load(file: &Path, registry: &mut Registry) -> Result<Atom, AtomError> {
     }
     check_exec(&kind, fm)
         .map_err(|(pointer, message)| fail(line_of(&pointer), &pointer, message))?;
+    if let Some(script) = fm.get("exec").and_then(|exec| exec.get("script")) {
+        check_script_packages(&file, &root, script)
+            .map_err(|message| fail(line_of("/exec/script"), "/exec/script", message))?;
+    }
 
     // A budget limit that is not written inherits the configured default
     // when the atom runs; what is written must be well formed now.

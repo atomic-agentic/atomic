@@ -1436,6 +1436,46 @@ fn an_exec_script_does_not_run_unconfined() {
     });
 }
 
+// With the manifest's allow_packages set, an exec atom whose script imports
+// a package the list does not cover fails to load, naming it.
+#[cfg(unix)]
+#[test]
+fn a_script_importing_a_package_the_manifest_does_not_allow_fails_to_load() {
+    use crate::atom;
+    let (dir, _, _) = exec_project("exec-script-allow", TOTAL, "");
+    std::fs::write(
+        dir.join("atomic.yaml"),
+        "atomic: 1\nname: exec-test\nruntime:\n  deno:\n    allow_packages: ['npm:@aws-sdk/*']\n",
+    )
+    .expect("manifest");
+    let atom_with = |script: &str| {
+        std::fs::write(dir.join("tools/total.ts"), script).expect("script");
+        std::fs::write(
+            dir.join("atoms/total.atom.astro"),
+            "---\nimport type { Props, Input, Output } from '../.atomic/types/total';\n\
+             import type { AtomConfig } from '../.atomic/types/authoring';\n\
+             const { input }: Props = Astro.props;\n\
+             export const config: AtomConfig<Input, Output> = { description: 'Total an order.', kind: 'exec', exec: { script: '../tools/total.ts' } };\n---\n",
+        )
+        .expect("atom");
+        atom::load(&dir.join("atoms/total.atom.astro"), &mut Registry::new())
+    };
+    atom_with(
+        "import { S3Client } from \"npm:@aws-sdk/client-s3@3.0.0\";\nconsole.log(S3Client);\n",
+    )
+    .expect("an allowed package loads");
+    let error = atom_with("import pad from 'npm:left-pad@1.3.0';\nconsole.log(pad);\n")
+        .expect_err("a package the manifest does not allow");
+    assert_eq!(error.path, "/exec/script");
+    assert_eq!(
+        error.message,
+        "the script imports npm:left-pad, which the manifest's runtime.deno.allow_packages does not allow"
+    );
+    // A dynamic import, by its specifier, too.
+    let error = atom_with("await import(\"npm:left-pad\");\n").expect_err("dynamic");
+    assert!(error.message.contains("npm:left-pad"), "{error}");
+}
+
 #[test]
 fn exec_declarations_are_checked_at_load() {
     use crate::atom;

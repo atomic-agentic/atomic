@@ -73,6 +73,60 @@ pub struct Project {
     pub generated: PathBuf,
     /// The member globs, when this manifest declares a workspace.
     pub members: Option<Vec<String>>,
+    /// `runtime.deno`: how scripts on the embedded Deno runtime lock and
+    /// load their packages.
+    pub deno: DenoSettings,
+}
+
+/// A manifest's `runtime.deno` settings this version reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DenoSettings {
+    /// `lock`: the lockfile every script run must match, relative to the
+    /// manifest's directory and inside the project; `deno.lock` unless set.
+    pub lock: PathBuf,
+    /// `minimum_dependency_age`: how old a release must be before it can be
+    /// locked; one day unless set.
+    pub minimum_dependency_age: std::time::Duration,
+    /// `allow_packages`: when set, the only npm packages a script may import
+    /// from the project's own modules, each `npm:<name>` or `npm:<scope>/*`.
+    pub allow_packages: Option<Vec<String>>,
+}
+
+impl Default for DenoSettings {
+    fn default() -> Self {
+        Self {
+            lock: PathBuf::from("deno.lock"),
+            minimum_dependency_age: std::time::Duration::from_secs(24 * 60 * 60),
+            allow_packages: None,
+        }
+    }
+}
+
+/// `12h` or `7d` as a duration; anything else is `None`.
+fn age(text: &str) -> Option<std::time::Duration> {
+    let (count, unit) = text.split_at(text.len().checked_sub(1)?);
+    let count: u64 = count.parse().ok().filter(|count| *count > 0)?;
+    let hours = match unit {
+        "h" => count,
+        "d" => count.checked_mul(24)?,
+        _ => return None,
+    };
+    Some(std::time::Duration::from_secs(hours.checked_mul(60 * 60)?))
+}
+
+/// Whether `name`, an npm package's name, is one `pattern` from
+/// `allow_packages` covers: `npm:<name>` exactly, or `npm:<prefix>/*` for
+/// every package under that scope.
+pub fn package_allowed(pattern: &str, name: &str) -> bool {
+    let Some(pattern) = pattern.strip_prefix("npm:") else {
+        return false;
+    };
+    match pattern.strip_suffix("/*") {
+        Some(scope) => name
+            .strip_prefix(scope)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1),
+        None => pattern == name,
+    }
 }
 
 /// A workspace: its manifest's project and its members, by directory.
@@ -186,7 +240,8 @@ pub fn load(path: &Path) -> Result<Project, ProjectError> {
     for key in map.keys() {
         let pointer = format!("/{key}");
         match key.as_str() {
-            "atomic" | "name" | "collections" | "ignore" | "generated" | "workspace" => {}
+            "atomic" | "name" | "collections" | "ignore" | "generated" | "workspace"
+            | "runtime" => {}
             // Settings, which share the file: the configuration layers read
             // and check them (see `config`).
             "model" | "database" | "runner" | "executor_id" | "backend_wait" | "budget"
@@ -303,6 +358,8 @@ pub fn load(path: &Path) -> Result<Project, ProjectError> {
         }
     };
 
+    let deno = deno_settings(map.get("runtime"), &invalid)?;
+
     Ok(Project {
         manifest: path.to_owned(),
         dir,
@@ -311,7 +368,106 @@ pub fn load(path: &Path) -> Result<Project, ProjectError> {
         ignore,
         generated,
         members,
+        deno,
     })
+}
+
+/// `runtime.deno` settings of the published format that later versions
+/// read; this one refuses them by name, rather than ignore what they ask.
+const LATER_DENO_SETTINGS: [&str; 3] = ["binary", "install_scripts", "audit_permissions"];
+
+/// `runtime.deno`, as far as this version reads it: `lock`,
+/// `minimum_dependency_age` and `allow_packages`; any other key is refused.
+fn deno_settings(
+    runtime: Option<&Value>,
+    invalid: &dyn Fn(&str, String) -> ProjectError,
+) -> Result<DenoSettings, ProjectError> {
+    let mut settings = DenoSettings::default();
+    let Some(runtime) = runtime else {
+        return Ok(settings);
+    };
+    let Value::Object(runtime) = runtime else {
+        return Err(invalid(
+            "/runtime",
+            "`runtime` is a mapping, such as `{ deno: { lock: deno.lock } }`".into(),
+        ));
+    };
+    if let Some(key) = runtime.keys().find(|key| *key != "deno") {
+        return Err(invalid(
+            &format!("/runtime/{key}"),
+            format!("unknown runtime `{key}`; atomic runs scripts on Deno (`runtime.deno`)"),
+        ));
+    }
+    let Some(deno) = runtime.get("deno") else {
+        return Ok(settings);
+    };
+    let Value::Object(deno) = deno else {
+        return Err(invalid(
+            "/runtime/deno",
+            "`runtime.deno` is a mapping of settings".into(),
+        ));
+    };
+    for (key, value) in deno {
+        let pointer = format!("/runtime/deno/{key}");
+        match key.as_str() {
+            "lock" => {
+                let lock = value.as_str().map(Path::new).filter(|lock| {
+                    !lock.as_os_str().is_empty()
+                        && !lock.is_absolute()
+                        && !lock
+                            .components()
+                            .any(|part| matches!(part, std::path::Component::ParentDir))
+                });
+                settings.lock = lock.map(Path::to_owned).ok_or_else(|| {
+                    invalid(
+                        &pointer,
+                        "`runtime.deno.lock` is a path inside the project, relative to the manifest, such as `deno.lock`".into(),
+                    )
+                })?;
+            }
+            "minimum_dependency_age" => {
+                settings.minimum_dependency_age =
+                    value.as_str().and_then(age).ok_or_else(|| {
+                        invalid(
+                            &pointer,
+                            "`runtime.deno.minimum_dependency_age` is hours or days, such as `12h` or `7d`".into(),
+                        )
+                    })?;
+            }
+            "allow_packages" => {
+                let packages = string_list(value)
+                    .filter(|packages| {
+                        packages.iter().all(|p| {
+                            p.strip_prefix("npm:").is_some_and(|name| {
+                                !name.is_empty()
+                                    && !name.contains(char::is_whitespace)
+                                    && name.strip_suffix("/*").is_none_or(|scope| !scope.is_empty())
+                            })
+                        })
+                    })
+                    .ok_or_else(|| {
+                        invalid(
+                            &pointer,
+                            "`runtime.deno.allow_packages` lists npm packages, each `npm:<name>` or `npm:<scope>/*`".into(),
+                        )
+                    })?;
+                settings.allow_packages = Some(packages);
+            }
+            key if LATER_DENO_SETTINGS.contains(&key) => {
+                return Err(invalid(
+                    &pointer,
+                    format!("`runtime.deno.{key}` is not supported by this version of atomic yet"),
+                ));
+            }
+            _ => {
+                return Err(invalid(
+                    &pointer,
+                    format!("unknown field `{key}` in `runtime.deno`"),
+                ));
+            }
+        }
+    }
+    Ok(settings)
 }
 
 /// The manifest in `dir` itself, if it has one.
