@@ -164,7 +164,7 @@ grant subprocess or native-code access.
 atomic cannot see what a script transmits, so the code has to say:
 
 - Code marked `effects.external: read-only` may be retried at will and may run
-  during evals, renders and previews.
+  during evals.
 - Code marked `effects.external: idempotent` writes, so it is never part of a
   dry run; after a crash it is safe to run again.
 - Code marked neither way parks when an attempt crashes, rather than retrying.
