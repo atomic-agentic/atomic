@@ -294,6 +294,10 @@ pub trait Holds: std::any::Any + Send + Sync {
     /// The command, or the runner that runs it, started as the leader of
     /// process group `group`.
     fn started(&self, _group: u32) {}
+
+    /// The process that led group `group`, the command or its runner, has
+    /// ended.
+    fn ended(&self, _group: u32) {}
 }
 
 /// How a command ended.
@@ -844,9 +848,13 @@ impl LocalBackend {
                 cpu_seconds: command.cpu_seconds,
                 data_bytes: command.data_bytes,
             },
-            &|group| {
+            &|group, started| {
                 if let Some(held) = held {
-                    held.started(group);
+                    if started {
+                        held.started(group);
+                    } else {
+                        held.ended(group);
+                    }
                 }
             },
         )

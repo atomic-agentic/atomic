@@ -572,6 +572,10 @@ impl atomic_exec::Holds for Bridged {
     fn started(&self, group: u32) {
         self.bridge.started(group);
     }
+
+    fn ended(&self, group: u32) {
+        self.bridge.ended(group);
+    }
 }
 
 /// How a bridge tells which process holds a connection: from the kernel's

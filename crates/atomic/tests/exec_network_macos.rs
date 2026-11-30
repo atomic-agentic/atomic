@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 /// What the command tries, each reported as what it got or the error. It
 /// first writes its proxy variable to `proxy` and waits, a minute at most,
 /// for `go` to appear, while the test tries the bridge itself.
-const PROBE: &str = r#"import json, os, socket, sys, time, urllib.request
-allowed, other, path, proxy_file, go = sys.argv[1:]
+const PROBE: &str = r#"import json, os, socket, subprocess, sys, time, urllib.request
+allowed, other, path, proxy_file, go, tls, ca = sys.argv[1:]
 def attempt(f):
     try:
         return f()
@@ -58,6 +58,24 @@ def unix():
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(path)
     return 'connected'
+def bridge_v6():
+    # The bridge's port on ::1, which the policy's `localhost` also allows.
+    port = int(proxy.rsplit(':', 1)[1])
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s.settimeout(10)
+    s.connect(('::1', port))
+    s.sendall(('GET http://' + allowed + '/ HTTP/1.1\r\nHost: x\r\n\r\n').encode())
+    got = s.recv(4096)
+    return 'nothing' if got == b'' else got.decode(errors='replace')
+def https():
+    # TLS verified against the test's CA by the system's curl, through the
+    # proxy with CONNECT.
+    out = subprocess.run(['/usr/bin/curl', '-sS', '--max-time', '20', '--proxy', proxy or '',
+                          '--cacert', ca, 'https://' + tls + '/'],
+                         capture_output=True, timeout=30)
+    if out.returncode != 0:
+        return 'curl ' + str(out.returncode) + ': ' + out.stderr.decode(errors='replace').strip()
+    return out.stdout.decode()
 host, port = allowed.rsplit(':', 1)
 ohost, oport = other.rsplit(':', 1)
 json.dump({
@@ -69,6 +87,8 @@ json.dump({
     'direct_allowed': attempt(direct(host, port)),
     'direct_other': attempt(direct(ohost.strip('[]'), oport)),
     'unix': attempt(unix),
+    'bridge_v6': attempt(bridge_v6) if proxy else '',
+    'https': attempt(https),
 }, sys.stdout)
 "#;
 
@@ -93,6 +113,69 @@ fn serve(addr: &str, body: &'static str) -> String {
         std::net::SocketAddr::V4(v4) => v4.to_string(),
         std::net::SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
     }
+}
+
+/// A TLS server, outside any sandbox, on 127.0.0.1 with a certificate for
+/// that address that the test's own CA, at `ca`, signs, answering every
+/// request with `body`; and where it listens. The certificate is
+/// self-signed, so it is its own CA.
+fn serve_tls(dir: &Path, body: &str) -> (std::process::Child, String, PathBuf) {
+    let (key, ca) = (dir.join("tls-key.pem"), dir.join("tls-ca.pem"));
+    let made = std::process::Command::new("/usr/bin/openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        ])
+        .args([
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&ca)
+        .output()
+        .expect("openssl");
+    assert!(
+        made.status.success(),
+        "make the test's certificate: {}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let server = format!(
+        "import socket, ssl, sys\n\
+         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n\
+         ctx.load_cert_chain(sys.argv[1], sys.argv[2])\n\
+         s = socket.socket()\n\
+         s.bind(('127.0.0.1', 0))\n\
+         s.listen(8)\n\
+         print(s.getsockname()[1], flush=True)\n\
+         body = b'{body}'\n\
+         while True:\n\
+         \x20   c, _ = s.accept()\n\
+         \x20   try:\n\
+         \x20       t = ctx.wrap_socket(c, server_side=True)\n\
+         \x20       t.recv(4096)\n\
+         \x20       t.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n' % len(body) + body)\n\
+         \x20       t.close()\n\
+         \x20   except Exception:\n\
+         \x20       c.close()\n"
+    );
+    let mut child = std::process::Command::new("python3")
+        .args(["-c", &server])
+        .arg(&ca)
+        .arg(&key)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("python3");
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().expect("stdout")),
+        &mut line,
+    )
+    .expect("the TLS server's port");
+    let port: u16 = line.trim().parse().expect("a port");
+    (child, format!("127.0.0.1:{port}"), ca)
 }
 
 /// What a request for `url` sent to the bridge at `bridge` by this test,
@@ -159,6 +242,7 @@ fn a_confined_command_reaches_only_its_hosts_through_a_bridge_of_its_own() {
 
     let scratch = dir.join("cwd");
     std::fs::create_dir_all(&scratch).expect("cwd");
+    let (mut tls_server, tls, ca) = serve_tls(&scratch, "from the tls server");
     let (proxy_file, go) = (scratch.join("proxy"), scratch.join("go"));
     let command = |network: Vec<String>| -> Command {
         Command {
@@ -171,6 +255,8 @@ fn a_confined_command_reaches_only_its_hosts_through_a_bridge_of_its_own() {
                 socket.display().to_string(),
                 proxy_file.display().to_string(),
                 go.display().to_string(),
+                tls.clone(),
+                ca.display().to_string(),
             ],
             cwd: scratch.clone(),
             env: vec![
@@ -248,6 +334,10 @@ fn a_confined_command_reaches_only_its_hosts_through_a_bridge_of_its_own() {
             assert!(refused(&given[probe]), "{what}: {probe}: {given}");
         }
         assert_eq!(given["unix"], SOCKET_REFUSED, "{what}: {given}");
+        // Its bridge's port on ::1 is held, and passes nothing.
+        assert_eq!(given["bridge_v6"], "nothing", "{what}: {given}");
+        // TLS verifies with the security server denied.
+        assert_eq!(given["https"], "from the tls server", "{what}: {given}");
         // Its bridge is gone with it.
         let bridge = given["proxy"]
             .as_str()
@@ -269,6 +359,12 @@ fn a_confined_command_reaches_only_its_hosts_through_a_bridge_of_its_own() {
         for probe in ["allowed", "other", "direct_allowed", "direct_other"] {
             assert!(refused(&none[probe]), "{what}: {probe}: {none}");
         }
+        assert!(
+            none["https"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("curl ")),
+            "{what}: {none}"
+        );
         assert_eq!(none["unix"], SOCKET_REFUSED, "{what}: {none}");
     }
 
@@ -278,6 +374,8 @@ fn a_confined_command_reaches_only_its_hosts_through_a_bridge_of_its_own() {
         let error = local.run(&command(vec![host.into()])).expect_err("refused");
         assert!(error.to_string().contains("its network"), "{host}: {error}");
     }
+    let _ = tls_server.kill();
+    let _ = tls_server.wait();
     local.close(&workspace).expect("closes");
     let _ = std::fs::remove_dir_all(&dir);
 }

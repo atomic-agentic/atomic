@@ -1581,13 +1581,13 @@ pub fn run_in_with_secret(
         secret,
         stdin,
         limits,
-        &|_| {},
+        &|_, _| {},
     )
 }
 
-/// [`run_in_with_secret`], calling `started` with the child's process id
-/// once it has started, when `group` is [`Group::Own`]: the id of the
-/// process group it leads.
+/// [`run_in_with_secret`], calling `report` with the child's process id and
+/// `true` once it has started, and with `false` once it has ended, when
+/// `group` is [`Group::Own`]: the id of the process group it leads.
 #[allow(clippy::too_many_arguments)]
 pub fn run_in_reporting(
     group: Group,
@@ -1598,7 +1598,7 @@ pub fn run_in_reporting(
     secret: &crate::SecretEnv,
     stdin: &[u8],
     limits: Limits,
-    started: &dyn Fn(u32),
+    report: &dyn Fn(u32, bool),
 ) -> Result<Completed, ExecError> {
     let name = program.display().to_string();
     #[cfg(unix)]
@@ -1739,9 +1739,12 @@ pub fn run_in_reporting(
     running.extend(own);
     drop(running);
     if let Some(own) = own {
-        started(own);
+        report(own, true);
     }
     let done = finish(child, &name, stdin, limits, own);
+    if let Some(own) = own {
+        report(own, false);
+    }
     if let Some(own) = own {
         RUNNING
             .lock()

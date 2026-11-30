@@ -22,9 +22,20 @@
 //! that passes still meets the relay's own checks: its count against the
 //! command's limit, and the command's end.
 //!
-//! The bridge holds at most [`MAX_CONNECTIONS`] connections at once, its
-//! share of the command's room among atomic's descriptors, and closes any
-//! past that at once.
+//! The kernel's tables cannot be read for a process that runs with
+//! another user's identity, such as a setuid program (`sudo`, `ping`): while
+//! one runs in the command's group, every connection is refused.
+//!
+//! A Seatbelt policy that names `localhost:<port>` lets the command reach
+//! that port on `::1` as well as on 127.0.0.1, so the bridge holds both: the
+//! command's proxy variables name 127.0.0.1, and the `::1` listener, which
+//! no other process can then take, closes every connection it accepts.
+//!
+//! The bridge passes on at most [`MAX_CONNECTIONS`] connections at once,
+//! its share of the command's room among atomic's descriptors, and closes
+//! any past that at once. Connections it has not yet attributed have room
+//! of their own, [`PENDING`], so connections from other processes, which it
+//! closes once it has looked, cannot take the command's room.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -37,27 +48,38 @@ use tokio::sync::{Semaphore, watch};
 /// helper's bridge on Linux opens for a command.
 pub(super) const MAX_CONNECTIONS: usize = super::relay::MAX_CONNECTIONS_PER_COMMAND as usize;
 
+/// How many connections the bridge holds while it finds out whose they
+/// are; one past that is closed at once.
+pub(super) const PENDING: usize = 32;
+
 /// How long a connection waits for the command's process group to be
 /// known: the backend says it as soon as the command has started, which a
 /// command can connect before.
-const GROUP_WAIT: Duration = Duration::from_secs(2);
+const GROUP_WAIT: Duration = Duration::from_secs(1);
 
-/// Whether a process in process group `group` holds a TCP socket connected
-/// from loopback port `peer` to the bridge's port `bridge`. An error is
-/// anything that keeps that from being known, and refuses the connection.
+/// How many times the bridge tries for a port free on both 127.0.0.1 and
+/// `::1` before it gives up.
+const BIND_TRIES: usize = 16;
+
+/// Whether a process in process group `group` holds an established TCP
+/// socket from `peer`, an address on this machine's loopback interface, to
+/// 127.0.0.1 on the bridge's port `bridge`. An error is anything that keeps
+/// that from being known, and refuses the connection.
 pub(super) type Attribute =
-    Arc<dyn Fn(u32, u16, u16) -> std::io::Result<bool> + Send + Sync + 'static>;
+    Arc<dyn Fn(u32, std::net::SocketAddrV4, u16) -> std::io::Result<bool> + Send + Sync + 'static>;
 
 /// A command's bridge, listening while it is kept.
 pub(crate) struct Bridge {
     addr: SocketAddr,
     group: watch::Sender<Option<u32>>,
     accept: tokio::task::JoinHandle<()>,
+    refuse: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.accept.abort();
+        self.refuse.abort();
     }
 }
 
@@ -77,7 +99,7 @@ impl Bridge {
         attribute: Attribute,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(!token.is_empty(), "the command's bridge was given no token");
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let (listener, other) = listeners().await?;
         let addr = listener.local_addr()?;
         let (group, groups) = watch::channel(None);
         let shared = Arc::new(Shared {
@@ -86,13 +108,16 @@ impl Bridge {
             port: addr.port(),
             groups,
             attribute,
+            pending: Arc::new(Semaphore::new(PENDING)),
             room: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         });
         let accept = tokio::spawn(accept(listener, shared));
+        let refuse = tokio::spawn(refuse(other));
         Ok(Self {
             addr,
             group,
             accept,
+            refuse,
         })
     }
 
@@ -107,6 +132,51 @@ impl Bridge {
     pub(crate) fn started(&self, group: u32) {
         self.group.send_replace(Some(group));
     }
+
+    /// The process that led group `group` has ended: until another starts,
+    /// no connection is passed on, since the system may give its id to
+    /// another group.
+    pub(crate) fn ended(&self, group: u32) {
+        self.group.send_if_modified(|current| {
+            if *current == Some(group) {
+                *current = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// A listener on 127.0.0.1, and one on `::1` at the same port, or none
+/// there where this machine's loopback interface has no `::1`, in which
+/// case no other process can listen there either.
+async fn listeners() -> anyhow::Result<(TcpListener, Option<TcpListener>)> {
+    for _ in 0..BIND_TRIES {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await {
+            Ok(other) => return Ok((listener, Some(other))),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                return Ok((listener, None));
+            }
+            // Taken on `::1` by another process: try another port.
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(e) => return Err(anyhow::Error::new(e).context("listen on ::1")),
+        }
+    }
+    anyhow::bail!("no loopback port was free on both 127.0.0.1 and ::1 in {BIND_TRIES} tries")
+}
+
+/// Close every connection to `listener`, the bridge's port on `::1`.
+async fn refuse(listener: Option<TcpListener>) {
+    let Some(listener) = listener else { return };
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => drop(stream),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
 }
 
 struct Shared {
@@ -115,6 +185,9 @@ struct Shared {
     port: u16,
     groups: watch::Receiver<Option<u32>>,
     attribute: Attribute,
+    /// Room for connections not yet attributed.
+    pending: Arc<Semaphore>,
+    /// Room for the command's own.
     room: Arc<Semaphore>,
 }
 
@@ -125,15 +198,12 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                let Ok(permit) = shared.room.clone().try_acquire_owned() else {
-                    // Past the bridge's share: closed at once.
+                let Ok(pending) = shared.pending.clone().try_acquire_owned() else {
+                    // Too many waiting to be attributed: closed at once.
                     continue;
                 };
                 let shared = shared.clone();
-                tokio::spawn(async move {
-                    serve(shared, stream, peer).await;
-                    drop(permit);
-                });
+                tokio::spawn(serve(shared, stream, peer, pending));
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
         }
@@ -151,9 +221,15 @@ async fn group(shared: &Shared) -> Option<u32> {
 }
 
 /// Pass one connection on to the relay, or close it unanswered.
-async fn serve(shared: Arc<Shared>, mut client: TcpStream, peer: SocketAddr) {
+async fn serve(
+    shared: Arc<Shared>,
+    mut client: TcpStream,
+    peer: SocketAddr,
+    pending: tokio::sync::OwnedSemaphorePermit,
+) {
     // Only this machine's loopback reaches the listener; anything else is
     // not a command's.
+    let SocketAddr::V4(peer) = peer else { return };
     if !peer.ip().is_loopback() {
         return;
     }
@@ -161,11 +237,17 @@ async fn serve(shared: Arc<Shared>, mut client: TcpStream, peer: SocketAddr) {
         return;
     };
     let attribute = shared.attribute.clone();
-    let (peer_port, bridge_port) = (peer.port(), shared.port);
-    let held = tokio::task::spawn_blocking(move || attribute(group, peer_port, bridge_port)).await;
+    let bridge_port = shared.port;
+    let held = tokio::task::spawn_blocking(move || attribute(group, peer, bridge_port)).await;
     if !matches!(held, Ok(Ok(true))) {
         return;
     }
+    // The command's own: it moves to the command's room, or past that is
+    // closed.
+    drop(pending);
+    let Ok(_room) = shared.room.clone().try_acquire_owned() else {
+        return;
+    };
     let Ok(Ok(mut relay)) =
         tokio::time::timeout(super::CONNECT_TIMEOUT, TcpStream::connect(shared.relay)).await
     else {
@@ -235,20 +317,25 @@ pub(super) mod attribution {
     const SOCKET_FDINFO_SIZE: usize = 792;
 
     /// Offsets in `struct socket_fdinfo`, all at their natural alignment:
-    /// `psi.soi_family` and `psi.soi_kind`, then, in `psi.soi_proto`, an
-    /// `in_sockinfo` (the first member of a `tcp_sockinfo` too): its
-    /// foreign and local ports, its `insi_vflag`, and the IPv4 address of
-    /// its foreign address (`insi_faddr.ina_46.i46a_addr4`).
-    const FAMILY: usize = 24 + 160;
-    const KIND: usize = 24 + 232;
-    const FPORT: usize = 24 + 240;
-    const LPORT: usize = FPORT + 4;
-    const VFLAG: usize = FPORT + 24;
-    const FADDR4: usize = FPORT + 32 + 12;
+    /// `psi.soi_family` and `psi.soi_kind`, then, in `psi.soi_proto`, a
+    /// `tcp_sockinfo`, whose first member is an `in_sockinfo` (80 bytes):
+    /// its foreign and local ports, its `insi_vflag`, the IPv4 addresses of
+    /// its foreign and local addresses (`insi_faddr.ina_46.i46a_addr4` and
+    /// `insi_laddr.ina_46.i46a_addr4`, each 12 bytes into its 16-byte
+    /// union), and after it `tcpsi_state`.
+    pub(super) const FAMILY: usize = 24 + 160;
+    pub(super) const KIND: usize = 24 + 232;
+    pub(super) const FPORT: usize = 24 + 240;
+    pub(super) const LPORT: usize = FPORT + 4;
+    pub(super) const VFLAG: usize = FPORT + 24;
+    pub(super) const FADDR4: usize = FPORT + 32 + 12;
+    pub(super) const LADDR4: usize = FPORT + 48 + 12;
+    pub(super) const STATE: usize = FPORT + 80;
 
-    /// `SOCKINFO_TCP`, and `INI_IPV4` in `insi_vflag`.
+    /// `SOCKINFO_TCP`, `INI_IPV4` in `insi_vflag`, and `TSI_S_ESTABLISHED`.
     const SOCKINFO_TCP: i32 = 2;
     const INI_IPV4: u8 = 0x1;
+    const TSI_S_ESTABLISHED: i32 = 4;
 
     /// Whether a process in process group `group` holds a TCP socket
     /// connected from loopback port `peer` to 127.0.0.1 port `bridge`. A
@@ -260,7 +347,11 @@ pub(super) mod attribution {
     /// times: an id the system gave to another process between the two
     /// readings, which cannot be in the group since the group is in a
     /// session of its own, holds nothing.
-    pub(in super::super) fn held(group: u32, peer: u16, bridge: u16) -> std::io::Result<bool> {
+    pub(in super::super) fn held(
+        group: u32,
+        peer: std::net::SocketAddrV4,
+        bridge: u16,
+    ) -> std::io::Result<bool> {
         for pid in members(group)? {
             let Some(before) = identity(pid)? else {
                 continue;
@@ -319,17 +410,19 @@ pub(super) mod attribution {
         i32::from_ne_bytes(info[at..at + 4].try_into().expect("four bytes"))
     }
 
-    /// Whether `info`, a `socket_fdinfo`, is a TCP socket over IPv4 from
-    /// local port `peer` to 127.0.0.1 port `bridge`. The ports are kept in
+    /// Whether `info`, a `socket_fdinfo`, is an established TCP socket over
+    /// IPv4 from `peer` to 127.0.0.1 port `bridge`. The ports are kept in
     /// network byte order.
-    fn connects(info: &[u8], peer: u16, bridge: u16) -> bool {
+    pub(super) fn connects(info: &[u8], peer: std::net::SocketAddrV4, bridge: u16) -> bool {
         let family = i32_at(info, FAMILY);
         let port = |at: usize| u16::from_be(i32_at(info, at) as u16);
         (family == libc::AF_INET || family == libc::AF_INET6)
             && i32_at(info, KIND) == SOCKINFO_TCP
+            && i32_at(info, STATE) == TSI_S_ESTABLISHED
             && info[VFLAG] & INI_IPV4 != 0
             && info[FADDR4..FADDR4 + 4] == [127, 0, 0, 1]
-            && port(LPORT) == peer
+            && info[LADDR4..LADDR4 + 4] == peer.ip().octets()
+            && port(LPORT) == peer.port()
             && port(FPORT) == bridge
     }
 
@@ -368,7 +461,7 @@ pub(super) mod attribution {
     }
 
     /// The socket descriptors process `pid` holds, or `None` if it is gone.
-    fn sockets(pid: libc::pid_t) -> std::io::Result<Option<Vec<i32>>> {
+    pub(super) fn sockets(pid: libc::pid_t) -> std::io::Result<Option<Vec<i32>>> {
         let each = std::mem::size_of::<libc::proc_fdinfo>();
         let mut room = 256usize;
         loop {
@@ -417,7 +510,7 @@ pub(super) mod attribution {
 
     /// The `socket_fdinfo` of descriptor `fd` of process `pid`, or `None`
     /// if the descriptor or the process is gone.
-    fn socket(pid: libc::pid_t, fd: i32) -> std::io::Result<Option<Vec<u8>>> {
+    pub(super) fn socket(pid: libc::pid_t, fd: i32) -> std::io::Result<Option<Vec<u8>>> {
         // Room past the structure's size, eight-byte aligned: the kernel
         // writes no more than its own size, and says how much.
         let mut buffer = vec![0u64; 1024 / 8];
@@ -536,8 +629,8 @@ mod tests {
         let (relay, relay_addr) = relay();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
-        let attribute: Attribute = Arc::new(move |group, peer, port| {
-            seen.lock().expect("asked").push((group, peer, port));
+        let attribute: Attribute = Arc::new(move |group, peer: std::net::SocketAddrV4, port| {
+            seen.lock().expect("asked").push((group, peer.port(), port));
             Ok(group == 4242)
         });
         let bridge = rt
@@ -596,6 +689,62 @@ mod tests {
         assert!(closed(client), "the bridge closed it");
         assert_eq!(relayed(&relay), None, "the relay was never reached");
         assert!(!asked.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Once the process that led the command's group has ended, no
+    /// connection is passed on until another starts: the system may give
+    /// its id to another group. The end of some other group changes
+    /// nothing.
+    #[test]
+    fn once_the_commands_group_has_ended_nothing_is_passed_on() {
+        let rt = runtime();
+        let (relay, relay_addr) = relay();
+        let attribute: Attribute = Arc::new(|group, _, _| Ok(group == 4242));
+        let bridge = rt
+            .block_on(Bridge::start(relay_addr, "the-token".into(), attribute))
+            .expect("bridge");
+        bridge.started(4242);
+        bridge.ended(7);
+        let client = send(bridge.addr(), b"one");
+        assert!(
+            relayed(&relay).is_some(),
+            "the group that runs still passes"
+        );
+        drop(client);
+        bridge.ended(4242);
+        let client = send(bridge.addr(), b"two");
+        assert!(closed(client), "the bridge closed it");
+        assert_eq!(relayed(&relay), None, "the relay was never reached");
+    }
+
+    /// The bridge's port on `::1`, which a Seatbelt policy naming
+    /// `localhost` also lets the command reach, is held, and passes nothing.
+    #[test]
+    fn the_bridges_port_on_ipv6_loopback_passes_nothing() {
+        let rt = runtime();
+        let (relay, relay_addr) = relay();
+        let bridge = rt
+            .block_on(Bridge::start(
+                relay_addr,
+                "the-token".into(),
+                Arc::new(|_, _, _| Ok(true)),
+            ))
+            .expect("bridge");
+        bridge.started(4242);
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, bridge.addr().port()));
+        match std::net::TcpStream::connect(v6) {
+            Ok(mut client) => {
+                std::io::Write::write_all(&mut client, b"GET / HTTP/1.1\r\n").ok();
+                assert!(closed(client), "the bridge closed it");
+            }
+            // No ::1 here: nobody can listen there either.
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::AddrNotAvailable, "{e}"),
+        }
+        assert_eq!(relayed(&relay), None, "the relay was never reached");
+        assert!(
+            std::net::TcpListener::bind(v6).is_err(),
+            "another process could listen on the bridge's port on ::1"
+        );
     }
 
     /// No bridge starts without a token to send.
@@ -683,6 +832,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_holder_of_a_loopback_connection_is_found_in_its_process_group() {
+        use std::os::unix::process::CommandExt as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
         let port = listener.local_addr().expect("address").port();
         let mut child = std::process::Command::new("python3")
@@ -696,22 +846,83 @@ mod tests {
             .process_group(0)
             .spawn()
             .expect("python3");
-        use std::os::unix::process::CommandExt as _;
         let group = child.id();
-        let (_theirs, theirs) = listener.accept().expect("the child's connection");
+        let v4 = |addr: SocketAddr| match addr {
+            SocketAddr::V4(v4) => v4,
+            SocketAddr::V6(_) => panic!("an IPv4 peer"),
+        };
+        let (accepted, theirs) = listener.accept().expect("the child's connection");
+        let theirs = v4(theirs);
         let ours = std::net::TcpStream::connect(("127.0.0.1", port)).expect("ours");
         let (_ours_accepted, ours_peer) = listener.accept().expect("our connection");
-        let found = attribution::held(group, theirs.port(), port);
-        let not_ours = attribution::held(group, ours_peer.port(), port);
-        let nobody = attribution::held(group, 1, port);
+        let found = attribution::held(group, theirs, port);
+        let not_ours = attribution::held(group, v4(ours_peer), port);
+        let nobody = attribution::held(
+            group,
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+            port,
+        );
+        let elsewhere = attribution::held(
+            group,
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 2), theirs.port()),
+            port,
+        );
+        // The fields read, at the offsets read, are the child's socket's.
+        let pid = libc::pid_t::try_from(group).expect("a pid");
+        let info = attribution::sockets(pid)
+            .expect("its descriptors")
+            .expect("the child is there")
+            .into_iter()
+            .filter_map(|fd| attribution::socket(pid, fd).expect("a socket"))
+            .find(|info| attribution::connects(info, theirs, port))
+            .expect("the child's socket");
+        let i32_at = |at: usize| i32::from_ne_bytes(info[at..at + 4].try_into().expect("four"));
+        let fields = (
+            i32_at(attribution::FAMILY),
+            i32_at(attribution::KIND),
+            i32_at(attribution::STATE),
+            info[attribution::LADDR4..attribution::LADDR4 + 4].to_vec(),
+            info[attribution::FADDR4..attribution::FADDR4 + 4].to_vec(),
+            u16::from_be(i32_at(attribution::LPORT) as u16),
+            u16::from_be(i32_at(attribution::FPORT) as u16),
+        );
+        // Closed from this end, the child's socket is no longer established.
+        drop(accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let closed = loop {
+            match attribution::held(group, theirs, port) {
+                Ok(false) => break true,
+                Ok(true) if std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => break false,
+            }
+        };
         let _ = child.kill();
         let _ = child.wait();
         drop(ours);
+        assert_eq!(
+            fields,
+            (
+                libc::AF_INET,
+                2, // SOCKINFO_TCP
+                4, // TSI_S_ESTABLISHED
+                vec![127, 0, 0, 1],
+                vec![127, 0, 0, 1],
+                theirs.port(),
+                port
+            )
+        );
         assert!(found.expect("read the child's group"), "the child's socket");
         assert!(
             !not_ours.expect("read the child's group"),
             "this test's socket"
         );
         assert!(!nobody.expect("read the child's group"), "no socket");
+        assert!(
+            !elsewhere.expect("read the child's group"),
+            "another local address"
+        );
+        assert!(closed, "a socket no longer established still counted");
     }
 }

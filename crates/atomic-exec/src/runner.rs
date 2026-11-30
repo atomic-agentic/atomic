@@ -478,9 +478,13 @@ impl ProcessRunner {
                 cpu_seconds: None,
                 data_bytes: None,
             },
-            &|group| {
+            &|group, started| {
                 if let Some(held) = held {
-                    held.started(group);
+                    if started {
+                        held.started(group);
+                    } else {
+                        held.ended(group);
+                    }
                 }
             },
         )?;
