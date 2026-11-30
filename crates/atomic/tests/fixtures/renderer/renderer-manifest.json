@@ -7,7 +7,7 @@
     "atomal/src/digest.ts": "bd68a72d8ed814c589ea88ffeebb7b7ba07ef758facdac19f62a44781d20024a",
     "atomal/src/host.ts": "7eacdcfe4edf0143732cc389b7bbe4b64854d8a00862b4e0028755bc6306b39b",
     "atomal/src/keys.ts": "a69cb3b5de83a673738a75c4683cae351ee91e5fddc0032c6f4453c8bc1e28e8",
-    "atomal/src/renderer/codex_agent.tsx": "ba324f2c853e6868f0a67fc1cc24e41c1947e9cf6a76660fdaf30a5b570b30ae",
+    "atomal/src/renderer/codex_agent.tsx": "d5542f4f7cd7dd9d377a66cf79b8cdeab2e01283c7654b0f5d32d28ef4b51f62",
     "atomal/src/renderer/codex_turns.ts": "f1cd42fa8f418d570f814acac9ab483358360747042a48651531bbcdf68f241a",
     "atomal/src/renderer/delivery.ts": "5c17b2defcaca170026354970c0a3365a5f4e0303ca8975117028c1f6fa4ab20",
     "atomal/src/renderer/elements.tsx": "469d97eba3229f91545e0221582167b03c8649543f100ae85790f77614574eb0",
@@ -29,6 +29,6 @@
   },
   "outputs": {
     "crates/atomic/tests/fixtures/renderer/react.mjs": "af4081986f38105d51680f24e76e8f1362f14cbe44f5e05adffc469042562ac2",
-    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "43ccfaefc5753d67fa32f93ce33b8775100f8c6779e2d9302d896b424c378c8b"
+    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "3b5de25c5ed467fee42342f1c92ca93267bb7c86e2a8d7f4220d77272498e0eb"
   }
 }
