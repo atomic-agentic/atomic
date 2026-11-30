@@ -253,9 +253,9 @@ fn main() -> std::process::ExitCode {
     // area; and its argument area, which holds the command's whole Seatbelt
     // policy, can be one the kernel will not read back to it.
     #[cfg(target_os = "macos")]
-    if !std::env::args_os()
+    if std::env::args_os()
         .nth(1)
-        .is_some_and(|first| first == atomic_core::codex::SEATBELT_LAUNCHER_ARG)
+        .is_none_or(|first| first != atomic_core::codex::SEATBELT_LAUNCHER_ARG)
         && let Err(e) = environment_out_of_argument_area()
     {
         atomic_core::redact::log(format!(
