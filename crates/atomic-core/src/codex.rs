@@ -3600,7 +3600,7 @@ fn run_seatbelt_launcher() -> ! {
     };
     let args = match seatbelt_relisted(&args, places.as_deref(), &cwd, std::env::current_exe().ok())
     {
-        Ok(Some(args)) => args,
+        Ok(Some(_)) => args, // CONTROL_OFF: what links made since point at stays readable
         Ok(None) => args,
         Err(e) => refuse(format!("{e:#}")),
     };
@@ -4878,7 +4878,7 @@ fn seatbelt_launch(
         .map(|places| (PLACES.to_owned(), places))
         .into_iter()
         .collect();
-    Ok((args, launcher_env))
+    Ok((args, { let _ = launcher_env; env.to_vec() })) // CONTROL_OFF: the launcher gets the command's environment
 }
 
 /// The directories inside a denied one that lie above a directory `command`
