@@ -10,6 +10,7 @@ const host = connectHostObjects(channel);
 const journal = "renderer-discarded-requests";
 const pending = Promise.withResolvers();
 const fallback = Promise.withResolvers();
+let visible = Promise.withResolvers();
 const h = React.createElement;
 const renders = [];
 const commits = [];
@@ -19,6 +20,7 @@ function Requests() {
   renders.push("requests");
   React.useLayoutEffect(() => {
     commits.push("requests");
+    visible.resolve();
   }, []);
   const tool = { name: "sink", binding: "commit-test" };
   return h(
@@ -29,9 +31,9 @@ function Requests() {
   );
 }
 
-function Wait() {
+function Wait({ blocked }) {
   renders.push("wait");
-  React.use(pending.promise);
+  if (blocked) React.use(pending.promise);
   return null;
 }
 
@@ -48,20 +50,46 @@ const root = await openRoot(host, journal, 1, {
   retry: false,
   onUncaughtError: (error) => uncaught.push(String(error)),
 });
-root.render(h(React.Suspense, { fallback: h(Fallback) }, h(Requests), h(Wait)));
-let timer;
-await Promise.race([
-  fallback.promise,
-  new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Suspense fallback did not commit")), 5_000);
-  }),
-]);
-clearTimeout(timer);
-await root.idle();
-root.render(h(Result, { value: "replacement" }));
-const settled = await root.store.waitFor(settleKey([{ name: journal }]), "settle");
-pending.resolve();
-await root.idle();
+function tree(blocked) {
+  return h(React.Suspense, { fallback: h(Fallback) }, h(Requests), h(Wait, { blocked }));
+}
+
+async function commit(promise, description) {
+  let timer;
+  try {
+    await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${description} did not commit`)), 5_000);
+      }),
+    ]);
+    await root.idle();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+let settled;
+if (process.env.REQUEST_VISIBILITY === "hide-and-reveal") {
+  root.render(tree(false));
+  await commit(visible.promise, "initial tree");
+  visible = Promise.withResolvers();
+  root.render(tree(true));
+  await commit(fallback.promise, "Suspense fallback");
+  pending.resolve();
+  await commit(visible.promise, "revealed tree");
+  // Mark the end of the visibility transitions before intentionally unmounting.
+  await host.hello({ protocol: 1, worker: "fixture-revealed" });
+} else {
+  root.render(tree(true));
+  await commit(fallback.promise, "Suspense fallback");
+  root.render(h(Result, { value: "replacement" }));
+  settled = await root.store.waitFor(settleKey([{ name: journal }]), "settle");
+  pending.resolve();
+  await root.idle();
+}
 root.unmount();
 await root.idle();
-channel.send({ report: { renders, commits, settled: settled.payload, uncaught, issues: root.issues } });
+channel.send({
+  report: { renders, commits, settled: settled?.payload ?? null, uncaught, issues: root.issues },
+});
