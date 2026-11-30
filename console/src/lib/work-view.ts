@@ -35,11 +35,45 @@ export interface GraphItem {
   holder: { claimant: string; epoch: number } | null;
 }
 
+/** A search result: its excerpt is plain text from the matched title, description or handoff. */
 export interface SearchHit {
   id: string;
   title: string;
   status: string;
   excerpt: string;
+}
+
+/** The states the search box filters on, as `atomic graph search --status` names them; `''` is any. */
+export const SEARCH_STATES: readonly { value: string; label: string }[] = [
+  { value: '', label: 'Any state' },
+  { value: 'open', label: 'Open only' },
+  { value: 'in_progress', label: 'In progress' },
+  { value: 'blocked', label: 'Blocked' },
+  { value: 'deferred', label: 'Deferred' },
+  { value: 'closed', label: 'Closed' },
+  { value: 'pinned', label: 'Pinned' },
+];
+
+/**
+ * The API search the box asks for, or null when it holds no phrase. Its
+ * state goes to the API as given, so one the graph does not know is refused
+ * there rather than dropped here.
+ */
+export function searchPath(query: string | null, state: string | null): string | null {
+  if (query === null || query.trim() === '') return null;
+  const asked = new URLSearchParams({ q: query });
+  if (state !== null && state !== '') asked.set('status', state);
+  return `/api/v0/graph/search?${asked.toString()}`;
+}
+
+/** Where a found item opens: the item by its canonical id, with the same search still shown. */
+export function foundLink(id: string, query: string | null, state: string | null): string {
+  const asked = new URLSearchParams({ item: id });
+  if (query !== null && query.trim() !== '') {
+    asked.set('q', query);
+    if (state !== null && state !== '') asked.set('status', state);
+  }
+  return `/graph/?${asked.toString()}`;
 }
 
 export interface GoalListed {

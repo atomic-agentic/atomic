@@ -574,7 +574,11 @@ its Timeline (`/timeline/?run=<id>`: the run's span, each step's and each
 turn's from its recorded start to its finish, each execution's start, and the
 steps a recovered execution reused from checkpoints, each drawn once, where
 the execution that ran it ran it; no link to a trace backend yet), its Work
-graph (`/graph/`: the items ready to claim, a search, and one item at
+graph (`/graph/`: the items ready to claim; a search, `/graph/?q=<phrase>`
+with `&status=<status>` for one state, through the same search as `atomic
+graph search` and with its default limit of 20, of committed titles,
+descriptions and released handoffs or an exact id, each item found shown with
+its matching excerpt as text and opening at `/graph/?item=<id>`; and one item at
 `/graph/?item=<id>` with its body, acceptance criteria, its checks (its close
 policy and structured criteria), blockers, edges, handoffs and notes, and who
 holds its lease) and its Goals (`/goals/`, one goal
@@ -907,12 +911,22 @@ Before the runtime recovers any run, atomic checks what the client starts
 with (its arguments and the configuration it loads), so that an error there
 is said before anything runs rather than ending the process once it does.
 
-Codex's client makes two calls of its own. As it starts it fetches an
-announcement from `raw.githubusercontent.com`, through the machine's proxy
-settings, which no setting turns off; with no network it waits at most two
-seconds and opens without one. Each new session also asks the model for a
-title, a second model call on the project's endpoint that atomic does not yet
-count in its usage records.
+Codex's client makes calls of its own besides the person's turns:
+
+- As it starts it fetches an announcement from `raw.githubusercontent.com`,
+  through the machine's proxy settings, which no setting turns off; with no
+  network it waits at most two seconds and opens without one.
+- To give a session a title it would ask the model on a hidden thread of its
+  own. That turn would be a model call on the project's endpoint that no
+  budget or usage record of atomic's counts, so atomic's server refuses the
+  thread and no title call is made. The session then has no name, and the
+  client shows its first prompt in its place; asked to rename it, the client
+  suggests none. It asks again with each prompt while the session has no
+  name, each time refused before any model is called.
+- To recap a session, after a while away and then every few turns, or for
+  `/recap`, it would ask the model on another hidden thread. atomic's server
+  refuses that thread too, so no recap call is made, and `/recap` says it
+  could not make one.
 
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,
