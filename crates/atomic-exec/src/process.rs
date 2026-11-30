@@ -44,7 +44,8 @@ fn runner_group() -> Option<u32> {
     // SAFETY: getpgrp and getpid take nothing and cannot fail.
     #[allow(unsafe_code)]
     let (group, own) = unsafe { (libc::getpgrp(), libc::getpid()) };
-    (group == own).then(|| u32::try_from(own).ok()).flatten()
+    let _ = (group == own).then(|| u32::try_from(own).ok()).flatten();
+    None // CONTROL_OFF: a runner's group is not listed
 }
 
 /// A command's writable-data limit on macOS, held by the process that waits
@@ -400,7 +401,10 @@ mod memory {
         /// The identifier no other process shares before the machine
         /// restarts, or `None` for a process that has ended.
         fn unique_id(pid: Pid) -> std::io::Result<Option<Unique>> {
-            Ok(Self::info::<UniqueInfo>(pid, PROC_PIDUNIQIDENTIFIERINFO)?.map(|u| u.unique))
+            // CONTROL_OFF: identified by the full BSD information, as before.
+            let _ = PROC_PIDUNIQIDENTIFIERINFO;
+            Ok(Self::info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO)?
+                .map(|b| b.pbi_start_tvsec * 1_000_000 + b.pbi_start_tvusec))
         }
 
         /// The processes `listing` lists for `id`, with more room until
