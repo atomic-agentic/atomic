@@ -4569,7 +4569,7 @@ mod tests {
         (state, guard)
     }
 
-    /// The command a [`command_caller`] runs.
+    /// The command a test asks its model to run.
     #[cfg(unix)]
     const TOUCH: &str = "touch approved.txt";
 
@@ -4577,29 +4577,41 @@ mod tests {
     #[cfg(target_os = "linux")]
     const PATCH: &str = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: approved.txt\n+hi\n*** End Patch\nEOF\n";
 
-    /// A model that calls `exec_command` with `arguments`, and once it has
-    /// the command's outcome answers `Done.`.
+    /// A model that sends `call` and answers when it has the outcome.
     #[cfg(unix)]
-    async fn caller_of(arguments: Value) -> FakeModel {
+    async fn caller_of(call: Reply) -> FakeModel {
         FakeModel::respond(move |request| {
             if request.to_string().contains("function_call_output") {
                 Reply::Text("Done.".into())
             } else {
-                Reply::Tool {
-                    name: "exec_command".into(),
-                    arguments: arguments.clone(),
-                }
+                call.clone()
             }
         })
         .await
         .expect("fake model")
     }
 
-    /// A model that asks to run `cmd`, and once it has the command's outcome
-    /// answers `Done.`.
     #[cfg(unix)]
-    async fn command_caller(cmd: &'static str) -> FakeModel {
-        caller_of(json!({"cmd": cmd, "yield_time_ms": 20000})).await
+    fn command_call(arguments: Value) -> Reply {
+        Reply::Tool {
+            name: "exec_command".into(),
+            arguments,
+        }
+    }
+
+    #[cfg(unix)]
+    fn command(cmd: &str) -> Reply {
+        command_call(json!({"cmd": cmd, "yield_time_ms": 20000}))
+    }
+
+    /// Keep a followed turn open until the stock client's thread/resume
+    /// succeeds. A fast model can otherwise finish before the client attaches.
+    #[cfg(target_os = "linux")]
+    fn after_follow(state: &Path, reply: Reply) -> Reply {
+        Reply::Gated {
+            file: state.join("follower-ready"),
+            reply: Box::new(reply),
+        }
     }
 
     /// One attended turn of `prompt`, named `name`, on a thread of the
@@ -4643,7 +4655,44 @@ mod tests {
         crate::testing::stock::wait_for(&link).await;
         let client = StockClient::attach(&link).await;
         let id = client.follow(name).await;
+        std::fs::write(state.join("follower-ready"), "").expect("release the model reply");
         (client, id)
+    }
+
+    /// Even an immediate text answer waits for the named thread's follower.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stock_client_follows_before_the_scripted_turn_finishes() {
+        crate::testing::on_codex_runtime(async {
+            let (state, guard) = project_state("follow-then-finish");
+            advertise_app_server(&state);
+            let asked = Arc::new(tokio::sync::Notify::new());
+            let requested = Arc::clone(&asked);
+            let reply = after_follow(&state, Reply::Text("Done.".into()));
+            let model = FakeModel::respond(move |_| {
+                requested.notify_one();
+                reply.clone()
+            })
+            .await
+            .expect("fake model");
+            let mut turn = attended_turn(&state, guard, &model, "check · followed");
+            tokio::time::timeout(START_PATIENCE, asked.notified())
+                .await
+                .expect("the model was never asked");
+            let follow = tokio::time::timeout(START_PATIENCE, follower(&state, "check · followed"));
+            let (_client, id) = tokio::select! {
+                followed = follow => followed.expect("the stock client did not follow the thread"),
+                _ = &mut turn => panic!("the scripted turn finished before the client followed"),
+            };
+            assert!(!id.is_empty());
+            let (answer, _) = tokio::time::timeout(START_PATIENCE, turn)
+                .await
+                .expect("the followed turn did not finish")
+                .expect("turn task")
+                .expect("the followed turn");
+            assert_eq!(answer, "Done.");
+            assert_eq!(model.calls(), 1);
+        });
     }
 
     /// The outcome of the first tool call that reached `model`.
@@ -4668,7 +4717,7 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended");
             advertise_app_server(&state);
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(after_follow(&state, command(TOUCH))).await;
             let turn = attended_turn(&state, guard, &model, "check · run-1");
             let (mut client, id) = follower(&state, "check · run-1").await;
             let approval = client
@@ -4721,7 +4770,7 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-patch");
             advertise_app_server(&state);
-            let model = command_caller(PATCH).await;
+            let model = caller_of(after_follow(&state, command(PATCH))).await;
             let turn = attended_turn(&state, guard, &model, "check · run-3");
             let (mut client, _) = follower(&state, "check · run-3").await;
             let (answer, _) = turn.await.expect("the turn's task").expect("the turn");
@@ -4748,12 +4797,15 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-escalation");
             advertise_app_server(&state);
-            let model = caller_of(json!({
-                "cmd": TOUCH,
-                "yield_time_ms": 20000,
-                "sandbox_permissions": "require_escalated",
-                "justification": "Allow it?",
-            }))
+            let model = caller_of(after_follow(
+                &state,
+                command_call(json!({
+                    "cmd": TOUCH,
+                    "yield_time_ms": 20000,
+                    "sandbox_permissions": "require_escalated",
+                    "justification": "Allow it?",
+                })),
+            ))
             .await;
             let turn = attended_turn(&state, guard, &model, "check · run-4");
             let (mut client, _) = follower(&state, "check · run-4").await;
@@ -4800,7 +4852,7 @@ mod tests {
             {
                 let (state, guard) = project_state(&format!("attended-once-{n}"));
                 advertise_app_server(&state);
-                let model = command_caller(TOUCH).await;
+                let model = caller_of(after_follow(&state, command(TOUCH))).await;
                 let name = format!("check · once-{n}");
                 let turn = attended_turn(&state, guard, &model, &name);
                 let (mut client, _) = follower(&state, &name).await;
@@ -5014,16 +5066,8 @@ mod tests {
                         ((*id).to_owned(), "exec_command".to_owned(), (*args).clone())
                     })
                     .collect();
-                let model = FakeModel::respond(move |request| {
-                    if request.to_string().contains("function_call_output") {
-                        Reply::Text("Done.".into())
-                    } else {
-                        Reply::Calls(calls.clone())
-                    }
-                })
-                .await
-                .expect("fake model");
                 let (state, guard) = project_state(&format!("attended-ids-{n}"));
+                let model = caller_of(after_follow(&state, Reply::Calls(calls))).await;
                 advertise_app_server(&state);
                 let name = format!("check · ids-{n}");
                 let turn = attended_turn(&state, guard, &model, &name);
@@ -5124,7 +5168,7 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-unanswered");
             advertise_app_server(&state);
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(command(TOUCH)).await;
             let turn = attended_turn(&state, guard, &model, "check · run-5");
             let ended = tokio::time::timeout(ATTENDED_PATIENCE * 12, turn)
                 .await
@@ -5145,7 +5189,7 @@ mod tests {
     fn an_attended_turn_on_a_server_the_link_does_not_name_is_refused() {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-unlinked");
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(command(TOUCH)).await;
             let refused = attended_turn(&state, guard, &model, "check · run-6")
                 .await
                 .expect("the turn's task")
@@ -5164,7 +5208,7 @@ mod tests {
     fn an_attended_turn_off_linux_is_refused_before_the_model_is_called() {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-platform");
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(command(TOUCH)).await;
             let refused = attended_turn(&state, guard, &model, "check · run-7")
                 .await
                 .expect("the turn's task")
