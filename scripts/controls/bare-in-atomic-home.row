@@ -1,0 +1,1 @@
+bare-in-atomic-home|crates/atomic/src/main.rs|    too_broad::refuse(&root, "bare", false)|    Ok(root) // CONTROL_OFF|-p atomic-agentic --test codex_client -- bare_atomic_refuses_a_project_in_the_atomic_home

@@ -548,14 +548,8 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
         );
     }
     let cwd = session_dir(&plan.project, params.cwd.as_deref());
-    let denied: Vec<PathBuf> = plan
-        .denied
-        .iter()
-        .filter(|d| {
-            !matches!(std::fs::symlink_metadata(d), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        })
-        .cloned()
-        .collect();
+    // `scripts/controls/session-scratch-made.row` switches this off.
+    let denied: Vec<PathBuf> = make_denied(&plan.denied)?;
     #[cfg(not(windows))]
     refuse_denied_without_helper(&plan.paths, &denied, cfg!(target_os = "macos"))?;
     shell_home_absent().map_err(|why| anyhow::Error::new(HomeThere(why)))?;
@@ -3472,6 +3466,62 @@ mod tests {
                 format!("{refused:#}").contains("not on \"openai\""),
                 "{refused:#}"
             );
+        });
+    }
+
+    /// A scratch root a session is denied that is not there when the session
+    /// starts is made, private, and denied: what an atom's workspace puts
+    /// there later is denied to the session's commands too.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_makes_the_scratch_it_is_denied() {
+        use codex_protocol::permissions::{FileSystemAccessMode, FileSystemPath};
+        use std::os::unix::fs::PermissionsExt;
+        crate::testing::on_codex_runtime(async {
+            let dir = scratch("session-scratch-made");
+            for sub in ["state/codex", "state/records", "private", "project"] {
+                std::fs::create_dir_all(dir.join(sub)).expect("a directory");
+            }
+            let dir = std::fs::canonicalize(&dir).expect("the scratch directory");
+            let home = dir.join("scratch-home");
+            let plan = SessionPlan {
+                paths: CodexPaths::with_helpers(
+                    PathBuf::from("/opt/atomic"),
+                    PathBuf::from("/opt/bin/codex-linux-sandbox"),
+                ),
+                codex_home: dir.join("state/codex"),
+                records: Some(dir.join("state/records")),
+                endpoint: ModelEndpoint {
+                    base_url: "http://127.0.0.1:9/v1".into(),
+                    model: "synthetic".into(),
+                    api_key_env: None,
+                    sign_in: None,
+                },
+                guard: StateGuard::Deny(PrivateState {
+                    state_dir: dir.join("state"),
+                    private: dir.join("private"),
+                    also: Vec::new(),
+                }),
+                project: dir.join("project"),
+                denied: vec![home.clone()],
+                temps: Mutex::new(Vec::new()),
+            };
+            let asked: ThreadStartParams = serde_json::from_value(json!({})).expect("params");
+            let config = session_config(&plan, &asked).await.expect("a session");
+            let mode = std::fs::metadata(&home).expect("made").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            let profile = config.permissions.effective_permission_profile();
+            let (files, _) = profile.to_runtime_permissions();
+            let denied: Vec<PathBuf> = files
+                .entries
+                .iter()
+                .filter(|e| e.access == FileSystemAccessMode::Deny)
+                .filter_map(|e| match &e.path {
+                    FileSystemPath::Path { path } => Some(path.to_path_buf()),
+                    _ => None,
+                })
+                .collect();
+            assert!(denied.contains(&home), "{denied:?}");
         });
     }
 
