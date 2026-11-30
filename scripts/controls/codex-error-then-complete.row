@@ -1,0 +1,1 @@
+codex-error-then-complete|crates/atomic-core/src/codex.rs|        if self.completed && !self.errored {|        if self.completed { // CONTROL_OFF: a failed turn that Codex then completes has nothing in flight|-p atomic-agentic-core --lib --features fake-model -- codex::tests::a_turn_whose_last_response_breaks_off_is_charged_as_one_in_flight

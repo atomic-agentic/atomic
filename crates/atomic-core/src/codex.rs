@@ -5808,6 +5808,8 @@ where
     // The thread's running totals as last reported: each turn's usage is
     // what they grew by, so each reported token is charged once.
     let mut seen = (0_i64, 0_i64);
+    // How the thread's stop went, once a turn that did not answer stopped it.
+    let mut stopped = None;
     let outcome = loop {
         // Admitted before the turn is submitted, settled once after it.
         let (ticket, limit) = match meter
@@ -5843,7 +5845,7 @@ where
             warnings: 0,
             said: None,
         };
-        let (turn, progress) = span
+        let (turn, mut progress) = span
             .run(run_turn(
                 &mut thread,
                 &current,
@@ -5858,24 +5860,20 @@ where
             crate::usage::note_step_failure(e);
             crate::usage::record_error(&span, e);
         }
-        let totals = progress.totals(seen);
-        // Codex repeats the last totals in every token count, so a turn
-        // whose requests reported nothing shows them unchanged; a request
-        // that reports usage always grows them. A turn with nothing reported
-        // spent something unknown and stays charged at its reservation.
-        let fresh = totals.filter(|(input, output, _)| *input > seen.0 || *output > seen.1);
-        // A turn stopped with a provider request in flight, which has
-        // reported nothing yet, spent more than the thread grew by: it is
-        // charged the growth and one more request's bound (see
-        // [`Progress::in_flight`]).
+        // A turn that did not answer may still be running: one whose
+        // interrupt landed before its input did runs on. Its thread is
+        // stopped before the turn is settled, so that each model call it
+        // completed before it stopped is charged.
+        if turn.is_err() {
+            stopped = Some(stop_observing(&mut thread, &mut progress).await);
+        }
         let cut_off = matches!(&turn, Err(e) if e.downcast_ref::<CutOff>().is_some());
-        let in_flight = progress.in_flight(cut_off, turn.is_err());
-        let outcome = match fresh {
-            Some((input, output, total)) => {
-                let grown = Usage {
-                    input_tokens: (input - seen.0).max(0),
-                    output_tokens: (output - seen.1).max(0),
-                };
+        let outcome = match settled_as(&progress, seen, cut_off, turn.is_err()) {
+            Some(Settled {
+                outcome,
+                grown,
+                totals: (input, output, total),
+            }) => {
                 seen = (input, output);
                 if let Some(span) = span.span() {
                     crate::usage::record_usage(&span, &grown);
@@ -5883,17 +5881,7 @@ where
                 report.input_tokens = input;
                 report.output_tokens = output;
                 report.total_tokens = total;
-                if in_flight {
-                    Outcome::Partial {
-                        reported: grown,
-                        last: progress.last.map(|(input_tokens, output_tokens)| Usage {
-                            input_tokens,
-                            output_tokens,
-                        }),
-                    }
-                } else {
-                    Outcome::Reported(grown)
-                }
+                outcome
             }
             None => Outcome::Unknown,
         };
@@ -5933,7 +5921,10 @@ where
     } else {
         app_server::STOP_PATIENCE
     };
-    let stopped = thread.stop(patience).await;
+    let stopped = match stopped {
+        Some(stopped) => stopped,
+        None => thread.stop(patience).await,
+    };
     match (outcome, stopped) {
         (Ok(outcome), Ok(())) => Ok(outcome),
         (Ok(_), Err(stop)) => Err(stop),
@@ -6599,6 +6590,10 @@ struct Progress {
     streaming: bool,
     /// Whether the turn completed.
     completed: bool,
+    /// Whether the turn said it failed. Codex completes a turn after its
+    /// error too, and a turn read on until its thread stopped is seen to,
+    /// but its broken response's usage stays unreported.
+    errored: bool,
 }
 
 impl Progress {
@@ -6628,6 +6623,7 @@ impl Progress {
             | EventMsg::PlanDelta(_)
             | EventMsg::StreamError(_) => self.streaming = true,
             EventMsg::TurnComplete(_) => self.completed = true,
+            EventMsg::Error(_) => self.errored = true,
             _ => {}
         }
     }
@@ -6653,18 +6649,72 @@ impl Progress {
 
     /// Whether the turn stopped with a provider request in flight: one sent
     /// whose usage is not in the totals. A turn cut off at its time is taken
-    /// to be waiting on one unless it had completed: a tool that yields to
+    /// to be waiting on one unless it had completed without an error, as
+    /// Codex completes a failed turn too: a tool that yields to
     /// the model while it runs, as a unified exec session does, leaves no
     /// sign of the requests made meanwhile, so a turn cut off while a tool
     /// ran may be charged one request too many, never one too few. A turn
     /// that failed was, only if a response had begun streaming and broke
     /// off, not if the provider refused the request outright.
     fn in_flight(&self, cut_off: bool, failed: bool) -> bool {
-        if self.completed {
+        // `scripts/controls/codex-error-then-complete.row` switches this off.
+        if self.completed && !self.errored {
             return false;
         }
         cut_off || (failed && self.streaming)
     }
+}
+
+/// What a turn reported, as it is settled (see [`settled_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settled {
+    /// What the turn is settled with.
+    outcome: Outcome,
+    /// What the thread's totals grew by.
+    grown: Usage,
+    /// The thread's totals after the turn (input, output, total).
+    totals: (i64, i64, i64),
+}
+
+/// How a turn that got to `progress`, on a thread whose totals were `seen`
+/// before it, is settled; `None` when it reported nothing. `cut_off` and
+/// `failed` are how it ended.
+fn settled_as(
+    progress: &Progress,
+    seen: (i64, i64),
+    cut_off: bool,
+    failed: bool,
+) -> Option<Settled> {
+    // Codex repeats the last totals in every token count, so a turn whose
+    // requests reported nothing shows them unchanged; a request that reports
+    // usage always grows them. A turn with nothing reported spent something
+    // unknown and stays charged at its reservation.
+    let (input, output, total) = progress
+        .totals(seen)
+        .filter(|(input, output, _)| *input > seen.0 || *output > seen.1)?;
+    let grown = Usage {
+        input_tokens: (input - seen.0).max(0),
+        output_tokens: (output - seen.1).max(0),
+    };
+    // A turn stopped with a provider request in flight, which has reported
+    // nothing yet, spent more than the thread grew by: it is charged the
+    // growth and one more request's bound (see [`Progress::in_flight`]).
+    let outcome = if progress.in_flight(cut_off, failed) {
+        Outcome::Partial {
+            reported: grown,
+            last: progress.last.map(|(input_tokens, output_tokens)| Usage {
+                input_tokens,
+                output_tokens,
+            }),
+        }
+    } else {
+        Outcome::Reported(grown)
+    };
+    Some(Settled {
+        outcome,
+        grown,
+        totals: (input, output, total),
+    })
 }
 
 /// Where a running turn sends a line it has to say: production gives the
@@ -6833,6 +6883,20 @@ async fn interrupt(thread: &mut app_server::HostedThread, progress: &mut Progres
         }
     })
     .await;
+}
+
+/// Stop `thread`, whose turn did not answer, keeping in `progress` what
+/// the turn reports until the thread has stopped.
+async fn stop_observing(
+    thread: &mut app_server::HostedThread,
+    progress: &mut Progress,
+) -> anyhow::Result<()> {
+    thread
+        .stop_observing(app_server::STOP_PATIENCE, |msg| {
+            // `scripts/controls/codex-meter-until-stopped.row` switches this off.
+            progress.observe(msg);
+        })
+        .await
 }
 
 async fn turn(
@@ -12238,8 +12302,22 @@ mod tests {
         // when a request was refused outright.
         assert!(at(true, false).in_flight(false, true));
         assert!(!at(false, false).in_flight(false, true));
-        // A completed turn never is.
+        // A completed turn never is, unless it said it failed first: Codex
+        // completes a failed turn too, its broken response unreported.
         assert!(!at(false, true).in_flight(false, false));
+        let errored = Progress {
+            errored: true,
+            ..at(true, true)
+        };
+        assert!(errored.in_flight(false, true));
+        assert!(errored.in_flight(true, true));
+        assert!(
+            !Progress {
+                streaming: false,
+                ..errored
+            }
+            .in_flight(false, true)
+        );
     }
 
     #[test]
