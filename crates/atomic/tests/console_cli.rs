@@ -2545,6 +2545,16 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
             404,
         ),
         (
+            "/api/v0/graph/items/bd-nothing/criteria",
+            vec!["graph", "criteria", "show", "bd-nothing"],
+            404,
+        ),
+        (
+            "/api/v0/graph/items/bd-nothing/policy",
+            vec!["graph", "policy", "show", "bd-nothing"],
+            404,
+        ),
+        (
             "/api/v0/goals/nothing",
             vec!["goals", "show", "nothing"],
             500,

@@ -302,6 +302,9 @@ impl Api {
                 none(query)?;
                 use atomic_graph::store::GraphStore;
                 let store = crate::graph::inspection_store(&self.state).await?;
+                crate::graph::require_item(&store, id)
+                    .await
+                    .map_err(|e| Refused::Command(StatusCode::NOT_FOUND, e))?;
                 let record = store.item_criteria(id).await.map_err(anyhow::Error::from)?;
                 Ok(crate::graph::criteria_json(id, record.as_ref()))
             }
@@ -309,6 +312,9 @@ impl Api {
                 none(query)?;
                 use atomic_graph::store::GraphStore;
                 let store = crate::graph::inspection_store(&self.state).await?;
+                crate::graph::require_item(&store, id)
+                    .await
+                    .map_err(|e| Refused::Command(StatusCode::NOT_FOUND, e))?;
                 let policy = store
                     .item_close_policy(id)
                     .await

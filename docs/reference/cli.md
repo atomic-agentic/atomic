@@ -703,7 +703,7 @@ in the JSON the matching `--json` command prints, made by the same code:
 
 An error the command would report is answered with the document its `--json`
 prints, `{"error": {"kind", "description", "action"}}`: status 404 for a run or
-a graph item that is not there, 400 for a `limit`, search phrase or status the
+a graph item that is not there (its criteria and policy included), 400 for a `limit`, search phrase or status the
 command refuses, and 500 for any other. A parameter the endpoint does not take
 (`/api/v0/session` takes none), one given twice, a value it cannot read, or a
 path segment or parameter that is not percent-encoded UTF-8 gets 400
