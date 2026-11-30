@@ -186,15 +186,28 @@ impl ServerRuntime {
     }
 
     /// Shut it down and wait, at most `patience`, for its thread to end:
-    /// whether it did.
+    /// whether it did. Nothing is left waiting on the thread when it does
+    /// not, so a runtime this is called on can still shut down.
     async fn stop(&self, patience: Duration) -> bool {
         self.request_stop();
-        let thread = self.thread.lock().expect("server thread").take();
-        let Some(thread) = thread else {
-            return true;
-        };
-        let joined = tokio::task::spawn_blocking(move || thread.join().is_ok());
-        matches!(tokio::time::timeout(patience, joined).await, Ok(Ok(true)))
+        let until = tokio::time::Instant::now() + patience;
+        loop {
+            {
+                let mut thread = self.thread.lock().expect("server thread");
+                match thread.as_ref() {
+                    // Joined already, by an earlier stop.
+                    None => return true,
+                    Some(running) if running.is_finished() => {
+                        return thread.take().is_some_and(|ended| ended.join().is_ok());
+                    }
+                    Some(_) => {}
+                }
+            }
+            if tokio::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -3166,6 +3179,56 @@ mod tests {
             );
             assert!(again.stop(STOP_PATIENCE).await);
         });
+    }
+
+    /// Stopping removes a link only while it names the stopped server's
+    /// socket, and the socket only while it is one: a directory where a link
+    /// was, a link to another socket, a link in a directory atomic may not
+    /// change, and a file that is no socket all stay.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_removes_only_what_names_its_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("forget");
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let socket = dir.join("server.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+        let not_a_link = dir.join("not-a-link");
+        std::fs::create_dir(&not_a_link).expect("a directory");
+        remove_link_to(&not_a_link, &socket);
+        assert!(not_a_link.is_dir(), "a directory was taken for a link");
+        let other = dir.join("other");
+        std::os::unix::fs::symlink(dir.join("elsewhere.sock"), &other).expect("a link");
+        remove_link_to(&other, &socket);
+        assert!(
+            std::fs::symlink_metadata(&other).is_ok(),
+            "another's link was removed"
+        );
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).expect("a directory");
+        let held = locked.join("app-server.sock");
+        std::os::unix::fs::symlink(&socket, &held).expect("a link");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("mode");
+        remove_link_to(&held, &socket);
+        let kept = std::fs::symlink_metadata(&held).is_ok();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        assert!(kept, "a link atomic may not remove was removed");
+        let named = dir.join("named");
+        std::os::unix::fs::symlink("server.sock", &named).expect("a relative link");
+        remove_link_to(&named, &socket);
+        assert!(
+            std::fs::symlink_metadata(&named).is_err(),
+            "the link naming it stayed"
+        );
+        let file = dir.join("file.sock");
+        std::fs::write(&file, "no socket").expect("a file");
+        remove_socket(&file);
+        assert!(file.is_file(), "a file that is no socket was removed");
+        remove_socket(&socket);
+        assert!(
+            std::fs::symlink_metadata(&socket).is_err(),
+            "the socket stayed"
+        );
     }
 
     /// A server stops when the runtime that started it ends, as it did when
