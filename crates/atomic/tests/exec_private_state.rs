@@ -397,7 +397,17 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
             // Codex's socket directory is hidden: the socket cannot be looked
             // up, and its directory cannot be entered to connect.
             assert_eq!(out["daemon_lookup"], denied(daemon.path()), "{what}");
-            assert_eq!(out["daemon_socket"], denied(daemon.dir()), "{what}");
+            // Linux's empty mount refuses entering the directory, naming it;
+            // Seatbelt lets the directory be entered and refuses the connect,
+            // whose error names no path.
+            if cfg!(target_os = "macos") {
+                assert_eq!(
+                    out["daemon_socket"], "PermissionError: [Errno 1] Operation not permitted",
+                    "{what}"
+                );
+            } else {
+                assert_eq!(out["daemon_socket"], denied(daemon.dir()), "{what}");
+            }
             for allowed in ["read_project", "write_home"] {
                 assert_eq!(out[allowed], "ok", "{what}: {allowed} was refused: {out}");
             }
