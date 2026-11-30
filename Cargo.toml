@@ -126,6 +126,10 @@ codex-websocket-auth = { git = "https://github.com/atomic-agentic/codex", rev = 
 # Codex's own client of a remote app-server, which tests attach to atomic's
 # hosted server as a stock `codex --remote` does.
 codex-app-server-client = { git = "https://github.com/atomic-agentic/codex", rev = "fa9eaa5b81384eafe11868abe648060571dba3ef" }
+# The Seatbelt policy that confines an exec command on macOS, and the path
+# type its requests take.
+codex-sandboxing = { git = "https://github.com/atomic-agentic/codex", rev = "fa9eaa5b81384eafe11868abe648060571dba3ef" }
+codex-utils-path-uri = { git = "https://github.com/atomic-agentic/codex", rev = "fa9eaa5b81384eafe11868abe648060571dba3ef" }
 
 # Codex is a large dependency; full debug info for every crate makes a debug
 # build tens of gigabytes. Keep line tables for atomic's own crates (enough for
