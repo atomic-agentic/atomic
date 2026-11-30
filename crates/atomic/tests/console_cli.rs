@@ -2835,6 +2835,16 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     .expect("a third report");
     let (_, _, evals) = api_get(&browser, "/api/v0/evals?atom=classify-note&limit=1");
     assert_eq!(evals["reports"][0]["revision"], "r3", "{evals}");
+    // A listing kept for one question does not answer another: another
+    // atom, or another limit, of the same records.
+    let (_, _, all) = api_get(&browser, "/api/v0/evals");
+    assert_eq!(all["reports"].as_array().map(Vec::len), Some(3), "{all}");
+    let (_, _, theirs) = api_get(&browser, "/api/v0/evals?atom=send-note");
+    assert_eq!(theirs["reports"], serde_json::json!([]), "{theirs}");
+    let (_, _, all) = api_get(&browser, "/api/v0/evals");
+    assert_eq!(all["reports"].as_array().map(Vec::len), Some(3), "{all}");
+    let (_, _, one) = api_get(&browser, "/api/v0/evals?limit=1");
+    assert_eq!(one["reports"].as_array().map(Vec::len), Some(1), "{one}");
 
     // A store that cannot say whether an item is there is the process's
     // error, not a missing item: its criteria and policy answer 500.
