@@ -414,7 +414,10 @@ async fn lock(checked: &CheckedLock) -> Result<Locked, String> {
         .map_err(|e| format!("atomic: cannot lock the scripts' imports: {e}"))?;
     let reqs = npm_requirements(&graph, checked.allow_packages.as_deref())?;
 
-    let (rf, inf) = installer(checked, Arc::new(Downloads::new(&registry_url(checked.registry.as_deref())?)?))?;
+    let (rf, inf) = installer(
+        checked,
+        Arc::new(Downloads::new(&registry_url(checked.registry.as_deref())?)?),
+    )?;
     let failed = |what: &str, e: &dyn std::fmt::Display| format!("atomic: {what}: {e:#}");
     // The lockfile as it is: what it pins stays pinned.
     inf.initialize_npm_resolution_if_managed()
@@ -768,6 +771,11 @@ async fn install(
                 )
             })
             .collect();
+        // Offline there are no packuments to read ages from: the archive's
+        // copies are held to the lockfile, whose ages were checked when it
+        // was locked, and which is reviewed source.
+        let held = rf.npm_resolution().snapshot();
+        check_pins(&held, checked.allow_packages.as_deref())?;
         let verified = verified_tarballs(&pinned, archived)?;
         *from_archive
             .tarballs
@@ -781,10 +789,21 @@ async fn install(
             .map_err(|e| format!("atomic: cannot fill the package cache: {}", chain(&e)))?;
         installed(&rf)
     } else {
-        let (rf, inf) = installer(checked, Arc::new(Downloads::new(&registry_url(checked.registry.as_deref())?)?))?;
+        let (rf, inf) = installer(
+            checked,
+            Arc::new(Downloads::new(&registry_url(checked.registry.as_deref())?)?),
+        )?;
         inf.initialize_npm_resolution_if_managed()
             .await
             .map_err(|e| failed("cannot read the lockfile", &e))?;
+        // What the lockfile pins is held to the lock's own rules before
+        // anything is cached: a pin edited in by hand gets no pass.
+        let snapshot = rf.npm_resolution().snapshot();
+        check_pins(&snapshot, checked.allow_packages.as_deref())?;
+        let registry = inf
+            .registry_info_provider()
+            .map_err(|e| failed("cannot read the registry", &e))?;
+        check_ages(registry, &snapshot, checked.newest).await?;
         inf.npm_installer()
             .await
             .map_err(|e| failed("cannot read the package cache", &e))?

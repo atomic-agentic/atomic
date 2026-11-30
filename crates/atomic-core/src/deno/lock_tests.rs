@@ -731,7 +731,55 @@ fn an_archive_install_needs_the_lockfiles_sha512_integrity() {
     let error = lock(&project.install(&registry, Some(archive))).expect_err("refused");
     assert_eq!(
         error,
-        "atomic: the lockfile gives no sha512 integrity for npm:aged@1.0.0, so an archive's copy cannot be checked"
+        "atomic: npm:aged@1.0.0 has no sha512 integrity to check its tarball against"
     );
     assert!(!project.cached(&registry, "aged/1.0.0"));
+}
+
+// A lockfile pin edited in by hand to a release newer than the minimum age
+// is refused by an install from the registry, with nothing cached.
+#[test]
+fn install_refuses_a_pin_younger_than_the_minimum_age() {
+    let registry = aged_registry();
+    let project = Project::new("install-young");
+    let young = Release::commonjs("aged", "1.1.0", None, "'aged 1.1.0'");
+    project.write(
+        "project/deno.lock",
+        &format!(
+            r#"{{"version": "5", "specifiers": {{"npm:aged@1": "1.1.0"}}, "npm": {{"aged@1.1.0": {{"integrity": "{}"}}}}}}"#,
+            crate::testing::npm_registry::integrity(&young)
+        ),
+    );
+    let error = lock(&project.install(&registry, None)).expect_err("refused");
+    assert!(
+        error.starts_with("atomic: npm:aged@1.1.0 was published at ")
+            && error.ends_with(", so it is newer than runtime.deno.minimum_dependency_age allows"),
+        "{error}"
+    );
+    assert!(!project.cached(&registry, "aged/1.1.0"));
+}
+
+// A lockfile pin outside allow_packages is refused by both kinds of
+// install, with nothing cached.
+#[test]
+fn install_refuses_a_pin_outside_allow_packages() {
+    let registry = aged_registry();
+    let project = Project::new("install-unallowed");
+    locked_then_uncached(&project, &registry);
+    let archive = project.path("packages.tar");
+    std::fs::write(
+        &archive,
+        crate::testing::npm_registry::tar(&[("aged-1.0.0.tgz".to_owned(), aged_tarball())]),
+    )
+    .expect("archive");
+    for from in [None, Some(archive)] {
+        let mut request = project.install(&registry, from);
+        request.allow_packages = Some(vec!["npm:zod".into()]);
+        let error = lock(&request).expect_err("refused");
+        assert_eq!(
+            error,
+            "atomic: the lockfile pins npm:aged, which the manifest's runtime.deno.allow_packages does not allow"
+        );
+        assert!(!project.cached(&registry, "aged/1.0.0"));
+    }
 }

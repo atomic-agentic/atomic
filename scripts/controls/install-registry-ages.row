@@ -1,0 +1,1 @@
+install-registry-ages|crates/atomic-core/src/deno/lock.rs|        check_ages(registry, &snapshot, checked.newest).await?;|        let _ = (registry, &snapshot); // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::install_refuses_a_pin_younger_than_the_minimum_age

@@ -350,8 +350,13 @@ scope's `@` dropped and its `/` made `-`). Every package the lockfile pins
 must be in the archive and match the lockfile's `sha512` integrity, or
 nothing is installed; files the lockfile does not pin are passed over. With
 no lockfile there is nothing to install, and it says so. Like the lock, it
-runs no install scripts, and the age and allow rules apply when locking,
-not here.
+runs no install scripts, and before it caches anything it refuses a lockfile
+whose top level pins a package `allow_packages` does not cover, or any
+package with no `sha512` integrity. From the registry it also reads each
+pinned release's publish time and refuses one newer than
+`runtime.deno.minimum_dependency_age`, as the lock does. With `--from` there
+is no registry to read ages from, so it trusts the ages the lockfile was
+locked with: the lockfile is reviewed source, as the code is.
 
 ## Diagrams
 

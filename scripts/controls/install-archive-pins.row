@@ -1,0 +1,1 @@
+install-archive-pins|crates/atomic-core/src/deno/lock.rs|        check_pins(&held, checked.allow_packages.as_deref())?;|        let _ = &held; // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::install_refuses_a_pin_outside_allow_packages
