@@ -676,23 +676,22 @@ It prints `run <id> waits at gate <id>:ship: decide it from a terminal with …`
 and waits. Now turn the machine's network off (Wi-Fi and any cable), and in a
 second terminal, in the project, run `atomic < /dev/null`. This keeps the
 terminal client closed while standard error is still a terminal for the
-one-time console link. It prints the loopback address and the link. Open the link in the browser, open its developer tools'
-network panel with the log preserved, and then:
+one-time console link. It prints the loopback address and the link. Open the link in the browser. In its developer tools, open the network panel and preserve the log.
 
 1. Visit each entry of the navigation in turn: Overview, Runs, Decisions, Work
-   graph, Goals, Atoms and workflows, Evals, Configuration and Timeline. Each
-   draws, and every request in the network panel went to the loopback address and port atomic printed and
-   none failed. This is the first clause.
+   graph, Goals, Atoms and workflows, Evals, Configuration and Timeline. On Decisions, also open Decision history.
+   All ten pages draw. Check that every request succeeded at the loopback
+   address and port atomic printed. This is the first clause.
 2. On the Overview, "Needs attention" lists `<script>alert(1)</script>` as
    those characters. On Decisions, the gate's title and its note show the same
    characters. On the Work graph, the ready item reads
    `Fix <script>alert(1)</script> in titles`, and opening it shows the body
-   `Body <b>bold</b>` with its tags as characters. On Atoms and workflows, the
-   `echo` atom's description reads `Hand the note back <b>as it came</b>.` with
+   `Body <b>bold</b>` with its tags as characters. On Atoms and workflows, open the
+   `echo` atom. Its description reads `Hand the note back <b>as it came</b>.` with
    its tags as characters. No alert opens at any point.
 3. Approve the gate on Decisions with a comment. The first terminal's run goes
-   on and ends. On Runs, the run's "Input and output" shows its input and its
-   output, each holding `"text": "<script>alert(1)</script>"` as characters,
+   on and ends. On Runs, open that run and expand "Input and output". The
+   input and output each hold `"text": "<script>alert(1)</script>"` as characters,
    and its Timeline draws both steps. This is the second clause, for titles and outputs.
 
 Turn the network back on when done. Record the date, the atomic commit and the
