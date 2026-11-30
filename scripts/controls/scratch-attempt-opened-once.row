@@ -1,0 +1,1 @@
+scratch-attempt-opened-once|crates/atomic-exec/src/workspace.rs|            if scratch.exists() {|            if false { // CONTROL_OFF|-p atomic-agentic-exec --lib -- tests::an_attempt_that_is_open_is_not_opened_again
