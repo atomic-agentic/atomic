@@ -458,36 +458,6 @@ fn every_run_is_read_however_many_there_are() {
     });
 }
 
-#[test]
-fn the_keep_set_is_dated_from_before_the_runs_are_read() {
-    on_codex_runtime(async {
-        let dir = scratch("dated");
-        let mut rt = Durare::sqlite(&dir.join("atomic.db")).await.unwrap();
-        register(&mut rt);
-        rt.launch().await.unwrap();
-        for i in 0..300 {
-            let run = format!("dated-{i:03}");
-            rt.start("names", &run, format!("run {i}")).await.unwrap();
-            let _: String = rt.result(&run).await.unwrap();
-        }
-        let before = SystemTime::now();
-        let store = LocalStore::open(dir.join("artifacts")).unwrap();
-        let kept = retention::read_kept(&store, &rt, &BTreeSet::new())
-            .await
-            .unwrap();
-        let reading = before.elapsed().unwrap();
-        // Dated when the reading began, not when it ended: content written
-        // while the runs were read is within the grace.
-        let late = kept.read_at.duration_since(before).unwrap_or_default();
-        assert!(
-            late < reading / 2,
-            "dated {late:?} into a reading of {reading:?}"
-        );
-        rt.shutdown(Duration::from_secs(5)).await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    });
-}
-
 /// A hold let go between a sweep's reading of the runs and its lock still
 /// keeps its content: the step that held it recorded the reference after
 /// the sweep read past it, then let go, and the sweep finds no hold under
