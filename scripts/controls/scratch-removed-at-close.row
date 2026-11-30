@@ -1,0 +1,1 @@
+scratch-removed-at-close|crates/atomic-exec/src/workspace.rs|    let removed = remove_tree(scratch).map_err(|    let removed = Ok::<(), std::io::Error>(()) /* CONTROL_OFF */ .map_err(|-p atomic-agentic-exec --lib -- tests::a_local_workspace_is_its_source_with_a_private_scratch_and_a_local_shell

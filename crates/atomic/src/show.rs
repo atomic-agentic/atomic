@@ -44,9 +44,6 @@ pub(crate) fn check_list_limit(limit: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How many runs the store is read in at a time.
-const PAGE: i64 = 500;
-
 /// The workflow a run ran, as `atomic runs show` names it: run_pipeline's
 /// input names it, and any other run's record does.
 fn workflow_of(record: &atomic_durable::RunRecord, input: &Value) -> String {
@@ -61,29 +58,11 @@ fn workflow_of(record: &atomic_durable::RunRecord, input: &Value) -> String {
 /// and the console's API answers. Another project's runs in a store they
 /// share are not listed.
 pub(crate) async fn listed(rt: &Durare, limit: usize) -> anyhow::Result<Value> {
-    // Every run, oldest first, page by page by its creation key; only this
-    // project's are kept.
-    let mut own = Vec::new();
-    let mut after = None;
-    loop {
-        let page = rt.runs_after(after.as_ref(), PAGE).await?;
-        let Some((last, _)) = page.last() else {
-            break;
-        };
-        after = Some(last.clone());
-        for (key, contents) in page {
-            if rt.own_run_record(&key.id).await?.is_some() {
-                own.push((key, contents));
-            }
-        }
-    }
-    own.sort_by(|(a, _), (b, _)| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| b.id.cmp(&a.id))
-    });
+    // Picked, ordered and bounded in the store, for this project only.
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let own = rt.own_runs_newest(limit).await?;
     let mut runs = Vec::new();
-    for (key, contents) in own.into_iter().take(limit) {
+    for (key, contents) in own {
         let record = &contents.record;
         let executions = history::executions(rt, &key.id).await?;
         let error = match &record.status {

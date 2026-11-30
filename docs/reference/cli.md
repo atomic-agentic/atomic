@@ -8,7 +8,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 
 | Command | Purpose | Planned stage |
 | --- | --- | --- |
-| `atomic` | In a project, `atomic serve` with the local console; elsewhere, print help. Later, open the interactive coding client with the console beside it | v0.3 console, built; v0.5 interactive CLI |
+| `atomic` | In a project, `atomic serve` with the local console; on a terminal (Linux and macOS), Codex's terminal client too, in a project or in a directory with no manifest that is not too broad to work in; elsewhere, print help | v0.3 console, built; v0.5 interactive CLI |
 | `atomic exec "<prompt>"` | Run Codex's non-interactive mode on one prompt in the working directory, under session permissions, with Codex's own flags, output (`--json` for its event stream) and exit codes. See [one prompt with Codex](#one-prompt-with-codex) | v0.3, built (Linux and macOS) |
 | `atomic init` | Create a manifest and starter definitions | v0.1, built |
 | `atomic run <name-or-file> --input <file.json>` | Run an atom or workflow with typed input, by its name or by the path to its file | v0.1 |
@@ -228,8 +228,8 @@ machine with no OS keyring, such as a headless server or a container, atomic
 refuses with an error rather than store the secret elsewhere; to keep it in a
 directory readable by you only (`$ATOMIC_HOME/credentials`, or
 `~/.config/atomic/credentials`), opt in with `ATOMIC_CREDENTIAL_STORE=file`.
-Credentialed decisions are available on Linux only for now (see
-[availability](availability.md)).
+Credentialed decisions are available on Linux and macOS (see
+[availability](availability.md)); on macOS the keyring is the login keychain.
 
 While a process runs the project's work, `atomic gates approve`, `reject` and
 `answer` send the decision, with your credential, to the `atomic-admin`
@@ -238,6 +238,15 @@ and that process records it and wakes the run. The credential goes only to
 the process holding the project's execution lock; with no such process, or
 if the connection fails before the decision is sent, they decide in their
 own. Either way it is the same decision, under the same `--command-id`.
+A process that stops, because its last run finished or it was signalled
+once, still answers every decision sent to it on a connection it holds: it
+takes no new connection, serves the open ones while decisions keep coming,
+for at most three seconds, then answers one still being carried out that
+whether it was recorded is not known (read the gate before deciding again),
+and one sent after that, for up to two seconds more, that nothing was done.
+With no connection open it stops at once; a second signal stops it at once
+too, answering nothing more. `atomic gates` reads your credential before it
+connects, so a decision is sent as soon as it has a connection.
 
 From Codex's terminal client, in the session opened in the project, type
 `!atomic gates approve <gate-id>`: a `!` command runs as you, outside the
@@ -340,7 +349,10 @@ revision it runs Codex's app-server inside the command, not attached to a
 running atomic's. Windows is refused.
 
 It works in the directory it is run in, or `--cd`, with or without a project
-manifest; its state is the project's, or the directory's outside one. It runs
+manifest; its state is the project's, or the directory's outside one. Outside
+a project it refuses a directory too broad to work in (`exec.too_broad`), and
+in one a project in the atomic home, as bare `atomic` does (see [the local
+console](#the-local-console)). It runs
 under **session permissions**:
 
 - **Writes** go only to the working directory and a temporary directory of the
@@ -351,7 +363,9 @@ under **session permissions**:
   `--sandbox read-only` writes nothing.
 - **Reads** reach everything else except what every atom's commands are
   denied: atomic's private state, its credential store and checkpoint keys,
-  your own atomic configuration, another atomic home's state, and the places
+  your own atomic configuration, another atomic home's state, the atomic
+  home's `scratch/`, where every project's atoms keep their scratch homes
+  and temporary directories, and the places
   in your home directory that hold credentials, shell startup files and
   history, and browser profiles. Codex's home is readable and never writable.
 - **No network** for commands, local sockets included, and **no approvals**:
@@ -437,7 +451,10 @@ A stock Codex terminal client, or `codex exec --remote`, attached there lists
 the atoms' threads under `<step> · <run id>`, reads and follows their
 transcripts, and answers their approvals. Whoever takes the execution lock
 removes the link the previous holder left, and the link names that holder's
-server only while it runs. Another process that runs atoms without the lock,
+server only while it runs. A holder that stops on a signal, or as bare
+`atomic`'s client closes, removes the link, its server's socket and that
+server's own link as it stops, as described for the stop signals below; one that is killed
+leaves them, and the next holder removes the link. Another process that runs atoms without the lock,
 such as `atomic eval`, keeps its server under its own name,
 `app-server-<pid>-<n>.sock`, beside it.
 
@@ -542,7 +559,21 @@ it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see
 answers the project's records in the CLI's JSON. In **v0.3** its Decisions
 screen (`/decisions/`, `/decisions/history/`), its Overview (`/`) and its Runs
 screen (`/runs/`, and one run at `/runs/?run=<id>`, with its executions, its
-steps with what each step's calls used, its gates and its recorded turns)
+steps with what each step's calls used, its gates and its recorded turns) and
+its Timeline (`/timeline/?run=<id>`: the run's span, each step's and each
+turn's from its recorded start to its finish, each execution's start, and the
+steps a recovered execution reused from checkpoints, each drawn once, where
+the execution that ran it ran it; no link to a trace backend yet), its Work
+graph (`/graph/`: the items ready to claim; a search, `/graph/?q=<phrase>`
+with `&status=<status>` for one state, through the same search as `atomic
+graph search` and with its default limit of 20, of committed titles,
+descriptions and released handoffs or an exact id, each item found shown with
+its matching excerpt as text and opening at `/graph/?item=<id>`; and one item at
+`/graph/?item=<id>` with its body, acceptance criteria, its checks (its close
+policy and structured criteria), blockers, edges, handoffs and notes, and who
+holds its lease) and its Goals (`/goals/`, one goal
+at `/goals/?goal=<name>` with its limits left this period, its measure and
+last sample, its wakes, its work items and its feedback)
 show the project's own records; the Decisions screen its gates,
 questions and parked runs, read from that API in the tab that opened a link:
 for each gate its proposal digest, evidence digests, approvers, tier, deadline
@@ -683,6 +714,8 @@ in the JSON the matching `--json` command prints, made by the same code:
 | `/api/v0/parks` | `atomic parks list --json` |
 | `/api/v0/graph/ready`, `?limit=<n>` | `atomic graph ready --json`, `--limit <n>` |
 | `/api/v0/graph/items/<id>` | `atomic graph show <id> --json` |
+| `/api/v0/graph/items/<id>/criteria` | `atomic graph criteria show <id> --json` |
+| `/api/v0/graph/items/<id>/policy` | `atomic graph policy show <id> --json` |
 | `/api/v0/graph/search?q=<phrase>`, `&status=<status>`, `&limit=<n>` | `atomic graph search <phrase> --json`, `--status`, `--limit` |
 | `/api/v0/goals` | `atomic goals list --json` |
 | `/api/v0/goals/<name>` | `atomic goals show <name> --json` |
@@ -780,7 +813,19 @@ project's console, bare `atomic` names it and its URL, and, on a terminal,
 prints a link that opens that console once, and exits; otherwise it serves the
 console alone, at the default address or a free port, saying so and naming the
 process, with a link of its own. `atomic serve` itself is refused then, as
-below. Outside a project, bare `atomic` prints help.
+below. Outside a project, bare `atomic` prints help, except on a terminal
+where it opens Codex's terminal client (below): in a directory with no
+manifest it then serves that directory as it would a project, its state kept
+under the atomic home for the directory as `atomic exec`'s is, with no
+workflows to run, and opens the client there, whose session works in that
+directory under the permissions below. It writes nothing of its own into the
+directory. It refuses, before it makes any state, a directory too broad to
+work in (`bare.too_broad`), resolved first so a link to one is refused too: a
+filesystem root, your home directory itself, the atomic home or anything in
+it, anything in a place atomic denies every atom's commands, such as
+`~/.ssh`, and a directory that holds your home, the atomic home or such a
+place, such as `/home`. In a project it refuses one in the atomic home, such
+as an atom's worktree, the same way.
 
 On Linux and macOS, when its standard input and standard output are both a
 terminal, bare `atomic` also opens Codex's terminal client, linked into atomic
@@ -905,7 +950,11 @@ included, though not when atomic itself panics. A process that left atomic's
 descendants, as one that daemonizes outside its sandbox's process namespace
 does, is not found. Elsewhere than Linux, atomic kills each command's process
 group and exits without waiting, so a process that left the group may outlive
-it and its lock. Then it exits: `atomic serve` with status 1, `atomic run` and
+it and its lock. Before it exits, it stops the Codex app-servers it hosts (see
+[attach a Codex client](#attach-a-codex-client)), each with every task it
+started, giving each five seconds, and removes their sockets and the links to
+them, the project's `app-server.sock` among them; a client attached to one is
+disconnected, and a second signal exits without waiting for them. Then it exits: `atomic serve` with status 1, `atomic run` and
 `atomic runs resume` with status 130, leaving the run for `atomic runs resume`. Unfinished work stays recorded for the
 next `serve` or `runs resume`, and an interrupted command runs again only if it
 declares `effects.external` as `read-only` or `idempotent`; any other is parked
