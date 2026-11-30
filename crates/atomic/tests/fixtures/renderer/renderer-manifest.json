@@ -25,10 +25,10 @@
     "atomal/src/renderer/state.ts": "4da3c2d55282f6dc34faf3286fa35c3827cfa52ad171f84d946a54deacaa03ec",
     "crates/atomic/tests/fixtures/renderer/agent.tsx": "ff7b3ac3b2648d38f79be9ddb054e6886540f29f35b6c3859483842bc7464268",
     "crates/atomic/tests/fixtures/renderer/bundle.ts": "0ff68e15c5c1716644cef3f5d282ad4f508232b775c7e524d0821e29ab9de9df",
-    "crates/atomic/tests/fixtures/renderer/codex_agent.tsx": "438348378b0e10440db39f1a2afa33049936c4033edc9d08e40448d5e711f7ba"
+    "crates/atomic/tests/fixtures/renderer/codex_agent.tsx": "9da8f6967bb3ea63e4c1c33e8af19cc69158998f05b62a565672d73fe9206cfe"
   },
   "outputs": {
     "crates/atomic/tests/fixtures/renderer/react.mjs": "af4081986f38105d51680f24e76e8f1362f14cbe44f5e05adffc469042562ac2",
-    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "d4b73fe806d011c630f41560faf059de9a21e7b97ca157189a9caa99589de350"
+    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "43ccfaefc5753d67fa32f93ce33b8775100f8c6779e2d9302d896b424c378c8b"
   }
 }

@@ -12,6 +12,9 @@ use std::time::Duration;
 mod process;
 use process::Run;
 
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+mod support;
+
 const ENTRY: &str = "atomic-renderer:///entry.mjs";
 const ENTRY_SOURCE: &str = include_str!("fixtures/renderer/entry.mjs");
 
@@ -146,6 +149,7 @@ fn the_renderer_child_refuses_a_static_import_outside_its_graph() {
 /// The renderer package (`atomal/src`) and test agents, transpiled by
 /// `fixtures/renderer/bundle.ts`.
 const RENDERER_GRAPH: &str = include_str!("fixtures/renderer/renderer-graph.json");
+const CODEX_FIXTURE_REPLY: &str = "```json\n{\"okay\":true,\"files\":2,\"ignored\":true}\n```";
 
 /// A scripted host, as the renderer's own fake host answers: an empty journal
 /// at epoch 1 that records what the renderer appends, and an effect ledger
@@ -163,6 +167,36 @@ impl ScriptedHost {
         entry["seq"] = json!(self.entries.len() + 1);
         self.entries.push(entry.clone());
         entry
+    }
+
+    fn complete_fixture_turn(
+        &mut self,
+        params: &Value,
+        output: &str,
+    ) -> Result<Value, &'static str> {
+        if self.entries.iter().any(|entry| entry["kind"] == "turn") {
+            return Err("only one fixture turn is available");
+        }
+        // This fixture tests one turn. Use sample checkpoint IDs independently
+        // of the source of the final message; only the recovery test can
+        // establish IDs that a subsequent fork may use.
+        self.record(
+            params,
+            json!({
+                "key": params["key"],
+                "kind": "turn",
+                "payload": {
+                    "status": "completed",
+                    "threadId": "scripted-thread",
+                    "turnId": "scripted-turn",
+                    "baseCommit": "scripted-base",
+                    "commit": "scripted-commit",
+                    "output": output,
+                    "usage": {"inputTokens": 11, "outputTokens": 7},
+                },
+            }),
+        );
+        Ok(json!({ "status": "started" }))
     }
 
     fn answer(&mut self, call: &Value) -> Result<Value, &'static str> {
@@ -199,28 +233,7 @@ impl ScriptedHost {
                     .collect();
                 Ok(json!({ "entries": recorded }))
             }
-            Some("turn") => {
-                if self.entries.iter().any(|entry| entry["kind"] == "turn") {
-                    return Err("only one scripted turn is available");
-                }
-                self.record(
-                    params,
-                    json!({
-                        "key": params["key"],
-                        "kind": "turn",
-                        "payload": {
-                            "status": "completed",
-                            "threadId": "scripted-thread",
-                            "turnId": "scripted-turn",
-                            "baseCommit": "scripted-base",
-                            "commit": "scripted-commit",
-                            "output": "```json\n{\"okay\":true,\"files\":2,\"ignored\":true}\n```",
-                            "usage": {"inputTokens": 11, "outputTokens": 7},
-                        },
-                    }),
-                );
-                Ok(json!({ "status": "started" }))
-            }
+            Some("turn") => self.complete_fixture_turn(params, CODEX_FIXTURE_REPLY),
             Some("propose") => Ok(json!({
                 "status": "new",
                 "stage": "proposed",
@@ -327,13 +340,22 @@ fn the_renderer_package_runs_an_agent_in_the_child_against_a_scripted_host() {
 
 #[test]
 fn the_native_renderer_serializes_and_settles_a_scripted_codex_turn() {
+    let mut host = ScriptedHost::default();
+    assert_completed_codex_fixture(run_codex_fixture(move |call| host.answer(call)));
+}
+
+fn run_codex_fixture(
+    answer: impl FnMut(&Value) -> Result<Value, &'static str> + Send + 'static,
+) -> Run {
     let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
     let entry = graph["codexEntry"]
         .as_str()
         .expect("a captured CodexAgent entry");
     let modules = graph["modules"].as_object().expect("modules").clone();
-    let mut host = ScriptedHost::default();
-    let run = run_graph(entry, modules, move |call| host.answer(call));
+    run_graph(entry, modules, answer)
+}
+
+fn assert_completed_codex_fixture(run: Run) {
     let shown = format!("{:#?}\n{:?}\n{}", run.calls, run.report, run.stderr);
     assert!(run.status.success(), "{}: {shown}", run.status);
 
@@ -444,4 +466,132 @@ fn the_native_renderer_serializes_and_settles_a_scripted_codex_turn() {
         })),
         "{shown}"
     );
+}
+
+/// Drive the renderer's first turn through Atomic's existing hosted Codex
+/// path and inspect the actual request to the scripted Responses server.
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[test]
+fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
+    use atomic_core::Sandbox;
+    use atomic_core::codex::{CodexPaths, ModelEndpoint, StateGuard, TurnSpec};
+    use atomic_core::runtime::{Artifacts, CodexRuntime, run_turn};
+    use atomic_core::testing::{FakeModel, Reply, on_codex_runtime};
+    use atomic_core::usage::Metering;
+    use atomic_exec::{Backend, LocalBackend};
+    use std::path::{Path, PathBuf};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let scratch = Scratch(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "atomic-renderer-codex-{:016x}",
+            getrandom::u64().expect("fixture directory nonce")
+        )));
+        std::fs::create_dir(&scratch.0).expect("fixture root");
+        let root = std::fs::canonicalize(&scratch.0).expect("resolved fixture root");
+        for directory in ["workspace", "codex-home", "bin"] {
+            std::fs::create_dir(root.join(directory)).expect("isolated fixture directory");
+        }
+        let helper = root.join("bin/codex-linux-sandbox");
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_atomic"), &helper)
+            .expect("test sandbox helper");
+
+        let model = FakeModel::start(vec![Reply::Text(CODEX_FIXTURE_REPLY.into())])
+            .await
+            .expect("scripted local model endpoint");
+        let backend = Backend::connect(LocalBackend::in_dir(root.join("scratch")))
+            .expect("isolated execution backend");
+        let runtime = CodexRuntime {
+            paths: CodexPaths::with_helpers(PathBuf::from(env!("CARGO_BIN_EXE_atomic")), helper),
+            codex_home: root.join("codex-home"),
+            cwd: root.join("workspace"),
+            endpoint: ModelEndpoint {
+                base_url: model.base_url(),
+                model: "gpt-5".into(),
+                api_key_env: None,
+                sign_in: None,
+            },
+            defaults: Default::default(),
+            artifacts: Artifacts::none(),
+            meter: Metering::none(),
+            guard: StateGuard::NoProjectState,
+            caches: None,
+        };
+        let handle = tokio::runtime::Handle::current();
+        let run = tokio::task::spawn_blocking(move || {
+            let mut host = ScriptedHost::default();
+            run_codex_fixture(move |call| {
+                if call["method"] != "turn" {
+                    return host.answer(call);
+                }
+                let params = &call["params"];
+                assert!(
+                    host.entries.iter().all(|entry| entry["kind"] != "turn"),
+                    "a duplicate renderer request must not send a second model call"
+                );
+                assert_eq!(params["agent"]["sandbox"], "read-only");
+                let spec = TurnSpec {
+                    developer_instructions: Some(
+                        params["agent"]["instructions"]
+                            .as_str()
+                            .expect("renderer instructions")
+                            .to_owned(),
+                    ),
+                    prompt: params["input"].as_str().expect("renderer input").to_owned(),
+                    sandbox: Sandbox::ReadOnly,
+                    ..TurnSpec::default()
+                };
+                let runtime = runtime.clone();
+                let backend = backend.clone();
+                // Codex runs on the dedicated runtime's large worker stacks.
+                // The wire thread only waits for the result.
+                let task = handle.spawn(async move { run_turn(&runtime, &backend, &spec).await });
+                let answer = handle
+                    .block_on(task)
+                    .expect("join the hosted Codex turn")
+                    .expect("actual Codex turn");
+                assert_eq!(answer, CODEX_FIXTURE_REPLY);
+                host.complete_fixture_turn(params, &answer)
+            })
+        })
+        .await
+        .expect("join renderer host");
+        assert_completed_codex_fixture(run);
+
+        let requests = model.requests();
+        let [request] = requests.as_slice() else {
+            panic!("the renderer should make exactly one model call: {requests:#?}");
+        };
+        assert_eq!(
+            request["model"], "gpt-5",
+            "the host used the fixture's model"
+        );
+        let input = request["input"].as_array().expect("model input items");
+        assert!(
+            input
+                .iter()
+                .filter(|item| item["role"] == "developer")
+                .all(|item| !item.to_string().contains("café — 日本語 🧪")),
+            "untrusted content must stay out of developer instructions"
+        );
+        assert!(
+            input.iter().any(|item| item["role"] == "developer"
+                && item.to_string().contains("Keep the patch minimal.")),
+            "the trusted prompt reached Codex in the developer role: {input:#?}"
+        );
+        assert!(
+            input.iter().any(|item| item["role"] == "user"
+                && item.to_string().contains("43c096e15b0faf08")
+                && item.to_string().contains("café — 日本語 🧪")
+                && item.to_string().contains("Report the result.")),
+            "the fenced input reached Codex in the user role: {input:#?}"
+        );
+    });
 }
