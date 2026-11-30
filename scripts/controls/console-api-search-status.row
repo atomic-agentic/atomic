@@ -1,0 +1,1 @@
+console-api-search-status|crates/atomic/src/console/api.rs|                let status = given.get("status").map(String::as_str);|                let status: Option<&str> = None; // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_console_finds_a_closed_item_by_its_handoff_and_its_state_filter_hides_it

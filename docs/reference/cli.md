@@ -564,7 +564,11 @@ its Timeline (`/timeline/?run=<id>`: the run's span, each step's and each
 turn's from its recorded start to its finish, each execution's start, and the
 steps a recovered execution reused from checkpoints, each drawn once, where
 the execution that ran it ran it; no link to a trace backend yet), its Work
-graph (`/graph/`: the items ready to claim, a search, and one item at
+graph (`/graph/`: the items ready to claim; a search, `/graph/?q=<phrase>`
+with `&status=<status>` for one state, through the same search as `atomic
+graph search` and with its default limit of 20, of committed titles,
+descriptions and released handoffs or an exact id, each item found shown with
+its matching excerpt as text and opening at `/graph/?item=<id>`; and one item at
 `/graph/?item=<id>` with its body, acceptance criteria, its checks (its close
 policy and structured criteria), blockers, edges, handoffs and notes, and who
 holds its lease) and its Goals (`/goals/`, one goal
