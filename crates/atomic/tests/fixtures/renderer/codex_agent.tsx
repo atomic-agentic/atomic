@@ -72,7 +72,8 @@ let timer: ReturnType<typeof setTimeout> | undefined;
 const settled = await Promise.race([
   root.store.waitFor(settleKey([{ name: journal }]), "settle"),
   failed.promise,
-  new Promise<undefined>((resolve) => timer = setTimeout(() => resolve(undefined), 10_000)),
+  // Allow time for the existing hosted Codex server to start on the first turn.
+  new Promise<undefined>((resolve) => timer = setTimeout(() => resolve(undefined), 30_000)),
 ]);
 clearTimeout(timer);
 await root.idle();
