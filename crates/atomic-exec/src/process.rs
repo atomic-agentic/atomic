@@ -19,6 +19,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+mod worker_stderr;
+#[cfg(unix)]
+pub use worker_stderr::worker_supervisor;
+
 /// The process groups of the processes running now.
 static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// Set by [`stop_all`]: this process is about to exit.
@@ -1691,6 +1696,8 @@ pub struct Limits {
     pub cpu_seconds: Option<u64>,
     /// Optional per-process writable data bytes, inherited by children on Unix.
     pub data_bytes: Option<u64>,
+    /// Whether stderr also carries the worker lifetime channel from its supervisor.
+    pub supervise_worker: bool,
 }
 
 /// `program` as a path: as given when it names a path, else the first match
@@ -2057,6 +2064,24 @@ pub fn run_in_reporting(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    let supervision = if limits.supervise_worker {
+        Some(
+            worker_stderr::Supervisor::prepare(&mut command).map_err(|e| ExecError::Start {
+                program: name.clone(),
+                message: format!("prepare the worker lifetime channel: {e}"),
+            })?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if limits.supervise_worker {
+        return Err(ExecError::Start {
+            program: name,
+            message: "the worker lifetime channel requires Unix".into(),
+        });
+    }
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -2199,7 +2224,16 @@ pub fn run_in_reporting(
     if let Some(own) = own {
         report(own, true);
     }
-    let done = finish(child, &name, stdin, limits, own);
+    // Command owns the socket installed as stderr until it drops. Only the
+    // child should hold that endpoint while the supervisor reads its output.
+    drop(command);
+    #[cfg(unix)]
+    let (_lifetime, reader) = supervision.unzip();
+    #[cfg(unix)]
+    let stderr = reader.map(|stream| Output::read(stream, limits.stderr as u64, true));
+    #[cfg(not(unix))]
+    let stderr = None;
+    let done = finish(child, &name, stdin, limits, own, stderr);
     if let Some(own) = own {
         report(own, false);
     }
@@ -2313,6 +2347,7 @@ fn finish(
     stdin: &[u8],
     limits: Limits,
     group: Option<u32>,
+    supervised_stderr: Option<Output>,
 ) -> Result<Completed, ExecError> {
     let name = name.to_owned();
     let io = |e: std::io::Error| ExecError::Io {
@@ -2327,17 +2362,22 @@ fn finish(
         .stdout
         .take()
         .ok_or_else(|| io(std::io::Error::other("no stdout")))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io(std::io::Error::other("no stderr")))?;
+    let stderr = match supervised_stderr {
+        Some(output) => output,
+        None => {
+            let pipe = child
+                .stderr
+                .take()
+                .ok_or_else(|| io(std::io::Error::other("no stderr")))?;
+            Output::read(pipe, limits.stderr as u64, true)
+        }
+    };
     let request = stdin.to_vec();
     let (wrote, written) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = wrote.send(input.write_all(&request));
     });
     let stdout = Output::read(stdout, limits.stdout as u64 + 1, false);
-    let stderr = Output::read(stderr, limits.stderr as u64, true);
     let started = Instant::now();
     // Why the parent stopped it, where it holds the memory limit itself,
     // and its watch over the command's processes.

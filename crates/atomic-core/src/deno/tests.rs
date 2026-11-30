@@ -1928,6 +1928,11 @@ fn a_confined_script_writes_only_scratch_and_is_denied_its_state() {
     let script = command(&declaration, LIMIT).expect("command");
     assert_eq!((confined.args, confined.env), (script.args, script.env));
     assert_eq!(confined.stdin, b"in");
+    assert_eq!(confined.supervise_worker, cfg!(target_os = "macos"));
+    assert_eq!(
+        confined.data_bytes,
+        cfg!(target_os = "macos").then(|| memory_limit(HEAP_LIMIT))
+    );
 }
 
 // A script that declares hosts keeps the proxy variables its sandbox sets,

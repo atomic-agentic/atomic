@@ -59,11 +59,16 @@ enum Stop {
 /// runtime fails.
 pub fn serve() -> i32 {
     #[cfg(target_os = "macos")]
-    if let Err(error) = crate::worker_lifetime::watch_supervisor() {
-        crate::log_line!("atomic: cannot watch the script's supervisor: {error}");
-        return 1;
-    }
-    let status = match start() {
+    let keep = match crate::worker_lifetime::watch_script_supervisor() {
+        Ok(fd) => Some(fd),
+        Err(error) => {
+            crate::log_line!("atomic: cannot watch the script's supervisor: {error}");
+            return 1;
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let keep = None;
+    let status = match start(keep) {
         Ok(code) => code,
         Err(Stop::Heap) => {
             crate::log_line!("atomic: the script reached its V8 heap limit");
@@ -82,13 +87,8 @@ pub fn serve() -> i32 {
     status
 }
 
-fn start() -> Result<i32, Stop> {
+fn start(keep: Option<std::os::fd::RawFd>) -> Result<i32, Stop> {
     let failed = Stop::Failed;
-    // On macOS the supervisor's socket is the one descriptor kept.
-    #[cfg(target_os = "macos")]
-    let keep = crate::worker_lifetime::supervisor_fd();
-    #[cfg(not(target_os = "macos"))]
-    let keep: Option<std::os::fd::RawFd> = None;
     if let Err(e) = close_inherited(keep) {
         return Err(failed(format!(
             "atomic: cannot close the descriptors the script's process was started with: {e}"
