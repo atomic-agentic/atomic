@@ -154,6 +154,11 @@ missing pin. Package install scripts never run. The manifest refuses
 `install_scripts` and `audit_permissions` in v0.3. See
 [settings for atom code](../reference/manifest.md#settings-for-atom-code).
 
+The design for later phases lets managed requirements tighten those settings
+and restrict the hosts or system information an atom may request. The same
+declarations will feed the policy lock and risk view. Runtime settings cannot
+grant subprocess or native-code access.
+
 ## Reads before the turn, writes in their own step
 
 atomic cannot see what a script transmits, so the code has to say:
@@ -172,9 +177,10 @@ exists, compares checksums, so a repeated step recognises its own earlier write
 and never overwrites some other object.
 
 `atomic render` shows the rendered atom and never starts its exec command
-or script. `atomic eval` refuses an atom that could write unless its
-invocation is being skipped. The staged `--effects preview` mode is planned
-for v0.5. A project's code tests under `atomic test` are planned for v0.7.
+or script. `atomic eval` refuses an exec atom unless it declares read-only
+external effects. The planned v0.5 `--effects preview` mode will report each
+skipped write with its input. A project's code tests under `atomic test` are
+planned for v0.7, with network access limited to the local machine.
 See [test code as code](../guides/testing-and-evals.md#test-code-as-code).
 
 ## Named credentials
