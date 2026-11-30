@@ -1723,7 +1723,9 @@ pub async fn run_declarative_repairing_with_tools_and_brief(
         // Outside a workflow, the atom's own name stands in for the step.
         place: Place::of(run.run_id, run.step.unwrap_or(&atom.name)),
         env: declared_env(atom),
-        native_tools,
+        // `scripts/controls/atom-tools-applied.row` switches this off.
+        native_tools: crate::codex::declared_tools(&atom.name, atom.atomic_tools(), native_tools)
+            .map_err(AtomError::Runtime)?,
     };
     run_contract(backend, request, &check).await
 }

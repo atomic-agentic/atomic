@@ -6,6 +6,8 @@
 
 #[cfg(target_os = "linux")]
 pub mod admin;
+#[cfg(any(target_os = "macos", test))]
+pub mod argument_area;
 pub mod artifact;
 pub mod astro;
 pub mod atom;

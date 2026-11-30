@@ -22,6 +22,17 @@ pub fn wanted() -> bool {
     cfg!(unix) && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// What bare `atomic` says on a terminal where it does not open the
+/// client: on Windows, where the project's app-server has no link for a
+/// client to attach to. `None` elsewhere, and off a terminal.
+pub fn not_offered() -> Option<&'static str> {
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    (cfg!(windows) && terminal).then_some(
+        "atomic: Codex's terminal client does not open on Windows yet; serving this project \
+         with no client",
+    )
+}
+
 /// The client for the project `state` belongs to: a new session on `model`
 /// (Codex's own default when `None`) in the directory atomic was started
 /// in, or the project's root when that is outside the project, on the

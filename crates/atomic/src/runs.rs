@@ -1202,6 +1202,11 @@ pub async fn serve(
     let default = console::default_addr()?;
     // Bare `atomic` on a terminal opens Codex's terminal client.
     let terminal = args.bare && crate::client::wanted();
+    if args.bare
+        && let Some(why) = crate::client::not_offered()
+    {
+        atomic_core::log_line!("{why}");
+    }
     // Bare `atomic` looks for the running control plane first, by the
     // app-server that answers at the project's link. Only the execution
     // lock decides whether one runs: a link that answers while the lock is
