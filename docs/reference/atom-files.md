@@ -505,21 +505,27 @@ your real home directory where credentials are kept: `.ssh`, `.aws`, `.netrc`, `
 `.git-credentials`, `.config/gh`, cargo's `credentials` files,
 `.password-store`, `.local/share/keyrings`, macOS's `Library/Keychains`, and
 the shell startup, logout and history files of bash, zsh and fish, among others; nor developer tools'
-sign-ins and keys, on Linux and macOS alike: `.config/github-copilot`,
-`.gemini/oauth_creds.json`, `.config/hub`, `.yarnrc.yml`, pip's `pip.conf`
-(`.config/pip`, `.pip` and `Library/Application Support/pip`),
-`.bundle/config`, doctl's (`.config/doctl`, `Library/Application
-Support/doctl`), Wrangler's (`.wrangler`, `.config/.wrangler`,
-`Library/Preferences/.wrangler`), `.ollama/id_ed25519` and the 1Password
-CLI's `.config/op` and `.op`, with where `PIP_CONFIG_FILE`, `HUB_CONFIG`,
-`BUNDLE_USER_CONFIG` and `OP_CONFIG_DIR` move them; nor git's own
-configuration, `.gitconfig`, `.config/git/config` and the file
-`GIT_CONFIG_GLOBAL` names, which can hold a credential helper's setting or a
-token in a URL rewrite: a command's git runs without it (atomic makes its
-own commits outside the sandbox); nor a Kerberos credential cache that is a
-file, the one `KRB5CCNAME` names (`FILE:`, `DIR:` or a path) and
-`/tmp/krb5cc_<uid>` (a `KEYRING:`, `KCM:` or `API:` cache is no file, and
-is not denied this way); nor read or write
+sign-ins and keys, at their Linux and macOS places alike (only the Linux
+denial is verified): `.config/github-copilot`, `.gemini`, `.config/hub`,
+`.yarnrc.yml`, pip's `pip.conf` (`.config/pip`, `.pip` and
+`Library/Application Support/pip`), `.bundle/config`, doctl's
+(`.config/doctl`, `Library/Application Support/doctl`), Wrangler's
+(`.wrangler`, `.config/.wrangler`, `Library/Preferences/.wrangler`),
+`.ollama/id_ed25519` and the 1Password CLI's `.config/op` and `.op`, with
+where `PIP_CONFIG_FILE`, `HUB_CONFIG`, `BUNDLE_USER_CONFIG`,
+`BUNDLE_USER_HOME` and `OP_CONFIG_DIR` move them, read as each tool reads
+them (a relative or `~` value included); nor git's own configuration,
+`.gitconfig`, `.gitconfig.local`, all of `.config/git`, the file
+`GIT_CONFIG_GLOBAL` names and every file these include, which can hold a
+credential helper's setting or a token in a URL rewrite: commands get
+`GIT_CONFIG_GLOBAL=/dev/null`, so their git reads no global configuration
+(atomic makes its own commits outside the sandbox); nor a Kerberos
+credential cache that is a file: the one `KRB5CCNAME` names (`FILE:`,
+`DIR:`, a path, or for `DIR::` the collection's caches beside it, not their
+whole directory), and `/tmp/krb5cc_<uid>` with any suffix. A `KEYRING:` or
+`KCM:` cache is no file and cannot be denied by path; on Linux the
+sandbox's seccomp filter, which refuses `keyctl`, and its denial of local
+sockets cover them; nor read or write
 your browsers' profiles and caches, which hold every site's cookies (the
 local console's session among them) and the pages they cached:
 

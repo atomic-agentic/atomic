@@ -1,0 +1,1 @@
+bundle-user-home|crates/atomic-core/src/codex.rs|    ("BUNDLE_USER_HOME", &["config"]),|    ("BUNDLE_USER_HOME_OFF", &["config"]), // CONTROL_OFF|-p atomic-agentic-core --lib -- codex::tests::tool_credentials_and_git_configuration_are_denied_wherever_they_are

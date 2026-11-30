@@ -1,0 +1,1 @@
+kerberos-suffixed-cache|crates/atomic-core/src/codex.rs|        out.extend(entries_named(Path::new("/tmp"), &format!("krb5cc_{uid}"))?);|        let _ = entries_named; // CONTROL_OFF|-p atomic-agentic-core --lib -- codex::tests::the_kerberos_caches_that_are_files_are_denied

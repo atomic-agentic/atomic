@@ -1,0 +1,1 @@
+kerberos-unlisted|crates/atomic-core/src/codex.rs|        Err(e) => return Err(unlisted(&e)),|        Err(_) => return Ok(Vec::new()), // CONTROL_OFF|-p atomic-agentic-core --lib -- codex::tests::the_kerberos_caches_that_are_files_are_denied

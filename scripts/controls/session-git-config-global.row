@@ -1,0 +1,1 @@
+session-git-config-global|crates/atomic-core/src/codex_client/exec.rs|        set.insert(git_name.to_owned(), git_value.to_owned());|        let _ = (git_name, git_value); // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test exec_git_config -- a_sessions_git_runs_without_the_persons_global_configuration

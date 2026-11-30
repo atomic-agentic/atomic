@@ -1,0 +1,1 @@
+git-include-foreign|crates/atomic-core/src/codex.rs|            } else if read_otherwise_by_git(value) {|            } else if false { // CONTROL_OFF|-p atomic-agentic-core --lib -- codex::tests::the_files_git_configurations_include_are_denied

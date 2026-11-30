@@ -1,0 +1,1 @@
+atom-git-config-global|crates/atomic-core/src/codex.rs|            .chain(std::iter::once(git_config_global()))|            .chain(std::iter::empty()) // CONTROL_OFF|-p atomic-agentic-core --lib -- codex::tests::commands_get_no_global_git_configuration

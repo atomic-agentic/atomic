@@ -104,7 +104,7 @@ pub fn plant(command: &mut Command, file: &std::path::Path) -> Vec<std::os::fd::
 #[allow(dead_code)]
 pub const TOOL_SECRET_PLACES: &[(&str, bool)] = &[
     (".config/github-copilot", true),
-    (".gemini/oauth_creds.json", false),
+    (".gemini", true),
     (".config/hub", false),
     (".yarnrc.yml", false),
     (".config/pip/pip.conf", false),
@@ -124,8 +124,11 @@ pub const TOOL_SECRET_PLACES: &[(&str, bool)] = &[
 /// git's configuration in the home directory, denied too, as
 /// [`TOOL_SECRET_PLACES`] lists it.
 #[allow(dead_code)]
-pub const GIT_CONFIG_PLACES: &[(&str, bool)] =
-    &[(".gitconfig", false), (".config/git/config", false)];
+pub const GIT_CONFIG_PLACES: &[(&str, bool)] = &[
+    (".gitconfig", false),
+    (".gitconfig.local", false),
+    (".config/git", true),
+];
 
 /// Plant a canary naming each of `places` under `home`, in the file or, for
 /// a directory, in a file inside it, and return the files.

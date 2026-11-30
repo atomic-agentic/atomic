@@ -630,6 +630,11 @@ impl Session {
                 set.insert(name.to_owned(), temp.to_owned());
             }
         }
+        // The person's global git configuration is denied: git reads none,
+        // rather than failing on it where the sandbox refuses it with an
+        // error git does not pass over (macOS).
+        let (git_name, git_value) = crate::codex::GIT_CONFIG_GLOBAL;
+        set.insert(git_name.to_owned(), git_value.to_owned());
         let excluded: Vec<String> = crate::codex::ATOMIC_OWN
             .iter()
             .chain(crate::codex::SHELL_EXCLUDES)
