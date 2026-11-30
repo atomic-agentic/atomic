@@ -9,12 +9,12 @@ authorizes each request independently of the phase the renderer says it is in.
 
 **Verified** describes behavior in the current sources. **Proposed** describes
 the Rust implementation and decisions still to be tested. The SQLite reference
-implements negotiation, journal operations, claims and bead creation. Its
+implements negotiation, journal operations, claims, bead creation, durable
+timers, signal channels with per-reader cursors and lifecycle commands. Its
 dispatch table returns `unavailable` for unimplemented methods, including both
-connectors and turns. Its effect, timer, signal and command modules are stubs
-in this tree. The executable reference behavior and the TypeScript interface
-together set the parity target.
-[Method dispatch](../src/refhost/sqlite_host.ts#L138), [Effects](../src/refhost/effects.ts#L9), [Timers](../src/refhost/timers.ts#L9), [Signals](../src/refhost/signals.ts#L9), [Commands](../src/refhost/commands.ts#L9)
+connectors and turns. Its effect module is a stub in this tree. The executable
+reference behavior and the TypeScript interface together set the parity target.
+[Method dispatch](../src/refhost/sqlite_host.ts#L138), [Effects](../src/refhost/effects.ts#L9), [Timers](../src/refhost/timers.ts), [Signals](../src/refhost/signals.ts), [Commands](../src/refhost/commands.ts)
 
 ## Process and channel
 
