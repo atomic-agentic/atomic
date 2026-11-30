@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Drive two fresh native React renderers through the same Durare journal.
-//! The first Durare worker dies after committing a read and before host acknowledgement.
+//! The first Durare worker dies after committing a read, settlement, or delivery and before host acknowledgement.
 //! A separate scenario keeps a durable signal receive open while a sibling commits.
 //! A checkpointed Codex anchor also survives a worker loss and a graph reclaim.
 
@@ -125,6 +125,33 @@ enum Scenario {
     Codex(Worktrees, PathBuf),
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RecoveryCut {
+    Read,
+    Settle,
+    Delivery,
+}
+
+impl RecoveryCut {
+    fn checkpoint(self) -> &'static str {
+        match self {
+            Self::Read => CHECKPOINT,
+            Self::Settle => "checkpoint:after:renderer-z-settle",
+            Self::Delivery => "checkpoint:after:renderer-z-delivery",
+        }
+    }
+
+    fn matches(self, entry: &Value) -> bool {
+        let (kind, leaf) = match self {
+            Self::Read => ("read", "value"),
+            Self::Settle => ("settle", "$settle"),
+            Self::Delivery => ("delivery", "$settle"),
+        };
+        entry["kind"] == kind
+            && entry["key"] == json!([{"name": RUN}, {"name": "z"}, {"name": leaf}])
+    }
+}
+
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -188,6 +215,18 @@ impl Worker {
         })
         .await
         .expect("wait for Durare worker")
+    }
+
+    async fn crash_output(mut self) -> Output {
+        wait_for(async || {
+            self.0
+                .as_mut()
+                .expect("worker child")
+                .try_wait()
+                .expect("inspect Durare worker at crash cut")
+        })
+        .await;
+        self.output().await
     }
 }
 
@@ -374,6 +413,18 @@ async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, 
                 })
             })
             .await?;
+        // Keep the existing append transaction and projection. Only the crash
+        // hook distinguishes these two commits, before the renderer gets a reply.
+        for cut in [RecoveryCut::Settle, RecoveryCut::Delivery] {
+            if reply
+                .entries
+                .iter()
+                .flatten()
+                .any(|record| !record.existing && cut.matches(&record.entry))
+            {
+                atomic_durable::failpoint(cut.checkpoint());
+            }
+        }
         // Both the input and its reply replay at their original Durare positions.
         // A new key that sorts before an older key is appended at the end.
         journal.extend(reply.into_entries());
@@ -421,7 +472,7 @@ async fn render(
     runtime: Arc<Durare>,
     lease: Lease,
     scenario: Scenario,
-    mut crashed: Option<Worker>,
+    mut crashed: Option<(Worker, RecoveryCut)>,
 ) -> process::Run {
     let graph: Value = serde_json::from_str(include_str!("fixtures/renderer/renderer-graph.json"))
         .expect("captured renderer graph");
@@ -593,13 +644,17 @@ async fn render(
                             Some("read" | "settle" | "delivery")
                         )));
                         let request = Request::append(receipt, lease.clone(), entries.clone());
-                        if let Some(worker) = crashed.take() {
+                        if crashed
+                            .as_ref()
+                            .is_some_and(|(_, cut)| entries.iter().any(|entry| cut.matches(entry)))
+                        {
+                            let (worker, cut) = crashed.take().expect("selected crash cut");
                             let receipt = request.receipt.clone();
                             runtime
                                 .send(RUN, TOPIC, request, &receipt)
                                 .await
-                                .expect("send read to the worker that will die");
-                            assert_checkpoint_crash(worker.output().await);
+                                .expect("send append to the worker that will die");
+                            assert_crash_at(worker.crash_output().await, cut.checkpoint());
                             return Err((
                                 "unavailable",
                                 "Durare worker died before acknowledgement",
@@ -746,7 +801,7 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
             runtime.clone(),
             old_lease.clone(),
             Scenario::Baseline,
-            Some(first),
+            Some((first, RecoveryCut::Read)),
         )
         .await,
     );
@@ -838,6 +893,164 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
         "{uninterrupted}"
     );
     assert_eq!(recovered["settled"], uninterrupted["settled"]);
+}
+
+#[tokio::test]
+async fn renderer_delivers_a_committed_settlement_after_durare_worker_death() {
+    assert_callback_recovery(RecoveryCut::Settle, json!([]), json!(["a", "z"])).await;
+}
+
+#[tokio::test]
+async fn renderer_does_not_repeat_a_committed_delivery_after_durare_worker_death() {
+    assert_callback_recovery(RecoveryCut::Delivery, json!(["z"]), json!(["a"])).await;
+}
+
+async fn assert_callback_recovery(
+    cut: RecoveryCut,
+    before_callbacks: Value,
+    after_callbacks: Value,
+) {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let old_lease = claim(&graph, "before-callback-crash").await;
+    let checkpoint_epoch = old_lease.epoch;
+    let first = Worker::with_failpoint(&scratch.0, Scenario::Baseline, Some(cut.checkpoint()));
+    running(&runtime).await;
+    let interrupted = report(
+        render(
+            runtime.clone(),
+            old_lease,
+            Scenario::Baseline,
+            Some((first, cut)),
+        )
+        .await,
+    );
+    assert_eq!(
+        interrupted["settled"],
+        Value::Null,
+        "{cut:?}: {interrupted}"
+    );
+    assert_eq!(
+        interrupted["evaluations"],
+        json!(["z"]),
+        "{cut:?}: {interrupted}"
+    );
+    assert_eq!(
+        interrupted["callbacks"], before_callbacks,
+        "{cut:?}: {interrupted}"
+    );
+    match cut {
+        RecoveryCut::Settle => {
+            assert_eq!(interrupted["errors"], json!([]), "{interrupted}");
+            assert_eq!(
+                interrupted["issues"],
+                json!([{
+                    "kind": "failed", "method": "append", "code": "unavailable",
+                    "key": [{"name": RUN}, {"name": "z"}, {"name": "$settle"}],
+                    "message": "Durare worker died before acknowledgement",
+                }]),
+                "{interrupted}"
+            );
+        }
+        RecoveryCut::Delivery => {
+            assert_eq!(interrupted["issues"], json!([]), "{interrupted}");
+            assert_eq!(
+                interrupted["errors"],
+                json!(["HostError: Durare worker died before acknowledgement"]),
+                "{interrupted}"
+            );
+        }
+        RecoveryCut::Read => unreachable!("not a callback crash cut"),
+    }
+    assert_eq!(
+        runtime.status(RUN).await.expect("crashed status"),
+        Some(RunStatus::Pending)
+    );
+
+    let checkpoint = durable_projection(&runtime).await;
+    let z_settlement = checkpoint
+        .entries()
+        .iter()
+        .find(|entry| settle_for("z", entry))
+        .expect("z settlement was committed at the crash cut");
+    assert_eq!(z_settlement["epoch"], checkpoint_epoch);
+    assert_eq!(
+        z_settlement["payload"],
+        json!({"status": "done", "output": 11})
+    );
+    let last_committed = checkpoint.entries().last().expect("checkpointed append");
+    assert!(cut.matches(last_committed), "{cut:?}: {last_committed}");
+    if matches!(cut, RecoveryCut::Delivery) {
+        assert_eq!(last_committed["answers"], z_settlement["seq"]);
+    }
+
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let new_lease = claim(&graph, "after-callback-crash").await;
+    let recovered_epoch = new_lease.epoch;
+    assert!(recovered_epoch > checkpoint_epoch);
+    let second = Worker::start(&scratch.0, Scenario::Recover, false);
+    let recovered = report(render(runtime.clone(), new_lease, Scenario::Recover, None).await);
+    assert_worker_finished(second.output().await);
+    assert_eq!(
+        recovered["evaluations"],
+        json!(["a"]),
+        "{cut:?}: {recovered}"
+    );
+    let mut callbacks = recovered["callbacks"]
+        .as_array()
+        .expect("recovered callbacks")
+        .clone();
+    callbacks.sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+    assert_eq!(
+        Value::Array(callbacks),
+        after_callbacks,
+        "{cut:?}: {recovered}"
+    );
+    assert_eq!(recovered["errors"], json!([]), "{cut:?}: {recovered}");
+    assert_eq!(recovered["storeErrors"], json!([]), "{cut:?}: {recovered}");
+    assert_eq!(recovered["issues"], json!([]), "{cut:?}: {recovered}");
+    assert_eq!(
+        recovered["settled"],
+        json!({"status": "done", "output": {"a": 29, "z": 11}}),
+        "{cut:?}: {recovered}"
+    );
+
+    let finished = durable_projection(&runtime).await;
+    let entries = finished.entries();
+    assert!(entries.starts_with(checkpoint.entries()));
+    let deliveries: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["kind"] == "delivery")
+        .collect();
+    let matching: Vec<_> = deliveries
+        .iter()
+        .copied()
+        .filter(|entry| {
+            RecoveryCut::Delivery.matches(entry) || entry["answers"] == z_settlement["seq"]
+        })
+        .collect();
+    let [z_delivery] = matching.as_slice() else {
+        panic!("{cut:?}: expected one z delivery, got {matching:?}");
+    };
+    assert_eq!(z_delivery["key"], z_settlement["key"]);
+    assert_eq!(z_delivery["answers"], z_settlement["seq"]);
+    let delivery_epoch = match cut {
+        RecoveryCut::Settle => recovered_epoch,
+        RecoveryCut::Delivery => checkpoint_epoch,
+        RecoveryCut::Read => unreachable!("not a callback crash cut"),
+    };
+    assert_eq!(z_delivery["epoch"], delivery_epoch);
+    let count_key = json!([{"name": RUN}, {"name": "$state", "id": "z-done-count"}]);
+    let counts: Vec<_> = deliveries
+        .iter()
+        .flat_map(|entry| entry["payload"]["sets"].as_array().expect("delivery sets"))
+        .filter(|set| set["key"] == count_key)
+        .map(|set| &set["value"])
+        .collect();
+    assert_eq!(counts, vec![&json!(1)], "{cut:?}: durable callback count");
+    assert_eq!(
+        runtime.status(RUN).await.expect("recovered status"),
+        Some(RunStatus::Succeeded)
+    );
 }
 
 async fn seed_large_history(runtime: &Durare, lease: &Lease) {
