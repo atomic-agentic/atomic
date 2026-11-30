@@ -59,6 +59,7 @@
 use crate::failpoint;
 use crate::runtime::{DurableError, End, Param, Reads, Result, Row, Tx, TxFuture};
 use serde::{Deserialize, Serialize};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -172,6 +173,16 @@ pub enum Admission {
         /// Why, for a person.
         reason: String,
     },
+}
+
+/// What the authority guard or ledger decided about a reservation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuardedAdmission<D> {
+    /// The guard declined and its writes were rolled back.
+    Declined(D),
+    /// The guard allowed the ledger to decide. Its writes commit only if the
+    /// ledger admits the request.
+    Ledger(Admission),
 }
 
 /// How a call ended.
@@ -1084,6 +1095,46 @@ async fn settle_in(
 }
 
 impl Ledger {
+    /// Verify an unsettled reservation and lock it until the caller's control transaction ends.
+    pub async fn lock_active_reservation(
+        tx: &mut Tx<'_, '_>,
+        run: &str,
+        request: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        Ok(tx.execute(
+            "UPDATE atomic_usage_attempts SET attempt=attempt WHERE run=? AND request_id=? AND attempt=? AND state='reserved' AND settled_at IS NULL",
+            &[Param::Text(run.into()), Param::Text(request.into()), Param::Int(attempt)],
+        ).await? == 1)
+    }
+
+    /// Hold the ledger row of an attempt that was proven unused until this transaction ends.
+    pub async fn lock_released_reservation(
+        tx: &mut Tx<'_, '_>,
+        run: &str,
+        request: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        Ok(tx.execute(
+            "UPDATE atomic_usage_attempts SET attempt=attempt WHERE run=? AND request_id=? AND attempt=? AND state='released'",
+            &[Param::Text(run.into()), Param::Text(request.into()), Param::Int(attempt)],
+        ).await? == 1)
+    }
+
+    /// Lock an attempt with no reported usage, even if its time was settled as unknown.
+    /// The caller must hold independent proof that dispatch was closed before the send.
+    pub async fn lock_releasable_reservation(
+        tx: &mut Tx<'_, '_>,
+        run: &str,
+        request: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        Ok(tx.execute(
+            "UPDATE atomic_usage_attempts SET attempt=attempt WHERE run=? AND request_id=? AND attempt=? AND state='reserved' AND input_tokens IS NULL",
+            &[Param::Text(run.into()), Param::Text(request.into()), Param::Int(attempt)],
+        ).await? == 1)
+    }
+
     pub(crate) fn new(db: Reads) -> Self {
         Self {
             db,
@@ -1127,6 +1178,43 @@ impl Ledger {
         self.transact(move |mut tx| {
             let (request, now) = (request.clone(), clock());
             Box::pin(async move { admit_in(&mut tx, &request, now).await })
+        })
+        .await
+    }
+
+    /// Check authority in the reservation transaction before reading or
+    /// updating any allowance or attempt. Return [`ControlFlow::Continue`] to proceed with admission or
+    /// [`ControlFlow::Break`] to decline with a typed reason. The guard's
+    /// writes commit with an admitted reservation. A decline, a ledger
+    /// refusal, or an error rolls them back.
+    ///
+    /// Earlier attempts are left alone. A guarded caller can retry while
+    /// the original dispatch is still live and needs its reservation.
+    pub async fn admit_guarded<D, F>(
+        &self,
+        request: Request,
+        guard: F,
+    ) -> Result<GuardedAdmission<D>>
+    where
+        D: Send + 'static,
+        F: for<'a, 't, 'c> Fn(&'a mut Tx<'t, 'c>) -> TxFuture<'a, ControlFlow<D>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let request = Arc::new(request);
+        let (clock, guard) = (self.clock.clone(), Arc::new(guard));
+        self.transact(move |mut tx| {
+            let (request, clock, guard) = (request.clone(), clock.clone(), guard.clone());
+            Box::pin(async move {
+                if let ControlFlow::Break(reason) = guard(&mut tx).await? {
+                    return Ok(End::Rollback(GuardedAdmission::Declined(reason)));
+                }
+                Ok(match admit_in(&mut tx, &request, clock()).await? {
+                    End::Commit(admission) => End::Commit(GuardedAdmission::Ledger(admission)),
+                    End::Rollback(refusal) => End::Rollback(GuardedAdmission::Ledger(refusal)),
+                })
+            })
         })
         .await
     }

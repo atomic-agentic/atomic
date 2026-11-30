@@ -322,6 +322,7 @@ fn real_main() -> anyhow::Result<()> {
     atomic_exec::inherited::keep_from_children(&[])
         .context("keep the descriptors atomic was started with from the programs it starts")?;
     atomic_core::compiler_host::dispatch_embedded_child();
+    atomic_core::renderer_child::dispatch();
     // `atomic exec` hands everything after it to Codex's own command line
     // before atomic's parser sees it: there `--json` and the other flags are
     // Codex's, not atomic's.

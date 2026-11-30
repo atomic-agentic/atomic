@@ -223,6 +223,19 @@ pub trait Meter: Send + Sync {
     /// Reserve `call`'s bound before it is dispatched, or refuse it.
     fn admit(&self, call: Call) -> MeterFuture<'_, Ticket>;
 
+    /// Authorize the hosted turn's exact thread and client message immediately before sending.
+    /// A retry here follows a transport result proving that its earlier call was never sent.
+    fn before_turn_dispatch<'a>(
+        &'a self,
+        ticket: &'a Ticket,
+        thread_id: &'a str,
+        input_id: &'a str,
+        known_unsent_retry: bool,
+    ) -> MeterFuture<'a, ()> {
+        let _ = (ticket, thread_id, input_id, known_unsent_retry);
+        Box::pin(async { Ok(()) })
+    }
+
     /// Settle `ticket` with how its call ended. Settling a ticket again
     /// changes nothing.
     fn settle(&self, ticket: Ticket, outcome: Outcome) -> MeterFuture<'_, ()>;
@@ -267,6 +280,27 @@ impl Metering {
                 (Some(t), limit)
             }),
             None => Ok((None, Limit::default())),
+        }
+    }
+
+    /// Ask the meter to authorize a hosted Codex send under its admitted ticket.
+    pub(crate) async fn before_turn_dispatch(
+        &self,
+        ticket: Option<&Ticket>,
+        thread_id: &str,
+        input_id: &str,
+        known_unsent_retry: bool,
+    ) -> Result<(), MeterError> {
+        match (&self.0, ticket) {
+            (Some(meter), Some(ticket)) => {
+                meter
+                    .before_turn_dispatch(ticket, thread_id, input_id, known_unsent_retry)
+                    .await
+            }
+            (None, None) => Ok(()),
+            _ => Err(MeterError::Unaccountable(
+                "hosted Codex turn has no matching usage ticket".into(),
+            )),
         }
     }
 

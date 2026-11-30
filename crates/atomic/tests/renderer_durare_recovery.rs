@@ -1,0 +1,2083 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Drive two fresh native React renderers through the same Durare journal.
+//! The first Durare worker dies after committing a read and before host acknowledgement.
+//! A separate scenario keeps a durable signal receive open while a sibling commits.
+//! A checkpointed Codex anchor also survives a worker loss and a graph reclaim.
+
+#![cfg(unix)]
+
+#[path = "fixtures/renderer/process.rs"]
+mod process;
+
+use atomic_core::{
+    git::{Git, Signature},
+    renderer_child::CHANNEL_MESSAGE_LIMIT,
+    worktree::{StepCommit, Worktree, Worktrees},
+};
+use atomic_durable::{
+    DurableError, DurableRuntime, Durare, RunStatus, StepRecord, WorkflowContext,
+    renderer_journal::{
+        FoldPage, Projection, SNAPSHOT_FORMAT, SNAPSHOT_OPERATION, entry_fits_fold,
+    },
+    usage::{
+        Admission as UsageAdmission, Caps, Charge, GuardedAdmission, Request as UsageRequest,
+        Scope, Settlement,
+    },
+};
+use atomic_graph::{
+    renderer_admission::{
+        DispatchState, ObservedTurn, TurnAuthority, TurnDecline, advance_journal_head,
+    },
+    sqlite::SqliteStore,
+    store::{Actor, Draft, GraphStore, Lease},
+    transactional_claim,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+const RUN: &str = "renderer-recovery";
+const TOPIC: &str = "renderer-append-input";
+const ADMIT: &str = "renderer-append";
+const CHECKPOINT: &str = "checkpoint:after:renderer-append";
+const RECOVERY_ENTRY: &str = "atomic-renderer:///durare-recovery.mjs";
+const SIGNAL_ENTRY: &str = "atomic-renderer:///durare-signal.mjs";
+const CODEX_ENTRY: &str = "atomic-renderer:///durare-codex.mjs";
+const CODEX_WORKTREE: &str = "pinned-worktree";
+const SIGNAL_RUN: &str = "renderer-release-wait";
+const SUBSCRIBE: &str = "renderer-subscribe";
+const SUBSCRIBED: &str = "renderer-subscribed";
+const RELEASE: &str = "renderer-release";
+const WAIT: Duration = Duration::from_secs(30);
+const LEASE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Request {
+    receipt: String,
+    lease: Lease,
+    entries: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_up_to: Option<u64>,
+}
+
+impl Request {
+    fn append(receipt: String, lease: Lease, entries: Vec<Value>) -> Self {
+        Self {
+            receipt,
+            lease,
+            entries,
+            snapshot_up_to: None,
+        }
+    }
+
+    fn snapshot(receipt: String, lease: Lease, up_to: u64) -> Self {
+        Self {
+            receipt,
+            lease,
+            entries: Vec::new(),
+            snapshot_up_to: Some(up_to),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Recorded {
+    entry: Value,
+    existing: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Admission {
+    receipt: String,
+    // A refused write has a replayable reply but no journal entries.
+    entries: Option<Vec<Recorded>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_up_to: Option<u64>,
+    #[serde(default)]
+    entry_too_large: bool,
+}
+
+impl Admission {
+    fn into_entries(self) -> impl Iterator<Item = Value> {
+        self.entries
+            .into_iter()
+            .flatten()
+            .filter_map(|record| (!record.existing).then_some(record.entry))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SignalDelivery {
+    key: Value,
+    message: Value,
+}
+
+enum Scenario {
+    Baseline,
+    Recover,
+    Signal,
+    Codex(Worktrees, PathBuf),
+}
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Worker(Option<Child>);
+
+impl Worker {
+    fn start(path: &Path, scenario: Scenario, crash: bool) -> Self {
+        Self::with_failpoint(path, scenario, crash.then_some(CHECKPOINT))
+    }
+
+    fn with_failpoint(path: &Path, scenario: Scenario, failpoint: Option<&str>) -> Self {
+        let mut command = Command::new(std::env::current_exe().expect("this test executable"));
+        command
+            .args([
+                "--exact",
+                "renderer_checkpoint_worker",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("ATOMIC_TEST_RENDERER_RECOVERY_DIR", path)
+            .env(
+                "ATOMIC_TEST_RENDERER_RECOVER",
+                if matches!(scenario, Scenario::Recover) {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .env(
+                "ATOMIC_TEST_RENDERER_SIGNAL",
+                if matches!(scenario, Scenario::Signal) {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .env_remove("ATOMIC_FAILPOINT")
+            .env_remove("ATOMIC_FAILPOINT_LOG")
+            .env_remove("ATOMIC_FAILPOINT_PANIC")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(failpoint) = failpoint {
+            command.env("ATOMIC_FAILPOINT", failpoint);
+        }
+        Self(Some(command.spawn().expect("start Durare worker")))
+    }
+
+    async fn output(mut self) -> Output {
+        tokio::task::spawn_blocking(move || {
+            self.0
+                .take()
+                .expect("worker child")
+                .wait_with_output()
+                .expect("reap Durare worker")
+        })
+        .await
+        .expect("wait for Durare worker")
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn admissions(steps: &[StepRecord]) -> impl Iterator<Item = Admission> + '_ {
+    steps.iter().filter_map(|step| {
+        if step.name != ADMIT && step.name != SNAPSHOT_OPERATION {
+            return None;
+        }
+        assert_eq!(step.error, None);
+        step.output
+            .as_ref()
+            .map(|output| serde_json::from_value(output.clone()).expect("recorded admission"))
+    })
+}
+
+async fn wait_for<T>(mut inspect: impl AsyncFnMut() -> Option<T>) -> T {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(result) = inspect().await {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("the worker did not answer before the deadline")
+}
+
+async fn send(runtime: &Durare, request: Request) -> Admission {
+    let receipt = request.receipt.clone();
+    runtime
+        .send(RUN, TOPIC, request, &receipt)
+        .await
+        .expect("send durable append");
+    wait_for(async || {
+        let steps = runtime.steps(RUN).await.expect("read checkpoint");
+        admissions(&steps).find(|reply| reply.receipt == receipt)
+    })
+    .await
+}
+
+fn journal_head(journal: &[Value]) -> u64 {
+    journal
+        .last()
+        .map_or(0, |entry| entry["seq"].as_u64().expect("journal sequence"))
+}
+
+fn checkpoint_append(
+    journal: &[Value],
+    lease: &Lease,
+    entries: Vec<Value>,
+) -> Option<Vec<Recorded>> {
+    let mut recorded: Vec<Recorded> = Vec::new();
+    let mut head = journal_head(journal);
+    for mut entry in entries {
+        let same_entry = |prior: &&Value| {
+            prior["kind"] == entry["kind"]
+                && entry["kind"] != "command"
+                && if entry["kind"] == "delivery" {
+                    prior["answers"] == entry["answers"]
+                } else {
+                    prior["key"] == entry["key"]
+                }
+        };
+        let prior = journal
+            .iter()
+            .chain(recorded.iter().map(|record| &record.entry))
+            .find(same_entry);
+        if let Some(prior) = prior {
+            recorded.push(Recorded {
+                entry: prior.clone(),
+                existing: true,
+            });
+        } else {
+            head += 1;
+            entry["seq"] = json!(head);
+            entry["journal"] = json!(RUN);
+            entry["epoch"] = json!(lease.epoch);
+            if !entry_fits_fold(&entry, CHANNEL_MESSAGE_LIMIT) {
+                return None;
+            }
+            recorded.push(Recorded {
+                entry,
+                existing: false,
+            });
+        }
+    }
+    Some(recorded)
+}
+
+async fn wait_for_signal(ctx: impl WorkflowContext) -> Result<SignalDelivery, DurableError> {
+    let key = ctx
+        .recv::<Value>(SUBSCRIBE, WAIT)
+        .await?
+        .ok_or_else(|| DurableError::Failed("no signal subscription".into()))?;
+    let key = ctx.step(SUBSCRIBED, |_| async move { Ok(key) }).await?;
+    let message = ctx
+        .recv::<Value>(RELEASE, WAIT)
+        .await?
+        .ok_or_else(|| DurableError::Failed("no release signal".into()))?;
+    Ok(SignalDelivery { key, message })
+}
+
+async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, DurableError> {
+    if signal {
+        ctx.start_child_as::<(), SignalDelivery>(SIGNAL_RUN, SIGNAL_RUN, ())
+            .await?;
+    }
+    let mut journal = Vec::new();
+    loop {
+        let request = ctx
+            .recv::<Request>(TOPIC, WAIT)
+            .await?
+            .ok_or_else(|| DurableError::Failed("timed out waiting for renderer append".into()))?;
+        let history = journal.clone();
+        let run = ctx.workflow_id().to_owned();
+        let operation = if request.snapshot_up_to.is_some() {
+            SNAPSHOT_OPERATION
+        } else {
+            ADMIT
+        };
+        let reply = ctx
+            .transaction(operation, move |mut tx| {
+                let Request {
+                    receipt,
+                    lease,
+                    entries,
+                    snapshot_up_to,
+                } = request.clone();
+                let history = history.clone();
+                let run = run.clone();
+                Box::pin(async move {
+                    let mut reply = Admission {
+                        receipt,
+                        entries: None,
+                        snapshot_up_to: None,
+                        entry_too_large: false,
+                    };
+                    // The same full graph lease fences appends and snapshot watermarks.
+                    match transactional_claim::validate(&mut tx, &lease).await {
+                        Ok(()) => {
+                            if let Some(up_to) = snapshot_up_to {
+                                if up_to > journal_head(&history) {
+                                    return Err(DurableError::Failed(
+                                        "snapshot beyond journal head".into(),
+                                    ));
+                                }
+                                reply.snapshot_up_to = Some(up_to);
+                            } else {
+                                reply.entries = checkpoint_append(&history, &lease, entries);
+                                reply.entry_too_large = reply.entries.is_none();
+                                if let Some(last) = reply
+                                    .entries
+                                    .iter()
+                                    .flatten()
+                                    .rfind(|record| !record.existing)
+                                {
+                                    let head =
+                                        last.entry["seq"].as_u64().expect("recorded sequence");
+                                    advance_journal_head(
+                                        &mut tx,
+                                        &lease,
+                                        &run,
+                                        journal_head(&history),
+                                        head,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                        Err(DurableError::Parked { .. }) => {}
+                        Err(error) => return Err(error),
+                    }
+                    Ok(reply)
+                })
+            })
+            .await?;
+        // Both the input and its reply replay at their original Durare positions.
+        // A new key that sorts before an older key is appended at the end.
+        journal.extend(reply.into_entries());
+        if journal.iter().any(|entry| {
+            entry["kind"] == "settle" && entry["key"] == json!([{"name": RUN}, {"name": "$settle"}])
+        }) {
+            return Ok(journal);
+        }
+    }
+}
+
+async fn durable_projection(runtime: &Durare) -> Projection {
+    let steps = runtime.steps(RUN).await.expect("recover durable journal");
+    Projection::from_steps(RUN, &steps, ADMIT).expect("project committed renderer history")
+}
+
+async fn record_snapshot(
+    runtime: &Durare,
+    lease: &Lease,
+    receipt: String,
+    params: &Value,
+) -> Result<Value, (&'static str, &'static str)> {
+    assert_eq!(params["journal"], RUN);
+    assert_eq!(params["epoch"], lease.epoch);
+    if params["state"]["format"] != SNAPSHOT_FORMAT {
+        return Err(("invalid", "Unsupported renderer snapshot format"));
+    }
+    let up_to = params["upTo"]
+        .as_u64()
+        .ok_or(("invalid", "Invalid renderer snapshot watermark"))?;
+    if up_to > durable_projection(runtime).await.head() {
+        return Err(("invalid", "Snapshot exceeds the journal head"));
+    }
+    // The worker authors the checkpoint after fencing the lease. It stores only
+    // the watermark, so every fold reads the exact prefix of committed entries.
+    let reply = send(runtime, Request::snapshot(receipt, lease.clone(), up_to)).await;
+    if reply.snapshot_up_to == Some(up_to) {
+        Ok(Value::Null)
+    } else {
+        Err(("stale-epoch", "bead lease has been replaced"))
+    }
+}
+
+async fn render(
+    runtime: Arc<Durare>,
+    lease: Lease,
+    scenario: Scenario,
+    mut crashed: Option<Worker>,
+) -> process::Run {
+    let graph: Value = serde_json::from_str(include_str!("fixtures/renderer/renderer-graph.json"))
+        .expect("captured renderer graph");
+    let mut modules = graph["modules"]
+        .as_object()
+        .expect("captured modules")
+        .clone();
+    let signal = matches!(scenario, Scenario::Signal);
+    let recover = matches!(scenario, Scenario::Recover);
+    let (entry, source, codex) = match scenario {
+        Scenario::Signal => (
+            SIGNAL_ENTRY,
+            include_str!("fixtures/renderer/durare_signal.mjs"),
+            None,
+        ),
+        Scenario::Codex(worktrees, old_checkout) => (
+            CODEX_ENTRY,
+            include_str!("fixtures/renderer/durare_codex.mjs"),
+            Some((worktrees, old_checkout)),
+        ),
+        _ => (
+            RECOVERY_ENTRY,
+            include_str!("fixtures/renderer/durare_recovery.mjs"),
+            None,
+        ),
+    };
+    modules.insert(entry.to_owned(), source.into());
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let env = json!({
+            "NODE_ENV": "production",
+            "EPOCH": lease.epoch.to_string(),
+            "RECOVER": recover.to_string(),
+        });
+        let mut signal_published = false;
+        let mut paused_first_turn = false;
+        process::run_graph(entry, modules, env, move |call| {
+            handle.block_on(async {
+                let params = &call["params"];
+                match call["method"].as_str() {
+                    Some("hello") => Ok(json!({ "protocol": 1, "host": "durare-test" })),
+                    Some("fold") => {
+                        assert_eq!(params["journal"], RUN);
+                        if signal && !signal_published {
+                            signal_published = publish_signal(&runtime, &lease).await;
+                        }
+                        if let Some(wait) = params["waitMs"].as_u64() {
+                            // The test transport handles one host call at a time.
+                            tokio::time::sleep(Duration::from_millis(wait.min(20))).await;
+                        }
+                        let after = params
+                            .get("after")
+                            .map(|after| {
+                                after
+                                    .as_u64()
+                                    .ok_or(("invalid", "Invalid renderer fold cursor"))
+                            })
+                            .transpose()?;
+                        let page = params
+                            .get("page")
+                            .map(|page| {
+                                serde_json::from_value::<FoldPage>(page.clone())
+                                    .map_err(|_| ("invalid", "Invalid renderer fold page"))
+                            })
+                            .transpose()?;
+                        durable_projection(&runtime).await.fold(
+                            lease.epoch,
+                            after,
+                            page,
+                            CHANNEL_MESSAGE_LIMIT,
+                        )
+                    }
+                    Some("snapshot") => {
+                        let receipt = format!("{}:{}", lease.epoch, call["id"]);
+                        record_snapshot(&runtime, &lease, receipt, params).await
+                    }
+                    Some("readSignals") if signal => {
+                        assert_eq!(params["journal"], RUN);
+                        assert_eq!(params["epoch"], lease.epoch);
+                        assert_eq!(params["channel"], RELEASE);
+                        wait_for(async || {
+                            runtime
+                                .status(SIGNAL_RUN)
+                                .await
+                                .expect("signal workflow started")
+                        })
+                        .await;
+                        runtime
+                            .send(SIGNAL_RUN, SUBSCRIBE, &params["key"], "subscribe")
+                            .await
+                            .expect("record the renderer's signal subscription");
+                        wait_for(async || {
+                            let steps = runtime
+                                .steps(SIGNAL_RUN)
+                                .await
+                                .expect("signal wait checkpoints");
+                            steps
+                                .iter()
+                                .any(|step| step.name == SUBSCRIBED && step.output.is_some())
+                                .then_some(())
+                        })
+                        .await;
+                        Ok(json!({"recorded": null}))
+                    }
+                    Some("turn") if codex.is_some() => {
+                        let (worktrees, old_checkout) = codex.as_ref().expect("Codex fixture");
+                        if !paused_first_turn {
+                            paused_first_turn = true;
+                            // The child has sent its first request, but the host has yet to check
+                            // admission. Order an operator pause before that check.
+                            let mut forged = params.clone();
+                            forged["input"] = json!("different input");
+                            assert_eq!(
+                                admit_scripted_turn(
+                                    &runtime,
+                                    &lease,
+                                    &forged,
+                                    durable_projection(&runtime).await
+                                )
+                                .await
+                                .expect_err("frozen input substitution is refused"),
+                                ("invalid", "turn does not match committed input or policy")
+                            );
+                            let stale = durable_projection(&runtime).await;
+                            let pause = record_operator_command(&runtime, &lease, "pause").await;
+                            assert!(matches!(
+                                admit_scripted_turn(&runtime, &lease, params, stale).await?,
+                                GuardedAdmission::Declined(TurnDecline::Refold)
+                            ));
+                            let result = finish_scripted_turn(
+                                &runtime,
+                                &lease,
+                                params,
+                                worktrees,
+                                old_checkout,
+                            )
+                            .await?;
+                            assert_eq!(
+                                result,
+                                json!({ "status": "paused", "commandSeq": pause["seq"] })
+                            );
+                            assert!(
+                                runtime
+                                    .ledger()
+                                    .attempts(RUN)
+                                    .await
+                                    .expect("usage before resume")
+                                    .is_empty()
+                            );
+                            assert!(
+                                !worktrees
+                                    .path(RUN, &checkout_for(lease.epoch))
+                                    .try_exists()
+                                    .expect("check whether a paused turn obtained a checkout")
+                            );
+                            record_operator_command(&runtime, &lease, "resume").await;
+                            return Ok(result);
+                        }
+                        finish_scripted_turn(&runtime, &lease, params, worktrees, old_checkout)
+                            .await
+                    }
+                    Some("append") => {
+                        assert_eq!(params["journal"], RUN);
+                        assert_eq!(params["epoch"], lease.epoch);
+                        let receipt = format!("{}:{}", lease.epoch, call["id"]);
+                        let entries = params["entries"].as_array().expect("renderer entries");
+                        assert!(entries.iter().all(|entry| matches!(
+                            entry["kind"].as_str(),
+                            Some("read" | "settle" | "delivery")
+                        )));
+                        let request = Request::append(receipt, lease.clone(), entries.clone());
+                        if let Some(worker) = crashed.take() {
+                            let receipt = request.receipt.clone();
+                            runtime
+                                .send(RUN, TOPIC, request, &receipt)
+                                .await
+                                .expect("send read to the worker that will die");
+                            assert_checkpoint_crash(worker.output().await);
+                            return Err((
+                                "unavailable",
+                                "Durare worker died before acknowledgement",
+                            ));
+                        }
+                        let reply = send(&runtime, request).await;
+                        if reply.entry_too_large {
+                            return Err(("invalid", "Journal entry exceeds the fold frame limit"));
+                        }
+                        match reply.entries {
+                            Some(entries) => Ok(json!({ "entries": entries })),
+                            None => Err(("stale-epoch", "bead lease has been replaced")),
+                        }
+                    }
+                    _ => Err(("invalid", "recovery test host does not serve this method")),
+                }
+            })
+        })
+    })
+    .await
+    .expect("join native renderer")
+}
+
+async fn publish_signal(runtime: &Durare, lease: &Lease) -> bool {
+    if runtime.status(SIGNAL_RUN).await.expect("signal status") != Some(RunStatus::Succeeded) {
+        return false;
+    }
+    // The host projects the durable receive into the same ordered journal as
+    // renderer writes. Fold exposes it only after the graph-fenced append.
+    let SignalDelivery { key, message } = runtime
+        .result(SIGNAL_RUN)
+        .await
+        .expect("durable signal receive");
+    let reply = send(
+        runtime,
+        Request {
+            receipt: "received-release".into(),
+            lease: lease.clone(),
+            snapshot_up_to: None,
+            entries: vec![json!({
+                "key": key,
+                "kind": "signal",
+                "payload": {"channel": RELEASE, "messages": [message], "cursor": 1},
+            })],
+        },
+    )
+    .await;
+    assert!(
+        reply.entries.is_some(),
+        "the signal's bead lease is still current"
+    );
+    true
+}
+
+async fn claim(graph: &SqliteStore, claimant: &str) -> Lease {
+    graph
+        .claim(
+            Actor::agent(claimant),
+            claimant.into(),
+            RUN.into(),
+            LEASE_TTL,
+        )
+        .await
+        .expect("claim journal bead")
+        .expect("journal bead is available")
+}
+
+async fn setup() -> (Scratch, SqliteStore, Arc<AtomicU64>, Arc<Durare>) {
+    let path = std::env::temp_dir().join(format!(
+        "atomic-renderer-recovery-{:016x}",
+        getrandom::u64().expect("scratch directory nonce")
+    ));
+    fs::create_dir(&path).expect("create isolated recovery directory");
+    let scratch = Scratch(path);
+    let db = scratch.0.join("bead.sqlite");
+    let start = SystemTime::now();
+    let elapsed = Arc::new(AtomicU64::new(0));
+    let clock = elapsed.clone();
+    let graph = SqliteStore::open(&db, move || {
+        start + Duration::from_secs(clock.load(Ordering::Relaxed))
+    })
+    .expect("open the same database for graph claims and Durare");
+    graph
+        .create_item(
+            Actor::agent("fixture"),
+            "create".into(),
+            Draft::new(RUN, "Renderer recovery"),
+        )
+        .await
+        .expect("create the journal bead");
+    let runtime = Durare::sqlite(&db).await.expect("inspect the workflow");
+    (scratch, graph, elapsed, Arc::new(runtime))
+}
+
+async fn running(runtime: &Durare) {
+    wait_for(async || {
+        (runtime.status(RUN).await.expect("worker status") == Some(RunStatus::Pending))
+            .then_some(())
+    })
+    .await;
+}
+
+fn report(run: process::Run) -> Value {
+    assert!(
+        run.status.success(),
+        "{} {:?}\n{}",
+        run.status,
+        run.calls,
+        run.stderr
+    );
+    run.report
+        .unwrap_or_else(|| panic!("no renderer report: {:?}\n{}", run.calls, run.stderr))
+}
+
+fn assert_checkpoint_crash(output: Output) {
+    assert_crash_at(output, CHECKPOINT);
+}
+
+fn assert_crash_at(output: Output, checkpoint: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{stderr}");
+    let expected = format!("failpoint {checkpoint}: killing the process");
+    assert!(stderr.lines().any(|line| line == expected), "{stderr}");
+}
+
+fn assert_worker_finished(output: Output) {
+    assert!(
+        output.status.success(),
+        "{}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn renderer_recovers_the_original_read_after_durare_worker_death() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let old_lease = claim(&graph, "before-crash").await;
+    let first = Worker::start(&scratch.0, Scenario::Baseline, true);
+    running(&runtime).await;
+    let interrupted = report(
+        render(
+            runtime.clone(),
+            old_lease.clone(),
+            Scenario::Baseline,
+            Some(first),
+        )
+        .await,
+    );
+    assert_eq!(interrupted["settled"], Value::Null, "{interrupted}");
+    assert_eq!(interrupted["evaluations"], json!(["z"]), "{interrupted}");
+    assert_eq!(interrupted["callbacks"], json!([]), "{interrupted}");
+    assert_eq!(
+        interrupted["errors"],
+        json!(["HostError: Durare worker died before acknowledgement"]),
+        "{interrupted}"
+    );
+    assert_eq!(
+        runtime.status(RUN).await.expect("crashed status"),
+        Some(RunStatus::Pending)
+    );
+
+    let checkpoint = runtime.steps(RUN).await.expect("steps after SIGKILL");
+    let persisted: Vec<_> = admissions(&checkpoint)
+        .flat_map(Admission::into_entries)
+        .collect();
+    assert_eq!(
+        persisted,
+        vec![json!({
+            "journal": RUN, "seq": 1, "epoch": old_lease.epoch, "kind": "read",
+            "key": [{"name": RUN}, {"name": "z"}, {"name": "value"}], "payload": {"value": 11},
+        })]
+    );
+
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let new_lease = claim(&graph, "after-crash").await;
+    assert!(new_lease.epoch > old_lease.epoch);
+    let second = Worker::start(&scratch.0, Scenario::Recover, false);
+    let mut old_read = persisted[0].clone();
+    let read = old_read.as_object_mut().expect("journal read");
+    read.remove("seq");
+    read.remove("epoch");
+    read.remove("journal");
+    old_read["payload"]["value"] = json!(99);
+    let refused = send(
+        &runtime,
+        Request {
+            receipt: "old-epoch-retry".into(),
+            lease: old_lease,
+            snapshot_up_to: None,
+            entries: vec![old_read],
+        },
+    )
+    .await;
+    assert!(
+        refused.entries.is_none(),
+        "an old epoch cannot write or receive a duplicate result"
+    );
+
+    let recovered = report(render(runtime.clone(), new_lease, Scenario::Recover, None).await);
+    assert_worker_finished(second.output().await);
+    assert_eq!(recovered["evaluations"], json!(["a"]), "{recovered}");
+    assert_eq!(recovered["errors"], json!([]), "{recovered}");
+    assert_eq!(recovered["storeErrors"], json!([]), "{recovered}");
+    assert_eq!(recovered["issues"], json!([]), "{recovered}");
+    assert_eq!(
+        recovered["settled"],
+        json!({"status": "done", "output": {"a": 29, "z": 11}}),
+        "{recovered}"
+    );
+    let steps = runtime.steps(RUN).await.expect("recovered checkpoints");
+    assert_eq!(&steps[..checkpoint.len()], checkpoint.as_slice());
+    let reads: Vec<_> = admissions(&steps)
+        .flat_map(Admission::into_entries)
+        .filter(|entry| entry["kind"] == "read")
+        .collect();
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[0], persisted[0]);
+    assert_eq!(reads[1]["key"][1]["name"], "a");
+    assert_eq!(reads[1]["payload"]["value"], 29);
+    assert_eq!(
+        runtime.status(RUN).await.expect("recovered status"),
+        Some(RunStatus::Succeeded)
+    );
+
+    let (scratch, graph, _, baseline) = setup().await;
+    let baseline_lease = claim(&graph, "uninterrupted").await;
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
+    running(&baseline).await;
+    let uninterrupted = report(render(baseline, baseline_lease, Scenario::Baseline, None).await);
+    assert_worker_finished(worker.output().await);
+    assert_eq!(
+        uninterrupted["evaluations"],
+        json!(["z", "a"]),
+        "{uninterrupted}"
+    );
+    assert_eq!(recovered["settled"], uninterrupted["settled"]);
+}
+
+async fn seed_large_history(runtime: &Durare, lease: &Lease) {
+    let mut entries = vec![json!({
+        "key": [{"name": RUN}, {"name": "z"}, {"name": "value"}],
+        "kind": "read", "payload": {"value": 11},
+    })];
+    for index in 0..3 {
+        entries.push(json!({
+            "key": [{"name": RUN}, {"name": "padding"}, {"name": format!("read-{index}")}],
+            "kind": "read",
+            "payload": {"value": "x".repeat(3 * 1024 * 1024)},
+        }));
+    }
+    // This command is host-owned and outside the scopes mounted by the renderer.
+    entries.push(json!({
+        "key": [{"name": RUN}, {"name": "padding"}],
+        "kind": "command",
+        "payload": {"command": "pause", "from": "operator"},
+    }));
+    let seeded = send(
+        runtime,
+        Request::append("seed-history".into(), lease.clone(), entries),
+    )
+    .await;
+    assert_eq!(seeded.entries.expect("seeded journal").len(), 5);
+}
+
+#[tokio::test]
+async fn native_renderer_pages_large_history_without_a_snapshot() {
+    let (scratch, graph, _, runtime) = setup().await;
+    let lease = claim(&graph, "without-snapshot").await;
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
+    running(&runtime).await;
+    seed_large_history(&runtime, &lease).await;
+
+    let durable = durable_projection(&runtime).await;
+    assert_eq!(durable.snapshot_up_to(), None);
+    assert!(
+        durable
+            .fold(lease.epoch, None, None, CHANNEL_MESSAGE_LIMIT)
+            .is_err()
+    );
+
+    let run = render(runtime, lease, Scenario::Recover, None).await;
+    assert_initial_recovery_pages(&run);
+    let recovered = report(run);
+    assert_worker_finished(worker.output().await);
+    assert_large_history_recovered(&recovered);
+}
+
+fn assert_initial_recovery_pages(run: &process::Run) {
+    let fold: Vec<_> = run
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "fold")
+        .collect();
+    assert!(fold.len() >= 2);
+    assert_eq!(fold[0]["params"]["page"], json!({}));
+    assert_eq!(fold[1]["params"]["after"], 3);
+    assert_eq!(fold[1]["params"]["page"], json!({"through": 5}));
+}
+
+fn assert_large_history_recovered(recovered: &Value) {
+    assert_eq!(recovered["evaluations"], json!(["a"]), "{recovered}");
+    assert_eq!(recovered["errors"], json!([]), "{recovered}");
+    assert_eq!(recovered["storeErrors"], json!([]), "{recovered}");
+    assert_eq!(
+        recovered["settled"],
+        json!({"status": "done", "output": {"a": 29, "z": 11}}),
+        "{recovered}"
+    );
+}
+
+#[tokio::test]
+async fn native_renderer_pages_checkpointed_history_after_worker_death() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let old_lease = claim(&graph, "before-snapshot").await;
+    let checkpoint = format!("checkpoint:after:{SNAPSHOT_OPERATION}");
+    let first = Worker::with_failpoint(&scratch.0, Scenario::Baseline, Some(&checkpoint));
+    running(&runtime).await;
+
+    seed_large_history(&runtime, &old_lease).await;
+
+    let params = json!({
+        "journal": RUN, "epoch": old_lease.epoch, "upTo": 5,
+        "state": {"format": SNAPSHOT_FORMAT, "entries": []},
+    });
+    assert_eq!(
+        record_snapshot(&runtime, &old_lease, "interrupted-snapshot".into(), &params).await,
+        Ok(Value::Null)
+    );
+    assert_crash_at(first.output().await, &checkpoint);
+
+    let durable = durable_projection(&runtime).await;
+    assert_eq!(durable.snapshot_up_to(), Some(5));
+    assert_eq!(durable.entries()[4]["payload"]["command"], "pause");
+    assert!(
+        durable
+            .fold(old_lease.epoch, None, None, CHANNEL_MESSAGE_LIMIT)
+            .is_err()
+    );
+    let initial = durable
+        .fold(
+            old_lease.epoch,
+            None,
+            Some(FoldPage::default()),
+            CHANNEL_MESSAGE_LIMIT,
+        )
+        .unwrap();
+    assert_eq!(
+        initial["page"],
+        json!({"through": 5, "nextAfter": 3, "snapshotUpTo": 5})
+    );
+    assert!(initial.get("snapshot").is_none());
+    let resumed = durable
+        .fold(
+            old_lease.epoch,
+            Some(3),
+            Some(FoldPage { through: Some(5) }),
+            CHANNEL_MESSAGE_LIMIT,
+        )
+        .unwrap();
+    assert_eq!(resumed["entries"][1]["kind"], "command");
+    assert_eq!(resumed["page"], json!({"through": 5, "nextAfter": 5}));
+
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let new_lease = claim(&graph, "after-snapshot").await;
+    assert!(new_lease.epoch > old_lease.epoch);
+    let second = Worker::start(&scratch.0, Scenario::Recover, false);
+    let mut stale = params;
+    stale["upTo"] = json!(0);
+    assert_eq!(
+        record_snapshot(&runtime, &old_lease, "stale-snapshot".into(), &stale).await,
+        Err(("stale-epoch", "bead lease has been replaced"))
+    );
+    let run = render(runtime.clone(), new_lease, Scenario::Recover, None).await;
+    assert_initial_recovery_pages(&run);
+    let recovered = report(run);
+    assert_worker_finished(second.output().await);
+    assert_large_history_recovered(&recovered);
+    let durable = durable_projection(&runtime).await;
+    assert_eq!(durable.snapshot_up_to(), Some(5));
+    assert_eq!(durable.entries()[4]["kind"], "command");
+}
+
+fn settle_for(name: &str, entry: &Value) -> bool {
+    entry["kind"] == "settle"
+        && entry["key"] == json!([{"name": RUN}, {"name": name}, {"name": "$settle"}])
+}
+
+#[tokio::test]
+async fn renderer_sibling_settles_while_a_durare_signal_receive_waits() {
+    let (scratch, graph, _, runtime) = setup().await;
+    let lease = claim(&graph, "signal-fixture").await;
+    let worker = Worker::start(&scratch.0, Scenario::Signal, false);
+    running(&runtime).await;
+    let renderer = tokio::spawn(render(runtime.clone(), lease, Scenario::Signal, None));
+
+    // No release is sent until the other scope's settlement is durable.
+    let fast = wait_for(async || {
+        let steps = runtime.steps(RUN).await.expect("bead checkpoints");
+        let mut journal = admissions(&steps).flat_map(Admission::into_entries);
+        journal.find(|entry| settle_for("fast", entry))
+    })
+    .await;
+    assert_eq!(fast["payload"]["output"], "fast done");
+    let wait_steps = runtime.steps(SIGNAL_RUN).await.expect("pending receive");
+    assert!(
+        wait_steps
+            .iter()
+            .any(|step| step.name == SUBSCRIBED && step.output.is_some())
+    );
+    assert_eq!(
+        runtime.status(SIGNAL_RUN).await.expect("signal status"),
+        Some(RunStatus::Pending)
+    );
+    let steps = runtime.steps(RUN).await.expect("before release");
+    assert!(
+        !admissions(&steps)
+            .flat_map(Admission::into_entries)
+            .any(|entry| entry["kind"] == "signal" || settle_for("slow", &entry))
+    );
+
+    runtime
+        .send(SIGNAL_RUN, RELEASE, "slow released", "test-release")
+        .await
+        .expect("send release");
+    let observed = report(renderer.await.expect("join signal renderer"));
+    assert_worker_finished(worker.output().await);
+    assert_eq!(observed["errors"], json!([]), "{observed}");
+    assert_eq!(observed["storeErrors"], json!([]), "{observed}");
+    assert_eq!(
+        observed["settled"],
+        json!({"status": "done", "output": {"fast": "fast done", "slow": "slow released"}}),
+        "{observed}"
+    );
+    let steps = runtime.steps(RUN).await.expect("after release");
+    let journal: Vec<_> = admissions(&steps)
+        .flat_map(Admission::into_entries)
+        .collect();
+    let signal = journal
+        .iter()
+        .find(|entry| entry["kind"] == "signal")
+        .expect("signal entry");
+    let slow = journal
+        .iter()
+        .find(|entry| settle_for("slow", entry))
+        .expect("slow settlement");
+    let sequence = |entry: &Value| entry["seq"].as_u64().expect("journal sequence");
+    assert!(sequence(&fast) < sequence(signal) && sequence(signal) < sequence(slow));
+    assert_eq!(signal["payload"]["messages"], json!(["slow released"]));
+}
+
+fn codex_key(name: &str, turn: &str) -> Value {
+    json!([{"name": RUN}, {"name": "coder"}, {"name": name, "id": turn}])
+}
+
+fn checkout_for(epoch: i64) -> String {
+    format!("{CODEX_WORKTREE}-epoch-{epoch}")
+}
+
+fn codex_worktree(scratch: &Path, epoch: i64) -> (Worktrees, PathBuf, StepCommit) {
+    let git = Git::find().expect("git for the checkpoint fixture");
+    let root = scratch.join("repo");
+    fs::create_dir(&root).expect("create private test repository");
+    // Bootstrap an empty parent commit. Atomic makes and restores the actual turn commit.
+    for args in [
+        &["init", "--quiet", "--template="][..],
+        &[
+            "-c",
+            "user.name=Atomic",
+            "-c",
+            "user.email=atomic@localhost",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "--quiet",
+            "-m",
+            "Base",
+        ],
+    ] {
+        let output = Command::new(git.program())
+            .current_dir(&root)
+            .args(args)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("bootstrap the test repository");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let trees =
+        Worktrees::open_at(&root, scratch.join("worktrees")).expect("open Atomic worktrees");
+    let base = trees
+        .pin_base(RUN, "HEAD")
+        .expect("pin the run's starting commit");
+    let tree = trees
+        .prepare(RUN, &checkout_for(epoch), &base)
+        .expect("prepare the first epoch's worktree");
+    fs::write(tree.path.join("tracked.txt"), "completed edit\n").expect("completed turn edit");
+    let checkpoint = trees
+        .commit(&tree, "Finished turn", &Signature::default())
+        .expect("checkpoint the completed turn");
+    fs::write(tree.path.join("tracked.txt"), "unfinished edit\n").expect("partial edit");
+    fs::write(tree.path.join("untracked.txt"), "unfinished\n").expect("partial file");
+    (trees, tree.path, checkpoint)
+}
+
+type HostError = (&'static str, &'static str);
+
+async fn record_operator_command(runtime: &Durare, lease: &Lease, action: &str) -> Value {
+    let reply = send(
+        runtime,
+        Request::append(
+            format!("operator-{action}:{}", lease.epoch),
+            lease.clone(),
+            vec![json!({
+                "kind": "command", "key": [{ "name": RUN }],
+                "payload": { "command": action, "from": "operator" },
+            })],
+        ),
+    )
+    .await;
+    reply
+        .into_entries()
+        .next()
+        .expect("operator command was committed")
+}
+
+/// This is the precondition of the scripted test host. It reads the ordered Durare
+/// projection; a renderer request cannot substitute a different anchor or policy.
+async fn prepare_scripted_follow_up(
+    runtime: &Durare,
+    lease: &Lease,
+    params: &Value,
+    worktrees: &Worktrees,
+) -> Result<Worktree, HostError> {
+    if lease.item_id != RUN
+        || params["journal"] != RUN
+        || params["epoch"] != lease.epoch
+        || params["key"] != codex_key("$turn", "2")
+    {
+        return Err(("invalid", "invalid scripted turn request"));
+    }
+    let token = lease.clone();
+    match runtime
+        .control_transaction(move |mut tx| {
+            let token = token.clone();
+            Box::pin(async move { transactional_claim::validate(&mut tx, &token).await })
+        })
+        .await
+    {
+        Ok(()) => {}
+        Err(DurableError::Parked { .. }) => {
+            return Err(("stale-epoch", "bead lease has been replaced"));
+        }
+        Err(error) => panic!("verify the scripted host's worktree authorization: {error}"),
+    }
+    let steps = runtime
+        .steps(RUN)
+        .await
+        .expect("read committed turn and policy");
+    let entries: Vec<_> = admissions(&steps)
+        .flat_map(Admission::into_entries)
+        .collect();
+    let thread_key = json!([{"name": RUN}, {"name": "coder"}, {"name": "$thread"}]);
+    let frozen = &entries
+        .iter()
+        .find(|entry| entry["kind"] == "read" && entry["key"] == thread_key)
+        .expect("committed thread policy")["payload"]["value"];
+    let prior_turn_key = codex_key("$turn", "1");
+    let completed = &entries
+        .iter()
+        .find(|entry| entry["kind"] == "turn" && entry["key"] == prior_turn_key)
+        .expect("committed first turn")["payload"];
+    assert_eq!(completed["status"], "completed");
+    let commit = completed["commit"].as_str().expect("committed worktree ID");
+    let after = json!({
+        "threadId": completed["threadId"], "turnId": completed["turnId"], "commit": commit,
+    });
+    if params["after"] != after || &params["agent"] != frozen {
+        return Err((
+            "invalid",
+            "scripted turn does not match the committed anchor and policy",
+        ));
+    }
+
+    // Checkout names come from the graph lease that passed validation. Under
+    // takeover the old writer's checkout remains separate, even if it keeps writing.
+    let restored = worktrees
+        .prepare(RUN, &checkout_for(lease.epoch), commit)
+        .expect("restore worktree in the current epoch");
+    assert_eq!(restored.base, commit);
+    Ok(restored)
+}
+
+async fn admit_scripted_turn(
+    runtime: &Durare,
+    lease: &Lease,
+    params: &Value,
+    projection: Projection,
+) -> Result<GuardedAdmission<TurnDecline>, HostError> {
+    let authority = TurnAuthority::new(lease.clone(), RUN.into(), projection, params.clone())
+        .map_err(|_| ("invalid", "turn does not match its lease"))?;
+    let cap = Caps {
+        tokens: 256,
+        millis: 2_000,
+        micro_usd: None,
+    };
+    let bound = Charge {
+        tokens: 32,
+        millis: 100,
+        micro_usd: 0,
+    };
+    let request = UsageRequest {
+        id: String::new(),
+        run: RUN.into(),
+        model: "pinned-model".into(),
+        chain: vec![Scope::run(RUN, cap), Scope::atom(RUN, 1, cap)],
+        reserve: bound,
+        maximum: bound,
+        turn: true,
+        longest: Some(1_000),
+    };
+    match authority.admit(&runtime.ledger(), request).await {
+        Ok(admission) => Ok(admission),
+        Err(DurableError::Parked { .. }) => Err(("stale-epoch", "bead lease has been replaced")),
+        Err(DurableError::Failed(_)) => {
+            Err(("invalid", "turn does not match committed input or policy"))
+        }
+        Err(error) => panic!("guarded ledger admission: {error}"),
+    }
+}
+
+async fn finish_scripted_turn(
+    runtime: &Durare,
+    lease: &Lease,
+    params: &Value,
+    worktrees: &Worktrees,
+    old_checkout: &Path,
+) -> Result<Value, HostError> {
+    if params["journal"] != RUN
+        || params["epoch"] != lease.epoch
+        || params["key"] != codex_key("$turn", "2")
+    {
+        return Err(("invalid", "invalid scripted turn request"));
+    }
+    let projection = durable_projection(runtime).await;
+    let (request, attempt) = match admit_scripted_turn(runtime, lease, params, projection).await? {
+        GuardedAdmission::Declined(TurnDecline::Paused(seq)) => {
+            return Ok(json!({ "status": "paused", "commandSeq": seq }));
+        }
+        GuardedAdmission::Declined(TurnDecline::Cancelled) => {
+            return Ok(json!({ "status": "cancelled" }));
+        }
+        GuardedAdmission::Declined(TurnDecline::Existing) => {
+            return Ok(json!({ "status": "existing" }));
+        }
+        GuardedAdmission::Declined(TurnDecline::Refold) => {
+            return Err(("unavailable", "journal advanced during turn admission"));
+        }
+        GuardedAdmission::Ledger(UsageAdmission::Refused { .. }) => {
+            return Ok(json!({ "status": "parked" }));
+        }
+        GuardedAdmission::Ledger(UsageAdmission::Admitted {
+            request, attempt, ..
+        }) => (request, attempt),
+    };
+    let mut duplicate = params.clone();
+    duplicate["key"][2] = json!({ "id": "2", "name": "$turn" });
+    assert!(matches!(
+        admit_scripted_turn(
+            runtime,
+            lease,
+            &duplicate,
+            durable_projection(runtime).await
+        )
+        .await?,
+        GuardedAdmission::Declined(TurnDecline::Existing)
+    ));
+    let authority = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(runtime).await,
+        params.clone(),
+    )
+    .expect("the reserved renderer turn has usable parameters");
+    assert_eq!(
+        authority
+            .dispatch_state(runtime)
+            .await
+            .expect("read before dispatch"),
+        Some(DispatchState::Reserved)
+    );
+    assert!(
+        authority
+            .begin_dispatch(
+                runtime,
+                &request,
+                attempt + 1,
+                "scripted-fork",
+                "opaque-input",
+                false
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        authority
+            .begin_dispatch(
+                runtime,
+                &request,
+                attempt,
+                "scripted-fork",
+                "opaque-input",
+                false,
+            )
+            .await
+            .expect("persist the handoff before the scripted turn"),
+        None
+    );
+    assert!(
+        authority
+            .begin_dispatch(
+                runtime,
+                &request,
+                attempt,
+                "scripted-fork",
+                "different-input",
+                false
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        authority
+            .begin_dispatch(
+                runtime,
+                &request,
+                attempt,
+                "scripted-fork",
+                "different-input",
+                true
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        authority
+            .begin_dispatch(
+                runtime,
+                &request,
+                attempt,
+                "scripted-fork",
+                "opaque-input",
+                true,
+            )
+            .await
+            .expect("only the original definitely unsent call can retry"),
+        None
+    );
+    assert_eq!(
+        authority
+            .dispatch_state(runtime)
+            .await
+            .expect("read after dispatch"),
+        Some(DispatchState::MayHaveSent {
+            attempt,
+            thread_id: "scripted-fork".into(),
+            input_id: "opaque-input".into(),
+        })
+    );
+    let restored = prepare_scripted_follow_up(runtime, lease, params, worktrees).await?;
+    assert_ne!(restored.path.as_path(), old_checkout);
+    assert_eq!(
+        fs::read_to_string(old_checkout.join("tracked.txt"))
+            .expect("old checkout still has the partial edit"),
+        "unfinished edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(old_checkout.join("untracked.txt"))
+            .expect("old checkout still has the partial file"),
+        "unfinished\n"
+    );
+    // Simulate a stale writer still holding its own directory after the new checkout exists.
+    fs::write(old_checkout.join("tracked.txt"), "late edit\n").expect("late tracked edit");
+    fs::write(old_checkout.join("untracked.txt"), "late file\n").expect("late untracked write");
+    assert_eq!(
+        fs::read_to_string(restored.path.join("tracked.txt")).expect("restored edit"),
+        "completed edit\n"
+    );
+    assert!(
+        !restored
+            .path
+            .join("untracked.txt")
+            .try_exists()
+            .expect("new checkout excludes the partial file")
+    );
+    let commit = &restored.base;
+    // The fixture scripts the model outcome. It does not implement the production Codex fork.
+    let reply = send(
+        runtime,
+        Request {
+            receipt: "scripted-follow-up".into(),
+            lease: lease.clone(),
+            snapshot_up_to: None,
+            entries: vec![json!({
+                "kind": "turn",
+                "key": params["key"],
+                "payload": {
+                    "status": "completed", "threadId": "scripted-fork", "turnId": "follow-up",
+                    "baseCommit": commit, "commit": commit, "output": "follow-up done",
+                    "usage": {"inputTokens": 11, "outputTokens": 7},
+                },
+            })],
+        },
+    )
+    .await;
+    if reply.entries.is_none() {
+        return Err(("stale-epoch", "bead lease has been replaced"));
+    }
+    runtime
+        .ledger()
+        .settle(
+            &request,
+            attempt,
+            Settlement::Reported {
+                input_tokens: 11,
+                output_tokens: 7,
+                millis: 25,
+                micro_usd: 0,
+            },
+        )
+        .await
+        .expect("settle the single guarded reservation");
+    Ok(json!({"status": "started"}))
+}
+
+async fn seed_first_turn(runtime: &Durare, lease: &Lease) -> Value {
+    let spec = json!({"model": "pinned-model", "worktree": CODEX_WORKTREE, "sandbox": "read-only", "instructions": ""});
+    let inputs = send(runtime, Request::append("first-turn-input".into(), lease.clone(), vec![
+        json!({ "kind": "read", "key": [{"name": RUN}, {"name": "coder"}, {"name": "$thread"}], "payload": { "value": spec } }),
+        json!({ "kind": "read", "key": codex_key("$input", "1"), "payload": { "value": { "input": "recorded task", "reserveTokens": 64 } } }),
+    ])).await;
+    assert_eq!(inputs.into_entries().count(), 2);
+    json!({
+        "journal": RUN, "epoch": lease.epoch, "key": codex_key("$turn", "1"),
+        "agent": spec, "input": "recorded task", "reserveTokens": 64,
+    })
+}
+
+#[tokio::test]
+async fn only_the_current_holder_can_reconcile_an_exact_hosted_turn_observation() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let lease = claim(&graph, "observed-turn-before").await;
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
+    running(&runtime).await;
+    let mut params = seed_first_turn(&runtime, &lease).await;
+    let old = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(&runtime).await,
+        params.clone(),
+    )
+    .expect("initial holder authority");
+    let GuardedAdmission::Ledger(UsageAdmission::Admitted {
+        request, attempt, ..
+    }) = admit_scripted_turn(
+        &runtime,
+        &lease,
+        &params,
+        durable_projection(&runtime).await,
+    )
+    .await
+    .expect("reserve the turn")
+    else {
+        panic!("expected a reserved turn");
+    };
+    let observed = ObservedTurn {
+        attempt,
+        thread_id: "hosted-thread".into(),
+        input_id: "opaque-client-input".into(),
+        turn_id: "transcript-turn".into(),
+    };
+    assert_eq!(old.request_id().expect("turn request ID"), request);
+    assert!(
+        !old.record_observed_turn(runtime.as_ref(), &request, &observed)
+            .await
+            .expect("a reservation alone is not a submission")
+    );
+    assert_eq!(
+        old.begin_dispatch(
+            runtime.as_ref(),
+            &request,
+            attempt,
+            &observed.thread_id,
+            &observed.input_id,
+            false
+        )
+        .await
+        .expect("commit the handoff"),
+        None
+    );
+    // A possible send can outlive the meter and the holder. Advance the journal
+    // with a pause, then let a fresh holder reconcile its transcript evidence.
+    runtime
+        .ledger()
+        .settle(&request, attempt, Settlement::Unknown)
+        .await
+        .expect("the old meter could not account for provider usage");
+    let usage = runtime
+        .ledger()
+        .attempts(RUN)
+        .await
+        .expect("uncertain attempt");
+    record_operator_command(&runtime, &lease, "pause").await;
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let lease = claim(&graph, "observed-turn-after").await;
+    assert!(matches!(
+        old.record_observed_turn(runtime.as_ref(), &request, &observed)
+            .await,
+        Err(DurableError::Parked { .. })
+    ));
+
+    let reopened = Durare::sqlite(&scratch.0.join("bead.sqlite"))
+        .await
+        .expect("reopen the journal database");
+    params["epoch"] = json!(lease.epoch);
+    let fresh = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(&reopened).await,
+        params.clone(),
+    )
+    .expect("replacement holder authority");
+    assert!(
+        fresh
+            .record_observed_turn(&reopened, "another request", &observed)
+            .await
+            .is_err()
+    );
+    let record = async |evidence: &ObservedTurn| {
+        fresh
+            .record_observed_turn(&reopened, &request, evidence)
+            .await
+            .expect("check hosted evidence")
+    };
+    for wrong in [
+        ObservedTurn {
+            attempt: attempt + 1,
+            ..observed.clone()
+        },
+        ObservedTurn {
+            thread_id: "another thread".into(),
+            ..observed.clone()
+        },
+        ObservedTurn {
+            input_id: "another input".into(),
+            ..observed.clone()
+        },
+    ] {
+        assert!(!record(&wrong).await);
+    }
+    assert_eq!(
+        fresh
+            .dispatch_state(&reopened)
+            .await
+            .expect("read uncertain handoff"),
+        Some(DispatchState::MayHaveSent {
+            attempt,
+            thread_id: observed.thread_id.clone(),
+            input_id: observed.input_id.clone(),
+        })
+    );
+    assert!(
+        !fresh
+            .release_undispatched(&reopened, &request, attempt)
+            .await
+            .expect("lack of hosted evidence cannot release a possible send")
+    );
+
+    // Inject the exact hosted identity as fixture evidence. The transcript
+    // search itself belongs to the hosted Codex runtime.
+    assert!(record(&observed).await, "record the exact match");
+    assert!(record(&observed).await, "replay the same match");
+    let conflict = ObservedTurn {
+        turn_id: "conflicting turn".into(),
+        ..observed.clone()
+    };
+    assert!(!record(&conflict).await, "preserve the original match");
+    assert_eq!(
+        fresh
+            .dispatch_state(&reopened)
+            .await
+            .expect("read committed observation"),
+        Some(DispatchState::Observed(observed.clone()))
+    );
+    assert!(
+        !fresh
+            .release_undispatched(&reopened, &request, attempt)
+            .await
+            .expect("an observed turn was dispatched")
+    );
+
+    record_operator_command(&runtime, &lease, "resume").await;
+    let projection = durable_projection(&reopened).await;
+    assert_eq!(
+        admit_scripted_turn(&reopened, &lease, &params, projection)
+            .await
+            .expect("check another admission"),
+        GuardedAdmission::Declined(TurnDecline::Existing)
+    );
+    let resumed = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(&reopened).await,
+        params,
+    )
+    .expect("resumed holder authority");
+    assert!(
+        resumed
+            .begin_dispatch(
+                &reopened,
+                &request,
+                attempt,
+                &observed.thread_id,
+                &observed.input_id,
+                true
+            )
+            .await
+            .is_err(),
+        "an observed turn cannot be resent"
+    );
+    assert_eq!(
+        reopened
+            .ledger()
+            .attempts(RUN)
+            .await
+            .expect("preserved usage"),
+        usage
+    );
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].request, request);
+    assert_eq!(usage[0].state, "reserved");
+    assert_eq!(usage[0].charged.tokens, 32);
+
+    send(
+        &runtime,
+        Request::append(
+            "observed-finish".into(),
+            lease,
+            vec![json!({
+                "kind": "settle", "key": [{"name": RUN}, {"name": "$settle"}],
+                "payload": {"status": "done", "output": null},
+            })],
+        ),
+    )
+    .await;
+    assert_worker_finished(worker.output().await);
+}
+
+#[tokio::test]
+async fn a_cancelled_renderer_scope_never_reserves_usage() {
+    let (scratch, graph, _, runtime) = setup().await;
+    let lease = claim(&graph, "cancelled-renderer").await;
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
+    running(&runtime).await;
+    let params = seed_first_turn(&runtime, &lease).await;
+    record_operator_command(&runtime, &lease, "cancel").await;
+    record_operator_command(&runtime, &lease, "resume").await;
+    let result = admit_scripted_turn(
+        &runtime,
+        &lease,
+        &params,
+        durable_projection(&runtime).await,
+    )
+    .await
+    .expect("a typed terminal refusal");
+    assert_eq!(result, GuardedAdmission::Declined(TurnDecline::Cancelled));
+    assert!(
+        runtime
+            .ledger()
+            .attempts(RUN)
+            .await
+            .expect("read ledger")
+            .is_empty()
+    );
+    assert_eq!(
+        send(
+            &runtime,
+            Request::append(
+                "cancelled-finish".into(),
+                lease,
+                vec![json!({
+                    "kind": "settle", "key": [{"name": RUN}, {"name": "$settle"}],
+                    "payload": {"status": "failed", "output": "cancelled"},
+                })]
+            )
+        )
+        .await
+        .into_entries()
+        .count(),
+        1
+    );
+    assert_worker_finished(worker.output().await);
+}
+
+#[tokio::test]
+async fn renderer_releases_and_retries_only_an_attempt_closed_before_send() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let lease = claim(&graph, "rearmed-renderer").await;
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
+    running(&runtime).await;
+    let mut params = seed_first_turn(&runtime, &lease).await;
+    let old = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(&runtime).await,
+        params.clone(),
+    )
+    .expect("build first authority");
+    let GuardedAdmission::Ledger(UsageAdmission::Admitted {
+        request,
+        attempt: 1,
+        ..
+    }) = admit_scripted_turn(
+        &runtime,
+        &lease,
+        &params,
+        durable_projection(&runtime).await,
+    )
+    .await
+    .expect("reserve the first attempt")
+    else {
+        panic!("expected the first reservation");
+    };
+    // A write on an unrelated scope advances the head after admission but before the send.
+    assert_eq!(send(&runtime, Request::append("sibling-progress".into(), lease.clone(), vec![json!({
+        "kind": "read", "key": [{"name": RUN}, {"name": "sibling"}, {"name": "progress"}],
+        "payload": {"value": 1},
+    })])).await.into_entries().count(), 1);
+    let fenced = old
+        .begin_dispatch(runtime.as_ref(), &request, 1, "thread", "input", false)
+        .await;
+    assert_eq!(
+        fenced.expect("a typed refold response"),
+        Some(TurnDecline::Refold)
+    );
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let lease = claim(&graph, "replacement-renderer").await;
+    assert!(matches!(
+        old.release_undispatched(runtime.as_ref(), &request, 1)
+            .await,
+        Err(DurableError::Parked { .. })
+    ));
+    runtime
+        .ledger()
+        .settle(&request, 1, Settlement::Unknown)
+        .await
+        .expect("record the old meter's uncertain settlement");
+    params["epoch"] = json!(lease.epoch);
+    let fresh = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(&runtime).await,
+        params.clone(),
+    )
+    .expect("build replacement authority");
+    assert!(
+        fresh
+            .release_undispatched(runtime.as_ref(), &request, 1)
+            .await
+            .expect("release unused attempt")
+    );
+    assert!(
+        fresh
+            .release_undispatched(runtime.as_ref(), &request, 1)
+            .await
+            .expect("repeat the same release")
+    );
+    assert_eq!(
+        fresh
+            .dispatch_state(runtime.as_ref())
+            .await
+            .expect("read release marker"),
+        Some(DispatchState::ClosedBeforeSend { attempt: 1 })
+    );
+    let after = runtime
+        .ledger()
+        .attempts(RUN)
+        .await
+        .expect("released usage");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].state, "released");
+    assert_eq!(after[0].charged.tokens, 0);
+
+    let GuardedAdmission::Ledger(UsageAdmission::Admitted {
+        request: retried,
+        attempt: 2,
+        ..
+    }) = admit_scripted_turn(
+        &runtime,
+        &lease,
+        &params,
+        durable_projection(&runtime).await,
+    )
+    .await
+    .expect("rearm the released attempt")
+    else {
+        panic!("expected a second reservation");
+    };
+    assert_eq!(retried, request);
+    assert!(
+        fresh
+            .begin_dispatch(runtime.as_ref(), &request, 1, "thread", "old", false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fresh
+            .begin_dispatch(runtime.as_ref(), &request, 2, "thread", "new", false)
+            .await
+            .expect("arm current attempt"),
+        None
+    );
+    assert!(
+        !fresh
+            .release_undispatched(runtime.as_ref(), &request, 2)
+            .await
+            .expect("refuse ambiguous release")
+    );
+    assert_eq!(
+        runtime
+            .ledger()
+            .attempts(RUN)
+            .await
+            .expect("active reservation")[1]
+            .state,
+        "reserved"
+    );
+    send(
+        &runtime,
+        Request::append(
+            "rearmed-finish".into(),
+            lease,
+            vec![json!({
+                "kind": "settle", "key": [{"name": RUN}, {"name": "$settle"}],
+                "payload": {"status": "done", "output": null},
+            })],
+        ),
+    )
+    .await;
+    assert_worker_finished(worker.output().await);
+}
+
+#[tokio::test]
+async fn renderer_reuses_the_checkpointed_codex_anchor_through_graph_reclaim() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let lease = claim(&graph, "codex-holder").await;
+    let (trees, old_checkout, worktree) = codex_worktree(&scratch.0, lease.epoch);
+    assert_ne!(worktree.base, worktree.commit);
+    let first = Worker::start(&scratch.0, Scenario::Baseline, true);
+    running(&runtime).await;
+    let spec = json!({
+        "model": "pinned-model", "worktree": CODEX_WORKTREE, "sandbox": "read-only",
+        "instructions": "Pinned initial policy.", "allowHosts": [],
+    });
+    let anchor = json!({"threadId": "original-thread", "turnId": "original-turn", "commit": worktree.commit});
+    let thread = json!({
+        "kind": "read",
+        "key": [{"name": RUN}, {"name": "coder"}, {"name": "$thread"}],
+        "payload": {"value": spec},
+    });
+    let input = json!({
+        "kind": "read",
+        "key": codex_key("$input", "1"),
+        "payload": {"value": {"input": "Original task.", "turn": "Original task.", "reserveTokens": 256}},
+    });
+    let turn = json!({
+        "kind": "turn",
+        "key": codex_key("$turn", "1"),
+        "payload": {
+            "status": "completed", "threadId": anchor["threadId"], "turnId": anchor["turnId"],
+            "baseCommit": worktree.base, "commit": worktree.commit, "output": "first turn done",
+            "usage": {"inputTokens": 11, "outputTokens": 7},
+        },
+    });
+    let receipt = "checkpoint-completed-turn";
+    runtime
+        .send(
+            RUN,
+            TOPIC,
+            Request {
+                receipt: receipt.into(),
+                lease: lease.clone(),
+                snapshot_up_to: None,
+                entries: vec![thread.clone(), input, turn.clone()],
+            },
+            receipt,
+        )
+        .await
+        .expect("submit completed turn to the worker");
+    assert_checkpoint_crash(first.output().await);
+    let checkpoint = runtime.steps(RUN).await.expect("checkpoint at crash");
+    assert_eq!(
+        admissions(&checkpoint)
+            .flat_map(Admission::into_entries)
+            .count(),
+        3
+    );
+
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let new_lease = claim(&graph, "codex-recovery").await;
+    assert!(new_lease.epoch > lease.epoch);
+    let epoch = new_lease.epoch;
+    let old_epoch = lease.epoch;
+    let second = Worker::start(&scratch.0, Scenario::Recover, false);
+    let mut replacement = thread;
+    replacement["payload"]["value"]["sandbox"] = json!("workspace-write");
+    let mut replaced_turn = turn;
+    replaced_turn["payload"]["threadId"] = json!("forged-thread");
+    replaced_turn["payload"]["turnId"] = json!("forged-turn");
+    replaced_turn["payload"]["commit"] = json!(worktree.base);
+    let mut forged_turn = replaced_turn.clone();
+    forged_turn["key"] = codex_key("$turn", "2");
+    let refused = send(
+        &runtime,
+        Request {
+            receipt: "stale-anchor-write".into(),
+            lease: lease.clone(),
+            snapshot_up_to: None,
+            entries: vec![replacement, replaced_turn, forged_turn],
+        },
+    )
+    .await;
+    assert!(
+        refused.entries.is_none(),
+        "the stale holder cannot alter the policy or forge a later turn"
+    );
+
+    let expected = json!({
+        "journal": RUN,
+        "epoch": epoch,
+        "key": codex_key("$turn", "2"),
+        "agent": spec,
+        "after": anchor,
+        "input": "Turn\nFinish after recovery.",
+        "reserveTokens": 238,
+    });
+    // Under the current lease, each forged value is refused before it can
+    // create or replace a worktree. Use the same admission function as Host.turn.
+    let next_checkout = trees.path(RUN, &checkout_for(epoch));
+    let mut stale_turn = expected.clone();
+    stale_turn["epoch"] = json!(old_epoch);
+    let error = prepare_scripted_follow_up(&runtime, &lease, &stale_turn, &trees)
+        .await
+        .expect_err("reject the old lease before preparing a worktree");
+    assert_eq!(error.0, "stale-epoch");
+    assert_eq!(
+        admit_scripted_turn(
+            &runtime,
+            &lease,
+            &stale_turn,
+            durable_projection(&runtime).await
+        )
+        .await
+        .expect_err("an old lease cannot reserve usage"),
+        ("stale-epoch", "bead lease has been replaced")
+    );
+    for (object, field, value) in [
+        ("after", "threadId", json!("other-thread")),
+        ("after", "turnId", json!("other-turn")),
+        ("after", "commit", json!(worktree.base)),
+        ("agent", "model", json!("other-model")),
+        ("agent", "worktree", json!("other-worktree")),
+        ("agent", "sandbox", json!("workspace-write")),
+        ("agent", "instructions", json!("Different instructions.")),
+        ("agent", "allowHosts", json!(["other.invalid"])),
+    ] {
+        let mut forged = expected.clone();
+        forged[object][field] = value;
+        let error = prepare_scripted_follow_up(&runtime, &new_lease, &forged, &trees)
+            .await
+            .expect_err("reject forged anchor or policy under the current lease");
+        assert_eq!(
+            error,
+            (
+                "invalid",
+                "scripted turn does not match the committed anchor and policy"
+            ),
+            "{object}.{field}"
+        );
+        assert!(
+            !next_checkout
+                .try_exists()
+                .expect("no checkout from a refused request")
+        );
+    }
+    let run = render(
+        runtime.clone(),
+        new_lease,
+        Scenario::Codex(trees, old_checkout),
+        None,
+    )
+    .await;
+    let turns: Vec<_> = run
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "turn")
+        .collect();
+    assert_eq!(turns.len(), 2, "{:?}", run.calls);
+    for attempt in turns {
+        assert_eq!(attempt["params"], expected);
+    }
+    let seen = report(run);
+    assert_worker_finished(second.output().await);
+    assert_eq!(seen["errors"], json!([]), "{seen}");
+    assert_eq!(seen["storeErrors"], json!([]), "{seen}");
+    let usage = runtime
+        .ledger()
+        .attempts(RUN)
+        .await
+        .expect("the guarded attempt");
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].state, "settled");
+    assert_eq!(usage[0].usage, Some((11, 7)));
+    assert_eq!(usage[0].charged.tokens, 18);
+    assert_eq!(
+        seen["settled"],
+        json!({
+            "status": "done",
+            "output": {"status": "done", "output": "follow-up done", "commit": anchor["commit"]},
+            "commit": anchor["commit"],
+        }),
+        "{seen}"
+    );
+    let recovered = runtime.steps(RUN).await.expect("recovered journal");
+    assert_eq!(&recovered[..checkpoint.len()], checkpoint.as_slice());
+    let turn_epochs: Vec<_> = admissions(&recovered)
+        .flat_map(Admission::into_entries)
+        .filter(|entry| entry["kind"] == "turn")
+        .map(|entry| entry["epoch"].as_i64().expect("turn epoch"))
+        .collect();
+    assert_eq!(turn_epochs, [old_epoch, epoch]);
+}
+
+#[tokio::test]
+#[ignore = "subprocess for the native renderer durability tests"]
+async fn renderer_checkpoint_worker() {
+    let path = PathBuf::from(
+        std::env::var_os("ATOMIC_TEST_RENDERER_RECOVERY_DIR").expect("recovery directory"),
+    );
+    let recover = std::env::var("ATOMIC_TEST_RENDERER_RECOVER").expect("worker role") == "1";
+    let signal = std::env::var("ATOMIC_TEST_RENDERER_SIGNAL").expect("worker scenario") == "1";
+    tokio::time::timeout(Duration::from_secs(60), async move {
+        let mut runtime = Durare::sqlite(&path.join("bead.sqlite"))
+            .await
+            .expect("open runtime");
+        runtime.register(RUN, journal);
+        runtime.register(SIGNAL_RUN, |ctx, (): ()| wait_for_signal(ctx));
+        runtime.launch().await.expect("launch runtime");
+        if recover {
+            assert_eq!(runtime.recover().await.expect("recover bead"), 1);
+        } else {
+            runtime.start(RUN, RUN, signal).await.expect("start bead");
+        }
+        runtime
+            .result::<Vec<Value>>(RUN)
+            .await
+            .expect("bead output");
+        runtime
+            .shutdown(Duration::from_secs(3))
+            .await
+            .expect("shut down runtime");
+    })
+    .await
+    .expect("recovery worker timed out");
+}

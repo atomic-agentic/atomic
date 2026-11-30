@@ -41,10 +41,11 @@ use atomic_core::usage::{
     Call, Exhausted, Limit, Meter, MeterError, MeterFuture, Metering, Outcome, Release, Ticket,
     Usage,
 };
-use atomic_durable::StepInfo;
 use atomic_durable::usage::{
-    Admission, Caps, Charge, Ledger, Request, Scope, Settlement, heartbeat_every,
+    Admission, Caps, Charge, GuardedAdmission, Ledger, Request, Scope, Settlement, heartbeat_every,
 };
+use atomic_durable::{Durare, StepInfo};
+use atomic_graph::renderer_admission::{TurnAuthority, TurnDecline};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -619,8 +620,34 @@ impl RunBudget {
     /// first verdict's. Each call is still its own ledger request, keyed by
     /// `step`.
     pub fn meter_charged(&self, step: &StepInfo, allowance: i32, atom: &Resolved) -> Metering {
+        Metering::new(Arc::new(self.ledger_meter(step, allowance, atom)))
+    }
+
+    /// Meter one renderer turn against the run and the supplied stable atom
+    /// position. Codex reserves its usual priced call bound, with graph and
+    /// journal authority checked in the same transaction as that reservation.
+    /// Use the runtime that owns this budget's ledger to fence the hosted
+    /// dispatch. Inspect the handle after Codex returns for a typed refusal.
+    pub fn renderer_meter(
+        &self,
+        step: &StepInfo,
+        atom: &Resolved,
+        authority: TurnAuthority,
+        runtime: Arc<Durare>,
+    ) -> (Metering, RendererAdmission) {
+        let admission = RendererAdmission(Arc::new(Mutex::new(RendererAdmissionState::default())));
+        let mut meter = self.ledger_meter(step, step.step_id, atom);
+        meter.renderer = Some(RendererMeter {
+            authority,
+            runtime,
+            admission: admission.clone(),
+        });
+        (Metering::new(Arc::new(meter)), admission)
+    }
+
+    fn ledger_meter(&self, step: &StepInfo, allowance: i32, atom: &Resolved) -> LedgerMeter {
         let run = step.workflow_id.as_str();
-        Metering::new(Arc::new(LedgerMeter {
+        LedgerMeter {
             ledger: self.ledger.clone(),
             settings: self.settings.clone(),
             run: run.to_owned(),
@@ -635,11 +662,70 @@ impl RunBudget {
                 ])
                 .collect(),
             dollar_capped: self.run.micro_usd.is_some() || atom.micro_usd.is_some(),
-        }))
+            renderer: None,
+        }
     }
 }
 
-/// One atom step's meter.
+/// The authority decision made during a renderer turn's meter admission.
+#[derive(Clone)]
+pub struct RendererAdmission(Arc<Mutex<RendererAdmissionState>>);
+
+#[derive(Default)]
+struct RendererAdmissionState {
+    used: bool,
+    decline: Option<TurnDecline>,
+    ticket: Option<(String, i64)>,
+}
+
+struct RendererMeter {
+    authority: TurnAuthority,
+    runtime: Arc<Durare>,
+    admission: RendererAdmission,
+}
+
+impl RendererAdmission {
+    /// The graph or journal's refusal, if it declined the turn. A budget
+    /// refusal is reported through the usual meter error.
+    pub fn decline(&self) -> Option<TurnDecline> {
+        self.0.lock().ok().and_then(|state| state.decline)
+    }
+
+    fn start(&self) -> Result<(), MeterError> {
+        let mut state = self.0.lock().map_err(store)?;
+        if state.used {
+            return Err(MeterError::Unaccountable(
+                "a renderer turn meter can admit only once".into(),
+            ));
+        }
+        state.used = true;
+        Ok(())
+    }
+
+    fn record_decline(&self, reason: TurnDecline) -> Result<(), MeterError> {
+        self.0.lock().map_err(store)?.decline = Some(reason);
+        Ok(())
+    }
+
+    fn record_ticket(&self, request: &str, attempt: i64) -> Result<(), MeterError> {
+        self.0.lock().map_err(store)?.ticket = Some((request.to_owned(), attempt));
+        Ok(())
+    }
+
+    fn check_ticket(&self, ticket: &Ticket) -> Result<(), MeterError> {
+        let state = self.0.lock().map_err(store)?;
+        if state.ticket.as_ref().is_none_or(|(request, attempt)| {
+            request != &ticket.request || *attempt != ticket.attempt
+        }) {
+            return Err(MeterError::Unaccountable(
+                "the dispatch ticket does not belong to this renderer turn meter".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One atom step's meter, or one guarded renderer turn's meter.
 struct LedgerMeter {
     ledger: Ledger,
     settings: Arc<BudgetSettings>,
@@ -648,6 +734,7 @@ struct LedgerMeter {
     chain: Vec<Scope>,
     /// Whether a dollar cap applies: then every call must be priced.
     dollar_capped: bool,
+    renderer: Option<RendererMeter>,
 }
 
 fn store(e: impl std::fmt::Display) -> MeterError {
@@ -710,13 +797,35 @@ impl LedgerMeter {
                 .longest
                 .map(|d| int(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))),
         };
-        match self.ledger.admit(request).await.map_err(store)? {
+        let admission = if let Some(renderer) = &self.renderer {
+            match renderer
+                .authority
+                .clone()
+                .admit(&self.ledger, request)
+                .await
+                .map_err(store)?
+            {
+                GuardedAdmission::Ledger(admission) => admission,
+                GuardedAdmission::Declined(reason) => {
+                    renderer.admission.record_decline(reason)?;
+                    return Err(MeterError::Unaccountable(format!(
+                        "the renderer's turn authority declined admission ({reason:?})"
+                    )));
+                }
+            }
+        } else {
+            self.ledger.admit(request).await.map_err(store)?
+        };
+        match admission {
             Admission::Admitted {
                 request,
                 attempt,
                 millis,
                 bounded_by,
             } => {
+                if let Some(renderer) = &self.renderer {
+                    renderer.admission.record_ticket(&request, attempt)?;
+                }
                 // While the call runs, it says so, so a call whose process
                 // dies is charged no time past its last word.
                 let admitted = Instant::now();
@@ -752,6 +861,14 @@ impl LedgerMeter {
 impl Meter for LedgerMeter {
     fn admit(&self, call: Call) -> MeterFuture<'_, Ticket> {
         Box::pin(async move {
+            if let Some(renderer) = &self.renderer {
+                renderer.admission.start()?;
+                if !call.turn || call.work {
+                    return Err(MeterError::Unaccountable(
+                        "a renderer turn meter can only admit a model turn".into(),
+                    ));
+                }
+            }
             // Active work that is not a model call, such as an exec atom's
             // command: no tokens and no cost, and the active time the chain
             // has left, at least LEAST_WORK, as a turn takes.
@@ -798,6 +915,40 @@ impl Meter for LedgerMeter {
         })
     }
 
+    fn before_turn_dispatch<'a>(
+        &'a self,
+        ticket: &'a Ticket,
+        thread_id: &'a str,
+        input_id: &'a str,
+        known_unsent_retry: bool,
+    ) -> MeterFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(renderer) = &self.renderer else {
+                return Ok(());
+            };
+            renderer.admission.check_ticket(ticket)?;
+            if let Some(reason) = renderer
+                .authority
+                .begin_dispatch(
+                    renderer.runtime.as_ref(),
+                    &ticket.request,
+                    ticket.attempt,
+                    thread_id,
+                    input_id,
+                    known_unsent_retry,
+                )
+                .await
+                .map_err(store)?
+            {
+                renderer.admission.record_decline(reason)?;
+                return Err(MeterError::Unaccountable(format!(
+                    "the renderer's turn authority declined hosted dispatch ({reason:?})"
+                )));
+            }
+            Ok(())
+        })
+    }
+
     fn progress<'a>(&'a self, ticket: &'a Ticket, outcome: Outcome) -> MeterFuture<'a, ()> {
         Box::pin(async move {
             let Outcome::Partial { reported, last } = outcome else {
@@ -815,6 +966,26 @@ impl Meter for LedgerMeter {
     fn settle(&self, ticket: Ticket, outcome: Outcome) -> MeterFuture<'_, ()> {
         Box::pin(async move {
             ended(&ticket.request, ticket.attempt);
+            let mut outcome = outcome;
+            if matches!(outcome, Outcome::Unknown | Outcome::NotDispatched)
+                && let Some(renderer) = &self.renderer
+            {
+                match renderer
+                    .authority
+                    .release_undispatched(
+                        renderer.runtime.as_ref(),
+                        &ticket.request,
+                        ticket.attempt,
+                    )
+                    .await
+                {
+                    Ok(true) => return Ok(()),
+                    Ok(false) | Err(atomic_durable::DurableError::Parked { .. }) => {
+                        outcome = Outcome::Unknown;
+                    }
+                    Err(error) => return Err(store(error)),
+                }
+            }
             let how = match outcome {
                 Outcome::Reported(usage) => {
                     let tokens = |v: i64| u64::try_from(v).unwrap_or(0);
@@ -946,6 +1117,262 @@ mod tests {
             max_input_tokens: None,
             max_output_tokens: None,
         }
+    }
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn renderer_turn(paused: bool) -> (Scratch, Arc<Durare>, StepInfo, TurnAuthority) {
+        use atomic_durable::{DurableRuntime, StepRecord, renderer_journal::Projection};
+        use atomic_graph::{
+            renderer_admission::advance_journal_head,
+            sqlite::SqliteStore,
+            store::{Actor, Draft, GraphStore},
+        };
+        use serde_json::json;
+        use std::time::SystemTime;
+
+        let run = format!(
+            "renderer-meter-{:016x}",
+            getrandom::u64().expect("fixture ID")
+        );
+        let scratch = Scratch(std::env::temp_dir().join(&run));
+        std::fs::create_dir(&scratch.0).expect("fixture directory");
+        let db = scratch.0.join("meter.sqlite");
+        let graph = SqliteStore::open(&db, SystemTime::now).expect("open graph");
+        graph
+            .create_item(
+                Actor::agent("fixture"),
+                "create".into(),
+                Draft::new(&run, "Renderer turn"),
+            )
+            .await
+            .expect("create graph item");
+        let lease = graph
+            .claim(
+                Actor::agent("fixture"),
+                "fixture".into(),
+                run.clone(),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("claim graph item")
+            .expect("current lease");
+        let runtime = Arc::new(Durare::sqlite(&db).await.expect("open the usage ledger"));
+        let agent = json!({"model": "m", "instructions": "Use the fixture"});
+        let mut entries = vec![
+            json!({"journal": run, "seq": 1, "kind": "read", "epoch": lease.epoch,
+                "key": [{"name": run}, {"name": "coder"}, {"name": "$thread"}],
+                "payload": {"value": agent}}),
+            json!({"journal": run, "seq": 2, "kind": "read", "epoch": lease.epoch,
+                "key": [{"name": run}, {"name": "coder"}, {"name": "$input", "id": "1"}],
+                "payload": {"value": {"input": "work", "reserveTokens": 150}}}),
+        ];
+        if paused {
+            entries.push(
+                json!({"journal": run, "seq": 3, "kind": "command", "epoch": lease.epoch,
+                "key": [{"name": run}],
+                "payload": {"command": "pause", "from": "operator"}}),
+            );
+        }
+        let output: Vec<_> = entries
+            .into_iter()
+            .map(|entry| json!({"entry": entry, "existing": false}))
+            .collect();
+        let projection = Projection::from_steps(
+            &run,
+            &[StepRecord {
+                step_id: 2,
+                name: "renderer-append".into(),
+                child_workflow_id: None,
+                output: Some(json!({"entries": output})),
+                error: None,
+                started_at: None,
+                completed_at: None,
+            }],
+            "renderer-append",
+        )
+        .expect("ordered fixture projection");
+        let head = projection.head();
+        let claim = lease.clone();
+        let journal = run.clone();
+        runtime
+            .control_transaction(move |mut tx| {
+                let (claim, journal) = (claim.clone(), journal.clone());
+                Box::pin(
+                    async move { advance_journal_head(&mut tx, &claim, &journal, 0, head).await },
+                )
+            })
+            .await
+            .expect("seed the committed cursor");
+
+        let params = json!({"journal": run, "epoch": lease.epoch,
+            "key": [{"name": run}, {"name": "coder"}, {"name": "$turn", "id": "1"}],
+            "agent": agent, "input": "work", "reserveTokens": 150,
+        });
+        let authority = TurnAuthority::new(lease, run.clone(), projection, params)
+            .expect("renderer turn authority");
+        let step = StepInfo {
+            workflow_id: run,
+            step_id: 2,
+        };
+        (scratch, runtime, step, authority)
+    }
+
+    fn renderer_budget(runtime: &Durare) -> (RunBudget, Resolved, Call) {
+        use atomic_durable::DurableRuntime;
+
+        let mut settings = BudgetSettings {
+            call: CallBound {
+                input_tokens: 100,
+                output_tokens: 50,
+                minutes: 0.01,
+            },
+            ..BudgetSettings::default()
+        };
+        settings.pricing.insert("m".into(), priced(2.0, 3.0));
+        let declared = Budget {
+            micro_usd: Some(1_000_000),
+            ..Budget::default()
+        };
+        let budget = RunBudget::new(runtime.ledger(), Arc::new(settings), &declared, &["m"])
+            .expect("resolve priced run budget");
+        let atom = budget
+            .atom(&declared, "m")
+            .expect("resolve priced atom budget");
+        let call = Call {
+            index: 0,
+            model: "m".into(),
+            input_bound: Some(150),
+            turn: true,
+            work: false,
+            longest: Some(Duration::from_secs(2)),
+        };
+        (budget, atom, call)
+    }
+
+    #[tokio::test]
+    async fn guarded_meter_reserves_one_priced_ticket_and_settles_it() {
+        use atomic_durable::DurableRuntime;
+
+        let (_scratch, runtime, step, authority) = renderer_turn(false).await;
+        let (budget, atom, call) = renderer_budget(&runtime);
+        let (meter, decision) = budget.renderer_meter(&step, &atom, authority, runtime.clone());
+        let duplicate = meter.clone();
+        let (first, second) = tokio::join!(meter.admit(call.clone()), duplicate.admit(call));
+        let admitted = match (first, second) {
+            (Ok(admitted), Err(MeterError::Unaccountable(message)))
+            | (Err(MeterError::Unaccountable(message)), Ok(admitted)) => {
+                assert!(message.contains("admit only once"));
+                admitted
+            }
+            other => panic!("one ticket and refusal expected: {other:?}"),
+        };
+        let (ticket, limit) = admitted;
+        let ticket = ticket.expect("guarded ledger ticket");
+        assert_eq!(decision.decline(), None);
+        assert_eq!(
+            limit,
+            Limit {
+                output_tokens: Some(50),
+                time: Some(Duration::from_secs(2))
+            }
+        );
+        assert!(ticket.request.starts_with("renderer-turn:"));
+        assert_eq!(ticket.attempt, 1);
+
+        let ledger = runtime.ledger();
+        let attempts = ledger
+            .attempts(&step.workflow_id)
+            .await
+            .expect("guarded attempt");
+        let [reserved] = attempts.as_slice() else {
+            panic!("expected one reservation: {attempts:?}")
+        };
+        assert_eq!(reserved.request, ticket.request);
+        assert_eq!(
+            reserved.reserved,
+            Charge {
+                tokens: 150,
+                millis: 2_000,
+                micro_usd: 350
+            }
+        );
+        assert_eq!(reserved.maximum.tokens, 200);
+        assert_eq!(reserved.maximum.micro_usd, 450);
+
+        meter
+            .progress(
+                Some(&ticket),
+                Outcome::Partial {
+                    reported: Usage {
+                        input_tokens: 17,
+                        output_tokens: 9,
+                    },
+                    last: None,
+                },
+            )
+            .await
+            .expect("record progress for the guarded ticket");
+        let progress = ledger
+            .attempts(&step.workflow_id)
+            .await
+            .expect("guarded progress");
+        assert_eq!(progress[0].state, "reserved");
+        assert_eq!(progress[0].usage, Some((17, 9)));
+        assert_eq!(progress[0].charged.tokens, 176);
+        assert_eq!(progress[0].charged.micro_usd, 411);
+
+        meter
+            .settle(
+                Some(ticket),
+                Outcome::Reported(Usage {
+                    input_tokens: 17,
+                    output_tokens: 9,
+                }),
+            )
+            .await
+            .expect("settle the guarded ticket");
+        let attempts = ledger
+            .attempts(&step.workflow_id)
+            .await
+            .expect("settled attempt");
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].state, "settled");
+        assert_eq!(attempts[0].usage, Some((17, 9)));
+        assert_eq!(attempts[0].charged.tokens, 26);
+        assert_eq!(attempts[0].charged.micro_usd, 61);
+    }
+
+    #[tokio::test]
+    async fn a_guarded_meter_exposes_its_typed_pause_without_reserving_usage() {
+        use atomic_durable::DurableRuntime;
+
+        let (_scratch, runtime, step, authority) = renderer_turn(true).await;
+        let (budget, atom, call) = renderer_budget(&runtime);
+        let (meter, decision) = budget.renderer_meter(&step, &atom, authority, runtime.clone());
+        assert!(matches!(
+            meter.admit(call.clone()).await,
+            Err(MeterError::Unaccountable(_))
+        ));
+        assert_eq!(decision.decline(), Some(TurnDecline::Paused(3)));
+        assert!(
+            matches!(meter.admit(call).await, Err(MeterError::Unaccountable(message)) if message.contains("admit only once"))
+        );
+        assert_eq!(decision.decline(), Some(TurnDecline::Paused(3)));
+        assert!(
+            runtime
+                .ledger()
+                .attempts(&step.workflow_id)
+                .await
+                .expect("ledger")
+                .is_empty()
+        );
     }
 
     /// A plan's prices are held to the table here: none below it, and under

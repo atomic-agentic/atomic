@@ -1,0 +1,1 @@
+renderer-observed-turn-claim|crates/atomic-graph/src/renderer_admission.rs|                transactional_claim::validate_for_write(&mut tx, &lease).await?;|                let _ = &lease; // CONTROL_OFF: a replaced holder can record the observed turn|-p atomic-agentic --test renderer_durare_recovery -- only_the_current_holder_can_reconcile_an_exact_hosted_turn_observation
