@@ -956,3 +956,86 @@ async fn a_project_sees_and_releases_only_its_own_parks_on_postgres() {
     })
     .await
 }
+
+/// Parks, a park, the parks waiting, whether one is released, the release
+/// journal and the releases to deliver again are read while another
+/// connection holds the store's write lock, as a run, the engine or a
+/// person's command does: none of them waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parks_and_releases_are_read_while_a_writer_holds_the_lock_on_sqlite() {
+    use sqlx::Connection;
+    let path = std::env::temp_dir().join(format!("{}.db", unique("atomic_release_reads")));
+    let rt = Durare::sqlite(&path).await.expect("sqlite engine");
+    rt.control_transaction(|mut tx| {
+        Box::pin(async move {
+            tx.execute(
+                "INSERT INTO atomic_parks (park_id, run, step, reason, parked_at) \
+                 VALUES ('held:1', 'held', 'fix.park', 'no room', 1)",
+                &[],
+            )
+            .await
+            .map(|_| ())
+        })
+    })
+    .await
+    .expect("a park");
+
+    let mut writer = sqlx::SqliteConnection::connect(&crate::store::sqlite_url(&path))
+        .await
+        .expect("a writer");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut writer)
+        .await
+        .expect("the write lock");
+    // The lock is held: a write waits for it.
+    let quick = Duration::from_secs(1);
+    let wrote = tokio::time::timeout(
+        quick,
+        rt.control_transaction(|mut tx| {
+            Box::pin(async move { tx.query_one("SELECT 1 AS n", &[]).await?.int("n") })
+        }),
+    )
+    .await;
+    assert!(
+        wrote.is_err(),
+        "a write did not wait for the lock: {wrote:?}"
+    );
+
+    let parked = tokio::time::timeout(quick, crate::publication::parks(&rt, "held"))
+        .await
+        .expect("parks waited for the write lock")
+        .expect("parks");
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    let one = tokio::time::timeout(quick, park(&rt, "held:1"))
+        .await
+        .expect("park waited for the write lock")
+        .expect("park");
+    assert_eq!(one.map(|p| p.id).as_deref(), Some("held:1"));
+    let open = tokio::time::timeout(quick, waiting(&rt))
+        .await
+        .expect("waiting waited for the write lock")
+        .expect("waiting");
+    assert_eq!(open.len(), 1, "{open:?}");
+    let released = tokio::time::timeout(quick, is_released(&rt, "held:1"))
+        .await
+        .expect("is_released waited for the write lock")
+        .expect("is_released");
+    assert!(!released);
+    let journal = tokio::time::timeout(quick, releases(&rt))
+        .await
+        .expect("releases waited for the write lock")
+        .expect("releases");
+    assert!(journal.is_empty(), "{journal:?}");
+    let woken = tokio::time::timeout(quick, redeliver(&rt))
+        .await
+        .expect("redeliver waited for the write lock")
+        .expect("redeliver");
+    assert_eq!(woken, 0);
+
+    sqlx::query("ROLLBACK")
+        .execute(&mut writer)
+        .await
+        .expect("release the lock");
+    rt.shutdown(Duration::from_secs(5)).await.expect("shutdown");
+    let _ = std::fs::remove_file(&path);
+}
