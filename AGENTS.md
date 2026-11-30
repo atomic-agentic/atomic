@@ -110,8 +110,8 @@ behind it. Honor blockers and, if a dependency is wrong, fix it and say why.
   `atomic-agentic`); the workspace aliases them to the short names used in
   code, so pass the package name to `cargo -p`.
 - **Codex only behind `atomic-core`.** Depend on the Codex crates at one pinned
-  git rev and never fork Codex core. The workspace copies Codex's
-  `[patch.crates-io]` block verbatim.
+  git rev. Keep Atomic's fork to the small, upstreamable patches documented in
+  `deps/README.md`. The workspace copies Codex's `[patch.crates-io]` block.
 - **durare only behind the `DurableRuntime` trait** in `atomic-durable`. No
   other crate names durare.
 - **Runners only behind `ExecutionBackend`** in `atomic-exec`, even when the
