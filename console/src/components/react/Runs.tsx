@@ -10,7 +10,7 @@ import { useEffect, useState } from 'react';
 import type { Gate } from '../../lib/atomic.ts';
 import { decisionView, resolutionText, valueText } from '../../lib/decision-view.ts';
 import type { Park } from '../../lib/decision-view.ts';
-import { executionRows, startedText, statusTone, stepRows, usageText } from '../../lib/runs-view.ts';
+import { executionRows, runPath, startedText, statusTone, stepRows, usageText } from '../../lib/runs-view.ts';
 import type { RunListed, RunShown } from '../../lib/runs-view.ts';
 import { api } from '../../lib/session.ts';
 
@@ -79,8 +79,8 @@ function RunRows({ runs, limit }: { runs: RunListed[]; limit?: number }) {
   );
 }
 
-function RunDetail({ id }: { id: string }) {
-  const loaded = usePolled([`/api/v0/runs/${encodeURIComponent(id)}`]);
+function RunDetail({ path }: { path: string }) {
+  const loaded = usePolled([path]);
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The run could not be read: {loaded.message}</p>;
   const run = loaded.value[0] as RunShown;
@@ -197,5 +197,8 @@ function Overview() {
 export default function Runs({ mode }: { mode: 'overview' | 'runs' }) {
   if (mode === 'overview') return <Overview />;
   const id = new URLSearchParams(window.location.search).get('run');
-  return id === null ? <RunsList /> : <RunDetail id={id} />;
+  if (id === null) return <RunsList />;
+  const path = runPath(id);
+  if (path === null) return <p className="console-panel empty-state" role="alert">No run has that id. <a className="quiet-link" href="/runs/">See the runs</a>.</p>;
+  return <RunDetail path={path} />;
 }
