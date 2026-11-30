@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Drive two fresh native React renderers through the same Durare journal.
 //! The first Durare worker dies after committing a read and before host acknowledgement.
+//! A separate scenario keeps a durable signal receive open while a sibling commits.
 
 #![cfg(unix)]
 
@@ -29,7 +30,12 @@ const RUN: &str = "renderer-recovery";
 const TOPIC: &str = "renderer-append-input";
 const ADMIT: &str = "renderer-append";
 const CHECKPOINT: &str = "checkpoint:after:renderer-append";
-const ENTRY: &str = "atomic-renderer:///durare-recovery.mjs";
+const RECOVERY_ENTRY: &str = "atomic-renderer:///durare-recovery.mjs";
+const SIGNAL_ENTRY: &str = "atomic-renderer:///durare-signal.mjs";
+const SIGNAL_RUN: &str = "renderer-release-wait";
+const SUBSCRIBE: &str = "renderer-subscribe";
+const SUBSCRIBED: &str = "renderer-subscribed";
+const RELEASE: &str = "renderer-release";
 const WAIT: Duration = Duration::from_secs(30);
 const LEASE_TTL: Duration = Duration::from_secs(30);
 
@@ -62,6 +68,19 @@ impl Admission {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct SignalDelivery {
+    key: Value,
+    message: Value,
+}
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Baseline,
+    Recover,
+    Signal,
+}
+
 struct Scratch(PathBuf);
 
 impl Drop for Scratch {
@@ -73,7 +92,7 @@ impl Drop for Scratch {
 struct Worker(Option<Child>);
 
 impl Worker {
-    fn start(path: &Path, recover: bool, crash: bool) -> Self {
+    fn start(path: &Path, scenario: Scenario, crash: bool) -> Self {
         let mut command = Command::new(std::env::current_exe().expect("this test executable"));
         command
             .args([
@@ -85,7 +104,19 @@ impl Worker {
             .env("ATOMIC_TEST_RENDERER_RECOVERY_DIR", path)
             .env(
                 "ATOMIC_TEST_RENDERER_RECOVER",
-                if recover { "1" } else { "0" },
+                if matches!(scenario, Scenario::Recover) {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .env(
+                "ATOMIC_TEST_RENDERER_SIGNAL",
+                if matches!(scenario, Scenario::Signal) {
+                    "1"
+                } else {
+                    "0"
+                },
             )
             .env_remove("ATOMIC_FAILPOINT")
             .env_remove("ATOMIC_FAILPOINT_LOG")
@@ -162,10 +193,6 @@ async fn send(runtime: &Durare, request: Request) -> Admission {
 fn checkpoint_append(journal: &[Value], lease: &Lease, entries: Vec<Value>) -> Vec<Recorded> {
     let mut recorded: Vec<Recorded> = Vec::new();
     for mut entry in entries {
-        assert!(matches!(
-            entry["kind"].as_str(),
-            Some("read" | "settle" | "delivery")
-        ));
         let same_entry = |prior: &&Value| {
             prior["kind"] == entry["kind"]
                 && if entry["kind"] == "delivery" {
@@ -197,7 +224,24 @@ fn checkpoint_append(journal: &[Value], lease: &Lease, entries: Vec<Value>) -> V
     recorded
 }
 
-async fn journal(ctx: impl WorkflowContext) -> Result<Vec<Value>, DurableError> {
+async fn wait_for_signal(ctx: impl WorkflowContext) -> Result<SignalDelivery, DurableError> {
+    let key = ctx
+        .recv::<Value>(SUBSCRIBE, WAIT)
+        .await?
+        .ok_or_else(|| DurableError::Failed("no signal subscription".into()))?;
+    let key = ctx.step(SUBSCRIBED, |_| async move { Ok(key) }).await?;
+    let message = ctx
+        .recv::<Value>(RELEASE, WAIT)
+        .await?
+        .ok_or_else(|| DurableError::Failed("no release signal".into()))?;
+    Ok(SignalDelivery { key, message })
+}
+
+async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, DurableError> {
+    if signal {
+        ctx.start_child_as::<(), SignalDelivery>(SIGNAL_RUN, SIGNAL_RUN, ())
+            .await?;
+    }
     let mut journal = Vec::new();
     loop {
         let request = ctx
@@ -238,7 +282,7 @@ async fn journal(ctx: impl WorkflowContext) -> Result<Vec<Value>, DurableError> 
 async fn render(
     runtime: Arc<Durare>,
     lease: Lease,
-    recover: bool,
+    scenario: Scenario,
     mut crashed: Option<Worker>,
 ) -> process::Run {
     let graph: Value = serde_json::from_str(include_str!("fixtures/renderer/renderer-graph.json"))
@@ -247,23 +291,40 @@ async fn render(
         .as_object()
         .expect("captured modules")
         .clone();
-    modules.insert(
-        ENTRY.to_owned(),
-        include_str!("fixtures/renderer/durare_recovery.mjs").into(),
-    );
+    let signal = matches!(scenario, Scenario::Signal);
+    let (entry, source) = if signal {
+        (
+            SIGNAL_ENTRY,
+            include_str!("fixtures/renderer/durare_signal.mjs"),
+        )
+    } else {
+        (
+            RECOVERY_ENTRY,
+            include_str!("fixtures/renderer/durare_recovery.mjs"),
+        )
+    };
+    modules.insert(entry.to_owned(), source.into());
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let env = json!({
             "NODE_ENV": "production",
             "EPOCH": lease.epoch.to_string(),
-            "RECOVER": recover.to_string(),
+            "RECOVER": matches!(scenario, Scenario::Recover).to_string(),
         });
-        process::run_graph(ENTRY, modules, env, move |call| handle.block_on(async {
+        let mut signal_published = false;
+        process::run_graph(entry, modules, env, move |call| handle.block_on(async {
             let params = &call["params"];
             match call["method"].as_str() {
                 Some("hello") => Ok(json!({ "protocol": 1, "host": "durare-test" })),
                 Some("fold") => {
                     assert_eq!(params["journal"], RUN);
+                    if signal && !signal_published {
+                        signal_published = publish_signal(&runtime, &lease).await;
+                    }
+                    if let Some(wait) = params["waitMs"].as_u64() {
+                        // The test transport handles one host call at a time.
+                        tokio::time::sleep(Duration::from_millis(wait.min(20))).await;
+                    }
                     let steps = runtime.steps(RUN).await.expect("recover durable journal");
                     let entries: Vec<_> = admissions(&steps).flat_map(Admission::into_entries).collect();
                     let after = params["after"].as_u64().unwrap_or(0);
@@ -274,14 +335,34 @@ async fn render(
                         "entries": entries.into_iter().filter(|entry| entry["seq"].as_u64().expect("journal sequence") > after).collect::<Vec<_>>(),
                     }))
                 }
+                Some("readSignals") if signal => {
+                    assert_eq!(params["journal"], RUN);
+                    assert_eq!(params["epoch"], lease.epoch);
+                    assert_eq!(params["channel"], RELEASE);
+                    wait_for(async || {
+                        runtime.status(SIGNAL_RUN).await.expect("signal workflow started")
+                    }).await;
+                    runtime.send(SIGNAL_RUN, SUBSCRIBE, &params["key"], "subscribe").await
+                        .expect("record the renderer's signal subscription");
+                    wait_for(async || {
+                        let steps = runtime.steps(SIGNAL_RUN).await.expect("signal wait checkpoints");
+                        steps.iter().any(|step| step.name == SUBSCRIBED && step.output.is_some()).then_some(())
+                    }).await;
+                    Ok(json!({"recorded": null}))
+                }
                 Some("append") => {
                     assert_eq!(params["journal"], RUN);
                     assert_eq!(params["epoch"], lease.epoch);
                     let receipt = format!("{}:{}", lease.epoch, call["id"]);
+                    let entries = params["entries"].as_array().expect("renderer entries");
+                    assert!(entries.iter().all(|entry| matches!(
+                        entry["kind"].as_str(),
+                        Some("read" | "settle" | "delivery")
+                    )));
                     let request = Request {
                         receipt,
                         lease: lease.clone(),
-                        entries: params["entries"].as_array().expect("renderer entries").clone(),
+                        entries: entries.clone(),
                     };
                     if let Some(worker) = crashed.take() {
                         let receipt = request.receipt.clone();
@@ -310,6 +391,36 @@ async fn render(
     })
     .await
     .expect("join native renderer")
+}
+
+async fn publish_signal(runtime: &Durare, lease: &Lease) -> bool {
+    if runtime.status(SIGNAL_RUN).await.expect("signal status") != Some(RunStatus::Succeeded) {
+        return false;
+    }
+    // The host projects the durable receive into the same ordered journal as
+    // renderer writes. Fold exposes it only after the graph-fenced append.
+    let SignalDelivery { key, message } = runtime
+        .result(SIGNAL_RUN)
+        .await
+        .expect("durable signal receive");
+    let reply = send(
+        runtime,
+        Request {
+            receipt: "received-release".into(),
+            lease: lease.clone(),
+            entries: vec![json!({
+                "key": key,
+                "kind": "signal",
+                "payload": {"channel": RELEASE, "messages": [message], "cursor": 1},
+            })],
+        },
+    )
+    .await;
+    assert!(
+        reply.entries.is_some(),
+        "the signal's bead lease is still current"
+    );
+    true
 }
 
 async fn claim(graph: &SqliteStore, claimant: &str) -> Lease {
@@ -386,9 +497,17 @@ fn assert_worker_finished(output: Output) {
 async fn renderer_recovers_the_original_read_after_durare_worker_death() {
     let (scratch, graph, elapsed, runtime) = setup().await;
     let old_lease = claim(&graph, "before-crash").await;
-    let first = Worker::start(&scratch.0, false, true);
+    let first = Worker::start(&scratch.0, Scenario::Baseline, true);
     running(&runtime).await;
-    let interrupted = report(render(runtime.clone(), old_lease.clone(), false, Some(first)).await);
+    let interrupted = report(
+        render(
+            runtime.clone(),
+            old_lease.clone(),
+            Scenario::Baseline,
+            Some(first),
+        )
+        .await,
+    );
     assert_eq!(interrupted["settled"], Value::Null, "{interrupted}");
     assert_eq!(interrupted["evaluations"], json!(["z"]), "{interrupted}");
     assert_eq!(interrupted["callbacks"], json!([]), "{interrupted}");
@@ -417,7 +536,7 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
     elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
     let new_lease = claim(&graph, "after-crash").await;
     assert!(new_lease.epoch > old_lease.epoch);
-    let second = Worker::start(&scratch.0, true, false);
+    let second = Worker::start(&scratch.0, Scenario::Recover, false);
     let mut old_read = persisted[0].clone();
     let read = old_read.as_object_mut().expect("journal read");
     read.remove("seq");
@@ -438,7 +557,7 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
         "an old epoch cannot write or receive a duplicate result"
     );
 
-    let recovered = report(render(runtime.clone(), new_lease, true, None).await);
+    let recovered = report(render(runtime.clone(), new_lease, Scenario::Recover, None).await);
     assert_worker_finished(second.output().await);
     assert_eq!(recovered["evaluations"], json!(["a"]), "{recovered}");
     assert_eq!(recovered["errors"], json!([]), "{recovered}");
@@ -466,9 +585,9 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
 
     let (scratch, graph, _, baseline) = setup().await;
     let baseline_lease = claim(&graph, "uninterrupted").await;
-    let worker = Worker::start(&scratch.0, false, false);
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
     running(&baseline).await;
-    let uninterrupted = report(render(baseline, baseline_lease, false, None).await);
+    let uninterrupted = report(render(baseline, baseline_lease, Scenario::Baseline, None).await);
     assert_worker_finished(worker.output().await);
     assert_eq!(
         uninterrupted["evaluations"],
@@ -478,23 +597,93 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
     assert_eq!(recovered["settled"], uninterrupted["settled"]);
 }
 
+fn settle_for(name: &str, entry: &Value) -> bool {
+    entry["kind"] == "settle"
+        && entry["key"] == json!([{"name": RUN}, {"name": name}, {"name": "$settle"}])
+}
+
 #[tokio::test]
-#[ignore = "subprocess for renderer_recovers_the_original_read_after_durare_worker_death"]
+async fn renderer_sibling_settles_while_a_durare_signal_receive_waits() {
+    let (scratch, graph, _, runtime) = setup().await;
+    let lease = claim(&graph, "signal-fixture").await;
+    let worker = Worker::start(&scratch.0, Scenario::Signal, false);
+    running(&runtime).await;
+    let renderer = tokio::spawn(render(runtime.clone(), lease, Scenario::Signal, None));
+
+    // No release is sent until the other scope's settlement is durable.
+    let fast = wait_for(async || {
+        let steps = runtime.steps(RUN).await.expect("bead checkpoints");
+        let mut journal = admissions(&steps).flat_map(Admission::into_entries);
+        journal.find(|entry| settle_for("fast", entry))
+    })
+    .await;
+    assert_eq!(fast["payload"]["output"], "fast done");
+    let wait_steps = runtime.steps(SIGNAL_RUN).await.expect("pending receive");
+    assert!(
+        wait_steps
+            .iter()
+            .any(|step| step.name == SUBSCRIBED && step.output.is_some())
+    );
+    assert_eq!(
+        runtime.status(SIGNAL_RUN).await.expect("signal status"),
+        Some(RunStatus::Pending)
+    );
+    let steps = runtime.steps(RUN).await.expect("before release");
+    assert!(
+        !admissions(&steps)
+            .flat_map(Admission::into_entries)
+            .any(|entry| entry["kind"] == "signal" || settle_for("slow", &entry))
+    );
+
+    runtime
+        .send(SIGNAL_RUN, RELEASE, "slow released", "test-release")
+        .await
+        .expect("send release");
+    let observed = report(renderer.await.expect("join signal renderer"));
+    assert_worker_finished(worker.output().await);
+    assert_eq!(observed["errors"], json!([]), "{observed}");
+    assert_eq!(observed["storeErrors"], json!([]), "{observed}");
+    assert_eq!(
+        observed["settled"],
+        json!({"status": "done", "output": {"fast": "fast done", "slow": "slow released"}}),
+        "{observed}"
+    );
+    let steps = runtime.steps(RUN).await.expect("after release");
+    let journal: Vec<_> = admissions(&steps)
+        .flat_map(Admission::into_entries)
+        .collect();
+    let signal = journal
+        .iter()
+        .find(|entry| entry["kind"] == "signal")
+        .expect("signal entry");
+    let slow = journal
+        .iter()
+        .find(|entry| settle_for("slow", entry))
+        .expect("slow settlement");
+    let sequence = |entry: &Value| entry["seq"].as_u64().expect("journal sequence");
+    assert!(sequence(&fast) < sequence(signal) && sequence(signal) < sequence(slow));
+    assert_eq!(signal["payload"]["messages"], json!(["slow released"]));
+}
+
+#[tokio::test]
+#[ignore = "subprocess for the native renderer durability tests"]
 async fn renderer_checkpoint_worker() {
     let path = PathBuf::from(
         std::env::var_os("ATOMIC_TEST_RENDERER_RECOVERY_DIR").expect("recovery directory"),
     );
     let recover = std::env::var("ATOMIC_TEST_RENDERER_RECOVER").expect("worker role") == "1";
+    let signal = std::env::var("ATOMIC_TEST_RENDERER_SIGNAL").expect("worker scenario") == "1";
     tokio::time::timeout(Duration::from_secs(60), async move {
         let mut runtime = Durare::sqlite(&path.join("bead.sqlite"))
             .await
             .expect("open runtime");
-        runtime.register(RUN, |ctx, (): ()| journal(ctx));
+        runtime.register(RUN, journal);
+        runtime.register(SIGNAL_RUN, |ctx, (): ()| wait_for_signal(ctx));
         runtime.launch().await.expect("launch runtime");
         if recover {
             assert_eq!(runtime.recover().await.expect("recover bead"), 1);
         } else {
-            runtime.start(RUN, RUN, ()).await.expect("start bead");
+            runtime.start(RUN, RUN, signal).await.expect("start bead");
         }
         runtime
             .result::<Vec<Value>>(RUN)
