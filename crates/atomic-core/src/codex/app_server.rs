@@ -524,6 +524,29 @@ fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
     }
 }
 
+/// The feature Codex's terminal client names the hidden thread it starts to
+/// give a session a title.
+const TITLE_FEATURE: &str = "thread_title";
+
+/// Why that thread is refused: its turn would be a model call on the
+/// project's endpoint that no budget or usage record counts. The thread then
+/// has no name, and the client shows its first prompt in its place. The
+/// client asks again with every prompt while the thread has none, each time
+/// a `thread/start` refused before any model is called.
+pub const TITLE_REFUSED: &str = "atomic does not run Codex's title generation: its turn would be \
+     a model call that no budget or usage record of atomic's counts";
+
+/// The feature Codex's terminal client names the hidden thread it starts to
+/// recap a session, automatically (after a while away, then every few
+/// turns) or for `/recap`. At Codex's pinned revision nothing else starts a
+/// thread with it.
+const RECAP_FEATURE: &str = "system";
+
+/// Why that thread is refused, as [`TITLE_REFUSED`]'s is: the client then
+/// reports, for `/recap`, that it could not make one.
+pub const RECAP_REFUSED: &str = "atomic does not run Codex's session recaps: their turns would be \
+     model calls that no budget or usage record of atomic's counts";
+
 /// The configuration of a thread another client starts, built by atomic as
 /// it builds an atom's (see `converse_async`), every time one starts, from
 /// the same inputs: atomic decides the session's policy, and takes from the
@@ -543,8 +566,27 @@ fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
 ///   reasoning effort, service tier, personality, base and developer
 ///   instructions and whether it is ephemeral. A request naming a model
 ///   provider other than the project's endpoint is refused.
+/// - The hidden threads Codex's terminal client starts on its own, to title
+///   a session ([`TITLE_REFUSED`]) or recap it ([`RECAP_REFUSED`]), are
+///   refused, so those model calls are never made. This refuses the
+///   client's own calls; it is no budget for the person's turns, which are
+///   not metered.
 async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyhow::Result<Config> {
     use crate::typed::Sandbox;
+    let feature = match &params.thread_source {
+        Some(codex_app_server_protocol::ThreadSource::Feature(feature)) => feature.as_str(),
+        _ => "",
+    };
+    // `scripts/controls/session-title-refused.row` and
+    // `scripts/controls/session-title-call-made.row` switch this off.
+    if feature == TITLE_FEATURE {
+        bail!(TITLE_REFUSED);
+    }
+    // `scripts/controls/session-recap-refused.row` and
+    // `scripts/controls/session-recap-call-made.row` switch this off.
+    if feature == RECAP_FEATURE {
+        bail!(RECAP_REFUSED);
+    }
     if let Some(provider) = params.model_provider.as_deref()
         && provider != ENDPOINT_PROVIDER_ID
     {
@@ -3977,6 +4019,77 @@ mod tests {
                 })
                 .collect();
             assert!(denied.contains(&home), "{denied:?}");
+        });
+    }
+
+    /// The hidden threads Codex's terminal client starts to title or recap a
+    /// session are refused, so their model calls are never made; the
+    /// session's own threads, and side chats, start as before.
+    #[test]
+    fn the_clients_title_and_recap_threads_are_refused() {
+        crate::testing::on_codex_runtime(async {
+            let dir = scratch("session-title");
+            for sub in ["state/codex", "state/records", "private", "project"] {
+                std::fs::create_dir_all(dir.join(sub)).expect("a directory");
+            }
+            let dir = std::fs::canonicalize(&dir).expect("the scratch directory");
+            let plan = SessionPlan {
+                paths: CodexPaths::without_helpers(),
+                codex_home: dir.join("state/codex"),
+                records: Some(dir.join("state/records")),
+                endpoint: ModelEndpoint {
+                    base_url: "http://127.0.0.1:9/v1".into(),
+                    model: "synthetic".into(),
+                    api_key_env: None,
+                    sign_in: None,
+                },
+                guard: StateGuard::Deny(PrivateState {
+                    state_dir: dir.join("state"),
+                    private: dir.join("private"),
+                    also: Vec::new(),
+                }),
+                project: dir.join("project"),
+                denied: Vec::new(),
+                temps: Mutex::new(Vec::new()),
+            };
+            let titling = ThreadStartParams {
+                thread_source: Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "thread_title".into(),
+                )),
+                ..ThreadStartParams::default()
+            };
+            let refused = session_config(&plan, &titling)
+                .await
+                .expect_err("a title thread");
+            assert_eq!(format!("{refused:#}"), TITLE_REFUSED);
+            let recapping = ThreadStartParams {
+                thread_source: Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "system".into(),
+                )),
+                ..ThreadStartParams::default()
+            };
+            let refused = session_config(&plan, &recapping)
+                .await
+                .expect_err("a recap thread");
+            assert_eq!(format!("{refused:#}"), RECAP_REFUSED);
+            for source in [
+                None,
+                Some(codex_app_server_protocol::ThreadSource::User),
+                Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "other".into(),
+                )),
+                Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "tui_side_chat".into(),
+                )),
+            ] {
+                let session = ThreadStartParams {
+                    thread_source: source.clone(),
+                    ..ThreadStartParams::default()
+                };
+                session_config(&plan, &session)
+                    .await
+                    .unwrap_or_else(|e| panic!("{source:?}: {e:#}"));
+            }
         });
     }
 
