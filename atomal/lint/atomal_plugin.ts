@@ -5,11 +5,112 @@ const reactHooks = ["useState", "useReducer", "useRef"];
 const containers = new Set(["Sequence", "Parallel", "Race"]);
 const scopes = new Set(["Scope", "CodexAgent", "Agent", ...containers]);
 const retryState = new Set(["attempt", "retry", "round"]);
+const hookName = /^use[A-Z]/;
+
+type HookFunction =
+  | Deno.lint.FunctionDeclaration
+  | Deno.lint.FunctionExpression
+  | Deno.lint.ArrowFunctionExpression;
 
 function literal(node: Node | null | undefined): string | number | undefined {
   if (node?.type === "Literal" && (typeof node.value === "string" || typeof node.value === "number")) {
     return node.value;
   }
+}
+
+function callName(node: Deno.lint.Expression, namespaces: Set<string>): string | undefined {
+  if (node.type === "Identifier") return node.name;
+  if (
+    node.type === "MemberExpression" && node.object.type === "Identifier" &&
+    namespaces.has(node.object.name)
+  ) {
+    if (!node.computed && node.property.type === "Identifier") return node.property.name;
+    const name = literal(node.property);
+    if (typeof name === "string") return name;
+  }
+}
+
+function isComponentOrHook(node: HookFunction, namespaces: Set<string>): boolean {
+  const { parent } = node;
+  if (node.id) return /^[A-Z]/.test(node.id.name) || hookName.test(node.id.name);
+  if (parent?.type === "ExportDefaultDeclaration") return true;
+  if (parent?.type === "CallExpression") {
+    const wrapper = callName(parent.callee, namespaces);
+    return (wrapper === "memo" || wrapper === "forwardRef") &&
+      parent.arguments[0]?.range[0] === node.range[0];
+  }
+  const binding = parent?.type === "VariableDeclarator"
+    ? parent.id
+    : parent?.type === "Property" && !parent.computed
+    ? parent.key
+    : undefined;
+  return binding?.type === "Identifier" && (/^[A-Z]/.test(binding.name) || hookName.test(binding.name));
+}
+
+// Scan statements only. A return in a callback, component or other function does not exit this one.
+function hasReturn(statement: Deno.lint.Statement): boolean {
+  switch (statement.type) {
+    case "ReturnStatement":
+      return true;
+    case "BlockStatement":
+      return statement.body.some(hasReturn);
+    case "IfStatement":
+      return hasReturn(statement.consequent) ||
+        (statement.alternate !== null && hasReturn(statement.alternate));
+    case "SwitchStatement":
+      return statement.cases.some((branch) => branch.consequent.some(hasReturn));
+    case "TryStatement":
+      return hasReturn(statement.block) ||
+        (statement.handler != null && hasReturn(statement.handler.body)) ||
+        (statement.finalizer != null && hasReturn(statement.finalizer));
+    case "LabeledStatement":
+    case "WithStatement":
+    case "ForStatement":
+    case "ForInStatement":
+    case "ForOfStatement":
+    case "WhileStatement":
+    case "DoWhileStatement":
+      return hasReturn(statement.body);
+    default:
+      return false;
+  }
+}
+
+function hookViolation(call: Deno.lint.CallExpression, namespaces: Set<string>): string | undefined {
+  let reason: string | undefined;
+  let childStart = call.range[0];
+  for (let node: Node | Deno.lint.TSParameterProperty = call.parent; node && "parent" in node;) {
+    switch (node.type) {
+      case "FunctionDeclaration":
+      case "FunctionExpression":
+      case "ArrowFunctionExpression":
+        return isComponentOrHook(node, namespaces) ? reason : "Call hooks inside a component or custom hook.";
+      case "IfStatement":
+      case "SwitchCase":
+      case "ConditionalExpression":
+      case "LogicalExpression":
+        reason ??= "Hook called conditionally.";
+        break;
+      case "ForStatement":
+      case "ForInStatement":
+      case "ForOfStatement":
+      case "WhileStatement":
+      case "DoWhileStatement":
+        reason ??= "Hook called inside a loop.";
+        break;
+      case "TryStatement":
+        reason ??= "Hook called inside try, catch or finally.";
+        break;
+      case "BlockStatement":
+        if (!reason && node.body.some((s) => s.range[1] <= childStart && hasReturn(s))) {
+          reason = "Hook called after an early return.";
+        }
+        break;
+    }
+    childStart = node.range[0];
+    node = node.parent;
+  }
+  return "Call hooks inside a component or custom hook.";
 }
 
 function tag(node: Opening): string {
@@ -83,6 +184,30 @@ interface RetryFunction {
 export default {
   name: "atomal",
   rules: {
+    "rules-of-hooks": {
+      create(context) {
+        const namespaces = new Set(["React"]);
+        for (const statement of context.sourceCode.ast.body) {
+          if (statement.type !== "ImportDeclaration" || statement.importKind === "type") continue;
+          for (const specifier of statement.specifiers) {
+            if (
+              specifier.type === "ImportNamespaceSpecifier" ||
+              (specifier.type === "ImportDefaultSpecifier" && statement.source.value === "react")
+            ) {
+              namespaces.add(specifier.local.name);
+            }
+          }
+        }
+        return {
+          CallExpression(node) {
+            const name = callName(node.callee, namespaces);
+            if (name === undefined || !hookName.test(name)) return;
+            const message = hookViolation(node, namespaces);
+            if (message !== undefined) context.report({ node, message });
+          },
+        };
+      },
+    },
     "no-react-state": {
       create(context) {
         const bare = new Map(reactHooks.map((hook) => [hook, hook]));

@@ -1,6 +1,10 @@
 {
   "lint": {
     "plugins": ["./atomal_plugin.ts"],
-    "rules": { "tags": ["recommended", "react"] }
+    "rules": {
+      "tags": ["recommended", "react"],
+      "include": ["atomal/rules-of-hooks"],
+      "exclude": ["react-rules-of-hooks"]
+    }
   }
 }
