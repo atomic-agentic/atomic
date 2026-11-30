@@ -1,0 +1,1 @@
+argument-area-one-thread|crates/atomic-core/src/argument_area.rs|    if threads != 1 {|    if false && threads != 1 { // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- argument_area::tests::more_than_one_thread_refuses

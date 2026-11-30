@@ -120,7 +120,9 @@ read the argument area another process was started with, which holds that
 process's environment. So the first thing every atomic process does there,
 Codex's helpers included, is move its environment out of that area: it keeps
 its own copy, zeroes the strings in the area, reads the area back, and
-refuses to start if the area still holds any of it. Until then, from the
+refuses to start if the area still holds any of it. It leaves only the few
+variables macOS's CoreFoundation reads from the area itself, such as `TZ`,
+`USER` and `__CF_USER_TEXT_ENCODING`, none of them a credential. Until then, from the
 moment the process starts, the strings are there.
 
 ## API keys

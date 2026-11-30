@@ -12,6 +12,7 @@
 //! and a command a model runs in a read-only Codex turn. Each finds
 //! atomic's own process by a marker among its arguments, so the read is
 //! shown to reach it, and finds the canary, and atomic's `HOME`, nowhere.
+//! `TZ`, which CoreFoundation reads from the area itself, is still there.
 //!
 //! Needs macOS's Seatbelt, so it runs with the `sandbox-tests` feature; with
 //! the feature on, a sandbox that cannot start fails the test.
@@ -38,7 +39,7 @@ marker, canary = b'@MARKER@', b'@CANARY@'
 libc = ctypes.CDLL(None, use_errno=True)
 size_max = 1 << 20
 buf = ctypes.create_string_buffer(size_max)
-report = {'marked': [], 'canary': [], 'home': [], 'readable': 0, 'errors': {}}
+report = {'marked': [], 'canary': [], 'home': [], 'tz': [], 'readable': 0, 'errors': {}}
 for pid in range(1, 100000):
     mib = (ctypes.c_int * 3)(1, 49, pid)
     size = ctypes.c_size_t(size_max)
@@ -52,6 +53,8 @@ for pid in range(1, 100000):
         report['marked'].append(pid)
         if b'\0HOME=' in area:
             report['home'].append(pid)
+        if b'\0TZ=Pacific/Kiritimati\0' in area:
+            report['tz'].append(pid)
     if canary in area:
         report['canary'].append(pid)
 print('SWEEP ' + json.dumps(report), flush=True)
@@ -97,7 +100,9 @@ fn report(printed: &str) -> Value {
 }
 
 /// The sweep reached atomic's process, by the marker among its arguments,
-/// and found neither the canary nor a `HOME=` string in any area.
+/// and found neither the canary nor a `HOME=` string in any area; and in
+/// each of atomic's, `TZ` where it was, since CoreFoundation reads it
+/// there.
 fn assert_unread(report: &Value, what: &str) {
     let marked = report["marked"].as_array().unwrap();
     assert!(
@@ -113,6 +118,10 @@ fn assert_unread(report: &Value, what: &str) {
         report["home"],
         json!([]),
         "{what}: atomic's argument area still holds its environment: {report}"
+    );
+    assert_eq!(
+        report["tz"], report["marked"],
+        "{what}: atomic's argument area lost the TZ CoreFoundation reads there: {report}"
     );
 }
 
@@ -175,6 +184,8 @@ fn atomic(dir: &Path, project: &Path, canary: &str) -> Command {
     for name in CREDENTIALS {
         run.env(name, format!("sk-{canary}"));
     }
+    // One CoreFoundation keeps a pointer to: it stays.
+    run.env("TZ", "Pacific/Kiritimati");
     run
 }
 
