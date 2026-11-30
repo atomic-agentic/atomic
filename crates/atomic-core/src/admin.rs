@@ -101,19 +101,17 @@ pub const IDLE_LIMIT: Duration = if cfg!(test) {
 const CLIENT_PATIENCE: Duration = Duration::from_secs(60);
 
 /// How long a stopping server goes on serving its open connections, as
-/// long as calls are still coming (shorter in this crate's own tests).
-pub const STOP_GRACE: Duration = if cfg!(test) {
-    Duration::from_secs(1)
-} else {
-    Duration::from_secs(3)
-};
+/// long as calls are still coming.
+pub const STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// How long a stopping server's connections must be without a call before
-/// it closes them sooner than [`STOP_GRACE`].
+/// it moves on sooner than [`STOP_GRACE`], or [`STOP_CLOSE`] once it refuses
+/// calls.
 const STOP_QUIET: Duration = Duration::from_millis(500);
 
-/// How long a stopping server waits for its connections to send their last
-/// answers and close, once it has answered every call.
+/// How long a stopping server goes on refusing calls on its open
+/// connections, once its grace is over, at most; and how long, after that,
+/// its connections have to send their last answers and close.
 const STOP_CLOSE: Duration = Duration::from_secs(2);
 
 /// What a call still being carried out when a stopping server's grace ends
@@ -122,8 +120,8 @@ pub const STOPPED_MID_CALL: &str = "atomic-admin stopped while this call was bei
      whether it acted is not known: read the gate with gates_list, or with `atomic gates list`, \
      before deciding again";
 
-/// What a call that arrives once a stopping server has closed its grace is
-/// answered: nothing was done.
+/// What a call that arrives on an open connection once a stopping server's
+/// grace is over is answered: nothing was done.
 pub const STOPPED: &str = "atomic-admin is stopping, with the process that served it, and did \
      nothing for this call: decide with `atomic gates approve` or `atomic gates reject`, or \
      once a process serves the project again";
@@ -405,6 +403,9 @@ fn placed(private: &Path) -> Result<Placed, AdminError> {
 pub struct AdminServer {
     socket: PathBuf,
     cancellation: CancellationToken,
+    /// The task that accepts connections, which ends once `accepting` is
+    /// cancelled.
+    accepted: Option<tokio::task::JoinHandle<()>>,
     /// What the stopping server and its connections share.
     shared: Arc<Shared>,
     placed: Placed,
@@ -419,36 +420,45 @@ impl AdminServer {
         &self.socket
     }
 
-    /// Stop, answering every call a client has sent, within a bound: no new
-    /// connection is accepted; the open ones are served as before while
-    /// calls keep coming, for at most [`STOP_GRACE`], until none has come for
-    /// [`STOP_QUIET`] since the stop began or the last call ended. Then a
-    /// call still being carried out is answered [`STOPPED_MID_CALL`], since
-    /// its host may have acted, and one that arrives after is answered
-    /// [`STOPPED`], having done nothing; the connections send what they
-    /// answered and close, within [`STOP_CLOSE`]. The socket goes last.
-    pub async fn stop(self) {
+    /// Stop, answering every call a client sends, within a bound:
+    ///
+    /// 1. No new connection is accepted. With none open, the rest is
+    ///    skipped.
+    /// 2. The open ones are served as before while calls keep coming, until
+    ///    none has been carried out or come for [`STOP_QUIET`], counted from
+    ///    the stop's start at the earliest, and for at most [`STOP_GRACE`].
+    /// 3. Then a call still being carried out is answered
+    ///    [`STOPPED_MID_CALL`], since its host may have acted, and every
+    ///    call that arrives on an open connection is answered [`STOPPED`],
+    ///    having done nothing, until none has come for [`STOP_QUIET`], and
+    ///    for at most [`STOP_CLOSE`].
+    /// 4. The connections send what they answered and close, within a
+    ///    further [`STOP_CLOSE`]. The socket goes last.
+    ///
+    /// So it takes at most [`STOP_GRACE`] and twice [`STOP_CLOSE`].
+    pub async fn stop(mut self) {
         self.shared.accepting.cancel();
+        if let Some(accepted) = self.accepted.take() {
+            let _ = accepted.await;
+        }
+        let all = u32::try_from(MAX_CONNECTIONS).unwrap_or(u32::MAX);
+        // `scripts/controls/admin-stop-none-open.row` switches this off.
+        if self.shared.open.available_permits() == MAX_CONNECTIONS {
+            self.shared.closing.cancel();
+            self.cancellation.cancel();
+            return;
+        }
         // A call a client sent just before is still to be read: the quiet
         // is counted from now at the earliest.
         self.shared.touch();
-        let started = tokio::time::Instant::now();
         // `scripts/controls/admin-stop-serves.row` switches this off.
-        while started.elapsed() < STOP_GRACE {
-            let quiet = self.shared.in_flight() == 0 && self.shared.since_last() >= STOP_QUIET;
-            if quiet {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        self.shared.settle(STOP_GRACE).await;
         self.shared.closing.cancel();
-        let answered = tokio::time::Instant::now();
-        while self.shared.in_flight() > 0 && answered.elapsed() < STOP_CLOSE {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        self.shared.touch();
+        // `scripts/controls/admin-stop-refuses-late.row` switches this off.
+        self.shared.settle(STOP_CLOSE).await;
         // The sessions end, each sending what its handlers answered first.
         self.cancellation.cancel();
-        let all = u32::try_from(MAX_CONNECTIONS).unwrap_or(u32::MAX);
         let _ = tokio::time::timeout(STOP_CLOSE, self.shared.open.acquire_many(all)).await;
     }
 }
@@ -494,6 +504,18 @@ impl Shared {
     fn touch(&self) {
         if let Ok(mut last) = self.last.lock() {
             *last = tokio::time::Instant::now();
+        }
+    }
+
+    /// Wait until no call has been carried out or come for [`STOP_QUIET`],
+    /// or `at_most` has passed.
+    async fn settle(&self, at_most: Duration) {
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < at_most {
+            if self.in_flight() == 0 && self.since_last() >= STOP_QUIET {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 }
@@ -620,7 +642,7 @@ fn serve_placed(private: &Path, host: Arc<dyn AdminHost>) -> Result<AdminServer,
     let listener = tokio::net::UnixListener::from_std(listener).map_err(io)?;
     let cancellation = CancellationToken::new();
     let shared = Arc::new(Shared::new());
-    tokio::spawn(accept(
+    let accepted = tokio::spawn(accept(
         listener,
         host,
         tools,
@@ -630,6 +652,7 @@ fn serve_placed(private: &Path, host: Arc<dyn AdminHost>) -> Result<AdminServer,
     Ok(AdminServer {
         socket,
         cancellation,
+        accepted: Some(accepted),
         shared,
         placed,
         bound,
@@ -649,7 +672,9 @@ async fn accept(
     let open = Arc::clone(&shared.open);
     loop {
         let accepted = tokio::select! {
+            biased;
             () = cancellation.cancelled() => return,
+            // `scripts/controls/admin-stop-accepting.row` switches this off.
             () = shared.accepting.cancelled() => return,
             accepted = listener.accept() => accepted,
         };
@@ -680,12 +705,15 @@ async fn accept(
                 // Stopping ends the session by its own token, so it sends
                 // what its handlers have answered before it closes.
                 let session = running.cancellation_token();
-                let ended = cancellation.clone();
-                tokio::spawn(async move {
-                    ended.cancelled().await;
-                    session.cancel();
-                });
-                let _ = running.waiting().await;
+                let waiting = running.waiting();
+                tokio::pin!(waiting);
+                tokio::select! {
+                    _ = &mut waiting => {}
+                    () = cancellation.cancelled() => {
+                        session.cancel();
+                        let _ = waiting.await;
+                    }
+                }
             }
         });
     }
@@ -780,6 +808,7 @@ impl ServerHandler for Handler {
             ));
         };
         let _counted = InFlight::new(&self.shared);
+        // `scripts/controls/admin-stopped-refused.row` switches this off.
         if self.shared.closing.is_cancelled() {
             return Ok(Reply::refused(STOPPED).into_result().into());
         }
@@ -1395,6 +1424,7 @@ mod tests {
                 took < STOP_GRACE + STOP_CLOSE + STOP_CLOSE + Duration::from_secs(1),
                 "the stop took {took:?}"
             );
+            assert!(took >= STOP_GRACE, "the call had its grace: {took:?}");
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(10), held)
                     .await
@@ -1404,6 +1434,114 @@ mod tests {
                 Reply::refused(STOPPED_MID_CALL)
             );
             assert!(host.calls.lock().expect("calls").is_empty());
+        });
+    }
+
+    /// A call sent on an open connection once a stopping server's grace is
+    /// over is answered that nothing was done, and never reaches the host.
+    #[test]
+    fn a_call_sent_once_the_grace_is_over_is_refused_and_does_nothing() {
+        crate::testing::on_codex_runtime(async {
+            let scratch = crate::state::TestScratch::new("admin-stop-late");
+            let private = private(&scratch);
+            let host = Arc::new(Held::new());
+            let server = serve(&private, host.clone()).expect("serve");
+            let (mut first, mut idle) = (client(&private).await, client(&private).await);
+            let right = Presented::new("dev", "right");
+            let approve = json!({"gate": "run:ship", "command_id": "c1"});
+            let (credential, arguments) = (right.clone(), approve.clone());
+            // Held past the grace, so the stop refuses calls once it is over.
+            let held = tokio::spawn(async move {
+                first
+                    .call("gate_approve", arguments, Some(&credential))
+                    .await
+            });
+            host.begun(1).await;
+            let stopping = tokio::spawn(server.stop());
+            // The other connection stays open through the grace, which is as
+            // long as a connection may say nothing in this crate's tests.
+            tokio::time::sleep(STOP_GRACE / 2).await;
+            assert_eq!(idle.tools().await.expect("tools").len(), TOOLS.len());
+            let patience = STOP_GRACE + Duration::from_secs(5);
+            let answered = tokio::time::timeout(patience, held)
+                .await
+                .expect("in time")
+                .expect("joined")
+                .expect("answered");
+            assert_eq!(answered, Reply::refused(STOPPED_MID_CALL));
+            // Sent now, on the other connection.
+            let late = tokio::time::timeout(
+                Duration::from_secs(10),
+                idle.call("gate_reject", approve, Some(&right)),
+            )
+            .await
+            .expect("in time")
+            .expect("the late call was answered");
+            assert_eq!(late, Reply::refused(STOPPED));
+            assert_eq!(host.begun.available_permits(), 0, "no later call began");
+            tokio::time::timeout(Duration::from_secs(10), stopping)
+                .await
+                .expect("stopped in time")
+                .expect("stopped");
+            assert!(host.calls.lock().expect("calls").is_empty());
+        });
+    }
+
+    /// Once a server is stopping it takes no new connection: a client finds
+    /// nothing serving there, while the open connections are still served.
+    #[test]
+    fn a_stopping_server_takes_no_new_connection() {
+        crate::testing::on_codex_runtime(async {
+            let scratch = crate::state::TestScratch::new("admin-stop-accept");
+            let private = private(&scratch);
+            let host = Arc::new(Held::new());
+            let server = serve(&private, host.clone()).expect("serve");
+            let mut first = client(&private).await;
+            let right = Presented::new("dev", "right");
+            let held = tokio::spawn(async move {
+                first
+                    .call(
+                        "gate_approve",
+                        json!({"gate": "run:ship", "command_id": "c1"}),
+                        Some(&right),
+                    )
+                    .await
+            });
+            host.begun(1).await;
+            let stopping = tokio::spawn(server.stop());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let refused = AdminClient::connect(&private).await.expect("connect");
+            assert!(refused.is_none(), "a stopping server took a connection");
+            host.release.add_permits(1);
+            let answered = tokio::time::timeout(Duration::from_secs(10), held)
+                .await
+                .expect("in time")
+                .expect("joined")
+                .expect("answered");
+            assert_eq!(answered, Reply::Done(json!({"ok": true})));
+            tokio::time::timeout(Duration::from_secs(10), stopping)
+                .await
+                .expect("stopped in time")
+                .expect("stopped");
+        });
+    }
+
+    /// A server with no connection open stops at once, with no grace to
+    /// wait out.
+    #[test]
+    fn a_server_with_no_connection_stops_at_once() {
+        crate::testing::on_codex_runtime(async {
+            let scratch = crate::state::TestScratch::new("admin-stop-idle");
+            let private = private(&scratch);
+            let server = serve(&private, Arc::new(Held::new())).expect("serve");
+            let began = tokio::time::Instant::now();
+            server.stop().await;
+            let took = began.elapsed();
+            assert!(took < STOP_QUIET, "the stop took {took:?}");
+            assert!(
+                std::fs::symlink_metadata(private.join(SOCKET_NAME)).is_err(),
+                "a stopped server left its socket"
+            );
         });
     }
 

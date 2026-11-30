@@ -64,8 +64,18 @@ pub(crate) fn refused_credential(user: &str) -> String {
 /// The server this process serves, until [`stop`].
 static SERVED: std::sync::Mutex<Option<AdminServer>> = std::sync::Mutex::new(None);
 
+/// Stop the server this process serves at once, removing its socket: a call
+/// in flight goes unanswered. For a process told to stop now.
+pub(crate) fn stop_now() {
+    let served = SERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    drop(served);
+}
+
 /// Stop the server this process serves, removing its socket: as the process
-/// exits, however it exits. Every call a client has sent is answered first,
+/// exits, however it exits. Every call a client sends is answered first,
 /// within [`atomic_core::admin::AdminServer::stop`]'s bound.
 pub(crate) async fn stop() {
     let served = SERVED
