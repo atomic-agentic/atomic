@@ -121,6 +121,20 @@ bill of materials.
 - Use: the V8 JavaScript engine, linked into the `atomic` binary as the
   prebuilt static library [`deps/v8.toml`](deps/v8.toml) pins.
 
+## Codex's WebSocket dependencies
+
+Codex uses [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite)
+0.28.0 for asynchronous WebSocket connections. The
+[fork](https://github.com/openai-oss-forks/tokio-tungstenite) is licensed
+under MIT. Copyright (c) 2017 Daniel Abramov and Alexey Galakhov.
+
+Its protocol implementation is
+[tungstenite](https://github.com/snapview/tungstenite-rs) 0.27.0. The
+[fork](https://github.com/openai-oss-forks/tungstenite-rs) is licensed
+under MIT or Apache-2.0. The MIT notice credits Alexey Galakhov, 2017,
+and Jason Housley, 2016.
+Both fork revisions are recorded in [the fork manifest](deps/forks.toml).
+
 ## Codex's terminal client
 
 - Upstream: <https://github.com/openai/codex> (`codex-rs/tui`, the crate
