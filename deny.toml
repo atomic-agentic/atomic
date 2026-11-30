@@ -107,8 +107,9 @@ deny = [
     # other crate reaches it through the DurableRuntime trait, so the engine
     # can be replaced behind it.
     { crate = "durare", wrappers = ["atomic-agentic-durable"], reason = "reached only through atomic-durable's DurableRuntime" },
-    # Codex's terminal client and its non-interactive mode are linked only
-    # behind atomic-core, like the rest of Codex.
+    # These Codex crates have atomic-core as their only direct parent.
+    # scripts/check-codex-boundary.py checks workspace dependencies on the
+    # rest of Codex, whose crates also depend on one another.
     { crate = "codex-tui", wrappers = ["atomic-agentic-core"], reason = "Codex is reached only through atomic-core" },
     { crate = "codex-exec", wrappers = ["atomic-agentic-core"], reason = "Codex is reached only through atomic-core" },
 ]

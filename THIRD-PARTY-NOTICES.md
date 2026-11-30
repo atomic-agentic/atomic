@@ -275,3 +275,23 @@ included in release archives under `licenses/console/`; the SBOM lists each
 package at the version the build recorded. The build's other npm dependencies
 are contributor tooling, pinned in `console/package-lock.json`, and nothing of
 them is in the binary.
+
+## Renderer test fixtures
+
+The captured renderer graph and the fixture bundle under
+`crates/atomic/tests/fixtures/renderer/` include these npm packages.
+Their versions are pinned in `atomal/deno.lock`.
+
+| Package | Version | License | Upstream |
+| --- | --- | --- | --- |
+| react (including the JSX runtime) | 19.2.0 | MIT | https://github.com/facebook/react |
+| react-reconciler | 0.33.0 | MIT | https://github.com/facebook/react |
+| scheduler | 0.27.0 | MIT | https://github.com/facebook/react |
+| zod | 4.1.12 | MIT | https://github.com/colinhacks/zod |
+| @noble/hashes | 2.0.1 | MIT | https://github.com/paulmillr/noble-hashes |
+
+React, react-reconciler and scheduler are copyright (c) Meta Platforms, Inc.
+and affiliates. Zod is copyright (c) 2025 Colin McDonnell. Noble Hashes is
+copyright (c) 2022 Paul Miller. The MIT License text above applies to these
+packages. The fixtures retain the upstream license notices in the captured
+sources.
