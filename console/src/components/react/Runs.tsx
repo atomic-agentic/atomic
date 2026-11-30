@@ -84,7 +84,11 @@ function RunDetail({ path }: { path: string }) {
   const loaded = usePolled([path]);
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The run could not be read: {loaded.message}</p>;
-  const run = loaded.value[0] as RunShown;
+  return <RunDetailView run={loaded.value[0] as RunShown} />;
+}
+
+/** One run's page, from its `atomic runs show --json` document. */
+export function RunDetailView({ run }: { run: RunShown }) {
   const gates = run.gates as Gate[];
   return (
     <div className="stack-12" data-run-detail={run.run}>
@@ -162,8 +166,12 @@ function RunTimeline({ path }: { path: string }) {
   const loaded = usePolled([path]);
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The run could not be read: {loaded.message}</p>;
-  const run = loaded.value[0] as RunShown;
-  const line = timeline(run, Date.now());
+  return <RunTimelineView run={loaded.value[0] as RunShown} now={Date.now()} />;
+}
+
+/** One run's timeline at `now`, from its `atomic runs show --json` document. */
+export function RunTimelineView({ run, now }: { run: RunShown; now: number }) {
+  const line = timeline(run, now);
   return (
     <div className="stack-12" data-timeline={run.run}>
       <header className="screen-header">
@@ -218,7 +226,11 @@ function TimelineList() {
   const loaded = usePolled(['/api/v0/runs']);
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The runs could not be read: {loaded.message}</p>;
-  const runs = loaded.value[0] as RunListed[];
+  return <TimelineListView runs={loaded.value[0] as RunListed[]} />;
+}
+
+/** The runs to pick a timeline of. */
+export function TimelineListView({ runs }: { runs: RunListed[] }) {
   return (
     <>
       <header className="screen-header"><div className="screen-heading"><h1>Timeline</h1></div></header>
@@ -242,10 +254,15 @@ function RunsList() {
   const loaded = usePolled(['/api/v0/runs']);
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The runs could not be read: {loaded.message}</p>;
+  return <RunsListView runs={loaded.value[0] as RunListed[]} />;
+}
+
+/** The project's runs, the newest first. */
+export function RunsListView({ runs }: { runs: RunListed[] }) {
   return (
     <>
       <header className="screen-header"><div className="screen-heading"><h1>Runs</h1></div></header>
-      <section className="console-panel run-list" aria-label="Run records"><RunRows runs={loaded.value[0] as RunListed[]} /></section>
+      <section className="console-panel run-list" aria-label="Run records"><RunRows runs={runs} /></section>
     </>
   );
 }
@@ -255,6 +272,11 @@ function Overview() {
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The project's records could not be read: {loaded.message}</p>;
   const [gates, parks, runs] = loaded.value as [Gate[], Park[], RunListed[]];
+  return <OverviewView gates={gates} parks={parks} runs={runs} />;
+}
+
+/** What waits for a person, and the recent runs. */
+export function OverviewView({ gates, parks, runs }: { gates: Gate[]; parks: Park[]; runs: RunListed[] }) {
   const waiting = decisionView(gates, parks).waiting;
   return (
     <div className="overview-workspace">

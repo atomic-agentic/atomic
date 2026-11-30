@@ -1,0 +1,1 @@
+deno-confined-hosts|crates/atomic-core/src/deno.rs|    if let Some(host) = declaration.network.first() {|    if let Some(host) = None::<&String> { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_script_that_declares_hosts_is_not_confined_without_its_network

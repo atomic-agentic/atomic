@@ -1,0 +1,1 @@
+deno-lockfile-version|crates/atomic-core/src/deno.rs|_ => return Err(unknown_lockfile_version(path, version)),|_ => return Ok(()), // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_lockfile_naming_a_package_outside_the_cache_is_refused

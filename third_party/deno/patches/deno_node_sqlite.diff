@@ -1,0 +1,234 @@
+diff --git a/deno_node_sqlite/Cargo.toml b/deno_node_sqlite/Cargo.toml
+index cfcbe8e..0ad340e 100644
+--- a/deno_node_sqlite/Cargo.toml
++++ b/deno_node_sqlite/Cargo.toml
+@@ -45,11 +45,10 @@ version = "=0.7.1"
+ version = "0.119.0"
+ 
+ [dependencies.rusqlite]
+-version = "0.40.0"
++version = "0.41.1"
+ features = [
+     "unlock_notify",
+     "bundled",
+-    "session",
+     "modern_sqlite",
+     "limits",
+     "backup",
+diff --git a/deno_node_sqlite/database.rs b/deno_node_sqlite/database.rs
+index 921a85c..7fee38d 100644
+--- a/deno_node_sqlite/database.rs
++++ b/deno_node_sqlite/database.rs
+@@ -1039,7 +1039,7 @@ impl DatabaseSync {
+         // connection. Taking it first prevents stale Session objects from
+         // deleting or using it after the connection is reopened.
+         unsafe {
+-          libsqlite3_sys::sqlite3session_delete(ptr);
++          crate::session_stub::sqlite3session_delete(ptr);
+         }
+       }
+     }
+@@ -1434,7 +1434,7 @@ impl DatabaseSync {
+     unsafe extern "C" fn conflict_handler(
+       p_ctx: *mut c_void,
+       e_conflict: i32,
+-      _: *mut libsqlite3_sys::sqlite3_changeset_iter,
++      _: *mut crate::session_stub::sqlite3_changeset_iter,
+     ) -> i32 {
+       #[allow(
+         clippy::undocumented_unsafe_blocks,
+@@ -1454,7 +1454,7 @@ impl DatabaseSync {
+             .unwrap_or_else(|| v8::undefined(tc_scope).into());
+           if tc_scope.has_caught() {
+             tc_scope.rethrow();
+-            return libsqlite3_sys::SQLITE_CHANGESET_ABORT;
++            return crate::session_stub::SQLITE_CHANGESET_ABORT;
+           }
+ 
+           const INVALID_VALUE: i32 = -1;
+@@ -1464,12 +1464,12 @@ impl DatabaseSync {
+ 
+           let value = ret
+             .int32_value(tc_scope)
+-            .unwrap_or(libsqlite3_sys::SQLITE_CHANGESET_ABORT);
++            .unwrap_or(crate::session_stub::SQLITE_CHANGESET_ABORT);
+ 
+           return value;
+         }
+ 
+-        libsqlite3_sys::SQLITE_CHANGESET_ABORT
++        crate::session_stub::SQLITE_CHANGESET_ABORT
+       }
+     }
+ 
+@@ -1554,7 +1554,7 @@ impl DatabaseSync {
+     // length is correct. `ctx` is stack allocated and its lifetime is
+     // longer than the call to `sqlite3changeset_apply()`.
+     unsafe {
+-      let r = libsqlite3_sys::sqlite3changeset_apply(
++      let r = crate::session_stub::sqlite3changeset_apply(
+         raw_handle,
+         changeset.len() as i32,
+         changeset.as_ptr() as *mut _,
+@@ -1681,7 +1681,7 @@ impl DatabaseSync {
+     let mut raw_session = std::ptr::null_mut();
+     // SAFETY: `z_db` points to a valid c-string.
+     let r = unsafe {
+-      libsqlite3_sys::sqlite3session_create(
++      crate::session_stub::sqlite3session_create(
+         raw_handle,
+         z_db.as_ptr() as *const _,
+         &mut raw_session,
+@@ -1696,7 +1696,7 @@ impl DatabaseSync {
+     let r =
+       // SAFETY: `z_table` points to a valid c-string and `raw_session`
+       // is a valid session handle.
+-      unsafe { libsqlite3_sys::sqlite3session_attach(raw_session, z_table) };
++      unsafe { crate::session_stub::sqlite3session_attach(raw_session, z_table) };
+ 
+     if r != libsqlite3_sys::SQLITE_OK {
+       return Err(SqliteError::SessionCreateFailed);
+diff --git a/deno_node_sqlite/lib.rs b/deno_node_sqlite/lib.rs
+index e36d9f4..8926373 100644
+--- a/deno_node_sqlite/lib.rs
++++ b/deno_node_sqlite/lib.rs
+@@ -4,6 +4,9 @@ mod backup;
+ mod database;
+ mod lru_cache;
+ mod session;
++// atomic: SQLite sessions need libsqlite3-sys's `session` feature, which
++// needs bindgen and libclang at build time; these stand-ins refuse instead.
++mod session_stub;
+ mod sql_tag_store;
+ mod statement;
+ mod validators;
+diff --git a/deno_node_sqlite/session.rs b/deno_node_sqlite/session.rs
+index 00e5a72..395acb0 100644
+--- a/deno_node_sqlite/session.rs
++++ b/deno_node_sqlite/session.rs
+@@ -94,7 +94,7 @@ pub struct Session {
+   pub(crate) sessions: Rc<RefCell<Vec<InnerSessionPtr>>>,
+ }
+ 
+-pub(crate) type InnerSessionPtr = Rc<Cell<Option<*mut ffi::sqlite3_session>>>;
++pub(crate) type InnerSessionPtr = Rc<Cell<Option<*mut crate::session_stub::sqlite3_session>>>;
+ 
+ // SAFETY: we're sure this can be GCed
+ unsafe impl GarbageCollected for Session {
+@@ -127,7 +127,7 @@ impl Session {
+     // Safety: `ptr` is a valid session. Double free is prevented by taking
+     // the pointer from `inner` before deleting it.
+     unsafe {
+-      ffi::sqlite3session_delete(ptr);
++      crate::session_stub::sqlite3session_delete(ptr);
+     }
+ 
+     Ok(())
+@@ -164,7 +164,7 @@ impl Session {
+     }
+     let ptr = self.inner.get().ok_or(SqliteError::SessionClosed)?;
+ 
+-    session_buffer_op(ptr, ffi::sqlite3session_changeset)
++    session_buffer_op(ptr, crate::session_stub::sqlite3session_changeset)
+   }
+ 
+   // Similar to the method above, but generates a more compact patchset.
+@@ -177,14 +177,14 @@ impl Session {
+     }
+     let ptr = self.inner.get().ok_or(SqliteError::SessionClosed)?;
+ 
+-    session_buffer_op(ptr, ffi::sqlite3session_patchset)
++    session_buffer_op(ptr, crate::session_stub::sqlite3session_patchset)
+   }
+ }
+ 
+ fn session_buffer_op(
+-  s: *mut ffi::sqlite3_session,
++  s: *mut crate::session_stub::sqlite3_session,
+   f: unsafe extern "C" fn(
+-    *mut ffi::sqlite3_session,
++    *mut crate::session_stub::sqlite3_session,
+     *mut i32,
+     *mut *mut c_void,
+   ) -> i32,
+diff --git a/deno_node_sqlite/session_stub.rs b/deno_node_sqlite/session_stub.rs
+new file mode 100644
+index 0000000..caac567
+--- /dev/null
++++ b/deno_node_sqlite/session_stub.rs
+@@ -0,0 +1,75 @@
++// atomic: stand-ins for SQLite's session extension.
++//
++// libsqlite3-sys only declares these when its `session` feature is on, and
++// that feature runs bindgen (libclang) at build time. Without it the session
++// extension is not compiled into SQLite, so every entry point here reports
++// SQLITE_ERROR and node:sqlite's createSession() and applyChangeset() fail
++// with an error instead of working.
++#![allow(non_camel_case_types, clippy::missing_safety_doc)]
++
++use std::ffi::c_char;
++use std::ffi::c_int;
++use std::ffi::c_void;
++
++use rusqlite::ffi::sqlite3;
++use rusqlite::ffi::SQLITE_ERROR;
++
++#[repr(C)]
++pub struct sqlite3_session {
++  _private: [u8; 0],
++}
++
++#[repr(C)]
++pub struct sqlite3_changeset_iter {
++  _private: [u8; 0],
++}
++
++pub const SQLITE_CHANGESET_ABORT: c_int = 2;
++
++pub unsafe extern "C" fn sqlite3session_create(
++  _db: *mut sqlite3,
++  _z_db: *const c_char,
++  pp_session: *mut *mut sqlite3_session,
++) -> c_int {
++  // SAFETY: the caller passes a valid out pointer.
++  unsafe { *pp_session = std::ptr::null_mut() };
++  SQLITE_ERROR
++}
++
++pub unsafe extern "C" fn sqlite3session_attach(
++  _s: *mut sqlite3_session,
++  _z_tab: *const c_char,
++) -> c_int {
++  SQLITE_ERROR
++}
++
++pub unsafe extern "C" fn sqlite3session_delete(_s: *mut sqlite3_session) {}
++
++pub unsafe extern "C" fn sqlite3session_changeset(
++  _s: *mut sqlite3_session,
++  _pn: *mut c_int,
++  _pp: *mut *mut c_void,
++) -> c_int {
++  SQLITE_ERROR
++}
++
++pub unsafe extern "C" fn sqlite3session_patchset(
++  _s: *mut sqlite3_session,
++  _pn: *mut c_int,
++  _pp: *mut *mut c_void,
++) -> c_int {
++  SQLITE_ERROR
++}
++
++pub unsafe extern "C" fn sqlite3changeset_apply(
++  _db: *mut sqlite3,
++  _n: c_int,
++  _p: *mut c_void,
++  _x_filter: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int>,
++  _x_conflict: Option<
++    unsafe extern "C" fn(*mut c_void, c_int, *mut sqlite3_changeset_iter) -> c_int,
++  >,
++  _ctx: *mut c_void,
++) -> c_int {
++  SQLITE_ERROR
++}

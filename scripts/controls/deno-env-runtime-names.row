@@ -1,0 +1,1 @@
+deno-env-runtime-names|crates/atomic-core/src/deno.rs|RUNTIME_ENV_NAMES.contains(&upper.as_str())|false /* CONTROL_OFF */|-p atomic-agentic-core --lib -- deno::tests::variables_that_reach_the_runtime_cannot_be_declared

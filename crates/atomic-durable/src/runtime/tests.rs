@@ -1305,6 +1305,44 @@ async fn a_project_lists_its_own_runs_newest_first(database: Database) {
         // Creation times a millisecond apart, so the order is theirs.
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // A run recorded for no project, after both projects' stores opened,
+    // is a runtime for no project's: neither project lists it.
+    let mut none = Durare::open_for_none(&database, None, DEFAULT_VERSION)
+        .await
+        .expect("an engine for no project");
+    none.register("quick", |_ctx: DurareContext, (): ()| async move { Ok(()) });
+    none.launch().await.expect("launch");
+    let projectless = unique("projectless");
+    none.start("quick", &projectless, ()).await.expect("start");
+    none.result::<()>(&projectless).await.expect("finished");
+    for rt in [&mine, &theirs] {
+        let all: Vec<String> = rt
+            .own_runs_newest(100)
+            .await
+            .expect("listed")
+            .into_iter()
+            .map(|(key, _)| key.id)
+            .collect();
+        assert!(
+            !all.contains(&projectless),
+            "a run of no project was listed"
+        );
+    }
+    let of_none: Vec<String> = none
+        .own_runs_newest(100)
+        .await
+        .expect("listed")
+        .into_iter()
+        .map(|(key, _)| key.id)
+        .collect();
+    assert_eq!(
+        of_none,
+        std::slice::from_ref(&projectless),
+        "the runtime for no project lists its own"
+    );
+    none.shutdown(Duration::from_secs(5))
+        .await
+        .expect("shutdown");
     let listed: Vec<String> = mine
         .own_runs_newest(10)
         .await

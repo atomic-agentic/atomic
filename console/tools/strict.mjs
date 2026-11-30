@@ -24,7 +24,6 @@ export const ALLOWED_URLS = [
   { file: /^_astro\/client\.[A-Za-z0-9_-]+\.js$/, url: 'http://www.w3.org/XML/1998/namespace', reason: 'the XML namespace name React DOM sets xml: attributes in' },
   { file: /^_astro\/client\.[A-Za-z0-9_-]+\.js$/, url: 'https://react.dev/errors/', reason: 'the start of the link React prints in a production error message' },
   { file: /^favicon\.svg$/, url: 'http://www.w3.org/2000/svg', reason: 'the icon\'s xmlns, the SVG namespace name' },
-  { file: /^config\/index\.html$/, url: 'http://127.0.0.1:11434/v1', reason: 'sample configuration text, a loopback model endpoint shown as text' },
 ];
 
 /** Attributes whose value the browser loads or navigates to. */
