@@ -2,7 +2,7 @@
 
 The local web console `atomic serve` serves on loopback: an Astro static site
 with React islands, built ahead of time and embedded in the atomic binary.
-The Overview and Runs screens show the project's own runs, and the Decisions
+The Overview, Runs and Timeline screens show the project's own runs, and the Decisions
 screen its gates, questions and parked runs,
 read in the browser from the console's API with the tab's session, and decides
 them there through the API where the console can (see the CLI reference,
@@ -38,11 +38,12 @@ you work on them.
 | Atoms and workflows | `/atoms/` | Select a definition and inspect its workflow steps or atom permissions |
 | Evals | `/evals/` | Inspect an atom's report and compare failed assertions with actual output |
 | Configuration | `/config/` | Switch profiles, search settings and expand the source explanation |
-| Traces | `/traces/`, `/traces/<trace>/` | Select a trace and span; follow the link back to its run |
+| Timeline | `/timeline/`, `/timeline/?run=<id>` | See a run's steps and turns on a time axis from their recorded start and finish, each execution's start, and what a recovered execution reused, from the project's own records |
 
 The islands are `Runs`, `Decisions` and `ProfileSelect` in
 `src/components/react/`; `src/lib/runs-view.ts` turns what the API answers
-into the Runs screens' rows, and `tests/fixtures/run.json` holds a run in the
+into the Runs screens' rows, `src/lib/timeline.ts` into the timeline's bars
+and recovery points, and `tests/fixtures/run.json` holds a run in the
 shape `atomic runs show --json` prints.
 `src/lib/session.ts` keeps the tab's page key and asks the API with it;
 `src/lib/decision-view.ts` turns what the API answers into the Decisions
