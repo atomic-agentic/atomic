@@ -1609,7 +1609,7 @@ pub async fn person_shell_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use crate::testing::stock::ApprovalKind;
     #[cfg(unix)]
     use crate::testing::stock::StockClient;
@@ -2632,7 +2632,7 @@ mod tests {
     const TOUCH: &str = "touch approved.txt";
 
     /// A patch, run as a command, that Codex applies as a file change.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     const PATCH: &str = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: approved.txt\n+hi\n*** End Patch\nEOF\n";
 
     /// A model that calls `exec_command` with `arguments`, and once it has
@@ -2695,7 +2695,7 @@ mod tests {
 
     /// A stock client following the thread named `name` of the project at
     /// `state`, attached by the project's link, and the thread's id.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn follower(state: &Path, name: &str) -> (StockClient, String) {
         let link = state.join(APP_SERVER_LINK);
         crate::testing::stock::wait_for(&link).await;
@@ -2705,7 +2705,7 @@ mod tests {
     }
 
     /// The outcome of the first tool call that reached `model`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn call_outcome(model: &FakeModel) -> String {
         model
             .requests()
@@ -2720,7 +2720,7 @@ mod tests {
     /// finds a running atom's thread, reads its transcript, and answers the
     /// approval its command waits on; the turn goes on with that answer.
     /// atomic's own client leaves the approval to it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_stock_client_reads_an_attended_atoms_thread_and_answers_its_approval() {
         crate::testing::on_codex_runtime(async {
@@ -2773,7 +2773,7 @@ mod tests {
     /// A file change an attended atom's turn asks to make, even one inside
     /// its workspace, is refused before any client is asked: the model hears
     /// why, the turn goes on, and nothing is written.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_attended_atoms_file_change_is_refused_before_anyone_is_asked() {
         crate::testing::on_codex_runtime(async {
@@ -2800,7 +2800,7 @@ mod tests {
     /// A command whose call asks to leave the sandbox, or for more than it,
     /// is refused by atomic before any client is asked: the model hears
     /// why, and the stock client following the thread is never asked.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_call_past_the_sandbox_is_refused_before_anyone_is_asked() {
         crate::testing::on_codex_runtime(async {
@@ -2831,7 +2831,7 @@ mod tests {
     /// taken from a client for an atom's thread: an approval for the rest
     /// of the session, a rule to keep or a network rule is refused, and no
     /// rule is written.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_client_may_approve_an_atoms_command_once_only() {
         use codex_app_server_protocol::{
@@ -3052,7 +3052,7 @@ mod tests {
     /// Two calls under one call id in one response are both refused before
     /// anyone is asked, whichever asks past the sandbox, in either order;
     /// under distinct ids only the one past it is.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn calls_sharing_an_id_are_refused_before_anyone_is_asked() {
         crate::testing::on_codex_runtime(async {
@@ -3176,7 +3176,7 @@ mod tests {
     /// An attended turn waits for an answer no longer than atomic's bound
     /// when its atom sets no time limit: with nobody attached, it ends, and
     /// says why.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_attended_turn_nobody_answers_ends_at_atomics_bound() {
         crate::testing::on_codex_runtime(async {
@@ -3198,7 +3198,7 @@ mod tests {
     /// An attended turn runs only on the server the project's link names,
     /// where a person's client finds it; elsewhere it is refused before the
     /// model is called.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_attended_turn_on_a_server_the_link_does_not_name_is_refused() {
         crate::testing::on_codex_runtime(async {
@@ -3213,20 +3213,21 @@ mod tests {
         });
     }
 
-    /// Off Linux an attended turn is refused before the model is called,
-    /// saying why: there an atom's command could reach the app-server's
-    /// socket and answer the approval itself. The attended tests above run
-    /// on Linux only; this one shows the refusal where they do not.
-    #[cfg(all(unix, not(target_os = "linux")))]
+    /// Elsewhere than Linux and macOS an attended turn is refused before
+    /// the model is called, saying why: there an atom's command could reach
+    /// the app-server's socket and answer the approval itself. The attended
+    /// tests above run on Linux and macOS; this one shows the refusal where
+    /// they do not.
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     #[test]
-    fn an_attended_turn_off_linux_is_refused_before_the_model_is_called() {
+    fn an_attended_turn_elsewhere_is_refused_before_the_model_is_called() {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-platform");
             let model = command_caller(TOUCH).await;
             let refused = attended_turn(&state, guard, &model, "check · run-7")
                 .await
                 .expect("the turn's task")
-                .expect_err("an attended turn off Linux");
+                .expect_err("an attended turn elsewhere");
             assert_eq!(refused.to_string(), ATTENDED_PLATFORM);
             assert_eq!(model.calls(), 0);
         });
@@ -3251,12 +3252,13 @@ mod tests {
         }
     }
 
-    /// Attended atoms run on Linux only, where no atom's command can reach
-    /// the app-server's socket.
+    /// Attended atoms run on Linux and macOS only, where no atom's command
+    /// can reach the app-server's socket.
     #[test]
-    fn attended_atoms_run_on_linux_only() {
+    fn attended_atoms_run_on_linux_and_macos_only() {
         assert!(attended_runs_on("linux"));
-        for os in ["macos", "windows", "freebsd", ""] {
+        assert!(attended_runs_on("macos"));
+        for os in ["windows", "freebsd", "ios", "Linux", "macOS", ""] {
             assert!(!attended_runs_on(os), "{os}");
         }
     }
@@ -3282,7 +3284,7 @@ mod tests {
     /// An attended turn whose sandbox denies nothing is refused before the
     /// model is called: Codex would offer its refused commands a run
     /// outside the sandbox.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_attended_turn_whose_sandbox_denies_nothing_is_refused() {
         crate::testing::on_codex_runtime(async {

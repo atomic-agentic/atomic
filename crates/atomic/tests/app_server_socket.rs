@@ -11,10 +11,15 @@
 //! can, connects to none of them:
 //! it cannot even look the socket up, and with the network off, as here,
 //! Codex's filter refuses every connection besides.
+//! On macOS Codex's Seatbelt policy denies that directory, every connection
+//! into it and atomic's private state, and refuses each with EPERM.
 //! Needs Codex's Linux sandbox (the `sandbox-tests` feature, under
-//! `scripts/dev.sh` with `ATOMIC_DEV_SANDBOX=on`).
+//! `scripts/dev.sh` with `ATOMIC_DEV_SANDBOX=on`), or Seatbelt on macOS.
 
-#![cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "sandbox-tests"
+))]
 #![allow(clippy::unwrap_used)]
 
 mod support;
@@ -169,18 +174,25 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
             .unwrap();
         assert_eq!(answer, "Done.");
         let output = std::fs::read_to_string(&seen).expect("the command ran");
+        // On macOS Seatbelt refuses each look and each connection with
+        // EPERM.
+        let (masked, filtered) = if cfg!(target_os = "macos") {
+            (libc::EPERM, libc::EPERM)
+        } else {
+            (libc::EACCES, libc::EPERM)
+        };
         // The mask: through the link or by its own path, the socket is in a
         // directory the command may not search.
         for path in [&advertised, &named, &real] {
-            let unseen = format!("unseen {} {}", path.display(), libc::EACCES);
+            let unseen = format!("unseen {} {masked}", path.display());
             assert!(output.contains(&unseen), "{unseen}: {output}");
         }
         // Entering that directory is refused the same way, and with the
         // network off Codex's filter refuses every connection besides.
-        let entered = format!("refused {} {}", real.display(), libc::EACCES);
+        let entered = format!("refused {} {masked}", real.display());
         assert!(output.contains(&entered), "{entered}: {output}");
         for link in [&advertised, &named] {
-            let connected = format!("refused {} {}", link.display(), libc::EPERM);
+            let connected = format!("refused {} {filtered}", link.display());
             assert!(output.contains(&connected), "{connected}: {output}");
         }
         assert!(
@@ -316,7 +328,14 @@ fn an_approved_command_runs_in_the_atoms_sandbox() {
             .await;
         assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
         let outcome = call_outcome(&model);
-        assert!(outcome.contains("Read-only file system"), "{outcome}");
+        // Refused as bubblewrap's read-only mount refuses it, or, on macOS,
+        // as Seatbelt does.
+        let refused = if cfg!(target_os = "macos") {
+            "Operation not permitted"
+        } else {
+            "Read-only file system"
+        };
+        assert!(outcome.contains(refused), "{outcome}");
         assert!(dir.join("project/inside.txt").exists(), "{outcome}");
         assert!(
             !outside.exists(),

@@ -440,8 +440,8 @@ any other way. The whole path to the socket must fit in 107 bytes, so a long
 
 A Codex atom's turn asks for approvals only when the atom declares
 `approvals: attended` (see [atom files](atom-files.md#configuration)), on
-Linux only: elsewhere an exec atom's commands run unconfined and could reach
-the socket and answer, so an attended turn is refused there. Attended covers
+Linux and macOS only, where no atom's command can reach the socket: elsewhere
+atomic has not shown that, so an attended turn is refused there. Attended covers
 commands only. Its thread asks before each command that Codex's own rules do
 not allow, and the turn waits until a client following the thread answers:
 atomic's own connection leaves those approvals alone. Under Codex's
@@ -472,8 +472,8 @@ An approval never takes a command out of the atom's sandbox, or gives it more:
   sandbox refused; an attended turn whose sandbox denies nothing is refused.
 
 An unattended atom, the default, never asks. Any process of the same user
-that reaches the socket can answer an attended atom's approval: on Linux no
-atom's command can, but your own other processes can. Gate decisions are not
+that reaches the socket can answer an attended atom's approval: on Linux and
+macOS no atom's command can, but your own other processes can. Gate decisions are not
 made there, and need atomic-admin's human credential.
 
 ### The local console

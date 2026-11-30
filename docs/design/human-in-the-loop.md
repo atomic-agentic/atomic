@@ -46,13 +46,13 @@ twice, and it takes from a client only an approval of that one command, a
 refusal or a cancellation. An
 approved command then runs in the atom's sandbox, which always denies
 atomic's private state, so Codex offers no unconfined retry; an attended turn
-without a denial is refused. Attended atoms run on Linux only, where no
-atom's command can reach the socket, and only on the server the project's
+without a denial is refused. Attended atoms run on Linux and macOS only, where
+no atom's command can reach the socket, and only on the server the project's
 link names; an attended turn waits an hour at most when its budget sets no
 time limit. The commands of a Codex atom's turn cannot
-reach the socket, which Codex's sandbox hides, nor on Linux can an exec atom's
-commands, which run under the same sandbox helper; on macOS an exec atom's
-commands run unconfined and can. Codex's
+reach the socket, which Codex's sandbox hides, nor can an exec atom's
+commands, which run under the same sandbox helper on Linux and under Seatbelt,
+with the same directory hidden, on macOS. Codex's
 app-server cannot share one instance between an in-process client and a
 listener, so atomic does not use its in-process entry point. atomic is the
 server's host, through a small hook in atomic's Codex fork: it hands the server
