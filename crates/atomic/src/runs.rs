@@ -353,6 +353,11 @@ pub struct ServeArgs {
     /// serve the console alone instead of refusing.
     #[arg(skip)]
     pub bare: bool,
+    /// Started as bare `atomic` on a terminal in a directory with no
+    /// manifest: that directory, whose state it serves as a project's,
+    /// keyed by the directory, so its client's session works there.
+    #[arg(skip)]
+    pub directory: Option<PathBuf>,
 }
 
 impl ServeArgs {
@@ -367,6 +372,17 @@ impl ServeArgs {
             no_console: false,
             console_addr: None,
             bare: true,
+            directory: None,
+        }
+    }
+
+    /// What bare `atomic` on a terminal in `directory`, which has no
+    /// manifest, serves with: as [`ServeArgs::bare`], for that directory's
+    /// state.
+    pub fn bare_in(directory: PathBuf) -> Self {
+        Self {
+            directory: Some(directory),
+            ..Self::bare()
         }
     }
 }
@@ -1021,7 +1037,7 @@ pub async fn resume(
 
 /// The signals that stop a foreground server, listened for from the start
 /// so that none is missed between the first and the second.
-struct Signals {
+pub(crate) struct Signals {
     #[cfg(unix)]
     streams: Vec<(&'static str, tokio::signal::unix::Signal)>,
 }
@@ -1030,7 +1046,7 @@ impl Signals {
     /// Each stop signal this process does not ignore. One it inherited as
     /// ignored, as under `nohup` or for a shell's background job, stays
     /// ignored: registering a handler would replace that.
-    fn new() -> anyhow::Result<Self> {
+    pub(crate) fn new() -> anyhow::Result<Self> {
         #[cfg(unix)]
         {
             use atomic_exec::process::{StopSignal, ignored};
@@ -1053,7 +1069,7 @@ impl Signals {
     }
 
     /// The next one.
-    async fn next(&mut self) -> &'static str {
+    pub(crate) async fn next(&mut self) -> &'static str {
         #[cfg(unix)]
         {
             if self.streams.is_empty() {
@@ -1209,7 +1225,11 @@ pub async fn serve(
     // A step that has waited its limit for room is set aside, and keeps
     // trying, rather than stopping serve or waiting for a restart.
     atomic_core::runtime::keep_trying_past_the_limit();
-    let state = state(project)?;
+    let state = match &args.directory {
+        // Refused before this when too broad to work in (see `too_broad`).
+        Some(directory) => ProjectState::resolve(directory)?,
+        None => state(project)?,
+    };
     let default = console::default_addr()?;
     // Bare `atomic` on a terminal opens Codex's terminal client.
     let terminal = args.bare && crate::client::wanted();

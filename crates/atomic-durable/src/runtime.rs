@@ -1816,8 +1816,10 @@ impl Durare {
     /// [`own_run_record`](Self::own_run_record) says.
     pub async fn own_runs_newest(&self, limit: i64) -> Result<Vec<(RunKey, RunContents)>> {
         let project = self.project.as_deref().unwrap_or_default().to_owned();
+        // A read, as `owns_run`'s: polling it takes no write lock.
         let keys: Vec<RunKey> = self
-            .control_transaction(move |mut tx| {
+            .reads
+            .read(move |mut tx| {
                 let project = project.clone();
                 Box::pin(async move {
                     let rows = tx

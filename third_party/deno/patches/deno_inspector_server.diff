@@ -1,0 +1,14 @@
+diff --git a/deno_inspector_server/Cargo.toml b/deno_inspector_server/Cargo.toml
+index 33b5716..37ec80b 100644
+--- a/deno_inspector_server/Cargo.toml
++++ b/deno_inspector_server/Cargo.toml
+@@ -59,7 +59,8 @@ version = "1.11.1"
+ features = ["full"]
+ 
+ [dependencies.hyper-util]
+-version = "0.1.21"
++# atomic: relaxed to Codex's 0.1.20.
++version = "0.1.20"
+ features = [
+     "tokio",
+     "client",

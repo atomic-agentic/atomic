@@ -1,0 +1,1 @@
+eval-reports-sweep-fresh-kept|crates/atomic/src/eval_reports.rs|            Ok(age) if age < STALE => {}|            Ok(age) if age < STALE && false => {} // CONTROL_OFF|-p atomic-agentic --test eval_cli -- an_eval_tightens_its_directory_and_sweeps_what_a_dead_eval_left

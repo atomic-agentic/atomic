@@ -25,6 +25,24 @@ and so can any client of the same user: it can read, resume, fork and start
 turns on atom threads, and answer an attended atom's approvals. Gate decisions
 do not go through it; they need atomic-admin's human credential.
 
+atomic holds one connection to the server for each of its threads, and keeps
+no fact it learns from the server's notifications, which the server may drop:
+it reads a thread's state with requests, and its turns' events in-process. When
+the server closes that connection, as it closes one whose queue of messages
+fills, atomic makes it again and follows the thread on it once more
+(`thread/resume` of the running thread); a thread no client follows stays
+loaded 30 seconds after it goes idle, so a turn that ends while atomic is away
+loses nothing. A read whose answer was lost is asked again. A `turn/start` is
+never sent twice: one that never left a closed connection is sent on the new
+one, and one whose answer was lost is found among the thread's turns by the
+unguessable id atomic gave its input (`clientUserMessageId`); if no such turn
+started, or another client's turn is all there is, the turn fails rather than
+be sent again. Only reads and the thread's name are ever sent twice. On
+this connection atomic approves nothing (it leaves an attended thread's
+approvals to a person and refuses every other request the server makes of
+it) and decides no gate, and an atom's tools reach atomic through its own MCP
+server, so a connection made again repeats no effect.
+
 An approval inside a turn is Codex's own: the server sends it to every client
 following the thread and takes the first answer. An `attended` atom's thread
 runs under Codex's `untrusted` approval policy, asking before each command
@@ -342,7 +360,7 @@ when it expires. It uses the same admin operations as the terminal.
 
 ## Web console
 
-Managers and auditors want a browser rather than a terminal. From v1.0 (M49),
+Managers and auditors want a browser rather than a terminal. From v1.0 (M49b),
 `atomic serve` will serve a mostly read-only web console built on atomic's own
 API, offering:
 
@@ -363,7 +381,10 @@ API, offering:
 For traces the console links to the trace backend instead of building its own
 viewer. Every prompt and title it displays is treated as untrusted text.
 
-The local console that `atomic serve` and bare `atomic` serve from v0.3 has no
+The local console that `atomic serve` and bare `atomic` serve from v0.3 (M49a)
+shows one project's runs, its gates, questions and parked runs, which its
+operator decides there, its work graph and its goals
+([guide](../guides/local-console.md)). It has no
 sign-in. A link that atomic prints on its own terminal carries a one-time token,
 good for 10 minutes, which the browser exchanges for an `HttpOnly`,
 `SameSite=Strict` session cookie that lapses after 12 idle hours, and a page
@@ -373,10 +394,8 @@ Every API request needs both the cookie and the key; a write also needs the
 console's own `Origin` and the session's CSRF token. A program on the same
 machine that reaches the port without them reads nothing, and a server on
 another port of `127.0.0.1`, which the browser sends the cookie to, gets no
-key. That leaves two gaps, named in the CLI reference: the browser can keep
-both on disk, which on Linux atoms' commands are denied only for the browsers
-atomic lists, and on macOS a turn's commands have not yet been shown to be
-kept from them. A second `atomic`
+key. A browser can keep both on disk. A profile outside the protected
+browser directories can expose the session. A second `atomic`
 gives its terminal a link to the running holder's console by leaving only the
 SHA-256 of a fresh token in the project's private state, which the holder takes
 once. See [the local console](../reference/cli.md#opening-the-console). Its

@@ -1,0 +1,1 @@
+deno-env-runtime|crates/atomic-core/src/deno.rs|upper.starts_with(prefix)|prefix.is_empty() /* CONTROL_OFF */|-p atomic-agentic-core --lib -- deno::tests::variables_that_reach_the_runtime_cannot_be_declared

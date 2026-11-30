@@ -1,0 +1,1 @@
+deno-state-deny-write|crates/atomic-core/src/deno/child.rs|        deny_write: Some(vec![text(&checked.state)]),|        deny_write: None, // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::deno_refuses_the_state_directory_inside_a_readable_root

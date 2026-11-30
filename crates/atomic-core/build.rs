@@ -7,12 +7,17 @@
 //! which scripts/dev.sh and CI point at a mirror scripts/v8-archive.sh
 //! verified. This build script repeats that check
 //! and refuses the rusty_v8 settings that would read or link anything else
-//! (see `build/v8_archive.rs`).
+//! (see `build/v8_archive.rs`). On Unix it also makes the embedded Deno
+//! runtime's startup snapshot (see `build/deno_snapshot.rs`).
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 #[path = "build/v8_archive.rs"]
 mod v8_archive;
+
+#[cfg(unix)]
+#[path = "build/deno_snapshot.rs"]
+mod deno_snapshot;
 
 fn check_v8_archive() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
@@ -110,6 +115,11 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
 }
 fn main() {
     check_v8_archive();
+    // The embedded Deno runtime is built on Unix (src/deno.rs).
+    #[cfg(unix)]
+    deno_snapshot::build(&PathBuf::from(
+        std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"),
+    ));
     identity(
         "ATOMIC_COMPILER_HASH",
         &[

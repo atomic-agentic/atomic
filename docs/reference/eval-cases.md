@@ -226,7 +226,16 @@ and skipped scorers counted), `--report <file>` writes the reports as JSON, and
 `--revision <rev>` records the revision being evaluated in each report. Assertions and
 scorers read the original model output. Atomic applies log redaction to the
 output and failure messages it writes to reports. An atom
-with no cases is named in the output. Scorers need a judge, and `atomic eval` has
+with no cases is named in the output.
+
+atomic also keeps every report it prints, redacted as above, in a directory
+of the project's private state that only its owner can read and atoms'
+commands are denied: one record per atom
+per eval, with when it ran, its revision and whether its answers were
+replayed, recorded or live. It keeps each atom's newest 100. `atomic evals list`
+lists them, the newest first (`--atom <name>`, `--limit <n>`, `--json` for the
+records with their reports), and the local console reads the same list. An eval
+whose reports cannot be kept fails before it prints them. Scorers need a judge, and `atomic eval` has
 none to call yet: an atom that declares scorers fails unless `--allow-unscored` is
 given, and then they are reported as skipped. `--baseline` is refused for the same
 reason: there is no scorer mean to compare.
