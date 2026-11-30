@@ -228,8 +228,8 @@ machine with no OS keyring, such as a headless server or a container, atomic
 refuses with an error rather than store the secret elsewhere; to keep it in a
 directory readable by you only (`$ATOMIC_HOME/credentials`, or
 `~/.config/atomic/credentials`), opt in with `ATOMIC_CREDENTIAL_STORE=file`.
-Credentialed decisions are available on Linux only for now (see
-[availability](availability.md)).
+Credentialed decisions are available on Linux and macOS (see
+[availability](availability.md)); on macOS the keyring is the login keychain.
 
 While a process runs the project's work, `atomic gates approve`, `reject` and
 `answer` send the decision, with your credential, to the `atomic-admin`
