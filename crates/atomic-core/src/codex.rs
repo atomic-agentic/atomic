@@ -4203,6 +4203,16 @@ impl ExecSandbox {
     /// bridge marks each of its connections with a token so the relay can
     /// count them against that command; on macOS no bridge runs, so the
     /// relay could not tell its connections from another command's.
+    ///
+    /// A command handed secret variables ([`atomic_exec::SecretEnv`]) is
+    /// refused too. On macOS any process of the same user, another atom's
+    /// confined command among them, can read a running command's arguments
+    /// and environment through `sysctl` (`KERN_PROCARGS2`), which Seatbelt
+    /// does not mediate; on Linux atomic's sandbox helper takes them from
+    /// their socket, and a command in another sandbox sees no other pid.
+    /// Nothing here reads them, and a command that needs them would have to
+    /// take them in its environment, where every other command could read
+    /// them.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn confine_seatbelt(
         &self,
@@ -4220,6 +4230,21 @@ impl ExecSandbox {
                 "it declares hosts ({}), and on macOS atomic cannot yet give a confined command \
                  a network proxy of its own; run it on Linux",
                 command.network.join(", ")
+            )));
+        }
+        let handed_secrets = !command.secret_env.is_empty();
+        if handed_secrets {
+            let names: Vec<&str> = command
+                .secret_env
+                .0
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect();
+            return Err(fail(format!(
+                "it is handed secret variables ({}), and on macOS any process of your user can \
+                 read a running command's environment, so atomic hands a confined command none; \
+                 run it on Linux",
+                names.join(", ")
             )));
         }
         // Resolved here, on this machine's PATH: the command's own
@@ -10440,6 +10465,78 @@ mod tests {
                 .contains("declares hosts (allowed.invalid)"),
             "{error}"
         );
+    }
+
+    /// A command handed secret variables is refused under Seatbelt, naming
+    /// them and never their values: there any process of the user could read
+    /// them from the command's environment.
+    #[test]
+    fn a_command_handed_secrets_is_refused_under_seatbelt() {
+        let state_scratch = Scratch::new("exec-secrets-seatbelt");
+        let state = state_scratch.0.clone();
+        let paths = CodexPaths::with_helpers(
+            PathBuf::from("/opt/atomic"),
+            PathBuf::from("/opt/bin/codex-linux-sandbox"),
+        );
+        let sandbox = ExecSandbox::new(&paths, StateGuard::NoProjectState, state.join("codex"))
+            .expect("a sandbox");
+        let command = atomic_exec::Command {
+            program: "sh".into(),
+            cwd: state.clone(),
+            secret_env: atomic_exec::SecretEnv(vec![
+                ("DEPLOY_TOKEN".into(), "canary-secret".into()),
+                ("API_KEY".into(), "canary-key".into()),
+            ]),
+            ..Default::default()
+        };
+        let Err(atomic_exec::ExecError::Start { program, message }) =
+            sandbox.confine_seatbelt(&command)
+        else {
+            panic!("a command handed secrets was confined under Seatbelt");
+        };
+        assert_eq!(program, "sh");
+        assert_eq!(
+            message,
+            "it is handed secret variables (DEPLOY_TOKEN, API_KEY), and on macOS any process of \
+             your user can read a running command's environment, so atomic hands a confined \
+             command none; run it on Linux"
+        );
+    }
+
+    /// On macOS a command handed secret variables is refused through the
+    /// confinement the backend calls.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_handed_secrets_is_refused_on_macos() {
+        use atomic_exec::Confine;
+        let state_scratch = Scratch::new("exec-secrets-macos");
+        let state = state_scratch.0.clone();
+        let paths = CodexPaths::with_helpers(
+            PathBuf::from("/opt/atomic"),
+            PathBuf::from("/opt/bin/codex-linux-sandbox"),
+        );
+        let sandbox = ExecSandbox::new(&paths, StateGuard::NoProjectState, state.join("codex"))
+            .expect("Seatbelt");
+        let command = atomic_exec::Command {
+            program: "sh".into(),
+            cwd: state.clone(),
+            secret_env: atomic_exec::SecretEnv(vec![("DEPLOY_TOKEN".into(), "canary".into())]),
+            ..Default::default()
+        };
+        for confined in [
+            sandbox.confine(&command, &state).map(|_| ()),
+            sandbox.confine_held(&command, &state).map(|_| ()),
+        ] {
+            let Err(error) = confined else {
+                panic!("a command handed secrets was confined on macOS");
+            };
+            let text = error.to_string();
+            assert!(
+                text.contains("it is handed secret variables (DEPLOY_TOKEN)")
+                    && !text.contains("canary"),
+                "{text}"
+            );
+        }
     }
 
     /// A command that declares hosts is confined only with its proxy held:
