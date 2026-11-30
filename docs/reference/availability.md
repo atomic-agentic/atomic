@@ -321,8 +321,9 @@ commands are denied denied (private state, credential places, scratch
 directories, the Codex home's files); such threads are refused on Windows and
 on a server an atom's turn started. `thread/fork`, and `thread/resume` of a
 thread that is not running, are refused there. Codex's client fetches an
-announcement as it starts and asks the model for each session's title; the
-title call is not counted in usage records yet. The server stops when its
+announcement as it starts. It would also ask the model for each session's
+title and for recaps of it; atomic's server refuses the hidden threads it
+starts for those, so neither model call is made. The server stops when its
 process does. On Linux, an atom that declares
 `approvals: attended` asks before each command its turn runs that Codex's own
 rules do not allow, and waits, an hour at most when its budget sets no time
