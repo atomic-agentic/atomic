@@ -1,0 +1,1 @@
+deno-nat64|third_party/deno/deno_permissions/lib.rs|let nat64 = segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0];|let nat64 = false; // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::ipv6_addresses_that_carry_ipv4_ones_are_judged_as_them

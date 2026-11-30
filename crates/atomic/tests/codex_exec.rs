@@ -1181,13 +1181,21 @@ fn exec_commands_cannot_reach_atomics_denied_places() {
     }
     let planted = planted.expect("the project's private directory exists");
     let outside = home.join("outside.txt");
+    // A socket where Codex keeps its app-servers', in the directory its
+    // sandbox hides: not to be looked up, nor connected to.
+    let daemon = support::codex_daemon_socket("codex-exec");
     let cmd = format!(
         "cat {ssh}; echo ssh=$?; cat {cookie}; echo cookie=$?; cat {private}; echo private=$?; \
-         echo out > {outside}; echo outside=$?; echo looked",
+         echo out > {outside}; echo outside=$?; test -e {socket}; echo daemon_seen=$?; \
+         python3 -c 'import os, socket; os.chdir(\"{dir}\"); \
+         socket.socket(socket.AF_UNIX).connect(\"{name}\")'; echo daemon_connect=$?; echo looked",
         ssh = home.join(".ssh/id_ed25519").display(),
         cookie = home.join(".mozilla/firefox/cookies.sqlite").display(),
         private = planted.display(),
         outside = outside.display(),
+        socket = daemon.path().display(),
+        dir = daemon.dir().display(),
+        name = daemon.path().file_name().unwrap().to_string_lossy(),
     );
     let rt = runtime();
     let model = rt
@@ -1212,7 +1220,14 @@ fn exec_commands_cannot_reach_atomics_denied_places() {
     for canary in ["canary-ssh-key", "canary-cookie", "canary-private"] {
         assert!(!seen.contains(canary), "{canary} reached the model: {seen}");
     }
-    for status in ["ssh=1", "cookie=1", "private=1", "outside=1"] {
+    for status in [
+        "ssh=1",
+        "cookie=1",
+        "private=1",
+        "outside=1",
+        "daemon_seen=1",
+        "daemon_connect=1",
+    ] {
         assert!(seen.contains(status), "{status} refused: {seen}");
     }
     assert!(

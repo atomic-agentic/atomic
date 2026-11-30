@@ -1,46 +1,9 @@
 ---
 import Console from '../layouts/Console.astro';
 import PageHeader from '../components/PageHeader.astro';
-import RecordPicker from '../components/RecordPicker.astro';
-import StatePill from '../components/StatePill.astro';
-import Disclosure from '../components/Disclosure.astro';
-import { atoms, cases } from '../data/evals';
-const priorities = { 'below threshold': 0, refused: 1, passed: 2 };
-const ordered = [...atoms].sort((a, b) => priorities[a.result] - priorities[b.result]);
-const failures = cases.filter((item) => item.state === 'failed');
-const passed = cases.filter((item) => item.state === 'passed');
-const tone = { 'below threshold': 'red', refused: 'neutral', passed: 'green' } as const;
+import Build from '../components/react/Build';
 ---
-<Console active="evals" title="Evals · Atomic">
-  <PageHeader title="Evals"><span class="screen-context">Recorded answers · latest report</span></PageHeader>
-  <RecordPicker initial="review-patch" class="inspect-workspace eval-workspace">
-    <section class="console-panel record-list" aria-label="Eval results by atom">
-      <div class="panel-bar"><h2>Atoms</h2><span class="panel-count">{atoms.length}</span></div>
-      {ordered.map((atom) => <a class="inspect-link record-link" href={`#${atom.name}`} data-record-link aria-current={atom.selected ? 'location' : undefined}>
-        <span class="record-stack"><strong>{atom.name}</strong><small>{atom.result === 'below threshold' ? 'Below threshold' : atom.result === 'refused' ? 'Not run' : 'Passed'}</small></span>
-        <span class="eval-compact-rate" data-state={atom.result}>{atom.percent === null ? '—' : `${atom.percent}%`}</span>
-      </a>)}
-    </section>
-    <div class="inspect-content">
-      {ordered.map((atom) => <section class="console-panel" id={atom.name} data-record-panel tabindex="-1" aria-label={`Eval report for ${atom.name}`}>
-        <div class="record-heading">
-          <div class="decision-kicker"><h2>{atom.name}</h2><StatePill tone={tone[atom.result]}>{atom.result === 'below threshold' ? 'Below threshold' : atom.result === 'refused' ? 'Not run' : 'Passed'}</StatePill></div>
-          {atom.percent === null ? <p class="card-description">A fixture worktree is required to evaluate an atom with write access.</p> : <p class="card-description">{atom.percent}% passed · {atom.threshold}% required · {atom.cases} cases</p>}
-        </div>
-        {atom.selected && <div class="panel-content stack-12">
-          <h3 class="inspect-subheading">Failed cases <span class="panel-count">{failures.length}</span></h3>
-          {failures.map((item, index) => <Disclosure title={item.file} open={index === 0}>
-            <p class="card-description">{item.note}</p>
-            <div class="comparison-grid">
-              <div class="comparison-cell"><span class="form-label">Expected</span><code>{index === 0 ? 'decision: "request_changes"' : 'finding includes a file and line'}</code></div>
-              <div class="comparison-cell" data-tone="red"><span class="form-label">Actual</span><code>{index === 0 ? 'decision: "approve", findings: []' : 'finding has no file or line'}</code></div>
-            </div>
-          </Disclosure>)}
-          <Disclosure title="Passed cases" detail={String(passed.length)}>
-            {passed.map((item) => <p class="record-stack"><strong>{item.file}</strong><small>{item.note}</small></p>)}
-          </Disclosure>
-        </div>}
-      </section>)}
-    </div>
-  </RecordPicker>
+<Console active="evals" title="Evals · Atomic" live>
+  <PageHeader title="Evals" />
+  <Build mode="evals" client:only="react" />
 </Console>

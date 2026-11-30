@@ -1,0 +1,1 @@
+session-instructions-root-manifest|crates/atomic-core/src/codex/app_server.rs|    if has_manifest {|    if [has_manifest, true].contains(&true) { // CONTROL_OFF|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not

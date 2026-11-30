@@ -1,0 +1,13 @@
+diff --git a/deno_subprocess_windows/Cargo.toml b/deno_subprocess_windows/Cargo.toml
+index c728804..040800c 100644
+--- a/deno_subprocess_windows/Cargo.toml
++++ b/deno_subprocess_windows/Cargo.toml
+@@ -37,7 +37,7 @@ version = "0.3.31"
+ version = "0.2.172"
+ 
+ [dependencies.rand]
+-version = "=0.8.5"
++version = "0.8.5"
+ 
+ [dev-dependencies.pretty_assertions]
+ version = "1.4.1"

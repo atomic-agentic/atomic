@@ -1,0 +1,1 @@
+console-api-item-store-error-500|crates/atomic/src/console/api.rs|    match crate::graph::show_document(store, id).await? {|    match crate::graph::show_document(store, id).await.unwrap_or(None) { // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_read_api_answers_what_each_json_command_prints_on_the_same_store

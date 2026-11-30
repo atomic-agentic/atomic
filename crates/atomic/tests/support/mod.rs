@@ -160,3 +160,71 @@ pub const BROWSER_DIRS: &[&str] = &[
     "AppData/Local/Mozilla",
     "AppData/Roaming/Mozilla",
 ];
+
+/// A socket listening in the directory where Codex keeps its app-servers'
+/// sockets, `/tmp/codex-daemon-<uid>` in the canonical `/tmp`, made as
+/// Codex makes it when it is not there: what a command must not reach, by
+/// path or by connecting. Removed when dropped. Outside any sandbox it
+/// answers, which [`DaemonSocket::new`] checks.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub struct DaemonSocket {
+    dir: std::path::PathBuf,
+    path: std::path::PathBuf,
+    _listener: std::os::unix::net::UnixListener,
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+impl DaemonSocket {
+    pub fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DaemonSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A [`DaemonSocket`] named for `tag` and this process.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn codex_daemon_socket(tag: &str) -> DaemonSocket {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    // SAFETY: geteuid takes no arguments, touches no memory and cannot fail.
+    #[allow(unsafe_code)]
+    let euid = unsafe { libc::geteuid() };
+    let dir = std::fs::canonicalize("/tmp")
+        .expect("/tmp")
+        .join(format!("codex-daemon-{euid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => panic!("make {}: {e}", dir.display()),
+    }
+    let meta = std::fs::symlink_metadata(&dir).expect("Codex's socket directory");
+    assert!(
+        meta.is_dir() && meta.uid() == euid && meta.permissions().mode() & 0o777 == 0o700,
+        "{} is not this user's own 0700 directory, as Codex makes it",
+        dir.display()
+    );
+    let path = dir.join(format!("atomic-{tag}-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path)
+        .unwrap_or_else(|e| panic!("bind {}: {e}", path.display()));
+    // The positive control: outside the sandbox the socket answers.
+    std::os::unix::net::UnixStream::connect(&path)
+        .unwrap_or_else(|e| panic!("{} outside the sandbox: {e}", path.display()));
+    DaemonSocket {
+        dir,
+        path,
+        _listener: listener,
+    }
+}

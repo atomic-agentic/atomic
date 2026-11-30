@@ -13,10 +13,16 @@
 #   scripts/lock-check.sh git CODEX_LOCK LOCKFILE
 #                                         # only the git-source check, of
 #                                         # LOCKFILE against CODEX_LOCK
+#   scripts/lock-check.sh registry CODEX_LOCK LOCKFILE EXCEPTIONS
+#                                         # only the registry-version check,
+#                                         # of LOCKFILE against CODEX_LOCK
 #   scripts/lock-check.sh v8 [LOCKFILE]   # only the V8 check, of LOCKFILE
 #   scripts/lock-check.sh v8-built        # each V8 version deps/v8.toml lists
 #                                         # as unbuilt stays out of the build
 #                                         # graph (needs cargo: scripts/dev.sh)
+#   scripts/lock-check.sh kept-out        # no crate deps/kept-out.toml lists is
+#                                         # in the build graph (needs cargo:
+#                                         # scripts/dev.sh)
 #
 # Codex's lockfile is read from CODEX_SRC (a clone of the Codex repository deps/codex.toml names) when set,
 # otherwise downloaded at the pinned revision.
@@ -110,6 +116,38 @@ git_check() {
     return "${status}"
 }
 
+# The crates deps/kept-out.toml lists. The tests point this at their own list.
+KEPT_OUT_TOML="${LOCK_CHECK_KEPT_OUT_TOML:-${ROOT}/deps/kept-out.toml}"
+
+# Proves no crate deps/kept-out.toml lists is in the graph cargo builds, for
+# every workspace feature and target. A crate the lockfile does not hold at
+# all is out of the graph too.
+kept_out() {
+    local status=0 output count=0
+    while read -r name; do
+        [ -n "${name}" ] || continue
+        count=$((count + 1))
+        if output="$(cargo tree --manifest-path "${ROOT}/Cargo.toml" --locked --workspace --all-features --target all \
+            -e normal,build,dev -i "${name}" 2>&1)"; then
+            if ! grep -q "nothing to print" <<<"${output}"; then
+                echo "scripts/lock-check.sh: deps/kept-out.toml keeps ${name} out of the build, but the build graph includes it:" >&2
+                grep -v '^warning: patch\|^help:' <<<"${output}" | head -n 20 | sed 's/^/    /' >&2
+                status=1
+            fi
+        elif ! grep -q "did not match any packages" <<<"${output}"; then
+            echo "scripts/lock-check.sh: cargo tree failed for ${name}:" >&2
+            printf '%s\n' "${output}" | sed 's/^/    /' >&2
+            status=1
+        fi
+    done < <(sed -n 's/^crate = "\(.*\)"$/\1/p' "${KEPT_OUT_TOML}")
+    if [ "${count}" -eq 0 ]; then
+        echo "scripts/lock-check.sh: ${KEPT_OUT_TOML} lists no crate" >&2
+        status=1
+    fi
+    [ "${status}" -eq 0 ] && echo "kept out: none of the ${count} crate(s) deps/kept-out.toml lists is in the build graph"
+    return "${status}"
+}
+
 # Proves each version deps/v8.toml lists as unbuilt is outside the graph cargo
 # builds, for every workspace feature and target.
 v8_built() {
@@ -135,12 +173,58 @@ v8_built() {
     return "${status}"
 }
 
+# "name version" for every package from the crates.io registry.
+registry() {
+    awk '
+        /^\[\[package\]\]/ { name = ""; version = "" }
+        /^name = / { gsub(/"/, "", $3); name = $3 }
+        /^version = / { gsub(/"/, "", $3); version = $3 }
+        /^source = "registry\+/ { print name, version }
+    ' "$1" | sort -u
+}
+
+# Fails when LOCKFILE resolves a registry crate Codex's lockfile also has to
+# a version CODEX_LOCK lacks, whether beside Codex's version or in place of
+# it, unless EXCEPTIONS lists that crate and version; and when EXCEPTIONS
+# lists one that no longer differs.
+registry_check() {
+    local codex_lock="$1" lockfile="$2" exceptions="$3" label="$4" status=0 dir
+    dir="$(mktemp -d)"
+    registry "${codex_lock}" >"${dir}/codex.txt"
+    registry "${lockfile}" >"${dir}/atomic.txt"
+    awk '
+        /^crate = / { gsub(/"/, "", $3); crate = $3 }
+        /^version = / { gsub(/"/, "", $3); print crate, $3 }
+    ' "${exceptions}" | sort -u >"${dir}/allowed.txt"
+    # Crates both lockfiles have, then atomic's versions of them that Codex lacks.
+    cut -d' ' -f1 "${dir}/codex.txt" | sort -u >"${dir}/codex-names.txt"
+    awk 'NR == FNR { shared[$1] = 1; next } ($1 in shared)' "${dir}/codex-names.txt" "${dir}/atomic.txt" \
+        | comm -23 - "${dir}/codex.txt" >"${dir}/differs.txt"
+    while read -r name version; do
+        if ! grep -qxF "${name} ${version}" "${dir}/allowed.txt"; then
+            echo "scripts/lock-check.sh: ${name} ${version} is not in Codex's lockfile at ${label}; pin it to Codex's version or list it in deps/lock-exceptions.toml" >&2
+            status=1
+        fi
+    done <"${dir}/differs.txt"
+    while read -r name version; do
+        if ! grep -qxF "${name} ${version}" "${dir}/differs.txt"; then
+            echo "scripts/lock-check.sh: deps/lock-exceptions.toml lists ${name} ${version}, which no longer differs; remove it" >&2
+            status=1
+        fi
+    done <"${dir}/allowed.txt"
+    [ "${status}" -eq 0 ] && echo "lockfile: $(wc -l <"${dir}/differs.txt") listed differences from Codex ${label}, none unlisted"
+    rm -rf "${dir:?}"
+    return "${status}"
+}
+
 case "${1:-}" in
     v8) v8_check "${2:-${ROOT}/Cargo.lock}"; exit ;;
     git) git_check "${2:?usage: scripts/lock-check.sh git CODEX_LOCK LOCKFILE}" "${3:?usage: scripts/lock-check.sh git CODEX_LOCK LOCKFILE}"; exit ;;
+    registry) registry_check "${2:?usage: scripts/lock-check.sh registry CODEX_LOCK LOCKFILE EXCEPTIONS}" "${3:?usage: scripts/lock-check.sh registry CODEX_LOCK LOCKFILE EXCEPTIONS}" "${4:?usage: scripts/lock-check.sh registry CODEX_LOCK LOCKFILE EXCEPTIONS}" "${2}"; exit ;;
     v8-built) v8_built; exit ;;
+    kept-out) kept_out; exit ;;
     '') ;;
-    *) echo "usage: scripts/lock-check.sh [git CODEX_LOCK LOCKFILE | v8 [LOCKFILE] | v8-built]" >&2; exit 2 ;;
+    *) echo "usage: scripts/lock-check.sh [git CODEX_LOCK LOCKFILE | registry CODEX_LOCK LOCKFILE EXCEPTIONS | v8 [LOCKFILE] | v8-built | kept-out]" >&2; exit 2 ;;
 esac
 REV="$(sed -n 's/^rev = "\(.*\)"$/\1/p' "${ROOT}/deps/codex.toml" | head -n1)"
 REPOSITORY="$(sed -n 's/^repository = "\(.*\)"$/\1/p' "${ROOT}/deps/codex.toml" | head -n1)"
@@ -153,42 +237,8 @@ else
     curl -fsSL --retry 3 -o "${WORK}/codex.lock" "https://raw.githubusercontent.com/${REPOSITORY#https://github.com/}/${REV}/codex-rs/Cargo.lock"
 fi
 
-# "name version" for every package from the crates.io registry.
-registry() {
-    awk '
-        /^\[\[package\]\]/ { name = ""; version = "" }
-        /^name = / { gsub(/"/, "", $3); name = $3 }
-        /^version = / { gsub(/"/, "", $3); version = $3 }
-        /^source = "registry\+/ { print name, version }
-    ' "$1" | sort -u
-}
-registry "${WORK}/codex.lock" >"${WORK}/codex.txt"
-registry "${ROOT}/Cargo.lock" >"${WORK}/atomic.txt"
-awk '
-    /^crate = / { gsub(/"/, "", $3); crate = $3 }
-    /^version = / { gsub(/"/, "", $3); print crate, $3 }
-' "${ROOT}/deps/lock-exceptions.toml" | sort -u >"${WORK}/allowed.txt"
-
-# Crates both lockfiles have, then atomic's versions of them that Codex lacks.
-cut -d' ' -f1 "${WORK}/codex.txt" | sort -u >"${WORK}/codex-names.txt"
-awk 'NR == FNR { shared[$1] = 1; next } ($1 in shared)' "${WORK}/codex-names.txt" "${WORK}/atomic.txt" \
-    | comm -23 - "${WORK}/codex.txt" >"${WORK}/differs.txt"
-
 status=0
-while read -r name version; do
-    if ! grep -qxF "${name} ${version}" "${WORK}/allowed.txt"; then
-        echo "scripts/lock-check.sh: ${name} ${version} is not in Codex's lockfile at ${REV}; pin it to Codex's version or list it in deps/lock-exceptions.toml" >&2
-        status=1
-    fi
-done <"${WORK}/differs.txt"
-while read -r name version; do
-    if ! grep -qxF "${name} ${version}" "${WORK}/differs.txt"; then
-        echo "scripts/lock-check.sh: deps/lock-exceptions.toml lists ${name} ${version}, which no longer differs; remove it" >&2
-        status=1
-    fi
-done <"${WORK}/allowed.txt"
-
-[ "${status}" -eq 0 ] && echo "lockfile: $(wc -l <"${WORK}/differs.txt") listed differences from Codex ${REV}, none unlisted"
+registry_check "${WORK}/codex.lock" "${ROOT}/Cargo.lock" "${ROOT}/deps/lock-exceptions.toml" "${REV}" || status=1
 git_check "${WORK}/codex.lock" "${ROOT}/Cargo.lock" || status=1
 v8_check "${ROOT}/Cargo.lock" || status=1
 exit "${status}"

@@ -1,0 +1,36 @@
+{
+  "atoms": [
+    {
+      "name": "classify-note",
+      "kind": "lite",
+      "description": "Classify one team-curated engineering note.",
+      "file": "atoms/classify-note.atom.astro",
+      "version": "sha256:1f2e",
+      "input": "atoms/classify-note.input.schema.yaml",
+      "output": "atoms/classify-note.output.schema.yaml",
+      "permissions": { "sandbox": null, "approvals": null, "network": null, "effects": null, "command": null, "env": [] }
+    },
+    {
+      "name": "send-note",
+      "kind": "exec",
+      "description": "Send the note.",
+      "file": "atoms/send-note.atom.astro",
+      "version": "sha256:9a8b",
+      "input": "atoms/send-note.input.schema.yaml",
+      "output": "atoms/send-note.output.schema.yaml",
+      "permissions": { "sandbox": null, "approvals": null, "network": ["api.example.test"], "effects": { "external": "idempotent" }, "command": ["python3", "tools/send.py"], "env": ["NOTE_TOKEN"] }
+    }
+  ],
+  "workflows": [
+    {
+      "name": "triage",
+      "file": "workflows/triage.workflow.yaml",
+      "version": "sha256:4c3d",
+      "steps": [
+        { "id": "classify", "definition": { "atom": "classify-note", "with": { "text": "input.text" } } },
+        { "id": "approve", "definition": { "after": ["classify"], "gate": { "title": "'Send it?'", "show": "steps.classify.output" } } },
+        { "id": "send", "definition": { "after": ["approve"], "atom": "send-note", "with": { "text": "input.text" }, "review": { "reviewer": "check-note", "rounds": 1 } } }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+deno-scratch-overlap|crates/atomic-core/src/deno.rs|            if overlaps(&scratch, path) {|            if false { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_scratch_overlapping_the_project_or_package_cache_is_refused

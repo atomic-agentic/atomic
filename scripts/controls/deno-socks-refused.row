@@ -1,0 +1,1 @@
+deno-socks-refused|third_party/deno/deno_fetch/lib.rs|if matches!(url.scheme(), "socks5"|if false && matches!(url.scheme(), "socks5"|-p atomic-agentic-core --lib -- deno::tests::a_socks_proxy_cannot_be_configured

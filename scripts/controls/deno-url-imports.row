@@ -1,0 +1,1 @@
+deno-url-imports|crates/atomic-core/src/deno/child.rs|        check_scheme(specifier)?;|        let _ = check_scheme(specifier); // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::imports_from_urls_are_refused_without_a_fetch deno::tests::a_static_import_from_a_url_fails_the_load

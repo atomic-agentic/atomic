@@ -822,6 +822,7 @@ fn a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not() {
         let src = project.join("src");
         std::fs::create_dir_all(src.join(".git")).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("atomic.yaml"), "atomic: 1\nname: outer\n").unwrap();
         std::fs::write(dir.join("AGENTS.md"), ABOVE).unwrap();
         std::fs::write(project.join("atomic.yaml"), "atomic: 1\nname: notes\n").unwrap();
         std::fs::write(project.join("AGENTS.md"), ROOT).unwrap();
@@ -892,6 +893,22 @@ fn a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not() {
                 "the atom's thread was sent an AGENTS.md ({canary}): {atom}"
             );
         }
+        // Without a root manifest an enclosing project's marker cannot supply
+        // instructions. Only the requested working directory is consulted.
+        std::fs::remove_file(project.join("atomic.yaml")).unwrap();
+        let standalone = session(src.clone(), "Standalone ping.").await;
+        assert!(
+            standalone.contains(SRC),
+            "missing working-directory instructions"
+        );
+        assert!(
+            !standalone.contains(ROOT),
+            "unexpected project-root instructions"
+        );
+        assert!(
+            !standalone.contains(ABOVE),
+            "unexpected enclosing-project instructions"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
