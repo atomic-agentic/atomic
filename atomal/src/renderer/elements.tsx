@@ -1,7 +1,7 @@
 // Request wrappers pass their scope to the host config and surface commit-phase refusals in render.
 
-import { createElement, type ReactNode, useCallback, useState, useSyncExternalStore } from "react";
-import type { Key, Segment } from "../host.ts";
+import { createElement, type ReactNode, useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import type { Json, Key, OutcomePayload, ResultStatus, Segment } from "../host.ts";
 import {
   ASK,
   type AskProps,
@@ -14,9 +14,12 @@ import {
   RESULT,
   type ResultProps,
 } from "./host_config.ts";
-import { currentRuntime, currentScope } from "./runtime.ts";
+import { currentRuntime, currentScope, journalVersion, namedKey } from "./runtime.ts";
+import { useFailure } from "./scope.tsx";
 
-export type EffectElementProps = Omit<EffectProps, "scope" | "token">;
+export type EffectElementProps = Omit<EffectProps, "scope" | "token"> & {
+  onResult?: (outcome: { status: ResultStatus; value?: Json }) => void;
+};
 export type AskElementProps = Omit<AskProps, "scope" | "token">;
 export type ResultElementProps = Omit<ResultProps, "scope" | "token">;
 
@@ -46,8 +49,27 @@ function useRequest(
 }
 
 /** A proposed write, keyed by its scope, name, id and attempt. */
-export function Effect(props: EffectElementProps): ReactNode {
-  return useRequest(EFFECT, { ...props, scope: currentScope() });
+export function Effect({ onResult, ...props }: EffectElementProps): ReactNode {
+  const runtime = currentRuntime();
+  const scope = currentScope();
+  if (onResult !== undefined) journalVersion();
+  const entry = onResult === undefined ? undefined : runtime.store.first(
+    namedKey(scope, props.name, props),
+    "outcome",
+  );
+  const [fail, rethrow] = useFailure();
+  const request = useRequest(EFFECT, { ...props, scope });
+  useEffect(() => {
+    if (entry === undefined || onResult === undefined) return;
+    const { status, value } = entry.payload as unknown as OutcomePayload;
+    Promise.resolve(runtime.deliver(entry, () =>
+      onResult({
+        status,
+        ...(value === undefined ? {} : { value }),
+      }))).catch(fail);
+  }, [runtime, entry, onResult]);
+  rethrow();
+  return request;
 }
 
 /** Opens a gate for a person to answer. */

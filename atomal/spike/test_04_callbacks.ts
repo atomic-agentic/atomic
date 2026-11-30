@@ -132,5 +132,5 @@ for (const { title, key, kind, name } of cases) {
 }
 
 spike(4, "onResult takes effect once across crashes and re-renders", async () => {}, {
-  blocked: "onResult is unimplemented and the reference host cannot deliver an effect outcome",
+  blocked: "the renderer worker needs a way to register an effect tool in ReferenceHostOptions.tools",
 });
