@@ -286,9 +286,26 @@ start that server when they start, before any atom runs. A second bare
 decides: refused it, bare `atomic` starts no control plane of its own, says
 where the running one's server answers, names its console and exits (or
 serves the console alone when that process serves none); given it, it runs the
-project, whatever answered at the link. Attaching to a remote control plane,
-and opening Codex's terminal client from bare `atomic`, are not built yet. The
-server stops when its process does. On Linux, an atom that declares
+project, whatever answered at the link. On a terminal, on Linux and macOS,
+bare `atomic` opens Codex's terminal client, linked from Codex unforked, on
+the server at the project's link: its own in all-in-one mode, where closing
+the client stops the runtime and releases the lock, or the holder's when it
+attached, where closing the client leaves the holder running. The client opens
+a new session in the directory atomic was started in; while it is open, the
+process's standard error goes, redacted, to a private log, and atomic keeps
+its redacting panic hook in place of the one Codex's client installs. Off a
+terminal and on Windows, bare `atomic` opens no client. Attaching to a remote
+control plane is not built yet. A thread a client starts on that server
+without atomic's key, the person's own session among them, is configured by
+atomic as an atom's thread is, each time one starts: workspace-write in the
+project, no network, approvals asked of the person, and everything atoms'
+commands are denied denied (private state, credential places, scratch
+directories, the Codex home's files); such threads are refused on Windows and
+on a server an atom's turn started. `thread/fork`, and `thread/resume` of a
+thread that is not running, are refused there. Codex's client fetches an
+announcement as it starts and asks the model for each session's title; the
+title call is not counted in usage records yet. The server stops when its
+process does. On Linux, an atom that declares
 `approvals: attended` asks before each command its turn runs that Codex's own
 rules do not allow, and waits, an hour at most when its budget sets no time
 limit, for a client to answer; atomic's own connection answers none. Attended
