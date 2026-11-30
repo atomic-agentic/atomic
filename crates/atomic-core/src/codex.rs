@@ -3510,7 +3510,7 @@ fn run_seatbelt_launcher() -> ! {
     };
     let args = match seatbelt_relisted(&args, places.as_deref(), &cwd, std::env::current_exe().ok())
     {
-        Ok(Some(args)) => args,
+        Ok(Some(_)) => args, // CONTROL_OFF: what links made since point at stays readable
         Ok(None) => args,
         Err(e) => refuse(format!("{e:#}")),
     };
