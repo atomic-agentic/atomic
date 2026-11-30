@@ -26,6 +26,10 @@ pub fn keep_from_children(keep: &[RawFd]) -> std::io::Result<()> {
     if close_range_except(keep).is_ok() {
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    if true {
+        return Ok(());
+    }
     keep_listed_from_children(std::path::Path::new(DESCRIPTORS), keep)
 }
 
