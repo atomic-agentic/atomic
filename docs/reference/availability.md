@@ -595,7 +595,12 @@ policy Codex writes for the same permissions as on Linux. The macOS sandbox
 suite shows such a command cannot read a project's database or write a gate
 decision into it, cannot read the operator credential store, a ChatGPT
 sign-in, another project's database or a key in your home directory, and
-cannot open a socket or a network connection. A command whose atom declares
+cannot open a socket or a network connection. Seatbelt does not stop a
+command reading another process's argument area, which holds the environment
+that process was started with, so atomic moves its environment out of its own
+area when it starts and refuses to start when it cannot; the macOS sandbox
+suite shows neither an exec atom's command nor a turn's finds atomic's
+credentials there. A command whose atom declares
 hosts is refused on macOS for now: there atomic cannot yet tell its
 connections from another command's, so it gives it no proxy. On Windows,
 atomic refuses standalone exec commands. Both platforms refuse credentialed
