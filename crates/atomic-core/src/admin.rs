@@ -1391,10 +1391,11 @@ mod tests {
                 .await
                 .expect("stopped in time")
                 .expect("stopped");
-            assert_eq!(
-                *host.calls.lock().expect("calls"),
-                ["gate_approve", "gate_reject"]
-            );
+            // Both calls ran; the held one can finish after the one sent
+            // while stopping, so the order they were recorded in is not fixed.
+            let mut calls = host.calls.lock().expect("calls").clone();
+            calls.sort_unstable();
+            assert_eq!(calls, ["gate_approve", "gate_reject"]);
             assert!(
                 std::fs::symlink_metadata(private.join(SOCKET_NAME)).is_err(),
                 "a stopped server left its socket"
