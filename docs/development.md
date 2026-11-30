@@ -697,6 +697,12 @@ one-time console link. It prints the loopback address and the link. Open the lin
 Turn the network back on when done. Record the date, the atomic commit and the
 browser on the milestone's acceptance bead.
 
+### The v0.3 scenario
+
+The [operator walkthrough](../scripts/fixtures/v03-operator/README.md) combines
+the captured helper, a mid-step crash, terminal command approval and both
+human gate decisions in one recoverable workflow.
+
 ### The v0.1 scenario
 
 `scripts/v01-gate.py` runs the v0.1 release's own scenario on a built binary
