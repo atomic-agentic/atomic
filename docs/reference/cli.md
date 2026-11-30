@@ -572,16 +572,18 @@ atom's command reaches no loopback address at all (see
 console and its links are in the project's private state, which every atom's
 commands are denied.
 
-Three limits. On macOS an exec atom's commands run unconfined (Windows refuses
-them; see [availability](availability.md)), so there they can read and write
-the project's private state, where a link file can be left, as they can its
-store. A browser sends a cookie to every port of the host it was set for, so
-the session cookie also reaches another server you open in that browser at
-`127.0.0.1` on another port. And a browser keeps its cookies on disk, in its
-profile. On Linux atoms' commands cannot read the profiles and caches of the
-browsers listed under [configuration](atom-files.md#configuration), but a
-browser not listed there, or a profile kept elsewhere, they can read, as
-they can on macOS, where their commands are not confined yet: while a
+Three limits. On macOS a Codex turn's commands run under Codex's own Seatbelt
+policy, and that they cannot read or write the project's private state, where
+a link file can be left, is not yet verified there (an exec atom's commands
+are shown not to; Windows refuses them; see
+[availability](availability.md#what-macos-refuses-today)). A browser sends a
+cookie to every port of the host it was set for, so the session cookie also
+reaches another server you open in that browser at `127.0.0.1` on another
+port. And a browser keeps its cookies on disk, in its profile. Exec atoms'
+commands cannot read the profiles and caches of the browsers listed under
+[configuration](atom-files.md#configuration), on Linux and on macOS, nor can
+a turn's on Linux, but a browser not listed there, or a profile kept
+elsewhere, they can read, as a turn's commands may on macOS: while a
 session is open, a command that reads the cookie there and reaches the port
 can use it.
 

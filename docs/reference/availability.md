@@ -239,8 +239,8 @@ and `queue_1` (each a `.sqlite` file), and none holds anything a turn sent.
 Any client of the same user that reaches the socket can read, resume and start
 turns on atom threads. The commands of a Codex atom's turn, which run in
 Codex's sandbox, cannot reach it, nor on Linux can an exec atom's commands,
-which run under the same sandbox helper; on macOS an exec atom's commands run
-unconfined and can.
+which run under the same sandbox helper. On macOS an exec atom's commands run
+under Seatbelt, and no test yet shows that they cannot reach it.
 A Codex atom given atomic's graph tools (a step that claims a graph item and
 runs in a worktree) reaches them through atomic's `atomic` MCP server, not as
 tools of its own thread: one server for each hosted app-server, on a loopback
@@ -469,8 +469,8 @@ Codex's Linux sandbox helper, which the `atomic` binary provides, can deny
 them, so a process without it refuses the turn instead of running it. On macOS
 none of this is verified. An exec atom's command, which has a scratch
 directory of its own too, is kept out of the others in the same way, its own
-apart, wherever its command is confined, on Linux; where exec atoms' commands
-run unconfined, it is not. (Codex's sandbox keeps its registry of the mount
+apart, on Linux and, under Seatbelt, on macOS (Windows refuses exec atoms'
+commands). (Codex's sandbox keeps its registry of the mount
 points it makes in a directory every turn of the project shares, which no
 turn's command may write.) Tools found through `HOME` are therefore not found: cargo's registry and tools, pyenv, nvm,
 Maven's `~/.m2` and the like. Every Codex turn's `CARGO_HOME` is `.cargo` in the
@@ -701,6 +701,41 @@ can start at the drive root even though Windows assigned the worktree as the
 process directory. Select `cmd.exe` for commands that use relative file paths
 in that layout. Standalone exec commands on Windows return an
 unsupported-confinement error.
+
+## What macOS refuses today
+
+On macOS atomic refuses the following for now, where Linux runs them, rather
+than run them with less protection than they have on Linux:
+
+- **Operator credentials, and so every decision and write that needs one.**
+  `atomic gates enroll` refuses, since atomic has not yet verified on macOS
+  that no atom's command can reach the credential. So no person can decide
+  a gate a run reaches, at the prompt of `atomic run` or `atomic runs
+  resume` or with `atomic gates approve`, `reject` or `answer`. The graph's credentialed commands refuse too
+  (committed `graph import`, `create`, `link`, `claim`, `pin`, `close`,
+  `reconcile-failed`, `verify-commit`, `search-rebuild`, and the writes of
+  `graph criteria` and `graph policy`), as do `atomic goals add`,
+  `atomic parks release` and a graph epic run (`atomic run --graph-epic`).
+  `atomic-admin` is not served.
+- **A ChatGPT sign-in.** `atomic model login` refuses, for the same reason;
+  use an API key or a local endpoint.
+- **Trial-merge checks and controls proof.** A workflow whose review step
+  declares `trial_merge` or a self-review `controls_atom` is refused when it
+  loads, as they need the Linux execution sandbox.
+- **Declared hosts.** An exec atom whose command declares hosts is refused
+  before its command starts: atomic cannot yet give a Seatbelt-confined
+  command a network proxy of its own. An HTTP criterion's command declares
+  its host, so an HTTP criterion is refused too, and counts as failed. Test
+  and CEL criteria run.
+- **Attended atoms.** An atom with `approvals: attended` is refused: nothing
+  yet shows that no confined command can reach the app-server's socket and
+  answer its approvals.
+
+Two things run on macOS with less than Linux gives them. A Codex turn's
+commands run under Codex's own Seatbelt policy, and that atomic's denials
+hold there is not yet verified; what the macOS sandbox suite shows for an
+exec atom's commands is described above. And when atomic stops, a command's
+process whose parent has already ended may outlive it, as described above.
 
 ## Observability stages
 

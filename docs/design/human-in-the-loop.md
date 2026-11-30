@@ -51,8 +51,9 @@ atom's command can reach the socket, and only on the server the project's
 link names; an attended turn waits an hour at most when its budget sets no
 time limit. The commands of a Codex atom's turn cannot
 reach the socket, which Codex's sandbox hides, nor on Linux can an exec atom's
-commands, which run under the same sandbox helper; on macOS an exec atom's
-commands run unconfined and can. Codex's
+commands, which run under the same sandbox helper. On macOS an exec atom's
+commands run under Seatbelt, and no test yet shows that they cannot reach it,
+so attended atoms are refused there. Codex's
 app-server cannot share one instance between an in-process client and a
 listener, so atomic does not use its in-process entry point. atomic is the
 server's host, through a small hook in atomic's Codex fork: it hands the server
@@ -364,7 +365,8 @@ session's CSRF token. A program on the same machine that reaches the port
 without the session reads nothing. That leaves three gaps, named in the CLI
 reference: the cookie also reaches other servers on `127.0.0.1`, the browser
 keeps it on disk, which on Linux atoms' commands are denied only for the
-browsers atomic lists, and on macOS an exec atom's commands run unconfined. A second `atomic`
+browsers atomic lists, and on macOS a turn's commands have not yet been shown
+to be kept from them. A second `atomic`
 gives its terminal a link to the running holder's console by leaving only the
 SHA-256 of a fresh token in the project's private state, which the holder takes
 once. See [the local console](../reference/cli.md#opening-the-console). Its

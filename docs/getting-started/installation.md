@@ -40,6 +40,12 @@ Which commands are built and which are a later stage's plan is listed in
   API key, or a local OpenAI-compatible endpoint. Codex atoms take the
   subscription sign-in from `atomic model login`, which atomic accepts on Linux
   for now; the API-key path detects `OPENAI_API_KEY`.
+- On macOS, some features are refused for now: deciding gates and everything
+  else that needs the operator's credential, a ChatGPT sign-in, trial-merge
+  checks and controls proof, exec atoms that declare hosts (and HTTP
+  criteria), and attended atoms. [What macOS refuses
+  today](../reference/availability.md#what-macos-refuses-today) lists them
+  with their reasons.
 - Git that supports `--no-lazy-fetch` for worktree and fixture operations.
   On macOS, install a current Git with Homebrew if the bundled Git lacks that
   option. Atomic looks for Homebrew Git at its standard installation paths.
