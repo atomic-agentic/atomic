@@ -575,6 +575,7 @@ ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m12
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m39a
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m45
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m49a
+ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m9a
 ```
 
 Each clause is written as the milestones state it, and a clause of several
@@ -617,6 +618,31 @@ clause its tests do not yet show in full is marked `pending:` with the reason,
 and the verdict names it. The Postgres and sandbox tests it lists need their
 backends, as in the test jobs, hence `ATOMIC_DEV_SANDBOX=on`.
 `scripts/acceptance-test.sh` (in CI) tests the check itself.
+
+### M9a's checks by hand
+
+Two halves of M9a's clauses need a person at a terminal, and are marked
+`pending:` in `scripts/acceptance/m9a.txt`: what a stock Codex terminal client
+shows and sends, as distinct from the protocol calls the tests make for it.
+Check them with a release build, a model endpoint atomic can reach, and Codex's
+own `codex` binary at the pinned rev (deps/codex.toml), in a project with a
+workflow whose Codex atom declares `approvals: attended` and runs a command:
+
+1. **A stock TUI follows an atom and answers its approval.** Start the run with
+   `atomic run <workflow>`, which hosts the project's app-server while it runs.
+   In a second terminal, run `codex --remote unix://<state>/app-server.sock`,
+   where `<state>` is what `atomic debug state-dir` prints. Open `/resume` and pick
+   the atom's thread, named `<step> · <run id>`: its transcript so far is shown.
+   When the command's approval appears, approve it once. The step finishes,
+   `atomic runs show <run-id>` shows it done, and what the command wrote is in
+   the atom's workspace only.
+2. **A gate approved from the terminal client resumes the workflow.** With a
+   run waiting at a gate, open bare `atomic` in the project and type
+   `!atomic gates approve <gate-id>` in its composer. The command prints the
+   approval, and the run goes past the gate.
+
+Record the date, the Codex rev and what was seen in the pull request that
+closes the milestone.
 
 ### M49a by hand
 
