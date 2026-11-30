@@ -1,0 +1,1 @@
+deno-entry-inside|crates/atomic-core/src/deno.rs|        if !entry.starts_with(&project) {|        if false { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::an_entry_linked_from_outside_the_project_is_refused

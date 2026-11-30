@@ -1,0 +1,13 @@
+diff --git a/deno_process/Cargo.toml b/deno_process/Cargo.toml
+index 074a122..2d08a8b 100644
+--- a/deno_process/Cargo.toml
++++ b/deno_process/Cargo.toml
+@@ -73,7 +73,7 @@ features = ["kv"]
+ version = "2.7.4"
+ 
+ [dependencies.rand]
+-version = "=0.8.5"
++version = "0.8.5"
+ 
+ [dependencies.serde]
+ version = "1.0.149"

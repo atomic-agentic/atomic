@@ -2827,6 +2827,51 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         assert_eq!(error_kind(&response), "console.no_session", "{path}");
     }
 
+    // The definitions and eval reports the API keeps between polls are
+    // read again once their files change.
+    let atom = project.join("atoms/classify-note.atom.astro");
+    let source = std::fs::read_to_string(&atom).expect("the atom");
+    std::fs::write(
+        &atom,
+        source.replace(
+            "Classify one team-curated engineering note.",
+            "Classify one note, as changed since the last poll.",
+        ),
+    )
+    .expect("an edited atom");
+    let (_, _, definitions) = api_get(&browser, "/api/v0/definitions");
+    assert_eq!(
+        definitions["atoms"][0]["description"],
+        "Classify one note, as changed since the last poll.",
+        "{definitions}"
+    );
+    let report = serde_json::json!({
+        "atom": "classify-note", "revision": "r3", "cases": [], "pass_rate": 1.0,
+        "threshold": 1.0, "scorers": [], "not_scored": [], "passed": true, "failures": [],
+    });
+    std::fs::write(
+        private_dir(&dir, &project).join("evals/3000-1-0-0.json"),
+        serde_json::json!({
+            "id": "3000-1-0-0", "eval": "3000-1-0", "at": 3000, "atom": "classify-note",
+            "revision": "r3", "source": "recorded", "passed": true, "pass_rate": 1.0,
+            "threshold": 1.0, "report": report,
+        })
+        .to_string(),
+    )
+    .expect("a third report");
+    let (_, _, evals) = api_get(&browser, "/api/v0/evals?atom=classify-note&limit=1");
+    assert_eq!(evals["reports"][0]["revision"], "r3", "{evals}");
+    // A listing kept for one question does not answer another: another
+    // atom, or another limit, of the same records.
+    let (_, _, all) = api_get(&browser, "/api/v0/evals");
+    assert_eq!(all["reports"].as_array().map(Vec::len), Some(3), "{all}");
+    let (_, _, theirs) = api_get(&browser, "/api/v0/evals?atom=send-note");
+    assert_eq!(theirs["reports"], serde_json::json!([]), "{theirs}");
+    let (_, _, all) = api_get(&browser, "/api/v0/evals");
+    assert_eq!(all["reports"].as_array().map(Vec::len), Some(3), "{all}");
+    let (_, _, one) = api_get(&browser, "/api/v0/evals?limit=1");
+    assert_eq!(one["reports"].as_array().map(Vec::len), Some(1), "{one}");
+
     // A store that cannot say whether an item is there is the process's
     // error, not a missing item: its criteria and policy answer 500.
     let database = private_dir(&dir, &project).join("atomic.db");
@@ -2943,6 +2988,62 @@ fn the_console_finds_a_closed_item_by_its_handoff_and_its_state_filter_hides_it(
     );
     assert!(ok, "{printed}");
     assert_eq!(printed, open);
+    bare.stop();
+    drop(lock);
+}
+
+// Its fixture enrolls an operator, whose credential store only Linux opens.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_console_finds_a_closed_item_by_id_or_description_only_in_its_state() {
+    let dir = scratch("api-search-state");
+    let project = dir.join("project");
+    api_fixture(&dir, &project);
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(private_dir(&dir, &project).join("runtime.lock"))
+        .expect("the lock file");
+    lock.try_lock().expect("the execution lock");
+    let mut bare = Running::on_a_terminal(as_operator(command(&dir, &project, &[])));
+    let addr = bare.console("serving the console only, without executing runs, at http://");
+    let (_, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &link);
+
+    // The closed item by its exact id, whose excerpt is its description, and
+    // by a phrase only its description says, whose excerpt is the matching
+    // text with nothing added.
+    let hit = serde_json::json!({
+        "id": "bd-done",
+        "title": "Finished <b>work</b>",
+        "status": "closed",
+        "excerpt": "Closed body",
+    });
+    for (asked, args) in [
+        ("q=bd-done", vec!["graph", "search", "bd-done"]),
+        ("q=Closed+body", vec!["graph", "search", "Closed body"]),
+    ] {
+        for state in ["", "&status=closed"] {
+            let path = format!("/api/v0/graph/search?{asked}{state}");
+            let (status, _, found) = api_get(&browser, &path);
+            assert_eq!(status, 200, "{path}: {found}");
+            assert_eq!(found, serde_json::json!({"results": [hit]}), "{path}");
+        }
+        let (ok, printed) = cli_json(&dir, &project, &args);
+        assert!(ok, "{printed}");
+        assert_eq!(printed, serde_json::json!({"results": [hit]}), "{args:?}");
+        // Open only, neither finds it, in the console or the CLI.
+        let path = format!("/api/v0/graph/search?{asked}&status=open");
+        let (status, _, open) = api_get(&browser, &path);
+        assert_eq!(status, 200, "{path}: {open}");
+        assert_eq!(open, serde_json::json!({"results": []}), "{path}");
+        let mut args = args.clone();
+        args.extend(["--status", "open"]);
+        let (ok, printed) = cli_json(&dir, &project, &args);
+        assert!(ok, "{printed}");
+        assert_eq!(printed, open, "{args:?}");
+    }
     bare.stop();
     drop(lock);
 }

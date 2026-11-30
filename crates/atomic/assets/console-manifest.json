@@ -117,10 +117,12 @@
     "console/tests/run-view.test.ts": "d4eec00e3c7e2132b5bdaecd4006c3c61c527c6b32981dede8dae768a5a1b6c1",
     "console/tests/runs-view.test.ts": "1311f6dcc86253cdfe2f05258c5f88979b2ebc21cb48985e2fb0e2f9cee24b7f",
     "console/tests/session.test.ts": "3368604b040dd2f6ba7f7330e8076c6ea8c9aa848633bbdcf61dc83792e05808",
+    "console/tests/shipped.test.mjs": "e0fe2dc08aa7fdf672922533802e6c646d79a34416234ed116a6bb95eeadc7f9",
     "console/tests/strict.test.mjs": "88ce0914ed97ec954403e124757c9ae851547c269249e67513caa072a38e9c5c",
     "console/tests/timeline.test.ts": "2288f078220dde8a1518677ff49b4e2b10519c9ce57a943b29c8da558d0402c8",
     "console/tests/work-view.test.ts": "77b6c2a9fa7a40c8192e05b2e7ce628a526d5e5cf6dc7442036a32f7b139f066",
-    "console/tools/build.mjs": "8b484ad0cfc2105cdcfe434ed19d5f97557c92bc0248c9706170ac19a89b4bdb",
+    "console/tools/build.mjs": "57645f2dc275f45300da71d00c4e4a5500d273271b51c6975e236b6fbde831fd",
+    "console/tools/shipped.mjs": "4a0b19c7aeaf75868a42fe67eb331721fea2d4ebb65c84edfedc34685b8538ae",
     "console/tools/strict.mjs": "f04e760f9bfd72abae3b9aefd43dde29f17a953d5c3ec1d117c17d728e2b194f",
     "console/tsconfig.json": "084fa004ed35f8f881e50370da60ee902d25d2f3cab2c11f8b1b1e3cc74e2089"
   },

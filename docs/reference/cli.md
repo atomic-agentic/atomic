@@ -245,10 +245,15 @@ once, still answers every decision sent to it on a connection it holds: it
 takes no new connection, serves the open ones while decisions keep coming,
 for at most three seconds, then answers one still being carried out that
 whether it was recorded is not known (read the gate before deciding again),
-and one sent after that, for up to two seconds more, that nothing was done.
-With no connection open it stops at once; a second signal stops it at once
-too, answering nothing more. `atomic gates` reads your credential before it
-connects, so a decision is sent as soon as it has a connection.
+and every one sent after that that nothing was done, until half a second
+passes with none, two seconds at most. With no connection open it stops at
+once. A stop signal while it stops (SIGINT, SIGTERM, SIGHUP or SIGQUIT,
+unless the process inherited it as ignored, as under `nohup`; for `atomic
+serve`, a second one) stops it at once, answering nothing more. `atomic gates` reads your credential once,
+before it connects, so a decision is sent as soon as it has a connection;
+told that nothing was done, it makes the decision in its own process, under
+the same command id; told that whether it was recorded is not known, it says
+so, names the command id to send it again with, and decides nothing.
 
 From Codex's terminal client, in the session opened in the project, type
 `!atomic gates approve <gate-id>`: a `!` command runs as you, outside the
@@ -910,12 +915,22 @@ Before the runtime recovers any run, atomic checks what the client starts
 with (its arguments and the configuration it loads), so that an error there
 is said before anything runs rather than ending the process once it does.
 
-Codex's client makes two calls of its own. As it starts it fetches an
-announcement from `raw.githubusercontent.com`, through the machine's proxy
-settings, which no setting turns off; with no network it waits at most two
-seconds and opens without one. Each new session also asks the model for a
-title, a second model call on the project's endpoint that atomic does not yet
-count in its usage records.
+Codex's client makes calls of its own besides the person's turns:
+
+- As it starts it fetches an announcement from `raw.githubusercontent.com`,
+  through the machine's proxy settings, which no setting turns off; with no
+  network it waits at most two seconds and opens without one.
+- To give a session a title it would ask the model on a hidden thread of its
+  own. That turn would be a model call on the project's endpoint that no
+  budget or usage record of atomic's counts, so atomic's server refuses the
+  thread and no title call is made. The session then has no name, and the
+  client shows its first prompt in its place; asked to rename it, the client
+  suggests none. It asks again with each prompt while the session has no
+  name, each time refused before any model is called.
+- To recap a session, after a while away and then every few turns, or for
+  `/recap`, it would ask the model on another hidden thread. atomic's server
+  refuses that thread too, so no recap call is made, and `/recap` says it
+  could not make one.
 
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,

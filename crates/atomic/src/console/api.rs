@@ -54,7 +54,22 @@ pub struct Api {
     /// The store, opened at the first request that needs it; one that cannot
     /// be opened is tried again at the next.
     store: Mutex<Option<Arc<Durare>>>,
+    /// The last definitions listing, with the fingerprint of the files it
+    /// was made from: answered again while they are unchanged.
+    definitions: Arc<Mutex<Option<(crate::definitions::Fingerprint, Value)>>>,
+    /// The last eval reports listing, with the fingerprint of the records
+    /// and the query it was made for.
+    evals: Arc<Mutex<Option<EvalsListed>>>,
 }
+
+/// A kept listing of eval reports: the records' fingerprint, the atom and
+/// limit asked for, and the document.
+type EvalsListed = (
+    crate::eval_reports::Fingerprint,
+    Option<String>,
+    usize,
+    Value,
+);
 
 impl std::fmt::Debug for Api {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -204,6 +219,8 @@ impl Api {
             engine,
             lately: Mutex::new(None),
             store: Mutex::new(None),
+            definitions: Arc::new(Mutex::new(None)),
+            evals: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -362,10 +379,21 @@ impl Api {
             }
             ["definitions"] => {
                 none(query)?;
-                let root = self.state.root().to_owned();
-                let doc = tokio::task::spawn_blocking(move || crate::definitions::listed(&root))
-                    .await
-                    .map_err(anyhow::Error::from)??;
+                let (root, kept) = (self.state.root().to_owned(), self.definitions.clone());
+                let doc = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                    // A listing from the same files is the same listing.
+                    let print = crate::definitions::fingerprint(&root)?;
+                    if let Some((made, doc)) = &*kept.lock().unwrap_or_else(|e| e.into_inner())
+                        && *made == print
+                    {
+                        return Ok(doc.clone());
+                    }
+                    let doc = crate::definitions::listed(&root)?;
+                    *kept.lock().unwrap_or_else(|e| e.into_inner()) = Some((print, doc.clone()));
+                    Ok(doc)
+                })
+                .await
+                .map_err(anyhow::Error::from)??;
                 Ok(doc)
             }
             ["evals"] => {
@@ -374,8 +402,22 @@ impl Api {
                 crate::eval_reports::check_limit(limit)
                     .map_err(|e| Refused::Command(StatusCode::BAD_REQUEST, e))?;
                 let (state, atom) = (self.state.clone(), given.get("atom").cloned());
-                let doc = tokio::task::spawn_blocking(move || {
-                    crate::eval_reports::listed(&state, atom.as_deref(), limit)
+                let kept = self.evals.clone();
+                let doc = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                    // The same records, asked the same way, list the same.
+                    let print = crate::eval_reports::fingerprint(&state)?;
+                    if let Some((made, a, l, doc)) =
+                        &*kept.lock().unwrap_or_else(|e| e.into_inner())
+                        && *made == print
+                        && *a == atom
+                        && *l == limit
+                    {
+                        return Ok(doc.clone());
+                    }
+                    let doc = crate::eval_reports::listed(&state, atom.as_deref(), limit)?;
+                    *kept.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((print, atom, limit, doc.clone()));
+                    Ok(doc)
                 })
                 .await
                 .map_err(anyhow::Error::from)??;

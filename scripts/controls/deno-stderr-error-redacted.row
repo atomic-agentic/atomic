@@ -1,0 +1,1 @@
+deno-stderr-error-redacted|crates/atomic-core/src/deno.rs|    let stderr = passed_on(String::from_utf8_lossy(stderr).trim());|    let stderr = String::from_utf8_lossy(stderr).trim().to_owned(); // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_scripts_stderr_is_redacted_before_atomic_passes_it_on
