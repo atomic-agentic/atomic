@@ -10,7 +10,7 @@ import { Claim, claimPhase } from "./claim.tsx";
 import { Result } from "./elements.tsx";
 import { step } from "./reads.ts";
 import { type AtomalRoot, createRoot } from "./root.ts";
-import { currentRuntime } from "./runtime.ts";
+import { currentRuntime, settleKey } from "./runtime.ts";
 import { Scope } from "./scope.tsx";
 import { type ClaimEvent, hostWorkSource, useWork, type WorkItem, WorkProvider } from "./work.ts";
 
@@ -86,6 +86,53 @@ function Probe({ log, value }: { log: string[]; value: Json }): ReactNode {
   log.push(currentRuntime().journal);
   return <Result value={value} />;
 }
+
+Deno.test("a reclaimed claim commits the recovered tree before closing a recorded settlement", async () => {
+  const f = await fixture(["bead-1"]);
+  const prior = openReferenceHost({ path: f.path, now: () => Date.now() - 60_000 });
+  try {
+    const journal = "bead-1";
+    const key = settleKey([{ name: journal }]);
+    const claim = await prior.claim({ journal, worker: "previous", ttlMs: 1_000 });
+    assert(claim.status === "held");
+    await prior.append({
+      journal,
+      epoch: claim.epoch,
+      entries: [{ kind: "settle", key, payload: { status: "done", output: "recorded" } }],
+    });
+
+    const events: string[] = [];
+    const watched: Host = {
+      ...f.host,
+      close(req) {
+        events.push("closed");
+        return f.host.close(req);
+      },
+    };
+    const Recovered = (): ReactNode => {
+      const { store } = currentRuntime();
+      useLayoutEffect(() => {
+        events.push(`committed at ${store.head}`);
+      }, [store]);
+      return null;
+    };
+    f.mount(
+      <Claim bead={journal} ttl="1s">
+        <Recovered />
+      </Claim>,
+      watched,
+    );
+
+    await until("the recovered claim to close", () => has(f.events, "claim-closed", journal));
+    assertEquals(events, ["committed at 1", "closed"]);
+    assertEquals(f.row(journal).epoch, 2);
+    assertEquals(JSON.parse(f.row(journal).close_result!), { status: "done", result: "recorded" });
+    assertEquals(f.entries(journal), ["settle bead-1/$settle @1"]);
+  } finally {
+    prior.closeDatabase();
+    await f.close();
+  }
+});
 
 Deno.test("a claim mounts its child only once held, and a claim whose tree never commits claims nothing", async () => {
   const f = await fixture(["bead-1", "bead-2"]);

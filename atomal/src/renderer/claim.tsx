@@ -345,8 +345,10 @@ class ClaimSession {
     this.#root = root;
     this.#emit({ event: "claim-held", bead, epoch, head: root.store.head });
     this.#notify();
-    root.render(this.#child);
-    root.store.waitFor(settleKey([{ name: bead }]), "settle").then((entry) => this.#settled(entry));
+    root.render(this.#child, () => {
+      // A replayed settlement is already available when the child first renders.
+      void root.store.waitFor(settleKey([{ name: bead }]), "settle").then((entry) => this.#settled(entry));
+    });
   }
 
   async #heartbeat(): Promise<void> {
