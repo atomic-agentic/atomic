@@ -56,7 +56,8 @@ pub(crate) fn save(state: &ProjectState, source: &str, reports: &[Report]) -> an
         return Ok(());
     }
     let dir = dir(state);
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    private_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
+    sweep(&dir)?;
     let at = now_ms();
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let eval = format!(
@@ -82,6 +83,88 @@ pub(crate) fn save(state: &ProjectState, source: &str, reports: &[Report]) -> an
             .with_context(|| format!("keep the eval report of {}", report.atom))?;
     }
     prune(&dir)
+}
+
+/// Make `dir`, readable by its owner only, as the private directory that
+/// holds it is: one already there that others can read is made so too.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let mode = std::fs::metadata(dir)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
+/// How old a record being written must be before it counts as one an eval
+/// that died left behind.
+const STALE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Whether `name` is a record being written, as [`keep`] names it.
+fn partial(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".tmp")
+}
+
+/// Remove the records being written that an eval which died left in `dir`,
+/// any older than [`STALE`]. One another eval removed first is gone already.
+fn sweep(dir: &Path) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        if !partial(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        let path = entry.path();
+        let age = std::fs::symlink_metadata(&path)
+            .and_then(|m| m.modified())
+            .map(|at| at.elapsed().unwrap_or_default());
+        match age {
+            Ok(age) if age < STALE => {}
+            Ok(_) => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+/// What the file at `path` holds, read through a handle that was never a
+/// link: a link, swapped in at any moment, is not followed, and a FIFO, which
+/// a plain open would wait on for a writer, is opened without waiting. None
+/// when it is a link or cannot be opened or read (a directory cannot).
+fn read_record(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // Never through a link; a FIFO without waiting for a writer.
+        let flags = [libc::O_NOFOLLOW, libc::O_NONBLOCK];
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            flags.into_iter().fold(0, std::ops::BitOr::bitor),
+        );
+    }
+    #[cfg(not(unix))]
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = options.open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Write `record` to `dir/<id>.json`: whole, to a file of its own readable
@@ -118,14 +201,13 @@ fn read_all(dir: &Path) -> anyhow::Result<(Records, Vec<String>)> {
         let entry = entry.with_context(|| format!("read {}", dir.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         // A record being written.
-        if name.starts_with('.') && name.ends_with(".tmp") {
+        if partial(&name) {
             continue;
         }
         let path = entry.path();
-        let record = std::fs::symlink_metadata(&path)
-            .ok()
-            .filter(|m| m.is_file() && name.ends_with(".json"))
-            .and_then(|_| std::fs::read(&path).ok())
+        let record = Some(())
+            .filter(|()| name.ends_with(".json"))
+            .and_then(|()| read_record(&path))
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .filter(|r| {
                 r["id"].is_string()
@@ -169,6 +251,36 @@ fn prune(dir: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Each entry of a project's eval directory, as its name, length and
+/// modification time. Records are written whole and renamed into place, so
+/// two equal fingerprints list the same reports, and the console can keep a
+/// listing until one changes rather than read every record at each poll.
+pub(crate) type Fingerprint = Vec<(String, u64, Option<std::time::SystemTime>)>;
+
+/// The fingerprint of `state`'s kept reports: none for a directory not made yet.
+pub(crate) fn fingerprint(state: &ProjectState) -> anyhow::Result<Fingerprint> {
+    let dir = dir(state);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+    };
+    let mut print = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        let meta = entry
+            .metadata()
+            .with_context(|| format!("read {}", entry.path().display()))?;
+        print.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            meta.len(),
+            meta.modified().ok(),
+        ));
+    }
+    print.sort();
+    Ok(print)
 }
 
 /// Refused unless `limit` is one `atomic evals list` takes.

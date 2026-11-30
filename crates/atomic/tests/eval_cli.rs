@@ -2195,18 +2195,33 @@ fn each_evals_reports_are_kept_privately_and_listed_newest_first() {
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "{}", file.display());
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&kept).expect("kept").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", kept.display());
+        }
 
         // What is not a record is named, and never listed as a report: a
         // file that is not one, and a link, even to a record.
         std::fs::write(kept.join("junk.json"), "{\"not\": \"a record\"}").expect("junk");
+        std::fs::create_dir(kept.join("dir.json")).expect("a directory");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&files[0], kept.join("linked.json")).expect("a link");
+        {
+            std::os::unix::fs::symlink(&files[0], kept.join("linked.json")).expect("a link");
+            // A FIFO nothing writes to, which a plain open would wait on.
+            let made = std::process::Command::new("mkfifo")
+                .arg(kept.join("waiting.json"))
+                .status()
+                .expect("mkfifo");
+            assert!(made.success(), "mkfifo: {made}");
+        }
         let odd = listed(&[]);
         assert_eq!(odd["reports"], all["reports"], "{odd}");
         #[cfg(unix)]
         assert_eq!(
             odd["unreadable"],
-            json!(["junk.json", "linked.json"]),
+            json!(["dir.json", "junk.json", "linked.json", "waiting.json"]),
             "{odd}"
         );
 
@@ -2246,6 +2261,41 @@ fn an_eval_whose_report_cannot_be_kept_fails() {
             "a report was shown that was not kept: {}",
             text(&out)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_eval_tightens_its_directory_and_sweeps_what_a_dead_eval_left() {
+    use std::os::unix::fs::PermissionsExt;
+    on_codex_runtime(async {
+        let dir = scratch("sweep");
+        let project = project(&dir, None);
+        let model = FakeModel::respond(answer).await.expect("fake model");
+        let url = model.base_url();
+        let out = eval_async(&dir, &project, &url, &["note", "--no-cassettes"]).await;
+        assert!(out.status.success(), "{}", text(&out));
+        let kept = kept_reports(&dir);
+        // A directory others can read, and two records being written: one
+        // an eval that died left an hour and more ago, one still fresh.
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (stale, fresh) = (kept.join(".1-1-0-0.tmp"), kept.join(".2-2-0-0.tmp"));
+        for partial in [&stale, &fresh] {
+            std::fs::write(partial, "{").expect("a partial record");
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .expect("the stale one")
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+            .expect("aged");
+        let out = eval_async(&dir, &project, &url, &["note", "--no-cassettes"]).await;
+        assert!(out.status.success(), "{}", text(&out));
+        let mode = std::fs::metadata(&kept).expect("kept").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", kept.display());
+        assert!(!stale.exists(), "a dead eval's partial record was left");
+        assert!(fresh.exists(), "a fresh partial record was removed");
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
