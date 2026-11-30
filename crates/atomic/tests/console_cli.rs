@@ -545,7 +545,11 @@ fn serve_serves_the_console_with_its_security_headers() {
     assert_secure(&page, "/");
     let html = String::from_utf8_lossy(&page.body);
     assert!(html.contains("<title>Overview · Atomic</title>"), "{html}");
-    assert!(html.contains("Sample data"), "{html}");
+    // The Overview shows the project's own records; a page not yet moved
+    // onto them says it shows samples.
+    assert!(!html.contains("Sample data"), "{html}");
+    let sample = get(addr, "/graph/");
+    assert!(String::from_utf8_lossy(&sample.body).contains("Sample data"));
     assert!(!html.contains("href=\"/fleet/\""), "{html}");
 
     let script = a_script_of(&page);
@@ -815,6 +819,14 @@ fn bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere() {
     let html = String::from_utf8_lossy(&page.body);
     assert!(!html.contains("Sample data"), "{html}");
     assert!(html.contains("client=\"only\""), "{html}");
+    // So do the Overview and the Runs screens.
+    for path in ["/", "/runs/"] {
+        let page = get(addr, path);
+        assert_eq!(page.status, 200, "{path}");
+        let html = String::from_utf8_lossy(&page.body);
+        assert!(!html.contains("Sample data"), "{path}: {html}");
+        assert!(html.contains("client=\"only\""), "{path}: {html}");
+    }
     bare.stop();
 }
 
@@ -1564,6 +1576,16 @@ impl Browser {
             key,
             csrf,
         };
+        // Until it is exchanged, the key the address carried reads the
+        // session and exchanges itself, and nothing else.
+        for path in ["/api/v0/gates", "/api/v0/parks", "/api/v0/config"] {
+            let unrotated = browser.get(path, &[]);
+            assert_eq!(
+                unrotated.status, 401,
+                "{path} answered a key not yet exchanged"
+            );
+            assert_eq!(error_kind(&unrotated), "console.no_session", "{path}");
+        }
         let [origin, site, csrf] = browser.own_page();
         let rotated = browser.post(
             "/api/v0/session/key",
@@ -1590,6 +1612,7 @@ impl Browser {
         );
         browser.key = fresh;
         assert_eq!(browser.get("/api/v0/session", &[]).status, 200);
+        assert_eq!(browser.get("/api/v0/gates", &[]).status, 200);
         browser
     }
 
@@ -2249,6 +2272,39 @@ fn api_fixture(dir: &Path, project: &Path) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         rt.shutdown(Duration::from_secs(5)).await.expect("stopped");
+        // Another project's run in the same store, which this project's
+        // lists never show. This project's store, opened first, takes in
+        // the runs recorded for no project, as atomic's own first open does.
+        Durare::open(
+            &atomic_durable::Database::Sqlite(database.clone()),
+            None,
+            atomic_app::pipeline::LAYOUT_VERSION,
+            &format!("notes/{state_id}"),
+        )
+        .await
+        .expect("this project's store");
+        let mut other = Durare::open(
+            &atomic_durable::Database::Sqlite(database.clone()),
+            None,
+            atomic_app::pipeline::LAYOUT_VERSION,
+            "other/elsewhere",
+        )
+        .await
+        .expect("another project's store");
+        other.register("other", |_ctx: DurareContext, (): ()| async move {
+            Ok("done".to_owned())
+        });
+        other.launch().await.expect("launched");
+        other
+            .start("other", "elsewhere-1", ())
+            .await
+            .expect("started");
+        let done: String = other.result("elsewhere-1").await.expect("its result");
+        assert_eq!(done, "done");
+        other
+            .shutdown(Duration::from_secs(5))
+            .await
+            .expect("stopped");
     });
     let jsonl = dir.join("items.jsonl");
     std::fs::write(
@@ -2322,6 +2378,11 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
 
     let gate = "api-gated";
     let pairs: Vec<(String, Vec<&str>)> = vec![
+        ("/api/v0/runs".into(), vec!["runs", "list"]),
+        (
+            "/api/v0/runs?limit=1".into(),
+            vec!["runs", "list", "--limit", "1"],
+        ),
         (format!("/api/v0/runs/{gate}"), vec!["runs", "show", gate]),
         (
             "/api/v0/runs/api-parked".into(),
@@ -2380,6 +2441,29 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     assert_eq!(run["status"], "unfinished", "{run}");
     assert!(!run["steps"].as_array().expect("steps").is_empty(), "{run}");
     assert!(run["steps"][0]["started_at"].is_i64(), "{run}");
+    // The project's own runs, the newest first, each with the fields its
+    // own document starts with; another project's run is not one.
+    let (_, _, runs) = api_get(&browser, "/api/v0/runs");
+    let listed: Vec<&str> = runs
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|r| r["run"].as_str().expect("a run id"))
+        .collect();
+    assert_eq!(listed, ["api-parked", "api-gated"], "{runs}");
+    for run in runs.as_array().expect("a list") {
+        let (_, _, shown) = api_get(
+            &browser,
+            &format!("/api/v0/runs/{}", run["run"].as_str().expect("an id")),
+        );
+        for field in ["run", "workflow", "status", "error", "layout", "executor"] {
+            assert_eq!(run[field], shown[field], "{field}: {run} {shown}");
+        }
+        assert_eq!(
+            run["started_at"], shown["attempts"][0]["started_at"],
+            "{run}"
+        );
+    }
     let (_, _, gates) = api_get(&browser, "/api/v0/gates");
     assert_eq!(
         gates[0]["title"], "Ship <script>alert(1)</script>",
@@ -2413,6 +2497,11 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         (
             "/api/v0/graph/ready?limit=0",
             vec!["graph", "ready", "--limit", "0"],
+            400,
+        ),
+        (
+            "/api/v0/runs?limit=0",
+            vec!["runs", "list", "--limit", "0"],
             400,
         ),
         (
@@ -2461,7 +2550,6 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         ("/api/v0/session?anything=1", 400, "console.bad_request"),
         ("/api/v0/", 404, "console.no_endpoint"),
         ("/api/v0", 404, "console.no_endpoint"),
-        ("/api/v0/runs", 404, "console.no_endpoint"),
         ("/api/v0/runs/", 404, "console.no_endpoint"),
         ("/api/v0/definitions", 404, "console.no_endpoint"),
     ] {

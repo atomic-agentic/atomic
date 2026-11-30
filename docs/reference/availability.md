@@ -201,21 +201,23 @@ the operator starts a new run; completed review turns remain checkpointed.
 `atomic config --explain` and a local foreground `atomic serve` are built.
 For v0.3, `atomic serve`, and bare `atomic` in a project, serve the local web
 console from the binary on loopback (`atomic serve` not on a shared store unless
-`--console-addr` is given; bare `atomic` on any store), its Decisions screen
-on the project's own gates, questions and parks and its other pages on sample
-records for now
+`--console-addr` is given; bare `atomic` on any store), its Overview, Runs and
+Decisions screens on the project's own runs, gates, questions and parks and its
+other pages on sample records for now
 ([CLI reference](cli.md#the-local-console)). A link printed on atomic's own
 terminal opens a browser session once, within 10 minutes, and the session
 lapses after 12 idle hours; everything under `/api/v0/` needs that session's
 cookie and the page key the console's own tab holds, and a write also the
-console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (one at a time), gates, parks,
+console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (listed, and one at a time), gates, parks,
 the work graph (ready, show, search), goals and the resolved configuration in
 the matching `--json` commands' shapes, with conditional GET; there is no
-endpoint yet for a list of runs, definitions or eval reports. On Linux, with
+endpoint yet for definitions or eval reports; `atomic runs list` and
+`/api/v0/runs` list the project's runs. On Linux, with
 the operator's credential enrolled, its Decisions screen approves, rejects,
 answers and releases through the same path as `atomic gates` and `atomic parks
 release`; elsewhere its controls are shown disabled with the reason. Its
-screens other than Decisions on the project's own records are not built yet.
+screens other than Overview, Runs and Decisions on the project's own records
+are not built yet.
 For v0.3, `atomic exec` is built on Linux and macOS: Codex's non-interactive
 mode, linked unmodified, on one prompt in the working directory under session
 permissions, with Codex's flags, `--json` event stream and exit codes

@@ -404,6 +404,15 @@ async fn api(State(served): State<Served>, request: Request) -> Response {
     let Some(csrf) = served.sessions.csrf(headers) else {
         return no_session();
     };
+    // A page key the link's address carried, which the browser recorded,
+    // reads the session and exchanges itself for a new one, and nothing else.
+    let rotating = matches!(
+        (&method, uri.path()),
+        (&Method::GET, "/api/v0/session") | (&Method::POST, "/api/v0/session/key")
+    );
+    if !rotating && !served.sessions.rotated(headers) {
+        return no_session();
+    }
     let write = method == Method::POST;
     if write {
         let own_origin = origin_is_ours(headers, served.bound);
