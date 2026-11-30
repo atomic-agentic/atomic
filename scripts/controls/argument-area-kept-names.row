@@ -1,0 +1,1 @@
+argument-area-kept-names|crates/atomic-core/src/argument_area.rs|    KEPT.contains(&name)|    !name.is_empty() // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- argument_area::tests::only_a_kept_name_whole_is_kept
