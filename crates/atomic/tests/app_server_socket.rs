@@ -1179,11 +1179,11 @@ fn a_sessions_model_is_offered_no_admin_tool() {
             );
         }
         // Nor any tool atomic-admin serves, or will, by its own name.
-        let names: Vec<&str> = atomic_core::admin::TOOLS
-            .iter()
-            .map(|tool| tool.name)
-            .chain(HUMAN_ONLY.iter().copied())
-            .collect();
+        let names = HUMAN_ONLY.iter().copied();
+        // Linux also exposes the admin server's live catalog.
+        #[cfg(target_os = "linux")]
+        let names = names.chain(atomic_core::admin::TOOLS.iter().map(|tool| tool.name));
+        let names: Vec<_> = names.collect();
         for (_, name) in &offered {
             assert!(
                 !names.contains(&name.as_str()),
