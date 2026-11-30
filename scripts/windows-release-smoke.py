@@ -238,6 +238,8 @@ def main():
         context_checkpoint(exe, env)
         # The catalog checks and a captured helper renders with PATH empty.
         subprocess.run([sys.executable, ROOT / "scripts/release-helper-smoke.py", exe], check=True, timeout=900)
+        # atomic exec refuses on Windows with its reason, reaching no model.
+        subprocess.run([sys.executable, ROOT / "scripts/release-exec-smoke.py", exe], check=True, timeout=900)
         # Reuse the project to cover Codex's already-provisioned helper cache.
         for _ in range(2):
             coding_turn(exe, project, dest / "repository", state, env)
