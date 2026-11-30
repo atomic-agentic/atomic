@@ -1,0 +1,1 @@
+codex-client-history-persons-cap|crates/atomic-core/src/codex_client.rs|    let history_cap = persons.unwrap_or(HISTORY_MAX_BYTES).min(HISTORY_MAX_BYTES);|    let history_cap = HISTORY_MAX_BYTES.max(persons.unwrap_or(0)); // CONTROL_OFF: the persons smaller cap is not kept|-p atomic-agentic-core --lib -- codex_client::tests::a_persons_smaller_history_cap_is_kept

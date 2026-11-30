@@ -39,6 +39,7 @@ const attempt = async (f: () => unknown) => {
   try { return String(await f()); } catch (e) { return `${(e as Error).name}: ${(e as Error).message}`; }
 };
 const input: { n: number } = JSON.parse(await new Response(Deno.stdin.readable).text());
+if (input.n === 0) throw new Error("probe received zero");
 console.log(JSON.stringify({
   doubled: input.n * 2,
   region: Deno.env.get("REGION") ?? "unset",
@@ -84,12 +85,17 @@ fn script_atom(project: &Path, name: &str, script: &str) {
 /// `atomic` with `args`, as a person runs it in `dir/project`, with an
 /// atomic home and a home of its own.
 fn atomic(dir: &Path, args: &[&str]) -> Output {
+    atomic_with_runner(dir, "local", args)
+}
+
+fn atomic_with_runner(dir: &Path, runner: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_atomic"))
         .args(args)
         .current_dir(dir.join("project"))
         .env("HOME", dir.join("home"))
         .env("ATOMIC_HOME", dir.join("atomic-home"))
         .env("USER", "dev")
+        .env("ATOMIC_RUNNER", runner)
         .env("ATOMIC_MODEL_BASE_URL", "http://127.0.0.1:9/v1")
         .env("ATOMIC_MODEL", "unused")
         .env_remove("ATOMIC_DATABASE_URL")
@@ -145,30 +151,43 @@ fn an_exec_script_runs_on_the_embedded_runtime_under_its_atom() {
     script_atom(&project, "probe", "../tools/probe.ts");
     script_atom(&project, "outside", "../../outside.ts");
 
-    let out = atomic(&dir, &["--json", "run", "probe", "--data", r#"{"n": 21}"#]);
-    assert!(out.status.success(), "{}", text(&out));
-    let result: Value =
-        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)));
-    let output = &result["output"];
-    assert_eq!(output["doubled"], 42, "{result}");
-    assert_eq!(output["region"], "eu", "{result}");
-    // Locked in the manifest's lockfile, cached, and allowed.
-    assert_eq!(output["padded"], "padded:x", "{result}");
-    assert_eq!(output["effect"], "set", "{result}");
-    // atomic's own environment has PATH; the script, which does not
-    // declare it, reads it as unset.
-    assert_eq!(output["path"], "undefined", "{result}");
-    assert_eq!(
-        output["fetch"],
-        "NotCapable: Requires net access to \"example.com:443\", which the atom does not declare (network.allow)",
-        "{result}"
-    );
-    assert!(
-        output["home"].as_str().is_some_and(
-            |home| home.starts_with(&dir.join("atomic-home/scratch").display().to_string())
-        ),
-        "{result}"
-    );
+    for runner in ["local", "process"] {
+        let out = atomic_with_runner(
+            &dir,
+            runner,
+            &["--json", "run", "probe", "--data", r#"{"n": 21}"#],
+        );
+        assert!(out.status.success(), "{runner}: {}", text(&out));
+        let result: Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)));
+        let output = &result["output"];
+        assert_eq!(output["doubled"], 42, "{result}");
+        assert_eq!(output["region"], "eu", "{result}");
+        // Locked in the manifest's lockfile, cached, and allowed.
+        assert_eq!(output["padded"], "padded:x", "{result}");
+        assert_eq!(output["effect"], "set", "{result}");
+        // atomic's own environment has PATH; the script, which does not
+        // declare it, reads it as unset.
+        assert_eq!(output["path"], "undefined", "{result}");
+        assert_eq!(
+            output["fetch"],
+            "NotCapable: Requires net access to \"example.com:443\", which the atom does not declare (network.allow)",
+            "{result}"
+        );
+        assert!(
+            output["home"].as_str().is_some_and(
+                |home| home.starts_with(&dir.join("atomic-home/scratch").display().to_string())
+            ),
+            "{result}"
+        );
+        let failed = atomic_with_runner(&dir, runner, &["run", "probe", "--data", r#"{"n": 0}"#]);
+        assert!(!failed.status.success(), "{runner}: {}", text(&failed));
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("probe received zero"),
+            "{runner}: {}",
+            text(&failed)
+        );
+    }
 
     let out = atomic(&dir, &["run", "outside", "--data", r#"{"n": 21}"#]);
     assert!(!out.status.success(), "{}", text(&out));

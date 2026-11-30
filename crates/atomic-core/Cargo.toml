@@ -69,6 +69,9 @@ hyper-util = { workspace = true, features = ["client-proxy-system", "tokio", "se
 http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The person's own settings in a Codex home's `config.toml`, read where atomic
+# keeps the smaller of a cap and theirs (`codex_client`). The version Codex locks.
+toml = "=0.9.11"
 sha2 = { workspace = true }
 hmac = { workspace = true }
 getrandom = { workspace = true }

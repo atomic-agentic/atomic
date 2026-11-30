@@ -196,6 +196,9 @@ pub struct Request {
     pub cpu_seconds: Option<u64>,
     /// Optional per-process writable data bytes for the command.
     pub data_bytes: Option<u64>,
+    /// Whether stderr also carries the worker lifetime channel from its supervisor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supervise_worker: bool,
 }
 
 impl Request {
@@ -212,6 +215,7 @@ impl Request {
             output_limit: command.output_limit,
             cpu_seconds: command.cpu_seconds,
             data_bytes: command.data_bytes,
+            supervise_worker: command.supervise_worker,
         }
     }
 
@@ -228,6 +232,7 @@ impl Request {
             output_limit: self.output_limit,
             cpu_seconds: self.cpu_seconds,
             data_bytes: self.data_bytes,
+            supervise_worker: self.supervise_worker,
             // Confined, if at all, before it was sent.
             writable: Vec::new(),
             read_only: Vec::new(),
@@ -477,6 +482,7 @@ impl ProcessRunner {
                 stderr: process::STDERR_LIMIT,
                 cpu_seconds: None,
                 data_bytes: None,
+                supervise_worker: false,
             },
             &|group, started| {
                 if let Some(held) = held {

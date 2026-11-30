@@ -415,6 +415,7 @@ impl DeliveryRemote {
                 stderr: 4096,
                 cpu_seconds: Some(30),
                 data_bytes: None,
+                supervise_worker: false,
             };
             let completed = process::run(&adapter, &[], Some(&dir), &[], &input, limits)
                 .map_err(|_| anyhow!("could not obtain a bounded delivery provider response"))?;
