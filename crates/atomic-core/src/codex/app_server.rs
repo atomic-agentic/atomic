@@ -71,6 +71,12 @@ const START_PATIENCE: Duration = Duration::from_secs(60);
 /// How long a request waits for its reply.
 const REQUEST_PATIENCE: Duration = Duration::from_secs(120);
 
+/// How long atomic looks, on a connection made again, for the turn a
+/// `turn/start` whose answer was lost started. The server answers every
+/// request a connection sent before it closes it, so a turn that started is
+/// there by the time a new connection is.
+const RESYNC_PATIENCE: Duration = Duration::from_secs(5);
+
 /// How long a thread atomic stops after a failed or cut-off turn has to shut
 /// down: it may still be at work, and must make no further model call.
 pub(super) const STOP_PATIENCE: Duration = Duration::from_secs(10);
@@ -92,14 +98,22 @@ const SERVER_STOPPED: &str = "Codex's app-server stopped while the turn ran";
 /// Why a turn ends when its thread stops under it.
 const THREAD_STOPPED: &str = "the Codex thread stopped while the turn ran";
 
-/// One app-server for one Codex home and sign-in, hosted on the runtime
-/// that started it. It stops with that runtime; stopping it sooner, and
-/// atomic's own signal handling around it, are left to the process's
-/// shutdown (the server is started without signal handlers of its own).
+/// One app-server for one Codex home and sign-in, on a runtime of its own
+/// ([`ServerRuntime`]), with every task it spawns. It stops when atomic
+/// stops it ([`stop_servers`], at atomic's own shutdown), or when the
+/// runtime that started it ends, as a test's does; it has no signal
+/// handlers of its own, so atomic keeps its own handling of SIGINT, SIGTERM
+/// and SIGHUP.
 pub(super) struct Hosted {
+    /// The real socket, in Codex's own socket directory.
     socket: PathBuf,
+    /// Where the socket is advertised by its own name,
+    /// `app-server-<pid>-<n>.sock`: a link to [`Hosted::socket`], or on
+    /// Windows the socket itself.
+    advertised: PathBuf,
     host: Arc<AtomHost>,
     server: tokio::task::JoinHandle<std::io::Result<AppServerExit>>,
+    runtime: Arc<ServerRuntime>,
     /// atomic's `atomic` MCP server for this server's threads, started with
     /// it, on the same runtime, or why it did not start: then only a thread
     /// given atomic tools fails, and the server is not tried again while
@@ -112,6 +126,129 @@ pub(super) struct Hosted {
 type ServerKey = (PathBuf, Option<PathBuf>);
 
 static SERVERS: Mutex<Option<HashMap<ServerKey, Arc<Hosted>>>> = Mutex::new(None);
+
+/// The runtime one hosted server runs on, and nothing else: a thread of
+/// its own runs it until the server is stopped, then shuts it down, which
+/// ends every task the server spawned (its listener, its connections, its
+/// threads' work), however long they would otherwise run.
+struct ServerRuntime {
+    handle: tokio::runtime::Handle,
+    /// Asks the runtime's thread to shut the runtime down. Dropped unsent,
+    /// it asks the same.
+    stop: Mutex<Option<oneshot::Sender<()>>>,
+    /// The runtime's thread, which ends once the runtime is shut down.
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ServerRuntime {
+    /// A new runtime, on a thread named for server `n`.
+    async fn start(n: u64) -> anyhow::Result<Arc<Self>> {
+        let (handle_tx, handle_rx) = oneshot::channel();
+        let (stop, stopped) = oneshot::channel::<()>();
+        // Codex's own entry point gives its futures this much stack.
+        const STACK: usize = 16 * 1024 * 1024;
+        let thread = std::thread::Builder::new()
+            .name(format!("codex-app-server-{n}"))
+            .stack_size(STACK)
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .thread_name(format!("codex-app-server-{n}"))
+                    .thread_stack_size(STACK)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        let _ = handle_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if handle_tx.send(Ok(runtime.handle().clone())).is_err() {
+                    return;
+                }
+                // Sent or dropped, either way the server is to stop.
+                let _ = runtime.block_on(stopped);
+                runtime.shutdown_timeout(STOP_PATIENCE);
+            })
+            .context("start the app-server's runtime")?;
+        let handle = handle_rx
+            .await
+            .context("the app-server's runtime did not start")?
+            .context("build the app-server's runtime")?;
+        Ok(Arc::new(Self {
+            handle,
+            stop: Mutex::new(Some(stop)),
+            thread: Mutex::new(Some(thread)),
+        }))
+    }
+
+    /// Ask the runtime to shut down, without waiting for it.
+    fn request_stop(&self) {
+        // `scripts/controls/hosted-runtime-stopped.row` switches this off.
+        let stop = self.stop.lock().expect("server stop").take();
+        if let Some(stop) = stop {
+            let _ = stop.send(());
+        }
+    }
+
+    /// Shut it down and wait, at most `patience`, for its thread to end:
+    /// whether it did. Nothing is left waiting on the thread when it does
+    /// not, so a runtime this is called on can still shut down.
+    async fn stop(&self, patience: Duration) -> bool {
+        self.request_stop();
+        let until = tokio::time::Instant::now() + patience;
+        loop {
+            {
+                let mut thread = self.thread.lock().expect("server thread");
+                match thread.as_ref() {
+                    // Joined already, by an earlier stop.
+                    None => return true,
+                    Some(running) if running.is_finished() => {
+                        return thread.take().is_some_and(|ended| ended.join().is_ok());
+                    }
+                    Some(_) => {}
+                }
+            }
+            if tokio::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// Asks a server's runtime to stop when it is dropped: held by a task on
+/// the runtime that started the server, so that the server ends with that
+/// runtime, as it did when it ran there.
+struct StopWith(Arc<ServerRuntime>);
+
+impl Drop for StopWith {
+    fn drop(&mut self) {
+        self.0.request_stop();
+    }
+}
+
+/// Stop every app-server this process hosts, each with every task it
+/// spawned, giving each `patience`, and remove its socket and the links
+/// that name it: its own, `app-server-<pid>-<n>.sock`, and the project's
+/// [`APP_SERVER_LINK`] where it names that server. For atomic's own
+/// shutdown, once its steps have stopped; a turn that starts later starts a
+/// server again. Returns how many did not stop within `patience`.
+pub async fn stop_servers(patience: Duration) -> usize {
+    let servers: Vec<Arc<Hosted>> = SERVERS
+        .lock()
+        .expect("hosted servers")
+        .as_mut()
+        .map(|servers| servers.drain().map(|(_, server)| server).collect())
+        .unwrap_or_default();
+    let mut late = 0;
+    for server in servers {
+        if !server.stop(patience).await {
+            late += 1;
+        }
+    }
+    late
+}
 
 /// Held, for one key, while its server is looked up and, if need be,
 /// started: two turns never start two servers for one home, and a start
@@ -262,7 +399,7 @@ fn publish(dir: &Path, hosted: &Arc<Hosted>) {
     let running = named
         .as_ref()
         .and_then(Weak::upgrade)
-        .is_some_and(|h| !h.server.is_finished());
+        .is_some_and(|h| h.running());
     if running {
         return;
     }
@@ -417,14 +554,8 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
         );
     }
     let cwd = session_dir(&plan.project, params.cwd.as_deref());
-    let denied: Vec<PathBuf> = plan
-        .denied
-        .iter()
-        .filter(|d| {
-            !matches!(std::fs::symlink_metadata(d), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        })
-        .cloned()
-        .collect();
+    // `scripts/controls/session-scratch-made.row` switches this off.
+    let denied: Vec<PathBuf> = make_denied(&plan.denied)?;
     #[cfg(not(windows))]
     refuse_denied_without_helper(&plan.paths, &denied, cfg!(target_os = "macos"))?;
     shell_home_absent().map_err(|why| anyhow::Error::new(HomeThere(why)))?;
@@ -1109,7 +1240,7 @@ impl Hosted {
             publish(plan.socket_dir, &running);
             return Ok(running);
         }
-        let started = Arc::new(Self::start(&plan).await?);
+        let started = Self::start_on_own_runtime(&plan).await?;
         SERVERS
             .lock()
             .expect("hosted servers")
@@ -1119,8 +1250,74 @@ impl Hosted {
         Ok(started)
     }
 
-    async fn start(plan: &ServerPlan<'_>) -> anyhow::Result<Self> {
+    /// A server for `plan`, started on a runtime of its own: everything it
+    /// starts as it starts (its authentication, its environments, atomic's
+    /// MCP server, the app-server itself) runs there, and stops with it. It
+    /// stops, too, when the runtime this is called on ends.
+    async fn start_on_own_runtime(plan: &ServerPlan<'_>) -> anyhow::Result<Arc<Self>> {
         let n = STARTED.fetch_add(1, Ordering::Relaxed);
+        let runtime = ServerRuntime::start(n).await?;
+        let owned = OwnedPlan::of(plan);
+        let on = Arc::clone(&runtime);
+        let started = runtime
+            .handle
+            .spawn(async move { Self::start(&owned.plan(), n, on).await })
+            .await;
+        let started = match started {
+            Ok(Ok(started)) => Arc::new(started),
+            Ok(Err(e)) => {
+                runtime.stop(STOP_PATIENCE).await;
+                return Err(e);
+            }
+            Err(e) => {
+                runtime.stop(STOP_PATIENCE).await;
+                bail!("Codex's app-server did not start: {e}");
+            }
+        };
+        let with = StopWith(Arc::clone(&runtime));
+        tokio::spawn(async move {
+            let _with = with;
+            std::future::pending::<()>().await;
+        });
+        Ok(started)
+    }
+
+    /// Stop this server, with every task it spawned, giving it `patience`,
+    /// and remove its socket and every link this process made to it:
+    /// whether it stopped in time. What is removed is only what still names
+    /// this server; whatever cannot be removed is said.
+    async fn stop(&self, patience: Duration) -> bool {
+        let stopped = self.runtime.stop(patience).await;
+        // `scripts/controls/hosted-socket-removed.row` switches this off.
+        self.forget_files();
+        stopped
+    }
+
+    /// Remove the project links that name this server, its own link and
+    /// its socket.
+    fn forget_files(&self) {
+        {
+            let mut advertised = ADVERTISED.lock().expect("advertised servers");
+            for (dir, named) in advertised.iter_mut().flatten() {
+                if named
+                    .as_ref()
+                    .is_some_and(|named| std::ptr::eq(named.as_ptr(), self))
+                {
+                    *named = None;
+                    remove_link_to(&dir.join(APP_SERVER_LINK), &self.socket);
+                }
+            }
+        }
+        #[cfg(unix)]
+        remove_link_to(&self.advertised, &self.socket);
+        remove_socket(&self.socket);
+    }
+
+    async fn start(
+        plan: &ServerPlan<'_>,
+        n: u64,
+        runtime: Arc<ServerRuntime>,
+    ) -> anyhow::Result<Self> {
         let home = plan.records.unwrap_or(plan.codex_home);
         // The socket's link sits in the project's state directory, which no
         // denial walks: the real socket it points at is in the directory
@@ -1240,6 +1437,7 @@ impl Hosted {
         // On Windows the advertised path is the socket, which Windows's
         // `read_link` reads as a reparse point of a kind it does not know.
         // `scripts/controls/hosted-socket-real.row` switches this off.
+        let advertised = socket.clone();
         #[cfg(unix)]
         let socket = match std::fs::read_link(&socket) {
             Ok(real) => socket_dir.join(real),
@@ -1255,8 +1453,10 @@ impl Hosted {
         };
         Ok(Self {
             socket,
+            advertised,
             host,
             server,
+            runtime,
             atomic_mcp,
         })
     }
@@ -1365,7 +1565,10 @@ impl Hosted {
         // hooks are removed.
         let mut thread = HostedThread {
             hosted: Arc::clone(self),
-            client,
+            client: tokio::sync::Mutex::new(client),
+            answers,
+            turns: Mutex::new(Vec::new()),
+            reconnects: AtomicU64::new(0),
             id,
             thread_id,
             thread: codex_thread,
@@ -1376,7 +1579,6 @@ impl Hosted {
         };
         if let Some(name) = name {
             let named = thread
-                .client
                 .request(
                     "thread/name/set",
                     json!({ "threadId": thread.id, "name": name }),
@@ -1390,6 +1592,32 @@ impl Hosted {
         }
         Ok(thread)
     }
+}
+
+/// How long a thread no client follows stays loaded once idle: long enough
+/// for atomic, whose connection closed, to follow it again (see
+/// [`HostedThread::request`]). atomic stops its threads itself; this only
+/// bounds how long one it lost track of outlives it.
+const UNFOLLOWED_GRACE: Duration = Duration::from_secs(30);
+
+/// `config` for an atom's thread kept on the server, under a name for its
+/// step and run, so another client of the server lists and reads it, and
+/// so atomic can follow it again when its own connection closes; unloaded
+/// [`UNFOLLOWED_GRACE`] after no client follows it.
+pub(super) fn kept_for_clients(config: &mut Config) {
+    config.ephemeral = false;
+    // `scripts/controls/hosted-unfollowed-grace.row` switches this off.
+    config.thread_unload_delay = UNFOLLOWED_GRACE;
+}
+
+/// Whether `turn`, as `thread/read` reports it, is the one whose user input
+/// atomic sent under `input_id` (`clientUserMessageId`).
+fn asks(turn: &Value, input_id: &str) -> bool {
+    turn["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| item["type"] == "userMessage" && item["clientId"] == input_id)
 }
 
 /// A configuration waiting under its key for the `thread/start` that names
@@ -1559,6 +1787,94 @@ fn server_overrides(config: &Config) -> codex_utils_cli::CliConfigOverrides {
     codex_utils_cli::CliConfigOverrides { raw_overrides }
 }
 
+/// Remove the link `link` if it still names `socket`: one that names
+/// another, or is no link, is another's, and stays.
+fn remove_link_to(link: &Path, socket: &Path) {
+    let Ok(target) = std::fs::read_link(link) else {
+        return;
+    };
+    let target = link
+        .parent()
+        .map_or(target.clone(), |dir| dir.join(&target));
+    if target != socket {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(link)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::log_line!(
+            "atomic: warning: cannot remove the app-server's link {}: {e}",
+            link.display()
+        );
+    }
+}
+
+/// Remove the stopped server's socket, if a socket is still there.
+fn remove_socket(socket: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(socket) {
+            Ok(meta) if meta.file_type().is_socket() => {}
+            _ => return,
+        }
+    }
+    if let Err(e) = std::fs::remove_file(socket)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::log_line!(
+            "atomic: warning: cannot remove the app-server's socket {}: {e}",
+            socket.display()
+        );
+    }
+}
+
+/// A [`ServerPlan`] owned, for a server started on a runtime of its own.
+struct OwnedPlan {
+    paths: CodexPaths,
+    codex_home: PathBuf,
+    records: Option<PathBuf>,
+    endpoint: ModelEndpoint,
+    instructions: Arc<dyn UserInstructionsProvider>,
+    socket_dir: PathBuf,
+    guard: StateGuard,
+    project: Option<PathBuf>,
+    denied: Vec<PathBuf>,
+    windows_sockets_in: PathBuf,
+}
+
+impl OwnedPlan {
+    fn of(plan: &ServerPlan<'_>) -> Self {
+        Self {
+            paths: plan.paths.clone(),
+            codex_home: plan.codex_home.to_owned(),
+            records: plan.records.map(Path::to_owned),
+            endpoint: plan.endpoint.clone(),
+            instructions: Arc::clone(&plan.instructions),
+            socket_dir: plan.socket_dir.to_owned(),
+            guard: plan.guard.clone(),
+            project: plan.project.map(Path::to_owned),
+            denied: plan.denied.to_vec(),
+            windows_sockets_in: plan.windows_sockets_in.to_owned(),
+        }
+    }
+
+    fn plan(&self) -> ServerPlan<'_> {
+        ServerPlan {
+            paths: &self.paths,
+            codex_home: &self.codex_home,
+            records: self.records.as_deref(),
+            endpoint: &self.endpoint,
+            instructions: Arc::clone(&self.instructions),
+            socket_dir: &self.socket_dir,
+            guard: &self.guard,
+            project: self.project.as_deref(),
+            denied: &self.denied,
+            windows_sockets_in: &self.windows_sockets_in,
+        }
+    }
+}
+
 /// Why a server is not started when atomic cannot tell whether a stale
 /// socket is at `socket`.
 fn stale_socket_unseen(e: std::io::Error, socket: &Path) -> anyhow::Error {
@@ -1602,7 +1918,16 @@ async fn server_auth(
 /// dropped: a turn atomic stops waiting for never runs on.
 pub(super) struct HostedThread {
     hosted: Arc<Hosted>,
-    client: Client,
+    /// atomic's connection for this thread, made again when it closes (see
+    /// [`HostedThread::request`]).
+    client: tokio::sync::Mutex<Client>,
+    /// Which of the server's requests that connection answers.
+    answers: Answers,
+    /// The turns of the thread atomic started, in order: atomic's view of
+    /// it, which `thread/read` bears out.
+    turns: Mutex<Vec<String>>,
+    /// How often its connection was made again.
+    reconnects: AtomicU64,
     /// The thread's id, as the protocol spells it.
     pub(super) id: String,
     thread_id: ThreadId,
@@ -1662,7 +1987,6 @@ impl HostedThread {
         let until = std::time::Instant::now() + patience;
         loop {
             let read = self
-                .client
                 .request("thread/read", json!({ "threadId": self.id }))
                 .await
                 .context("read the Codex thread")?;
@@ -1679,22 +2003,142 @@ impl HostedThread {
 
     /// Start a turn; returns its id.
     pub(super) async fn start_turn(&self, spec: &TurnSpec) -> anyhow::Result<String> {
+        // An id for the turn's input that no other client can know: a turn
+        // whose answer is lost is found by it (see `started_unanswered`).
+        let input_id = thread_key()?;
         let mut params = json!({
             "threadId": self.id,
             "input": [{ "type": "text", "text": spec.prompt }],
+            "clientUserMessageId": input_id,
         });
         if let Some(schema) = &spec.output_schema {
             params["outputSchema"] = schema.clone();
         }
-        let started = self
-            .client
-            .request("turn/start", params)
+        let mut client = self.client.lock().await;
+        let mut started = client.request("turn/start", params.clone()).await;
+        // Never sent, on a connection that had closed: sent, once, on a new
+        // one.
+        if let Err(e) = &started
+            && gone(e) == Some(false)
+        {
+            // `scripts/controls/hosted-turn-sent-anew.row` switches this off.
+            self.reconnect(&mut client).await?;
+            started = client.request("turn/start", params).await;
+        }
+        let id = match started {
+            Ok(started) => started["turn"]["id"]
+                .as_str()
+                .map(str::to_owned)
+                .context("turn/start answered with no turn id")?,
+            // It may have started: it is found, never sent again.
+            // `scripts/controls/hosted-turn-resynced.row` switches this off.
+            Err(e) if gone(&e) == Some(true) => {
+                self.reconnect(&mut client).await?;
+                self.started_unanswered(&client, &input_id)
+                    .await
+                    .with_context(|| format!("{e:#}"))?
+            }
+            Err(e) => return Err(e.context("submit user input")),
+        };
+        self.turns.lock().expect("thread turns").push(id.clone());
+        Ok(id)
+    }
+
+    /// Send `method` on atomic's connection for this thread. When that
+    /// connection has closed, as the server closes one whose queue of
+    /// messages fills, or closes before the answer comes, it is made again
+    /// and the request sent once more on the new one. Only a request that
+    /// changes nothing when sent twice comes here: `turn/start` never does.
+    async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let mut client = self.client.lock().await;
+        match client.request(method, params.clone()).await {
+            // `scripts/controls/hosted-request-resent.row` switches this off.
+            Err(lost) if gone(&lost).is_some() => {
+                self.reconnect(&mut client).await?;
+                client.request(method, params).await
+            }
+            answered => answered,
+        }
+    }
+
+    /// Make atomic's connection for this thread again, in place of
+    /// `client`, and follow the thread on it once more (`thread/resume` of
+    /// a running thread), so that the server keeps it loaded and sends it
+    /// what it sends the thread's clients.
+    async fn reconnect(&self, client: &mut Client) -> anyhow::Result<()> {
+        let fresh = Client::connect(&self.hosted.socket, self.answers)
             .await
-            .context("submit user input")?;
-        started["turn"]["id"]
-            .as_str()
-            .map(str::to_owned)
-            .context("turn/start answered with no turn id")
+            .context("connect to the app-server again")?;
+        // `scripts/controls/hosted-thread-followed-again.row` switches this off.
+        fresh
+            .request("thread/resume", json!({ "threadId": self.id }))
+            .await
+            .context("follow the Codex thread again")?;
+        *client = fresh;
+        self.reconnects.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The turn a `turn/start` whose answer was lost started, read from the
+    /// server: the one turn of the thread atomic does not know whose input
+    /// carries `input_id`, the id atomic gave it. None within
+    /// [`RESYNC_PATIENCE`] means it did not start, and it is not sent again;
+    /// more than one new turn, or one whose input is not that one, is
+    /// refused, never guessed at.
+    async fn started_unanswered(&self, client: &Client, input_id: &str) -> anyhow::Result<String> {
+        let known = self.turns.lock().expect("thread turns").clone();
+        let until = std::time::Instant::now() + RESYNC_PATIENCE;
+        loop {
+            let read = client
+                .request(
+                    "thread/read",
+                    json!({ "threadId": self.id, "includeTurns": true }),
+                )
+                .await
+                .context("read the Codex thread again")?;
+            let new: Vec<&Value> = read["thread"]["turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|turn| {
+                    turn["id"]
+                        .as_str()
+                        .is_some_and(|id| !known.iter().any(|k| k == id))
+                })
+                .collect();
+            match new.as_slice() {
+                [] if std::time::Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                [] => bail!(
+                    "the turn was not seen to start within {RESYNC_PATIENCE:?}, and is not sent \
+                     again"
+                ),
+                [turn] if asks(turn, input_id) => {
+                    return turn["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .context("a turn with no id");
+                }
+                _ => bail!(
+                    "the thread has {} turn(s) atomic did not start, and none is taken for the \
+                     one it sent",
+                    new.len()
+                ),
+            }
+        }
+    }
+
+    /// The turns of the thread atomic started, in order.
+    #[cfg(test)]
+    fn turns(&self) -> Vec<String> {
+        self.turns.lock().expect("thread turns").clone()
+    }
+
+    /// How often atomic's connection for the thread was made again.
+    #[cfg(test)]
+    fn reconnects(&self) -> u64 {
+        self.reconnects.load(Ordering::Relaxed)
     }
 
     /// Interrupt the thread's running turn, if it has one.
@@ -1806,6 +2250,34 @@ struct Client {
     replies: Replies,
     next: AtomicI64,
     reader: tokio::task::JoinHandle<()>,
+    /// Close the connection once the next request's answer has come,
+    /// before it is read, as a connection the server drops loses it.
+    #[cfg(test)]
+    cut_after_send: std::sync::atomic::AtomicBool,
+}
+
+/// Why a request got no answer: atomic's connection to the server had
+/// closed, so it was never sent, or it closed once the request may have
+/// gone out, before the answer came.
+#[derive(Debug)]
+struct Gone {
+    why: String,
+    /// Whether the server may have had the request.
+    sent: bool,
+}
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Gone {}
+
+/// Whether `e` says atomic's connection closed (see [`Gone`]): `Some`,
+/// with whether the request may have reached the server, if it did.
+fn gone(e: &anyhow::Error) -> Option<bool> {
+    e.downcast_ref::<Gone>().map(|gone| gone.sent)
 }
 
 impl Client {
@@ -1881,6 +2353,8 @@ impl Client {
             replies,
             next: AtomicI64::new(1),
             reader,
+            #[cfg(test)]
+            cut_after_send: std::sync::atomic::AtomicBool::new(false),
         };
         let initialized = client
             .request(
@@ -1904,6 +2378,23 @@ impl Client {
         Ok(client)
     }
 
+    /// Whether the connection has closed: its reader has seen it end.
+    #[cfg(test)]
+    fn closed(&self) -> bool {
+        self.reader.is_finished() || self.replies.lock().expect("app-server replies").is_none()
+    }
+
+    /// Close the connection, as a server that drops a client does, and wait
+    /// until its reader has seen it close.
+    #[cfg(test)]
+    async fn cut(&self) {
+        let _ = self.sink.lock().await.close().await;
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !self.closed() && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn notify(&self, method: &str) -> anyhow::Result<()> {
         let message = json!({ "method": method });
         self.sink
@@ -1920,7 +2411,12 @@ impl Client {
         let (tx, rx) = oneshot::channel();
         match self.replies.lock().expect("app-server replies").as_mut() {
             Some(replies) => replies.insert(id, tx),
-            None => bail!("the app-server closed atomic's connection before {method}"),
+            None => {
+                return Err(anyhow::Error::new(Gone {
+                    why: format!("the app-server closed atomic's connection before {method}"),
+                    sent: false,
+                }));
+            }
         };
         let message = json!({ "id": id, "method": method, "params": params });
         let sent = self
@@ -1933,7 +2429,22 @@ impl Client {
             if let Some(replies) = self.replies.lock().expect("app-server replies").as_mut() {
                 replies.remove(&id);
             }
-            return Err(anyhow::Error::new(e).context(format!("send {method} to the app-server")));
+            // Some of it may have gone out.
+            return Err(anyhow::Error::new(Gone {
+                why: format!("send {method} to the app-server: {e}"),
+                sent: true,
+            }));
+        }
+        // Its answer is lost: it comes, and the connection closes before it
+        // is read.
+        #[cfg(test)]
+        if self.cut_after_send.swap(false, Ordering::SeqCst) {
+            let _ = tokio::time::timeout(REQUEST_PATIENCE, rx).await;
+            self.cut().await;
+            return Err(anyhow::Error::new(Gone {
+                why: format!("the app-server closed atomic's connection during {method}"),
+                sent: true,
+            }));
         }
         match tokio::time::timeout(REQUEST_PATIENCE, rx).await {
             Ok(Ok(Ok(result))) => Ok(result),
@@ -1941,7 +2452,10 @@ impl Client {
             Ok(Ok(Err(error))) => {
                 bail!("{method} failed: {}", crate::redact::excerpt(&error, 4096))
             }
-            Ok(Err(_)) => bail!("the app-server closed atomic's connection during {method}"),
+            Ok(Err(_)) => Err(anyhow::Error::new(Gone {
+                why: format!("the app-server closed atomic's connection during {method}"),
+                sent: true,
+            })),
             Err(_) => {
                 if let Some(replies) = self.replies.lock().expect("app-server replies").as_mut() {
                     replies.remove(&id);
@@ -2829,6 +3343,374 @@ mod tests {
         });
     }
 
+    /// Stopping a server ends every task it spawned: a client's connection
+    /// to it closes, nothing answers at its socket any more, and its socket,
+    /// its own link and the project's link that names it are gone, while a
+    /// link that names another server stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_server_leaves_no_task_or_socket_behind() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("stopped");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            advertise_app_server(&home);
+            let server = hosted(&home, &model).await;
+            let project_link = home.join(APP_SERVER_LINK);
+            assert_eq!(
+                std::fs::read_link(&project_link).expect("the project's link"),
+                server.socket
+            );
+            assert!(std::fs::symlink_metadata(&server.advertised).is_ok());
+            let client = Client::connect(&server.socket, Answers::Refuse)
+                .await
+                .expect("a client");
+            client
+                .request("thread/loaded/list", json!({}))
+                .await
+                .expect("an answer while it runs");
+            let other = home.join("another-link.sock");
+            std::os::unix::fs::symlink(home.join("elsewhere.sock"), &other).expect("a link");
+
+            assert!(
+                server.stop(STOP_PATIENCE).await,
+                "the server stopped in time"
+            );
+            assert!(server.server.is_finished(), "the server's task ended");
+            assert!(!server.running());
+            let asked = client.request("thread/loaded/list", json!({})).await;
+            assert!(
+                asked.is_err(),
+                "the connection outlived the server: {asked:?}"
+            );
+            let connected = codex_uds::UnixStream::connect(&server.socket).await;
+            assert!(connected.is_err(), "something answers at the socket");
+            for gone in [&server.socket, &server.advertised, &project_link] {
+                assert!(
+                    matches!(
+                        std::fs::symlink_metadata(gone),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    ),
+                    "{} is still there",
+                    gone.display()
+                );
+            }
+            assert!(
+                std::fs::symlink_metadata(&other).is_ok(),
+                "another's link was removed"
+            );
+            let again = hosted(&home, &model).await;
+            assert!(
+                !Arc::ptr_eq(&again, &server),
+                "a stopped server was used again"
+            );
+            assert!(again.stop(STOP_PATIENCE).await);
+        });
+    }
+
+    /// Stopping removes a link only while it names the stopped server's
+    /// socket, and the socket only while it is one: a directory where a link
+    /// was, a link to another socket, a link in a directory atomic may not
+    /// change, and a file that is no socket all stay.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_removes_only_what_names_its_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("forget");
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let socket = dir.join("server.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+        let not_a_link = dir.join("not-a-link");
+        std::fs::create_dir(&not_a_link).expect("a directory");
+        remove_link_to(&not_a_link, &socket);
+        assert!(not_a_link.is_dir(), "a directory was taken for a link");
+        let other = dir.join("other");
+        std::os::unix::fs::symlink(dir.join("elsewhere.sock"), &other).expect("a link");
+        remove_link_to(&other, &socket);
+        assert!(
+            std::fs::symlink_metadata(&other).is_ok(),
+            "another's link was removed"
+        );
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).expect("a directory");
+        let held = locked.join("app-server.sock");
+        std::os::unix::fs::symlink(&socket, &held).expect("a link");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("mode");
+        remove_link_to(&held, &socket);
+        let kept = std::fs::symlink_metadata(&held).is_ok();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        assert!(kept, "a link atomic may not remove was removed");
+        let named = dir.join("named");
+        std::os::unix::fs::symlink("server.sock", &named).expect("a relative link");
+        remove_link_to(&named, &socket);
+        assert!(
+            std::fs::symlink_metadata(&named).is_err(),
+            "the link naming it stayed"
+        );
+        let file = dir.join("file.sock");
+        std::fs::write(&file, "no socket").expect("a file");
+        remove_socket(&file);
+        assert!(file.is_file(), "a file that is no socket was removed");
+        remove_socket(&socket);
+        assert!(
+            std::fs::symlink_metadata(&socket).is_err(),
+            "the socket stayed"
+        );
+    }
+
+    /// The next turn's answer on `thread`, within a minute.
+    async fn answer(thread: &mut HostedThread) -> String {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                match thread.next_event().await.expect("an event").msg {
+                    EventMsg::TurnComplete(done) => {
+                        return done.last_agent_message.expect("an answer");
+                    }
+                    EventMsg::Error(e) => panic!("the turn failed: {}", e.message),
+                    EventMsg::TurnAborted(_) => panic!("the turn was aborted"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the turn ended within a minute")
+    }
+
+    /// atomic's connection for a thread, cut while the thread's turn waits
+    /// on the model, or cut once a request is sent and before its answer,
+    /// is made again, and nothing is lost: the turn's answer still arrives,
+    /// a read whose answer was lost is asked again, a `turn/start` sent on a
+    /// connection that had closed is sent on a new one, one whose answer
+    /// was lost is found on the server and not sent again, and the thread,
+    /// which no client followed while its turn ended, is still there to
+    /// follow. atomic's view of the thread's turns is what `thread/read`
+    /// gives, and the model is asked once for each turn.
+    #[test]
+    fn a_connection_cut_mid_turn_is_made_again_and_loses_nothing() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("cut");
+            let gate = home.join("gate");
+            let model = FakeModel::start(vec![
+                Reply::Gated {
+                    file: gate.clone(),
+                    reply: Box::new(Reply::Text("first".into())),
+                },
+                Reply::Text("second".into()),
+                Reply::Text("third".into()),
+            ])
+            .await
+            .expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let endpoint = endpoint_of(&model);
+            let mut config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+                .await
+                .expect("config");
+            kept_for_clients(&mut config);
+            let mut thread = hosted
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("a thread");
+            let spec = |prompt: &str| TurnSpec {
+                prompt: prompt.into(),
+                ..TurnSpec::default()
+            };
+            thread
+                .await_idle(Duration::from_secs(10))
+                .await
+                .expect("idle");
+            let first = thread
+                .start_turn(&spec("one"))
+                .await
+                .expect("the first turn");
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while model.calls() == 0 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the turn never asked the model"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            thread.client.lock().await.cut().await;
+            std::fs::write(&gate, "").expect("open the gate");
+            assert_eq!(answer(&mut thread).await, "first");
+            // A read whose answer is lost is asked again.
+            thread
+                .client
+                .lock()
+                .await
+                .cut_after_send
+                .store(true, Ordering::SeqCst);
+            thread
+                .await_idle(Duration::from_secs(10))
+                .await
+                .expect("idle, read on a connection made again");
+            assert_eq!(thread.reconnects(), 1);
+            let other = Client::connect(&hosted.socket, Answers::Refuse)
+                .await
+                .expect("another client");
+            // A turn sent on a connection that had closed goes on a new one.
+            thread.client.lock().await.cut().await;
+            let second = thread
+                .start_turn(&spec("two"))
+                .await
+                .expect("the second turn, sent anew");
+            assert_eq!(answer(&mut thread).await, "second");
+            assert_eq!(thread.reconnects(), 2);
+            // A turn whose answer is lost is found, not sent again.
+            thread
+                .await_idle(Duration::from_secs(10))
+                .await
+                .expect("idle");
+            thread
+                .client
+                .lock()
+                .await
+                .cut_after_send
+                .store(true, Ordering::SeqCst);
+            let third = thread
+                .start_turn(&spec("three"))
+                .await
+                .expect("the third turn, found");
+            assert_eq!(answer(&mut thread).await, "third");
+            assert_eq!(thread.reconnects(), 3);
+            assert_eq!(model.calls(), 3, "a turn was sent again");
+            let read = other
+                .request(
+                    "thread/read",
+                    json!({ "threadId": thread.id, "includeTurns": true }),
+                )
+                .await
+                .expect("the thread, read by another client");
+            let turns: Vec<String> = read["thread"]["turns"]
+                .as_array()
+                .expect("turns")
+                .iter()
+                .map(|turn| turn["id"].as_str().expect("an id").to_owned())
+                .collect();
+            assert_eq!(turns, vec![first, second, third], "{read}");
+            assert_eq!(thread.turns(), turns, "atomic's view of the thread");
+            thread.stop(STOP_PATIENCE).await.expect("stop the thread");
+        });
+    }
+
+    /// A turn another client started is never taken for the one atomic sent
+    /// whose answer was lost, even with the same input: atomic finds no turn
+    /// under the id it gave its own, and says so.
+    #[test]
+    fn a_turn_atomic_did_not_send_is_not_taken_for_its_own() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("foreign-turn");
+            let model = FakeModel::start(vec![Reply::Text("theirs".into())])
+                .await
+                .expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let endpoint = endpoint_of(&model);
+            let mut config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+                .await
+                .expect("config");
+            kept_for_clients(&mut config);
+            let mut thread = hosted
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("a thread");
+            let other = Client::connect(&hosted.socket, Answers::Refuse)
+                .await
+                .expect("another client");
+            other
+                .request(
+                    "turn/start",
+                    json!({
+                        "threadId": thread.id,
+                        "input": [{ "type": "text", "text": "Do the step." }],
+                        "clientUserMessageId": "someone-elses",
+                    }),
+                )
+                .await
+                .expect("another client's turn");
+            assert_eq!(answer(&mut thread).await, "theirs");
+            let client = thread.client.lock().await;
+            // The same input as atomic's would be, under an id that is not.
+            let found = thread.started_unanswered(&client, "atomics-own").await;
+            let error = found.expect_err("another client's turn was taken for atomic's");
+            assert!(
+                format!("{error:#}").contains("turn(s) atomic did not start"),
+                "{error:#}"
+            );
+            drop(client);
+            thread.stop(STOP_PATIENCE).await.expect("stop the thread");
+        });
+    }
+
+    /// atomic's connection made again follows the thread again, so the
+    /// server keeps it loaded however long it is idle: here one that would
+    /// be unloaded a second after no client follows it.
+    #[test]
+    fn a_connection_made_again_follows_its_thread() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("follow-again");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let endpoint = endpoint_of(&model);
+            let mut config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+                .await
+                .expect("config");
+            kept_for_clients(&mut config);
+            config.thread_unload_delay = Duration::from_secs(1);
+            let mut thread = hosted
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("a thread");
+            thread.client.lock().await.cut().await;
+            thread
+                .await_idle(Duration::from_secs(10))
+                .await
+                .expect("idle, read on a connection made again");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let other = Client::connect(&hosted.socket, Answers::Refuse)
+                .await
+                .expect("another client");
+            let loaded = other
+                .request("thread/loaded/list", json!({}))
+                .await
+                .expect("the loaded threads");
+            assert!(
+                loaded["data"].to_string().contains(&thread.id),
+                "the thread was unloaded: {loaded}"
+            );
+            thread.stop(STOP_PATIENCE).await.expect("stop the thread");
+        });
+    }
+
+    /// A server stops when the runtime that started it ends, as it did when
+    /// it ran on that runtime: nothing answers at its socket afterwards.
+    #[test]
+    fn a_server_stops_with_the_runtime_that_started_it() {
+        let home = scratch("stops-with");
+        let started = Arc::new(Mutex::new(None));
+        let keep = Arc::clone(&started);
+        crate::testing::on_codex_runtime(async move {
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            *keep.lock().expect("started") =
+                Some((hosted.socket.clone(), Arc::clone(&hosted.runtime)));
+        });
+        let (socket, runtime) = started.lock().expect("started").take().expect("a server");
+        let thread = runtime.thread.lock().expect("server thread").take();
+        let thread = thread.expect("its thread");
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !thread.is_finished() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the server's runtime ran on after the runtime that started it"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        thread.join().expect("its thread ended");
+        crate::testing::on_codex_runtime(async move {
+            let connected = codex_uds::UnixStream::connect(&socket).await;
+            assert!(connected.is_err(), "something answers at the socket");
+        });
+    }
+
     /// A server as a project's process hosts it, for a project whose state
     /// is under `dir`: its Codex home, private state and a credential place
     /// denied, and a project directory.
@@ -3039,6 +3921,62 @@ mod tests {
                 format!("{refused:#}").contains("not on \"openai\""),
                 "{refused:#}"
             );
+        });
+    }
+
+    /// A scratch root a session is denied that is not there when the session
+    /// starts is made, private, and denied: what an atom's workspace puts
+    /// there later is denied to the session's commands too.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_makes_the_scratch_it_is_denied() {
+        use codex_protocol::permissions::{FileSystemAccessMode, FileSystemPath};
+        use std::os::unix::fs::PermissionsExt;
+        crate::testing::on_codex_runtime(async {
+            let dir = scratch("session-scratch-made");
+            for sub in ["state/codex", "state/records", "private", "project"] {
+                std::fs::create_dir_all(dir.join(sub)).expect("a directory");
+            }
+            let dir = std::fs::canonicalize(&dir).expect("the scratch directory");
+            let home = dir.join("scratch-home");
+            let plan = SessionPlan {
+                paths: CodexPaths::with_helpers(
+                    PathBuf::from("/opt/atomic"),
+                    PathBuf::from("/opt/bin/codex-linux-sandbox"),
+                ),
+                codex_home: dir.join("state/codex"),
+                records: Some(dir.join("state/records")),
+                endpoint: ModelEndpoint {
+                    base_url: "http://127.0.0.1:9/v1".into(),
+                    model: "synthetic".into(),
+                    api_key_env: None,
+                    sign_in: None,
+                },
+                guard: StateGuard::Deny(PrivateState {
+                    state_dir: dir.join("state"),
+                    private: dir.join("private"),
+                    also: Vec::new(),
+                }),
+                project: dir.join("project"),
+                denied: vec![home.clone()],
+                temps: Mutex::new(Vec::new()),
+            };
+            let asked: ThreadStartParams = serde_json::from_value(json!({})).expect("params");
+            let config = session_config(&plan, &asked).await.expect("a session");
+            let mode = std::fs::metadata(&home).expect("made").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            let profile = config.permissions.effective_permission_profile();
+            let (files, _) = profile.to_runtime_permissions();
+            let denied: Vec<PathBuf> = files
+                .entries
+                .iter()
+                .filter(|e| e.access == FileSystemAccessMode::Deny)
+                .filter_map(|e| match &e.path {
+                    FileSystemPath::Path { path } => Some(path.to_path_buf()),
+                    _ => None,
+                })
+                .collect();
+            assert!(denied.contains(&home), "{denied:?}");
         });
     }
 

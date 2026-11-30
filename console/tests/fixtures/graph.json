@@ -1,0 +1,100 @@
+{
+  "ready": [
+    {
+      "id": "bd-open",
+      "title": "Clear blocker",
+      "description": "First body",
+      "status": "open",
+      "priority": 1,
+      "issue_type": "task",
+      "created_at": "2026-01-01T00:00:00Z",
+      "dependency_count": 0,
+      "dependent_count": 0,
+      "comment_count": 0
+    },
+    {
+      "id": "bd-native",
+      "title": "A native <b>item</b>",
+      "body": "Body",
+      "kind": "task",
+      "priority": 2,
+      "status": "open",
+      "parent": null,
+      "trust": "human",
+      "created_by": "operator"
+    }
+  ],
+  "item": {
+    "id": "bd-blocked",
+    "title": "Held <script>x</script> item",
+    "body": "Implementation body",
+    "kind": "task",
+    "priority": 2,
+    "status": "open",
+    "parent": "bd-epic",
+    "trust": "external",
+    "created_by": "import",
+    "acceptance_criteria": "Acceptance text",
+    "blocked_by": [
+      "bd-open"
+    ],
+    "edges": [
+      {
+        "kind": "blocks",
+        "to": "bd-open"
+      },
+      {
+        "kind": "parent",
+        "to": "bd-epic"
+      }
+    ],
+    "notes": [
+      {
+        "text": "Handed off: see <i>notes</i>",
+        "author": "atom:implement",
+        "trust": "model"
+      }
+    ],
+    "holder": {
+      "claimant": "run-1",
+      "epoch": 3
+    }
+  },
+  "search": {
+    "results": [
+      {
+        "id": "bd-blocked",
+        "title": "Held item",
+        "status": "open",
+        "excerpt": "Implementation body"
+      },
+      {
+        "id": "bd-done",
+        "title": "Finished <b>work</b>",
+        "status": "closed",
+        "excerpt": "Traced the quartz lantern regression <img src=x onerror=alert(1)> broke the <b>preview</b> Escape & keep"
+      }
+    ]
+  },
+  "criteria": {
+    "item_id": "bd-blocked",
+    "criteria": [
+      {
+        "id": "tests",
+        "check": "cargo test passes"
+      }
+    ],
+    "set_by": "local:operator"
+  },
+  "policy": {
+    "item_id": "bd-blocked",
+    "policy": {
+      "requires": [
+        "commit"
+      ],
+      "authorized_branch": null,
+      "source": "item",
+      "set_by": "local:operator"
+    }
+  }
+}

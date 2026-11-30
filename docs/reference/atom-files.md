@@ -503,8 +503,8 @@ configuration directory, nor the file behind a link in it, nor the places in
 your real home directory where credentials are kept: `.ssh`, `.aws`, `.netrc`, `.codex`, `.config/gcloud`,
 `.azure`, `.kube`, `.docker/config.json`, `.gnupg`, `.npmrc`, `.pypirc`,
 `.git-credentials`, `.config/gh`, cargo's `credentials` files,
-`.password-store`, `.local/share/keyrings`, and the shell startup, logout
-and history files of bash, zsh and fish, among others; nor developer tools'
+`.password-store`, `.local/share/keyrings`, macOS's `Library/Keychains`, and
+the shell startup, logout and history files of bash, zsh and fish, among others; nor developer tools'
 sign-ins and keys, on Linux and macOS alike: `.config/github-copilot`,
 `.gemini/oauth_creds.json`, `.config/hub`, `.yarnrc.yml`, pip's `pip.conf`
 (`.config/pip`, `.pip` and `Library/Application Support/pip`),

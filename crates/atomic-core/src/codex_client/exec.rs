@@ -135,6 +135,11 @@ pub struct Exec {
     /// [`StateGuard::for_project`]'s denials. Only [`StateGuard::Deny`] is
     /// taken.
     pub guard: StateGuard,
+    /// What the project's backends deny its commands besides `guard`'s
+    /// denials: the atomic home's `scratch/`, which holds every project's
+    /// atoms' scratch homes and temporary directories, and the scratch
+    /// roots an older atomic kept ([`crate::state::ProjectState::denied_scratch`]).
+    pub denied: Vec<PathBuf>,
     /// The directory whose state the session has: the project's root, or
     /// the directory atomic was run in outside a project. A working
     /// directory (`--cd`) outside it is refused, since its state, and so
@@ -299,6 +304,7 @@ impl Exec {
         let session = Session::new(
             sandbox,
             &self.guard,
+            &self.denied,
             &self.codex_home,
             &cwd,
             temp.as_ref().map(crate::codex::TurnTemp::path),
@@ -564,9 +570,11 @@ struct Session {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     async fn new(
         sandbox: crate::typed::Sandbox,
         guard: &StateGuard,
+        denied: &[PathBuf],
         codex_home: &Path,
         cwd: &Path,
         temp: Option<&Path>,
@@ -579,8 +587,23 @@ impl Session {
                 .chain(temp.map(Path::to_owned))
                 .collect(),
         };
-        let profile =
-            crate::codex::permission_profile(sandbox, guard, codex_home, Some(cwd), &writable)?;
+        // Denied as atoms' workspaces deny them, made if missing, so one
+        // made later, while the session runs, is denied too.
+        // `scripts/controls/codex-exec-scratch-denied.row` switches this off.
+        let also: Vec<PathBuf> = denied.to_vec();
+        // `scripts/controls/codex-exec-scratch-made.row` switches this off.
+        let also = crate::codex::make_denied(&also)?;
+        let profile = crate::codex::deny_also(
+            crate::codex::permission_profile_with(
+                sandbox,
+                guard,
+                codex_home,
+                Some(cwd),
+                &writable,
+                &also,
+            )?,
+            &also,
+        )?;
         let mut policy = profile.file_system_sandbox_policy();
         if let Some(temp) = temp {
             let temp = codex_core_api::AbsolutePathBuf::from_absolute_path(temp)
@@ -666,8 +689,8 @@ impl Session {
         // from them has it off.
         provider.include_internal_metadata = false;
         let denied = match guard {
-            StateGuard::Deny(private) => private.also.clone(),
-            StateGuard::NoProjectState => Vec::new(),
+            StateGuard::Deny(private) => private.also.iter().chain(&also).cloned().collect(),
+            StateGuard::NoProjectState => also.clone(),
         };
 
         let table = |entries: Vec<(&str, TomlValue)>| {
@@ -1353,6 +1376,7 @@ mod tests {
         let session = Session::new(
             crate::typed::Sandbox::ReadOnly,
             &StateGuard::NoProjectState,
+            &[],
             &codex_home,
             &cwd,
             None,
@@ -1536,6 +1560,7 @@ mod tests {
                 sign_in: None,
             },
             guard: StateGuard::NoProjectState,
+            denied: Vec::new(),
             root: PathBuf::from("/nonexistent"),
         };
         let err = exec
