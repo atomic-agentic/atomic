@@ -118,7 +118,10 @@ and `criteria clear` removes the list. Imported Beads acceptance prose is
 stored separately and is never executed as a criterion. The staged graph work
 loop runs each executable item criterion after the author and before reviewers
 or publication. Test and HTTP criteria require a runner that has verified
-confinement and hides other projects’ scratch directories. A failed criterion
+confinement and hides other projects’ scratch directories. On macOS a test
+criterion runs under Seatbelt; an HTTP criterion is refused there before curl
+starts, as every command that declares hosts is on macOS for now, and
+counts as failed. A failed criterion
 enters a bounded repair round. Diagnostic text is redacted before atomic
 checkpoints it or passes it to the repair model.
 On criterion failure or before a human review gate, that loop records a

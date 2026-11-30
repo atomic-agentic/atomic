@@ -3486,7 +3486,7 @@ fn graph_context_brief_quotes_stored_labels_and_filters_memories() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn graph_item_test_and_cel_criteria_pass_before_independent_review() {
     on_codex_runtime(async {

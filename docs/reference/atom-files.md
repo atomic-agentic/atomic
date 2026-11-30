@@ -95,7 +95,11 @@ atomic stops before such a step runs, saying what it needs and recording
 nothing, so the run continues once resumed where the sandbox can start; atoms
 that run no commands, such as lite atoms, run as usual. On macOS an exec atom's
 command runs under Seatbelt, the macOS sandbox; on Windows exec commands are
-refused.
+refused. On macOS any process of your user, another atom's command among them,
+can read a running command's arguments and environment, and Seatbelt does not
+stop it: keep secrets out of an exec atom's `command` and `env`, which are in
+the atom file anyway. atomic itself hands a confined command no secret there,
+and refuses one it would have to.
 
 A step runs at least once, and Atomic cannot see what a command does to other
 systems. If execution is interrupted after the command started and before its
