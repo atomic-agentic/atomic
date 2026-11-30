@@ -647,7 +647,7 @@ mod tests {
             "payload": { "status": "completed" },
         })];
         let mut params = json!({ "key": [{ "name": "bead" }, { "name": "agent" }, { "name": "$turn", "id": "3" }] });
-        let refuse = |entries, params| {
+        let refuse = |entries: &[Value], params: &Value| {
             assert!(matches!(
                 check_frozen_request(entries, params),
                 Err(DurableError::Failed(message)) if message == "renderer turn is not the next recorded attempt"
