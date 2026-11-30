@@ -199,6 +199,7 @@ fn parked_graph_author_uses_first_turn_identity_when_later_candidate_publishes()
             artifacts: Artifacts::none(),
             meter: Metering::none(),
             caches: None,
+            sessions: None,
         };
         let turns = Arc::new(AtomicUsize::new(0));
         let scoped_store = Arc::clone(&store);
@@ -432,6 +433,7 @@ fn codex_model_call_reaches_private_graph_buffer() {
             artifacts: Artifacts::none(),
             meter: Metering::none(),
             caches: None,
+            sessions: None,
         };
         let spec = TurnSpec {
             prompt: "Create a graph item.".into(),

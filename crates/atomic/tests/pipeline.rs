@@ -261,6 +261,7 @@ fn runtimes_on(dir: &Path, cwd: &Path, base_url: &str, model: &str) -> Arc<Runti
             artifacts: Artifacts::none(),
             meter: atomic_core::usage::Metering::none(),
             caches: None,
+            sessions: None,
         },
         lite: LiteRuntime::new(endpoint, AtomConfig::default()),
         // Its turns run without Codex's sandbox helper, so nothing may be

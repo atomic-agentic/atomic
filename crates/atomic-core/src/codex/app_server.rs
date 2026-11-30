@@ -503,9 +503,9 @@ fn sessions(plan: &ServerPlan<'_>) -> Sessions {
     }
     let Some(project) = plan.project else {
         return Sessions::Refused(
-            "this process started its app-server for an atom's turn, and knows no project \
-             directory for a session to work in"
-                .into(),
+            "this app-server was started knowing no project directory for a session to work \
+             in"
+            .into(),
         );
     };
     Sessions::Built(Box::new(SessionPlan {
@@ -522,15 +522,32 @@ fn sessions(plan: &ServerPlan<'_>) -> Sessions {
 
 /// The directory a session works in: the one its `thread/start` names, when
 /// that resolves to a directory inside the project, else the project's root.
-fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
-    let root = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_owned());
+/// Only a directory that is not there falls back to the root: one atomic
+/// cannot resolve for any other reason (permission denied, a loop of links)
+/// refuses the session, and so does a project root it cannot resolve.
+fn session_dir(project: &Path, asked: Option<&str>) -> anyhow::Result<PathBuf> {
+    // `scripts/controls/session-root-resolved.row` switches this off.
+    let root = std::fs::canonicalize(project)
+        .with_context(|| format!("resolve the project's root {}", project.display()))?;
     let Some(asked) = asked.map(Path::new).filter(|p| p.is_absolute()) else {
-        return root;
+        return Ok(root);
     };
-    // `scripts/controls/session-dir-in-project.row` switches this off.
-    match std::fs::canonicalize(asked) {
-        Ok(dir) if dir.starts_with(&root) && dir.is_dir() => dir,
-        _ => root,
+    let directory = std::fs::canonicalize(asked).and_then(|dir| {
+        // `scripts/controls/session-dir-in-project.row` switches this off.
+        if !dir.starts_with(&root) {
+            return Ok(None);
+        }
+        let metadata = std::fs::metadata(&dir)?;
+        Ok(metadata.is_dir().then_some(dir))
+    });
+    match directory {
+        Ok(dir) => Ok(dir.unwrap_or(root)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(root),
+        // `scripts/controls/session-dir-unresolved.row` switches this off.
+        Err(e) => Err(anyhow::Error::new(e).context(format!(
+            "resolve the session's directory {}",
+            asked.display()
+        ))),
     }
 }
 
@@ -605,7 +622,7 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
              {provider:?}"
         );
     }
-    let cwd = session_dir(&plan.project, params.cwd.as_deref());
+    let cwd = session_dir(&plan.project, params.cwd.as_deref())?;
     // `scripts/controls/session-scratch-made.row` switches this off.
     let denied: Vec<PathBuf> = make_denied(&plan.denied)?;
     #[cfg(not(windows))]
@@ -2950,6 +2967,7 @@ mod tests {
                 &endpoint,
                 &Metering::none(),
                 &StateGuard::NoProjectState,
+                None,
                 &TurnSpec {
                     prompt: "ping".into(),
                     thread_name: Some("implement · item-42".into()),
@@ -3011,6 +3029,7 @@ mod tests {
             &endpoint_of(model),
             meter,
             &StateGuard::NoProjectState,
+            None,
             &TurnSpec {
                 prompt: prompt.into(),
                 native_tools: tools,
@@ -3977,8 +3996,8 @@ mod tests {
         .expect("a hosted app-server")
     }
 
-    /// A server started for an atom's turn knows no project directory, and
-    /// refuses a thread another client starts there, before it starts.
+    /// A server started knowing no project directory refuses a thread
+    /// another client starts there, before it starts.
     #[test]
     fn a_thread_another_client_starts_is_refused_where_it_cannot_be_built() {
         crate::testing::on_codex_runtime(async {
@@ -3995,8 +4014,8 @@ mod tests {
             let why = format!("{refused:#}");
             assert!(
                 why.contains(&format!(
-                    "{KEYLESS_REFUSED}: this process started its app-server for an atom's \
-                     turn, and knows no project directory for a session to work in"
+                    "{KEYLESS_REFUSED}: this app-server was started knowing no project \
+                     directory for a session to work in"
                 )),
                 "{why}"
             );
@@ -4015,6 +4034,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_session_works_inside_the_project_only() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = scratch("session-dir");
         let project = dir.join("project");
         std::fs::create_dir_all(project.join("src")).expect("a directory");
@@ -4023,7 +4043,10 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("outside"), project.join("out")).expect("a link");
         let root = std::fs::canonicalize(&project).expect("the root");
         let src = project.join("src");
-        assert_eq!(session_dir(&project, src.to_str()), root.join("src"));
+        assert_eq!(
+            session_dir(&project, src.to_str()).expect("resolved"),
+            root.join("src")
+        );
         for asked in [
             Some("src".to_owned()),
             Some(dir.join("outside").display().to_string()),
@@ -4032,8 +4055,36 @@ mod tests {
             Some(project.join("gone").display().to_string()),
             None,
         ] {
-            assert_eq!(session_dir(&project, asked.as_deref()), root, "{asked:?}");
+            assert_eq!(
+                session_dir(&project, asked.as_deref()).expect("resolved"),
+                root,
+                "{asked:?}"
+            );
         }
+        // What cannot be resolved for another reason than not being there
+        // refuses the session: a link to itself, a directory below one
+        // atomic may not search, and a project root that is gone.
+        std::os::unix::fs::symlink(project.join("loop"), project.join("loop")).expect("a link");
+        let refused = session_dir(&project, project.join("loop").to_str()).expect_err("a loop");
+        assert!(
+            format!("{refused:#}").contains("resolve the session's directory"),
+            "{refused:#}"
+        );
+        let shut = project.join("shut");
+        std::fs::create_dir_all(shut.join("in")).expect("a directory");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).expect("mode");
+        let refused = session_dir(&project, shut.join("in").to_str());
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let refused = refused.expect_err("a directory atomic may not search");
+        assert!(
+            format!("{refused:#}").contains("Permission denied"),
+            "{refused:#}"
+        );
+        let refused = session_dir(&dir.join("no-project"), None).expect_err("no root");
+        assert!(
+            format!("{refused:#}").contains("resolve the project's root"),
+            "{refused:#}"
+        );
     }
 
     /// A session's configuration, as atomic builds it for a thread another
@@ -4640,6 +4691,7 @@ mod tests {
                 &endpoint,
                 &Metering::none(),
                 &guard,
+                None,
                 &spec,
                 |_| std::future::ready(None),
             )
@@ -5285,6 +5337,7 @@ mod tests {
                 &endpoint_of(&model),
                 &Metering::none(),
                 &StateGuard::NoProjectState,
+                None,
                 &TurnSpec {
                     prompt: "Run it.".into(),
                     approvals: crate::typed::Approvals::Attended,

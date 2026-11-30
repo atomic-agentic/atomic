@@ -46,6 +46,7 @@ fn runtimes(base_url: &str, model: &str, root: &Path) -> Runtimes {
             artifacts: Artifacts::none(),
             meter: crate::usage::Metering::none(),
             caches: None,
+            sessions: None,
         },
         lite: crate::lite::LiteRuntime::new(endpoint, AtomConfig::default()),
         backend: Default::default(),

@@ -483,9 +483,9 @@ impl Session {
         // The composer takes input once the client has settled.
         std::thread::sleep(Duration::from_secs(3));
         self.pump();
-        self.controller.write_all(prompt.as_bytes()).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        self.controller.write_all(b"\r").unwrap();
+        // The client enables bracketed paste. Frame the text so that even when
+        // the client reads it and Enter together, Enter submits the prompt.
+        write!(self.controller, "\x1b[200~{prompt}\x1b[201~\r").unwrap();
         true
     }
 
