@@ -119,9 +119,8 @@ stored separately and is never executed as a criterion. The staged graph work
 loop runs each executable item criterion after the author and before reviewers
 or publication. Test and HTTP criteria require a runner that has verified
 confinement and hides other projects’ scratch directories. On macOS a test
-criterion runs under Seatbelt; an HTTP criterion is refused there before curl
-starts, as every command that declares hosts is on macOS for now, and
-counts as failed. A failed criterion
+criterion runs under Seatbelt, and an HTTP criterion reaches its host
+through its command's bridge, as any command that declares hosts does there. A failed criterion
 enters a bounded repair round. Diagnostic text is redacted before atomic
 checkpoints it or passes it to the repair model.
 On criterion failure or before a human review gate, that loop records a
@@ -634,8 +633,12 @@ that process was started with, so atomic moves its environment out of its own
 area when it starts and refuses to start when it cannot; the macOS sandbox
 suite shows neither an exec atom's command nor a turn's finds atomic's
 credentials there. A command whose atom declares
-hosts is refused on macOS for now: there atomic cannot yet tell its
-connections from another command's, so it gives it no proxy. On Windows,
+hosts reaches them on macOS through a bridge of its own in front of the
+proxy, which passes on only its own processes' connections (see
+[atom files](atom-files.md#network-access)); the macOS sandbox suite shows it
+fetches from the host it is given, is refused another, opens no connection
+of its own and holds no proxy token, and that its bridge closes a
+connection from a process outside the command. On Windows,
 atomic refuses standalone exec commands and credentialed gate decisions. On
 macOS, operator credentials are kept in the login keychain or the opt-in file
 store, and the macOS sandbox suites show that neither an exec command nor a

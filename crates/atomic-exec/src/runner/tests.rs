@@ -319,7 +319,7 @@ fn a_runner_has_only_path_from_the_control_planes_environment() {
         ..ProcessRunner::atomic(std::path::PathBuf::from("/usr/bin/env"))
     };
     let (_, done) = runner
-        .attempt(&command("true", &[], b""), b"")
+        .attempt(&command("true", &[], b""), b"", None)
         .expect("the stand-in runs");
     let names: Vec<String> = String::from_utf8_lossy(&done.stdout)
         .lines()
@@ -375,7 +375,9 @@ open(os.path.join(out, 'secret'), 'wb').write(secret)
     let mut sent = command("true", &[], b"");
     sent.secret_env = crate::SecretEnv(vec![("K".into(), "the-secret-value".into())]);
     let request = serde_json::to_vec(&Request::new(&sent)).expect("json");
-    let (_, done) = runner.attempt(&sent, &request).expect("the stand-in runs");
+    let (_, done) = runner
+        .attempt(&sent, &request, None)
+        .expect("the stand-in runs");
     let stdin = std::fs::read(dir.join("stdin"))
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&done.stderr)));
     assert_eq!(stdin, request, "its stdin is the request");
