@@ -15,7 +15,8 @@ use atomic_core::{
     worktree::{StepCommit, Worktree, Worktrees},
 };
 use atomic_durable::{
-    DurableError, DurableRuntime, Durare, RunStatus, StepRecord, WorkflowContext,
+    DEFAULT_VERSION, Database, DurableError, DurableRuntime, Durare, RunStatus, StepRecord,
+    WorkflowContext,
     renderer_journal::{
         FoldPage, Projection, SNAPSHOT_FORMAT, SNAPSHOT_OPERATION, entry_fits_fold,
     },
@@ -40,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const RUN: &str = "renderer-recovery";
 const TOPIC: &str = "renderer-append-input";
@@ -61,6 +62,21 @@ const LOAD_BATCH_TURNS: usize = 50;
 const LOAD_CHECKPOINT_TURN: usize = 900;
 // The openRoot-to-commit budget declared by atomal/spike/test_09_load.ts.
 const LOAD_RECOVERY_LIMIT_MS: u64 = 5_000;
+const LOAD_WRITERS: usize = 4;
+const RESULTS_PER_WRITER: usize = 250;
+const LOAD_WRITER_LIMIT: Duration = Duration::from_secs(120);
+const LOAD_START: &str = "load-start";
+const LOAD_WRITER_ENV: &str = "ATOMIC_TEST_RENDERER_LOAD_WRITER";
+
+#[derive(Serialize, Deserialize)]
+struct LoadWriter {
+    lease: Lease,
+    replaced: Option<Lease>,
+}
+
+fn load_ready(directory: &Path, run: &str) -> PathBuf {
+    directory.join(format!("{run}.ready"))
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Request {
@@ -174,6 +190,24 @@ impl Worker {
     }
 
     fn with_failpoint(path: &Path, scenario: Scenario, failpoint: Option<&str>) -> Self {
+        Self(Some(
+            Self::command(path, scenario, failpoint)
+                .spawn()
+                .expect("start Durare worker"),
+        ))
+    }
+
+    fn load_writer(path: &Path, writer: &LoadWriter) -> Self {
+        let config = serde_json::to_string(writer).expect("serialize load worker lease");
+        Self(Some(
+            Self::command(path, Scenario::Baseline, None)
+                .env(LOAD_WRITER_ENV, config)
+                .spawn()
+                .expect("start load checkpoint writer"),
+        ))
+    }
+
+    fn command(path: &Path, scenario: Scenario, failpoint: Option<&str>) -> Command {
         let mut command = Command::new(std::env::current_exe().expect("this test executable"));
         command
             .args([
@@ -199,6 +233,7 @@ impl Worker {
                     "0"
                 },
             )
+            .env_remove(LOAD_WRITER_ENV)
             .env_remove("ATOMIC_FAILPOINT")
             .env_remove("ATOMIC_FAILPOINT_LOG")
             .env_remove("ATOMIC_FAILPOINT_PANIC")
@@ -208,7 +243,7 @@ impl Worker {
         if let Some(failpoint) = failpoint {
             command.env("ATOMIC_FAILPOINT", failpoint);
         }
-        Self(Some(command.spawn().expect("start Durare worker")))
+        command
     }
 
     async fn output(mut self) -> Output {
@@ -272,12 +307,13 @@ async fn wait_for<T>(mut inspect: impl AsyncFnMut() -> Option<T>) -> T {
 
 async fn send(runtime: &Durare, request: Request) -> Admission {
     let receipt = request.receipt.clone();
+    let run = request.lease.item_id.clone();
     runtime
-        .send(RUN, TOPIC, request, &receipt)
+        .send(&run, TOPIC, request, &receipt)
         .await
         .expect("send durable append");
     wait_for(async || {
-        let steps = runtime.steps(RUN).await.expect("read checkpoint");
+        let steps = runtime.steps(&run).await.expect("read checkpoint");
         admissions(&steps).find(|reply| reply.receipt == receipt)
     })
     .await
@@ -318,7 +354,7 @@ fn checkpoint_append(
         } else {
             head += 1;
             entry["seq"] = json!(head);
-            entry["journal"] = json!(RUN);
+            entry["journal"] = json!(lease.item_id);
             entry["epoch"] = json!(lease.epoch);
             if !entry_fits_fold(&entry, CHANNEL_MESSAGE_LIMIT) {
                 return None;
@@ -351,6 +387,7 @@ async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, 
             .await?;
     }
     let mut journal = Vec::new();
+    let done = json!([{"name": ctx.workflow_id()}, {"name": "$settle"}]);
     loop {
         let request = ctx
             .recv::<Request>(TOPIC, WAIT)
@@ -380,6 +417,9 @@ async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, 
                         snapshot_up_to: None,
                         entry_too_large: false,
                     };
+                    if lease.item_id != run {
+                        return Ok(reply);
+                    }
                     // The same full graph lease fences appends and snapshot watermarks.
                     match transactional_claim::validate(&mut tx, &lease).await {
                         Ok(()) => {
@@ -434,17 +474,22 @@ async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, 
         // Both the input and its reply replay at their original Durare positions.
         // A new key that sorts before an older key is appended at the end.
         journal.extend(reply.into_entries());
-        if journal.iter().any(|entry| {
-            entry["kind"] == "settle" && entry["key"] == json!([{"name": RUN}, {"name": "$settle"}])
-        }) {
+        if journal
+            .iter()
+            .any(|entry| entry["kind"] == "settle" && entry["key"] == done)
+        {
             return Ok(journal);
         }
     }
 }
 
 async fn durable_projection(runtime: &Durare) -> Projection {
-    let steps = runtime.steps(RUN).await.expect("recover durable journal");
-    Projection::from_steps(RUN, &steps, ADMIT).expect("project committed renderer history")
+    project_journal(runtime, RUN).await
+}
+
+async fn project_journal(runtime: &Durare, run: &str) -> Projection {
+    let steps = runtime.steps(run).await.expect("recover durable journal");
+    Projection::from_steps(run, &steps, ADMIT).expect("project committed renderer history")
 }
 
 async fn record_snapshot(
@@ -723,11 +768,15 @@ async fn publish_signal(runtime: &Durare, lease: &Lease) -> bool {
 }
 
 async fn claim(graph: &SqliteStore, claimant: &str) -> Lease {
+    claim_run(graph, claimant, RUN).await
+}
+
+async fn claim_run(graph: &SqliteStore, claimant: &str, run: &str) -> Lease {
     graph
         .claim(
             Actor::agent(claimant),
             claimant.into(),
-            RUN.into(),
+            run.into(),
             LEASE_TTL,
         )
         .await
@@ -1064,6 +1113,174 @@ async fn assert_callback_recovery(
         runtime.status(RUN).await.expect("recovered status"),
         Some(RunStatus::Succeeded)
     );
+}
+
+#[tokio::test]
+async fn four_durare_checkpoint_writers_share_one_sqlite_database() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let journals: Vec<_> = (1..=LOAD_WRITERS)
+        .map(|index| format!("renderer-load-{index}"))
+        .collect();
+    for run in &journals {
+        graph
+            .create_item(
+                Actor::agent("fixture"),
+                format!("create:{run}"),
+                Draft::new(run, "Renderer load writer"),
+            )
+            .await
+            .expect("create a load writer's graph item");
+    }
+    let replaced = claim_run(&graph, "replaced-writer", &journals[0]).await;
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+
+    let mut workers = Vec::with_capacity(LOAD_WRITERS);
+    for (index, run) in journals.iter().enumerate() {
+        let lease = claim_run(&graph, run, run).await;
+        if index == 0 {
+            assert!(lease.epoch > replaced.epoch);
+            assert_ne!(lease.acquisition, replaced.acquisition);
+        }
+        let config = LoadWriter {
+            lease,
+            replaced: (index == 0).then(|| replaced.clone()),
+        };
+        workers.push((config.lease.epoch, Worker::load_writer(&scratch.0, &config)));
+    }
+
+    let start_file = scratch.0.join(LOAD_START);
+    let mut ready_paths: Vec<_> = journals
+        .iter()
+        .map(|run| load_ready(&scratch.0, run))
+        .collect();
+    tokio::time::timeout(WAIT, async {
+        while !ready_paths.is_empty() {
+            for (index, (_, worker)) in workers.iter_mut().enumerate() {
+                let state = worker
+                    .0
+                    .as_mut()
+                    .expect("load writer")
+                    .try_wait()
+                    .expect("inspect load writer startup");
+                if state.is_some() {
+                    let output = Worker(worker.0.take()).output().await;
+                    panic!(
+                        "{} exited before the start barrier ({}): {}",
+                        journals[index],
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            }
+            ready_paths.retain(|path| !path.exists());
+            if !ready_paths.is_empty() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("load writer start barrier timed out; missing markers: {ready_paths:?}")
+    });
+
+    let started = Instant::now();
+    fs::write(start_file, b"").expect("release the common load writer start barrier");
+    let mut epochs = Vec::with_capacity(LOAD_WRITERS);
+    for (epoch, worker) in workers {
+        assert_worker_finished(worker.output().await);
+        epochs.push(epoch);
+    }
+    let elapsed = started.elapsed();
+    let results = LOAD_WRITERS * RESULTS_PER_WRITER;
+    eprintln!(
+        "native checkpoint load: workers={LOAD_WRITERS} results={results} wall={:.1} ms rate={:.1} results/s (barrier release through worker exit)",
+        elapsed.as_secs_f64() * 1_000.0,
+        results as f64 / elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed <= LOAD_WRITER_LIMIT,
+        "load writers took {elapsed:?}"
+    );
+
+    for (run, epoch) in journals.iter().zip(epochs) {
+        let projection = project_journal(&runtime, run).await;
+        assert_eq!(projection.entries().len(), RESULTS_PER_WRITER + 1, "{run}");
+        for (index, entry) in projection.entries()[..RESULTS_PER_WRITER]
+            .iter()
+            .enumerate()
+        {
+            let mut expected = load_result(run, index);
+            expected["seq"] = json!(index + 1);
+            expected["journal"] = json!(run);
+            expected["epoch"] = json!(epoch);
+            assert_eq!(entry, &expected, "{run} result {index}");
+        }
+        assert_eq!(
+            projection.entries()[RESULTS_PER_WRITER],
+            json!({"journal": run, "seq": RESULTS_PER_WRITER + 1, "epoch": epoch,
+                "kind": "settle", "key": [{"name": run}, {"name": "$settle"}],
+                "payload": {"status": "done", "output": RESULTS_PER_WRITER}}),
+            "{run}"
+        );
+    }
+}
+
+fn load_result(run: &str, index: usize) -> Value {
+    json!({"kind": "read", "key": [{"name": run}, {"name": "result", "id": index.to_string()}],
+        "payload": {"value": index}})
+}
+
+async fn append_load_results(runtime: &Durare, directory: &Path, config: LoadWriter) {
+    let run = config.lease.item_id.as_str();
+    if let Some(replaced) = config.replaced {
+        let refused = send(
+            runtime,
+            Request::append(
+                "stale-acquisition".into(),
+                replaced,
+                vec![load_result(run, 0)],
+            ),
+        )
+        .await;
+        assert!(
+            refused.entries.is_none(),
+            "{run}: a replaced acquisition wrote"
+        );
+        assert!(
+            !refused.entry_too_large,
+            "{run}: expected an authority refusal"
+        );
+    }
+    fs::write(load_ready(directory, run), b"")
+        .expect("announce that the checkpoint writer is ready");
+    let start = directory.join(LOAD_START);
+    wait_for(async || start.exists().then_some(())).await;
+
+    for index in 0..RESULTS_PER_WRITER {
+        let reply = send(
+            runtime,
+            Request::append(
+                format!("load:{index}"),
+                config.lease.clone(),
+                vec![load_result(run, index)],
+            ),
+        )
+        .await;
+        assert_eq!(reply.into_entries().count(), 1, "{run} result {index}");
+    }
+    let finished = send(
+        runtime,
+        Request::append(
+            "load-finish".into(),
+            config.lease.clone(),
+            vec![
+                json!({"kind": "settle", "key": [{"name": run}, {"name": "$settle"}],
+                "payload": {"status": "done", "output": RESULTS_PER_WRITER}}),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(finished.into_entries().count(), 1, "{run} terminal append");
 }
 
 #[tokio::test]
@@ -2391,20 +2608,47 @@ async fn renderer_checkpoint_worker() {
     );
     let recover = std::env::var("ATOMIC_TEST_RENDERER_RECOVER").expect("worker role") == "1";
     let signal = std::env::var("ATOMIC_TEST_RENDERER_SIGNAL").expect("worker scenario") == "1";
-    tokio::time::timeout(Duration::from_secs(60), async move {
-        let mut runtime = Durare::sqlite(&path.join("bead.sqlite"))
+    let load: Option<LoadWriter> = std::env::var(LOAD_WRITER_ENV)
+        .ok()
+        .map(|config| serde_json::from_str(&config).expect("load writer configuration"));
+    let run = load
+        .as_ref()
+        .map_or(RUN, |config| config.lease.item_id.as_str())
+        .to_owned();
+    let limit = if load.is_some() {
+        LOAD_WRITER_LIMIT
+    } else {
+        Duration::from_secs(60)
+    };
+    tokio::time::timeout(limit, async {
+        let database = path.join("bead.sqlite");
+        let mut runtime = if load.is_some() {
+            let runtime = Durare::open(
+                &Database::Sqlite(database),
+                Some(&run),
+                DEFAULT_VERSION,
+                "renderer-load/test",
+            )
             .await
-            .expect("open runtime");
+            .expect("open the shared SQLite file under this writer's executor");
+            assert_eq!(runtime.executor_id(), run);
+            runtime
+        } else {
+            Durare::sqlite(&database).await.expect("open runtime")
+        };
         runtime.register(RUN, journal);
         runtime.register(SIGNAL_RUN, |ctx, (): ()| wait_for_signal(ctx));
         runtime.launch().await.expect("launch runtime");
         if recover {
             assert_eq!(runtime.recover().await.expect("recover bead"), 1);
         } else {
-            runtime.start(RUN, RUN, signal).await.expect("start bead");
+            runtime.start(RUN, &run, signal).await.expect("start bead");
+        }
+        if let Some(config) = load {
+            append_load_results(&runtime, &path, config).await;
         }
         runtime
-            .result::<Vec<Value>>(RUN)
+            .result::<Vec<Value>>(&run)
             .await
             .expect("bead output");
         runtime
@@ -2413,5 +2657,5 @@ async fn renderer_checkpoint_worker() {
             .expect("shut down runtime");
     })
     .await
-    .expect("recovery worker timed out");
+    .unwrap_or_else(|_| panic!("Durare worker {run} timed out after {limit:?}"));
 }
