@@ -3129,6 +3129,34 @@ mod tests {
         });
     }
 
+    /// The hosted server keeps every thread on it, an atom's it started and
+    /// any other, out of a refresh of threads' configuration from its
+    /// files. No client request reaches such a refresh on atomic's server,
+    /// which refuses configuration writes and sign-ins and sign-outs before
+    /// them, so the server's own question is asked here.
+    #[test]
+    fn the_hosted_server_keeps_every_thread_out_of_a_configuration_refresh() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("refresh-refused");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let endpoint = endpoint_of(&model);
+            let config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+                .await
+                .expect("config");
+            let thread = hosted
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("an atom's thread");
+            for id in [thread.thread_id, ThreadId::new()] {
+                assert!(
+                    hosted.host.thread_config_refresh_refused(id),
+                    "thread {id} would be refreshed from the server's files"
+                );
+            }
+        });
+    }
+
     /// A thread start abandoned before it was answered, or refused, leaves
     /// no configuration waiting under its key, and no hooks.
     #[test]

@@ -1227,9 +1227,9 @@ async fn without_project_config(client: &stock::StockClient, id: &str, canary: &
 /// is never loaded by the project's server, though the server reports the
 /// project trusted: `config/read` for the project shows none of it, and
 /// neither a session nor an attended atom's thread lists its server or its
-/// hooks, before or after a client writes configuration with
-/// `reloadUserConfig` and reloads MCP servers, each of which loads every
-/// thread's configuration again; and neither ever runs.
+/// hooks, before or after a client asks to write configuration with
+/// `reloadUserConfig` and to reload MCP servers, which atomic refuses; and
+/// neither ever runs.
 #[test]
 fn a_projects_codex_configuration_never_reaches_its_servers_threads() {
     support::require_sandbox();
@@ -1315,9 +1315,10 @@ fn a_projects_codex_configuration_never_reaches_its_servers_threads() {
         without_project_config(&client, &atom, &canary, "the atom's thread").await;
         // A configuration write that reloads every thread's configuration,
         // as Codex's terminal client sends for a setting a person changes,
-        // and a reload of every thread's MCP servers.
-        client
-            .request(
+        // and a reload of every thread's MCP servers: atomic refuses both,
+        // and neither loads the project's configuration either way.
+        for (method, params) in [
+            (
                 "config/batchWrite",
                 json!({
                     "edits": [{
@@ -1327,11 +1328,18 @@ fn a_projects_codex_configuration_never_reaches_its_servers_threads() {
                     }],
                     "reloadUserConfig": true,
                 }),
-            )
-            .await;
-        client
-            .request("config/mcpServer/reload", serde_json::Value::Null)
-            .await;
+            ),
+            ("config/mcpServer/reload", serde_json::Value::Null),
+        ] {
+            let refused = client
+                .try_request(method, params)
+                .await
+                .expect_err("refused");
+            assert!(
+                refused.contains("a client's write of the server's configuration, or a reload"),
+                "{method}: {refused}"
+            );
+        }
         without_project_config(&client, &session, &canary, "the reloaded session").await;
         without_project_config(&client, &atom, &canary, "the reloaded atom's thread").await;
         client
