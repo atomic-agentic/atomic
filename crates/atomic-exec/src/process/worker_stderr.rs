@@ -6,7 +6,7 @@
 
 use std::io::{self, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 
@@ -36,7 +36,14 @@ impl Drop for Supervisor {
 /// or an incomplete handshake immediately, before executing a worker request.
 #[allow(unsafe_code)]
 pub fn worker_supervisor() -> io::Result<(UnixStream, libc::pid_t)> {
-    let socket = UnixStream::from(io::stderr().as_fd().try_clone_to_owned()?);
+    // SAFETY: fcntl takes a descriptor number and an integer lower bound.
+    // It returns a new owned close-on-exec descriptor, or -1 on error.
+    let fd = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful duplicate above transfers its sole ownership here.
+    let socket = unsafe { UnixStream::from_raw_fd(fd) };
     let mut bytes = [0; 4];
     let mut left = &mut bytes[..];
     while !left.is_empty() {
