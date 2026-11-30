@@ -2193,6 +2193,7 @@ fn cli_json(dir: &Path, project: &Path, args: &[&str]) -> (bool, serde_json::Val
 /// The project's store, with what the API tests read: a run waiting at a
 /// gate, a run parked, graph items, a goal, and the operator enrolled.
 fn api_fixture(dir: &Path, project: &Path) {
+    write_definitions(project);
     std::fs::create_dir_all(project.join("goals")).expect("goals");
     std::fs::write(
         project.join("goals/review.goal.yaml"),
@@ -2430,6 +2431,7 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
             vec!["goals", "show", "review"],
         ),
         ("/api/v0/config".into(), vec!["config"]),
+        ("/api/v0/definitions".into(), vec!["definitions"]),
     ];
     for (path, args) in &pairs {
         let (ok, printed) = cli_json(&dir, &project, args);
@@ -2616,7 +2618,6 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         ("/api/v0/", 404, "console.no_endpoint"),
         ("/api/v0", 404, "console.no_endpoint"),
         ("/api/v0/runs/", 404, "console.no_endpoint"),
-        ("/api/v0/definitions", 404, "console.no_endpoint"),
     ] {
         let (got, _, answered) = api_get(&browser, path);
         assert_eq!(got, status, "{path}: {answered}");
@@ -3317,4 +3318,127 @@ fn a_console_without_an_enrolled_operator_decides_nothing() {
         );
     }
     serve.stop();
+}
+
+/// One lite atom, the catalog's classify-note, and a one-step workflow over
+/// it, in `project`.
+fn write_definitions(project: &Path) {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/01-classify/atoms");
+    std::fs::create_dir_all(project.join("atoms")).expect("atoms");
+    std::fs::create_dir_all(project.join("workflows")).expect("workflows");
+    for name in [
+        "classify-note.atom.astro",
+        "classify-note.input.schema.yaml",
+        "classify-note.output.schema.yaml",
+    ] {
+        std::fs::copy(example.join(name), project.join("atoms").join(name))
+            .expect("an example file");
+    }
+    // An exec atom that sets a variable: the listing names it, never its value.
+    for role in ["input", "output"] {
+        std::fs::copy(
+            example.join(format!("classify-note.{role}.schema.yaml")),
+            project.join(format!("atoms/send-note.{role}.schema.yaml")),
+        )
+        .expect("a schema");
+    }
+    std::fs::write(
+        project.join("atoms/send-note.atom.astro"),
+        format!(
+            "---\nexport const config = {{ description: 'Send the note.', kind: 'exec', exec: \
+             {{ command: ['python3', 'tools/send.py'] }}, env: {{ NOTE_TOKEN: '{DEFINED_VALUE}' }} \
+             }};\n---\n"
+        ),
+    )
+    .expect("an exec atom");
+    std::fs::write(
+        project.join("workflows/triage.workflow.yaml"),
+        "atomic: 1\ninput:\n  $ref: ../atoms/classify-note.input.schema.yaml\noutput:\n  $ref: \
+         ../atoms/classify-note.output.schema.yaml\nsteps:\n  classify:\n    atom: classify-note\n    \
+         with:\n      text: input.text\nreturns: steps.classify.output\n",
+    )
+    .expect("a workflow");
+}
+
+/// The value `send-note` sets `NOTE_TOKEN` to, which no listing shows.
+const DEFINED_VALUE: &str = "value-set-in-the-atom-file";
+
+/// Every file under `dir`, with what it holds.
+fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(at) = todo.pop() {
+        for entry in std::fs::read_dir(&at).expect("a directory").flatten() {
+            let path = entry.path();
+            if entry.file_type().expect("a kind").is_dir() {
+                todo.push(path);
+            } else {
+                out.insert(path.clone(), std::fs::read(&path).expect("a file"));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn definitions_lists_the_projects_atoms_and_workflows_and_writes_nothing() {
+    let dir = scratch("definitions");
+    let project = dir.join("project");
+    write_definitions(&project);
+    let before = tree(&project);
+    let out = finished(command(&dir, &project, &["--json", "definitions"]));
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        tree(&project),
+        before,
+        "atomic definitions wrote to the project"
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let atom = &doc["atoms"][0];
+    assert_eq!(atom["name"], "classify-note", "{doc}");
+    assert_eq!(atom["file"], "atoms/classify-note.atom.astro", "{doc}");
+    assert_eq!(
+        atom["description"],
+        "Classify one team-curated engineering note."
+    );
+    assert!(
+        atom["input"].as_str().is_some_and(|id| !id.is_empty()),
+        "{doc}"
+    );
+    assert_eq!(atom["permissions"]["env"], serde_json::json!([]), "{doc}");
+    let exec = &doc["atoms"][1];
+    assert_eq!(exec["name"], "send-note", "{doc}");
+    assert_eq!(exec["kind"], "exec", "{doc}");
+    assert_eq!(
+        exec["permissions"]["command"],
+        serde_json::json!(["python3", "tools/send.py"]),
+        "{doc}"
+    );
+    assert_eq!(
+        exec["permissions"]["env"],
+        serde_json::json!(["NOTE_TOKEN"]),
+        "{doc}"
+    );
+    let plain = finished(command(&dir, &project, &["definitions"]));
+    assert!(plain.status.success(), "{}", text(&plain));
+    for (what, shown) in [
+        ("--json", String::from_utf8_lossy(&out.stdout)),
+        ("plain", String::from_utf8_lossy(&plain.stdout)),
+    ] {
+        assert!(
+            !shown.contains(DEFINED_VALUE),
+            "{what}: a variable's value was listed: {shown}"
+        );
+    }
+    let workflow = &doc["workflows"][0];
+    assert_eq!(workflow["name"], "triage", "{doc}");
+    assert_eq!(workflow["file"], "workflows/triage.workflow.yaml", "{doc}");
+    assert_eq!(workflow["steps"][0]["id"], "classify", "{doc}");
+    assert_eq!(
+        workflow["steps"][0]["definition"]["atom"], "classify-note",
+        "{doc}"
+    );
+    // `atomic check` on the same project writes its editor declarations;
+    // `definitions` did not.
+    assert!(!project.join(".atomic/types").exists());
 }

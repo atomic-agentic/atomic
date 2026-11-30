@@ -17,6 +17,7 @@
 //! | `GET /api/v0/graph/search?q=<phrase>[&status=S][&limit=N]` | `atomic graph search <phrase> --json [--status S] [--limit N]` |
 //! | `GET /api/v0/goals` | `atomic goals list --json` |
 //! | `GET /api/v0/goals/<name>` | `atomic goals show <name> --json` |
+//! | `GET /api/v0/definitions` | `atomic definitions --json` |
 //! | `GET /api/v0/config` | `atomic config --json`, with the flags this process was started with |
 //!
 //! An error the command would report is answered with the document its
@@ -349,6 +350,14 @@ impl Api {
                 none(query)?;
                 let store = crate::goals::inspection_store(&self.state).await?;
                 Ok(crate::goals::show_document(&store, name).await?)
+            }
+            ["definitions"] => {
+                none(query)?;
+                let root = self.state.root().to_owned();
+                let doc = tokio::task::spawn_blocking(move || crate::definitions::listed(&root))
+                    .await
+                    .map_err(anyhow::Error::from)??;
+                Ok(doc)
             }
             ["config"] => {
                 none(query)?;

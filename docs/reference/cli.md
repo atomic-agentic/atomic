@@ -14,6 +14,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 | `atomic run <name-or-file> --input <file.json>` | Run an atom or workflow with typed input, by its name or by the path to its file | v0.1 |
 | `atomic curl <name> -d '<json>'` | Send JSON to an atom or workflow on a running runtime and print the typed result | v0.5 |
 | `atomic check` | Validate project definitions and references | v0.1 |
+| `atomic definitions` | List the project's atoms and workflows as `atomic check` loads them: each atom's kind, description, file, schemas and permissions (environment variable names, not values), each workflow's file and its steps in order. Writes nothing; `--json` for the document | v0.3, built |
 | `atomic eval [<atom>…]` | Evaluate atoms against their cases, from cassettes unless `--live` or `--no-cassettes`; exits non-zero below an atom's threshold. `--case`, `--sample`/`--seed`, `--junit`, `--report`, `--revision`, `--allow-unscored`. See [eval cases](eval-cases.md#cases-golden-fixtures-and-recordings) | v0.1 |
 | `atomic config --explain` | Inspect resolved values, sources and detected defaults | v0.1, built |
 | `atomic runs show <run-id>` | Inspect saved results, metadata and run state | v0.1 |
@@ -698,6 +699,7 @@ in the JSON the matching `--json` command prints, made by the same code:
 | `/api/v0/graph/search?q=<phrase>`, `&status=<status>`, `&limit=<n>` | `atomic graph search <phrase> --json`, `--status`, `--limit` |
 | `/api/v0/goals` | `atomic goals list --json` |
 | `/api/v0/goals/<name>` | `atomic goals show <name> --json` |
+| `/api/v0/definitions` | `atomic definitions --json` |
 | `/api/v0/config` | `atomic config --json`, with the flags `atomic serve` was started with (bare `atomic` takes none): secrets masked and redacted |
 | `/api/v0/session` | `{"csrf": "<token>"}`, the session's CSRF token |
 
@@ -714,8 +716,8 @@ can poll. The API reads the store as `atomic runs show` does: it takes no lock
 and runs nothing. `/api/v0` is the first version of the HTTP API that `atomic
 serve` gets for teams in v0.5, which adds to it.
 
-There is no endpoint yet for the project's atoms and workflows, or eval
-reports: no `--json` command prints them today.
+There is no endpoint yet for eval reports: no `--json` command prints them
+today.
 
 #### Deciding in the console
 

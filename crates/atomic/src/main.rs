@@ -17,6 +17,7 @@ use std::path::PathBuf;
 mod admin;
 mod client;
 mod console;
+mod definitions;
 mod delivery;
 mod delivery_remote;
 mod engine;
@@ -66,6 +67,10 @@ enum Command {
         #[arg(long)]
         profile: Option<String>,
     },
+    /// List the project's atoms and workflows, as atomic check loads them,
+    /// writing nothing: each atom's kind, file, schemas and permissions, and
+    /// each workflow's steps.
+    Definitions,
     /// Render an Astro prompt without calling a model or running scripts.
     Render(RenderArgs),
     /// Show every setting the project resolves to here; with --explain,
@@ -595,6 +600,10 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
             // resolved from that flag, including its manifest-file form.
             let path = path.or_else(|| project.map(|_| state.root().to_path_buf()));
             tokio::task::spawn_blocking(move || check_with_profile(path, profile, json)).await?
+        }
+        Some(Command::Definitions) => {
+            let root = state.root().to_path_buf();
+            tokio::task::spawn_blocking(move || definitions::command(&root, json)).await?
         }
         Some(Command::Run(args)) => runs::run(args, project, &paths, json).await,
         Some(Command::Eval(args)) => evals::run(args, project, &paths, json).await,
