@@ -21,9 +21,8 @@
 //! is copied to memory of atomic's own, the environment's table is pointed
 //! at the copy, and the area from its last argument is zeroed: up to the
 //! first of the strings the kernel adds after the environment (the `apple`
-//! vector's) where one of them is found there, so that a string removed or
-//! replaced before `main` goes too, and otherwise to the end of the last of
-//! the environment's strings. Then atomic reads its
+//! vector's), so that a string removed or replaced before `main` goes too.
+//! Startup refuses if this boundary cannot be established. Then atomic reads its
 //! own area back through the same `sysctl`, and refuses to go on unless that
 //! span reads as zeros, nothing outside it changed, and no variable of its
 //! environment is left anywhere after its arguments. The process keeps its
@@ -174,8 +173,8 @@ fn ended(s: &[u8]) -> Vec<u8> {
 /// and is left as it is. A string inside the area must be one of its
 /// strings after the arguments, with the same bytes. The span to zero ends
 /// at the first `apple` string past the last of those (`apple[0]` itself is
-/// the executable's path, at the area's start, in xnu's layout), or, with
-/// none there, at the end of the last of them. An `apple` string between
+/// the executable's path, at the area's start, in xnu's layout). At least
+/// one kernel string must establish that end. An `apple` string between
 /// the arguments and the end of the environment's strings, or one that does
 /// not start a string, refuses, since what to zero is then unknown. One of
 /// [`KEPT`] stays where it is.
@@ -234,7 +233,9 @@ fn plan(
         }
         first_apple = Some(first_apple.map_or(offset, |f| f.min(offset)));
     }
-    let end = first_apple.unwrap_or(env_end);
+    let end = first_apple.ok_or_else(|| {
+        "cannot locate the end of the original environment in atomic's argument area".to_owned()
+    })?;
     // Every string of the environment in the area ends by `env_end`, at or
     // before `end`.
     let mut moved = Vec::new();
@@ -506,8 +507,8 @@ pub unsafe fn scrub() -> Result<(), String> {
         .to_vec();
     // SAFETY: one thread, as the caller promises.
     let slots = unsafe { table() };
-    // SAFETY: argv is the kernel's, argc long; as many NULLs as there were
-    // variables, and some, are enough for every entry removed in place.
+    // SAFETY: argv is the kernel's, argc long. The search is bounded;
+    // plan refuses startup if it cannot establish the end of the environment.
     let apple = unsafe { apple(argv, argc, slots.len() + 64) };
     let entries: Vec<(usize, Vec<u8>)> = slots
         .iter()
@@ -831,10 +832,9 @@ mod tests {
     }
 
     #[test]
-    fn with_none_of_the_kernels_strings_found_after_it_the_span_ends_with_the_environment() {
+    fn an_unknown_end_of_the_original_environment_refuses() {
         let env = ["HOME=/Users/me", "KEY=sk-canary"];
         let (area, argv0, apple, entries) = laid_out(&env);
-        let env_end = entries[1].0 - BASE + env[1].len() + 1;
         for found in [
             Vec::new(),
             // The executable's path alone, before the arguments.
@@ -842,9 +842,9 @@ mod tests {
             // Outside the area, above and below.
             vec![BASE + area.len(), 1],
         ] {
-            let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &found, &entries)
-                .unwrap_or_else(|e| panic!("{found:x?}: {e}"));
-            assert_eq!(plan.span.end, env_end, "{found:x?}");
+            let error = plan(&area, 3, (BASE + argv0, b"atomic"), &found, &entries)
+                .expect_err("the original environment must have a known end");
+            assert!(error.contains("end of the original environment"), "{error}");
         }
     }
 
