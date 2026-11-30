@@ -214,6 +214,66 @@ Deno.test("recovery returns the latest snapshot and entries after it", () =>
     });
   }));
 
+Deno.test("renderer snapshots persist the authoritative ordered prefix", () =>
+  withHost(async (host, path) => {
+    const epoch = await claimEpoch(host);
+    const { entries: [first] } = await append(host, epoch, state(1));
+
+    // Sequence numbers are global, so a complete prefix can contain gaps.
+    const other = "other";
+    await host.createBead({ journal: other, effects: {} });
+    const held = await host.claim({ journal: other, worker: "other", ttlMs: 100 });
+    assert(held.status === "held");
+    await host.append({
+      journal: other,
+      epoch: held.epoch,
+      entries: [{ key: [{ name: other }], kind: "state", payload: null }],
+    });
+
+    const { gateId } = await host.ask({ journal, epoch, key, question: "Allow the operation?" });
+    await host.answer({ gateId, status: "declined", by: "operator" });
+    const paused = await host.command({ journal, key: key.slice(0, -1), command: "pause", from: "operator" });
+    const { entries } = await host.fold({ journal, after: 0 });
+    assertEquals(entries.map((entry) => entry.kind), ["state", "ask", "outcome", "command"]);
+    const [, ask, outcome, command] = entries;
+    assertEquals(command, paused.entry);
+    assert(ask.seq > first.entry.seq + 1);
+    const tail = await append(host, epoch, state(2));
+    const upTo = command.seq;
+    const format = "atomal.entries/2";
+    const snapshot = { upTo, state: { format, entries } as unknown as Json };
+    const expected = {
+      journal,
+      epoch,
+      head: tail.entries[0].entry.seq,
+      snapshot,
+      entries: [tail.entries[0].entry],
+    };
+    const suppliedPrefixes = [
+      [first.entry, ask, outcome],
+      [command, { ...outcome, payload: { status: "done", outcomeId: "forged" } }, ask, first.entry],
+    ];
+
+    const db = new DatabaseSync(path);
+    try {
+      const storedSnapshot = db.prepare("SELECT state FROM snapshots WHERE journal = ?");
+      const overwriteState = db.prepare("UPDATE snapshots SET state = ? WHERE journal = ?");
+      for (const supplied of suppliedPrefixes) {
+        const suppliedState = { format, entries: supplied } as unknown as Json;
+        await host.snapshot({ journal, epoch, upTo, state: suppliedState });
+        const row = storedSnapshot.get(journal);
+        assert(row && typeof row.state === "string");
+        assertEquals(JSON.parse(row.state), snapshot.state);
+
+        // Recreate the invalid state that an older host could persist, then recover from it.
+        overwriteState.run(JSON.stringify(suppliedState), journal);
+        assertEquals(await host.fold({ journal }), expected);
+      }
+    } finally {
+      db.close();
+    }
+  }));
+
 Deno.test("fold wakes for appends on another connection and returns empty on timeout", () =>
   withHost(async (host, path) => {
     const epoch = await claimEpoch(host);
