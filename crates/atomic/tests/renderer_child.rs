@@ -383,6 +383,71 @@ fn the_native_renderer_discards_uncommitted_effects_and_asks() {
 }
 
 #[test]
+fn the_native_renderer_keeps_hidden_requests_in_force_through_reveal() {
+    const ENTRY: &str = "atomic-renderer:///discarded-requests.mjs";
+    let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
+    let mut modules = graph["modules"].as_object().expect("modules").clone();
+    modules.insert(
+        ENTRY.to_owned(),
+        include_str!("fixtures/renderer/discarded_requests.mjs").into(),
+    );
+    let mut host = ScriptedHost::default();
+    let run = process::run_graph(
+        ENTRY,
+        modules,
+        json!({"NODE_ENV": "production", "REQUEST_VISIBILITY": "hide-and-reveal"}),
+        move |call| match call["method"].as_str() {
+            Some("ask") => Ok(json!({"status": "new", "gateId": "fixture-open-ask"})),
+            _ => host
+                .answer(call)
+                .map_err(|message| ("unavailable", message)),
+        },
+    );
+    let shown = format!("{:?}\n{}\n{:#?}", run.report, run.stderr, run.calls);
+    assert!(run.status.success(), "{shown}");
+    let report = run.report.as_ref().expect("a renderer report");
+    assert_eq!(
+        report["commits"],
+        json!(["requests", "fallback", "requests"]),
+        "{shown}"
+    );
+    assert_eq!(report["uncaught"], json!([]), "{shown}");
+    assert_eq!(report["issues"], json!([]), "{shown}");
+    let reveal = run
+        .calls
+        .iter()
+        .position(|call| {
+            call["method"] == "hello" && call["params"]["worker"] == "fixture-revealed"
+        })
+        .expect("an acknowledgement after reveal");
+    let mut calls: Vec<_> = run.calls[..reveal]
+        .iter()
+        .filter(|call| call["method"] != "fold")
+        .map(|call| call["method"].as_str().expect("renderer method"))
+        .collect();
+    assert_eq!(calls.first(), Some(&"hello"), "{shown}");
+    calls[1..].sort_unstable();
+    assert_eq!(calls, ["hello", "ask", "propose"], "{shown}");
+    assert!(
+        run.calls[reveal + 1..].iter().all(|call| {
+            call["method"] == "fold" || (call["method"] == "hold" && call["params"]["held"] == true)
+        }),
+        "{shown}"
+    );
+    let mut removed: Vec<_> = run.calls[reveal + 1..]
+        .iter()
+        .filter(|call| call["method"] == "hold")
+        .map(|call| {
+            call["params"]["key"][1]["name"]
+                .as_str()
+                .expect("a held request name")
+        })
+        .collect();
+    removed.sort_unstable();
+    assert_eq!(removed, ["confirm", "send"], "{shown}");
+}
+
+#[test]
 fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
     const ENTRY: &str = "atomic-renderer:///scope-keys.mjs";
     const SOURCE: &str = include_str!("fixtures/renderer/scope_keys.mjs");
