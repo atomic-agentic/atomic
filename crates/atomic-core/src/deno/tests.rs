@@ -2523,7 +2523,10 @@ fn a_repeated_create_only_write_reports_its_earlier_result_and_replaces_nothing(
     let attempt = |key: &str, input: &[u8]| -> Value {
         let store = store.to_string();
         let key = key.to_owned();
-        let script = command_with(&declaration, LIMIT, &move |name| {
+        let checked = declaration
+            .check()
+            .expect("valid create-only script declaration");
+        let script = command_with(&declaration, &checked, false, LIMIT, &move |name| {
             Ok(match name {
                 "STORE" => Some(store.clone()),
                 "ATOMIC_EFFECT_KEY" => Some(key.clone()),
