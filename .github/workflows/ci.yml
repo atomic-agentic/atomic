@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Dispatch-only candidate workspace verification.
 name: Native release candidate workspace
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Exact commit to test
+        required: true
+        type: string
 permissions:
   contents: read
 env:
@@ -18,10 +24,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 6c5ae16dd4ab9c127a056d18d4cdb223af89576b
+          ref: ${{ inputs.candidate }}
           persist-credentials: false
       - name: Confirm candidate source
-        run: test "$(git rev-parse HEAD)" = 6c5ae16dd4ab9c127a056d18d4cdb223af89576b
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
       - name: Restore Cargo downloads
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -35,5 +45,7 @@ jobs:
         run: |
           bd_bin="$(scripts/bd-sqlite-pin.sh "${RUNNER_TEMP}/atomic-bd-sqlite")"
           echo "ATOMIC_TEST_BD_SQLITE_BIN=${bd_bin}" >>"${GITHUB_ENV}"
+      - name: Claimed-turn deadline and heartbeat regressions
+        run: cargo test -p atomic-agentic --locked --test graph_claim
       - name: Test (macOS)
         run: cargo test --workspace --locked --no-fail-fast
