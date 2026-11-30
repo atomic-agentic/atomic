@@ -247,8 +247,17 @@ fn main() -> std::process::ExitCode {
     // On macOS any process of atomic's user, a confined command among them,
     // can read the environment atomic was started with from its argument
     // area: before anything else, atomic moves it out of there, or stops.
+    // atomic's Seatbelt launcher is not scrubbed: its environment is the
+    // places a command's list was built with, or the environment of the
+    // turn's command it starts, which that command then holds in its own
+    // area; and its argument area, which holds the command's whole Seatbelt
+    // policy, can be one the kernel will not read back to it.
     #[cfg(target_os = "macos")]
-    if let Err(e) = environment_out_of_argument_area() {
+    if std::env::args_os()
+        .nth(1)
+        .is_none_or(|first| first != atomic_core::codex::SEATBELT_LAUNCHER_ARG)
+        && let Err(e) = environment_out_of_argument_area()
+    {
         atomic_core::redact::log(format!(
             "error: keep atomic's environment from other processes: {e}"
         ));

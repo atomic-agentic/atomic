@@ -78,7 +78,9 @@ the hosts it reaches (see [Network access](#network-access)). It also:
 
 `env` cannot set `HOME` or `TMPDIR`, which are the command's own, nor
 `ATOMIC_TURN_TMPDIR`, which atomic uses to hand a turn's commands their
-`TMPDIR`. A codex atom may declare `env` too, for the commands its turn runs,
+`TMPDIR`, nor, on macOS, a variable the dynamic loader reads (`LD_*`,
+`DYLD_*`, `GCONV_PATH`, `GLIBC_TUNABLES`): there the program that starts the
+command runs outside the sandbox. A codex atom may declare `env` too, for the commands its turn runs,
 such as the tool homes (`RUSTUP_HOME`, `CARGO_HOME`, `PYENV_ROOT`) they no
 longer find through `HOME`; it cannot set `HOME`, `ZDOTDIR`, `TMPDIR` or
 `ATOMIC_TURN_TMPDIR`, nor a variable the dynamic loader reads (`LD_*`,

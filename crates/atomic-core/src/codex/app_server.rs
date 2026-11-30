@@ -677,7 +677,7 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
     refuse_uncovered_store(Sandbox::WorkspaceWrite, &plan.guard, &writable)?;
     let temp = TurnTemp::create(&plan.guard)?;
     let mut env = BTreeMap::new();
-    if cfg!(target_os = "linux")
+    if crate::codex::walks_places_again()
         && let Some(places) = places_text(&plan.guard)?
     {
         env.insert(PLACES.to_owned(), places);

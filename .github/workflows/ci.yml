@@ -623,7 +623,8 @@ jobs:
       - name: Sandbox tests (macOS)
         if: ${{ !cancelled() }}
         run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test exec_private_state --test exec_scratch --test inherited_fds --test argument_area --test keychain_reach --test shell_env --test exec_network_macos
-      # A writing turn walks to its own home inside the denied scratch/.
+      # A writing turn walks to its own home inside the denied scratch/, and
+      # what a link made since a deny list was built points at is denied.
       - name: Turn home tests (macOS)
         if: ${{ !cancelled() }}
-        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test macos_turn_home
+        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test macos_turn_home --test late_links --test macos_turn_late_links --test macos_launcher_env
