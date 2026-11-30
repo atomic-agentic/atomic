@@ -235,12 +235,17 @@ address space. They are not aggregate quotas for the command's process tree.
 macOS refuses an `RLIMIT_DATA` below the size of a process's whole address
 map, so there the process that waits on the command holds `data_bytes`
 instead (`crates/atomic-exec/src/process.rs`, `mod memory`). About every ten
-milliseconds it reads the physical footprint of each process in the
-command's group, and it kills the group when one process is over the
-limit, or when a process's memory cannot be read. The kill is reported on
-the command's stderr. As on Linux, the limit applies to each process on its
-own. A process can exceed it briefly between two readings, and a process
-that left the command's group is not watched.
+milliseconds it finds the command's processes, the command itself, its
+process group's members, each process found before that is still the same
+process, and their descendants, and reads the physical footprint of each. It
+stops the command when one process is over the limit, or when one cannot be
+listed, identified or read, and reports why on the command's stderr. So a
+process the command starts in a runner's group, or one that leaves its group,
+is held too once a reading has found it. When the watch ends, every process
+it found that is still running is killed. As on Linux, the limit applies to
+each process on its own. A process can exceed it briefly between two
+readings, and one whose parent ended before any reading found it, as a double
+fork can make between two readings, is not found.
 The fields are optional and default to no OS limit; a caller that requires
 these bounds must set them. Non-Unix backends refuse a command that sets either
 field. The command's existing wall time and output limits still apply.
