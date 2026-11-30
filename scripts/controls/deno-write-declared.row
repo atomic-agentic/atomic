@@ -1,0 +1,1 @@
+deno-write-declared|crates/atomic-core/src/deno/child.rs|        allow_write: list(vec![text(&checked.scratch)]),|        allow_write: Some(Vec::new()), // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::reads_outside_the_project_and_writes_outside_scratch_are_refused_by_name

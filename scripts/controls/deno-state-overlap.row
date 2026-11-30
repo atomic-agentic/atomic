@@ -1,0 +1,1 @@
+deno-state-overlap|crates/atomic-core/src/deno.rs|            if overlaps(path, &state) {|            if false && overlaps(path, &state) { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_state_directory_overlapping_what_a_script_may_read_is_refused

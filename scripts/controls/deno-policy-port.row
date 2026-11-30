@@ -1,0 +1,1 @@
+deno-policy-port|third_party/deno/deno_permissions/lib.rs|granted_port == port|granted_port == granted_port /* CONTROL_OFF */|-p atomic-agentic-core --lib -- deno::tests::a_declared_address_grants_only_its_own_port_to_a_name

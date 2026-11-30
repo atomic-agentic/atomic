@@ -68,8 +68,8 @@ jobs:
       - run: scripts/lock-check.sh
       # The V8 rule in lock-check against small lockfiles.
       - run: scripts/lock-check-test.sh
-      # The vendored deno_core and deno_v8 are the pinned crates.io releases
-      # with the carried change, and an edited copy is refused.
+      # The vendored Deno crates are the pinned crates.io releases with
+      # atomic's patches, and an edited copy is refused.
       - run: scripts/deno-vendor-check-test.sh
       # Fails when a control is switched off in the commit: every row's switch
       # text is in the file it names exactly once, and a replacement that holds
@@ -522,6 +522,11 @@ jobs:
       - name: Unbuilt V8 versions stay unbuilt
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: scripts/lock-check.sh v8-built
+      # No crate deps/kept-out.toml keeps out of the build (QUIC's) is in
+      # the build graph.
+      - name: Kept-out crates stay unbuilt
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/lock-check.sh kept-out
       # The release SBOM must list every fork at its pinned revision.
       - name: SBOM
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
