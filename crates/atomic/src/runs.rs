@@ -114,6 +114,10 @@ const PARKING: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a stopping process gives running work to reach a checkpoint.
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
+/// How long each of Codex's app-servers this process hosts has to stop, its
+/// steps already done, before the process exits without waiting for it.
+const APP_SERVER_STOP: Duration = Duration::from_secs(5);
+
 /// How long bare `atomic` waits for the project's app-server to answer.
 const ATTACH_PATIENCE: Duration = Duration::from_secs(5);
 
@@ -349,6 +353,11 @@ pub struct ServeArgs {
     /// serve the console alone instead of refusing.
     #[arg(skip)]
     pub bare: bool,
+    /// Started as bare `atomic` on a terminal in a directory with no
+    /// manifest: that directory, whose state it serves as a project's,
+    /// keyed by the directory, so its client's session works there.
+    #[arg(skip)]
+    pub directory: Option<PathBuf>,
 }
 
 impl ServeArgs {
@@ -363,6 +372,17 @@ impl ServeArgs {
             no_console: false,
             console_addr: None,
             bare: true,
+            directory: None,
+        }
+    }
+
+    /// What bare `atomic` on a terminal in `directory`, which has no
+    /// manifest, serves with: as [`ServeArgs::bare`], for that directory's
+    /// state.
+    pub fn bare_in(directory: PathBuf) -> Self {
+        Self {
+            directory: Some(directory),
+            ..Self::bare()
         }
     }
 }
@@ -1138,6 +1158,24 @@ async fn stop(signals: &mut Signals, who: &str, exit: Exit) -> ! {
             "{who}: settled {interrupted} model call(s) or command(s) that had not finished"
         );
     }
+    // The app-servers this process hosts stop now, their steps done, with
+    // every task they started, and their sockets and links go with them: a
+    // client attached to one is told it closed, and none is left to find a
+    // socket nothing answers at.
+    // `scripts/controls/serve-stops-app-server.row` switches this off.
+    let late = tokio::select! {
+        late = atomic_core::codex::stop_app_servers(APP_SERVER_STOP) => late,
+        again = signals.next() => {
+            atomic_core::log_line!("{who}: {again}: stopping now, without stopping Codex's app-server");
+            0
+        }
+    };
+    if late > 0 {
+        atomic_core::log_line!(
+            "{who}: {late} Codex app-server(s) did not stop within {} seconds",
+            APP_SERVER_STOP.as_secs()
+        );
+    }
     // Spans still open end and are sent; a collector that does not answer
     // holds this up until another signal or the flush's deadline, whichever
     // is first.
@@ -1150,9 +1188,20 @@ async fn stop(signals: &mut Signals, who: &str, exit: Exit) -> ! {
     }
     // Once more, for what started since, such as a model turn's command.
     atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("{who}: {what}"));
-    // Its socket goes with it: exiting drops nothing.
+    // Its socket goes with it: exiting drops nothing. Calls sent to it are
+    // answered first, unless another signal says to stop now.
     #[cfg(target_os = "linux")]
-    crate::admin::stop();
+    if forced.is_some() {
+        crate::admin::stop_now();
+    } else {
+        tokio::select! {
+            () = crate::admin::stop() => {}
+            again = signals.next() => {
+                atomic_core::log_line!("{who}: {again}: stopping now, without answering atomic-admin");
+                crate::admin::stop_now();
+            }
+        }
+    }
     // Exit here, not by returning: the runtime would wait for the blocked
     // threads of the stopped commands, which never return.
     std::process::exit(match exit {
@@ -1176,7 +1225,11 @@ pub async fn serve(
     // A step that has waited its limit for room is set aside, and keeps
     // trying, rather than stopping serve or waiting for a restart.
     atomic_core::runtime::keep_trying_past_the_limit();
-    let state = state(project)?;
+    let state = match &args.directory {
+        // Refused before this when too broad to work in (see `too_broad`).
+        Some(directory) => ProjectState::resolve(directory)?,
+        None => state(project)?,
+    };
     let default = console::default_addr()?;
     // Bare `atomic` on a terminal opens Codex's terminal client.
     let terminal = args.bare && crate::client::wanted();

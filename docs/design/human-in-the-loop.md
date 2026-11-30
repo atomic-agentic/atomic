@@ -62,7 +62,12 @@ authentication, and the environments commands run in, and it hears each
 thread's events in-process, as the server's own listener does. It is handed
 each thread it starts, and shuts down any thread whose turn it stops waiting
 for, so no turn runs on unseen. The server writes no log of its own, and keeps
-its threads in memory, never on disk. Atom threads carry the session source of
+its threads in memory, never on disk. It runs on a runtime of its own, with no
+signal handlers of its own, so SIGINT, SIGTERM and SIGHUP stay atomic's: when
+atomic stops on a signal, or as bare `atomic`'s client closes, it shuts that
+runtime down once its steps have stopped, which ends every task the server
+started, and removes the server's socket and the links to it. The server stops
+too when the runtime that started it ends. Atom threads carry the session source of
 Codex's terminal client, so its resume list shows them; Codex's memories and
 the skills bundled with Codex are off for them. A thread another client starts
 without atomic's key, a person's session, atomic configures too, with the

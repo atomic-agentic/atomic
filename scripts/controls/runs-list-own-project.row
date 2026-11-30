@@ -1,1 +1,1 @@
-runs-list-own-project|crates/atomic/src/show.rs|            if rt.own_run_record(&key.id).await?.is_some() {|            if rt.own_run_record(&key.id).await?.is_some() == rt.own_run_record(&key.id).await?.is_some() { // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_read_api_answers_what_each_json_command_prints_on_the_same_store
+runs-list-own-project|crates/atomic-durable/src/runtime.rs|WHERE COALESCE(p.project, '') = ?|WHERE (COALESCE(p.project, '') = ? OR 1 = 1)|-p atomic-agentic-durable --lib -- a_project_lists_its_own_runs_newest_first_on_sqlite

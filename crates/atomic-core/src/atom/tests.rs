@@ -289,6 +289,22 @@ fn tools_atomic_names_model_safe_tools() {
 /// Anything else in a `tools` block fails `atomic check`, naming the entry.
 #[test]
 fn tools_blocks_atomic_does_not_offer_fail_naming_the_entry() {
+    // atomic-admin is built on Linux only; elsewhere its names are simply
+    // not among atomic's tools.
+    let admin = |name: &str| -> String {
+        if cfg!(target_os = "linux") {
+            format!(
+                "`tools.atomic` names `{name}`, a human-only action of atomic-admin, which no \
+                 model is offered"
+            )
+        } else {
+            format!(
+                "`tools.atomic` names `{name}`, which is not one of atomic's tools: graph_ready, \
+                 graph_show, graph_create, graph_close, graph_dep_add, graph_remember, \
+                 workflow_start, workflow_status"
+            )
+        }
+    };
     for (config, pointer, said) in [
         (
             "{kind:'codex',tools:{atomic:['graph_delete']}}",
@@ -300,14 +316,12 @@ fn tools_blocks_atomic_does_not_offer_fail_naming_the_entry() {
         (
             "{kind:'codex',tools:{atomic:['graph_show','gate_approve']}}",
             "/tools/atomic/1",
-            "`tools.atomic` names `gate_approve`, a human-only action of atomic-admin, which no \
-             model is offered",
+            admin("gate_approve").as_str(),
         ),
         (
             "{kind:'codex',tools:{atomic:['gates_list']}}",
             "/tools/atomic/0",
-            "`tools.atomic` names `gates_list`, a human-only action of atomic-admin, which no \
-             model is offered",
+            admin("gates_list").as_str(),
         ),
         (
             "{kind:'codex',tools:{atomic:['graph_show','graph_show']}}",
