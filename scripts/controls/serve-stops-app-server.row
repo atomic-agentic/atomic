@@ -1,0 +1,1 @@
+serve-stops-app-server|crates/atomic/src/runs.rs|        late = atomic_core::codex::stop_app_servers(APP_SERVER_STOP) => late,|        late = std::future::ready(0usize) => late, // CONTROL_OFF: the app-server is left to the exit|-p atomic-agentic --test codex_client -- serve_and_bare_atomic_stop_their_app_server_on_a_signal

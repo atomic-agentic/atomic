@@ -76,7 +76,9 @@ use std::sync::Arc;
 
 mod app_server;
 mod atomic_mcp;
-pub use app_server::{APP_SERVER_LINK, advertise_app_server, app_server_answers};
+pub use app_server::{
+    APP_SERVER_LINK, advertise_app_server, app_server_answers, stop_servers as stop_app_servers,
+};
 pub use atomic_mcp::MODEL_SAFE_TOOLS;
 
 /// Run a command as Codex's terminal client runs a person's `!` command,

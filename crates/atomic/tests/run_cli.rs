@@ -3626,6 +3626,11 @@ fn serve_started_after_a_kill_recovers_the_run_and_finishes_it() {
         assert_eq!(out, json!({"line": "P1: Export crashes on accents"}));
         assert_eq!(model.calls(), 2, "rank once, summarize once");
         assert_eq!(count_log(&dir), 1);
+        // Said once serve has looked for parked and stranded runs, which
+        // the recovered run can outrun.
+        wait_until("serve to say what it recovered", || {
+            std::fs::read_to_string(dir.join("serve.log")).is_ok_and(|l| l.contains("recovered"))
+        });
         let log = std::fs::read_to_string(dir.join("serve.log")).expect("log");
         assert!(log.contains("recovered 1 unfinished run(s)"), "{log}");
 

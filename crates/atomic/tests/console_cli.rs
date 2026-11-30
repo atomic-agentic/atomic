@@ -819,8 +819,10 @@ fn bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere() {
     let html = String::from_utf8_lossy(&page.body);
     assert!(!html.contains("Sample data"), "{html}");
     assert!(html.contains("client=\"only\""), "{html}");
-    // So do the Overview and the Runs screens.
-    for path in ["/", "/runs/"] {
+    // So do the Overview, the Runs screen and the step timeline, which
+    // takes the place of the sample Traces screen.
+    assert_eq!(get(addr, "/traces/").status, 404);
+    for path in ["/", "/runs/", "/timeline/"] {
         let page = get(addr, path);
         assert_eq!(page.status, 200, "{path}");
         let html = String::from_utf8_lossy(&page.body);
