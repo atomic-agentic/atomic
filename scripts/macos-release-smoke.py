@@ -46,6 +46,8 @@ returns: steps.implement.output
     output = smoke["tool_outputs"](model.requests)
     if f"{expected}  archive-copy.py" not in output or "Process exited with code 0" not in output:
         raise ValueError(f"the coding turn did not confirm the worktree copy: {output}")
+    if (repository / "archive-copy.py").exists():
+        raise ValueError("the coding turn wrote the copy in the original fixture checkout")
     print(f"Worktree archive-copy.py matched the fixture SHA-256 {expected}", flush=True)
 
 
