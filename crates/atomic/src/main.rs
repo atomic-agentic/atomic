@@ -214,6 +214,16 @@ impl PromptArgs {
 }
 
 fn main() -> std::process::ExitCode {
+    // On macOS any process of atomic's user, a confined command among them,
+    // can read the environment atomic was started with from its argument
+    // area: before anything else, atomic moves it out of there, or stops.
+    #[cfg(target_os = "macos")]
+    if let Err(e) = environment_out_of_argument_area() {
+        atomic_core::redact::log(format!(
+            "error: keep atomic's environment from other processes: {e}"
+        ));
+        return std::process::ExitCode::FAILURE;
+    }
     // A panic's message can quote what it was handling: it is redacted like
     // every other line atomic writes.
     atomic_core::redact::install_panic_hook();
@@ -227,6 +237,15 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// Move the environment atomic was started with out of the argument area
+/// other processes read (see [`atomic_core::argument_area`]).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn environment_out_of_argument_area() -> Result<(), String> {
+    // SAFETY: the first thing `main` does, while the process has one thread.
+    unsafe { atomic_core::argument_area::scrub() }
 }
 
 /// Send the last spans, unless a signal says to stop at once.
