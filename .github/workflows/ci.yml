@@ -410,6 +410,7 @@ jobs:
           target-cache: test
           backends: "true"
           warm: "true"
+          min-free-gib: "100"
       # The default test features scripts/acceptance.py and scripts/test-shards.py
       # use. M5 adds dev-failpoints in its own step and recompiles that target.
       - name: Build the tests
