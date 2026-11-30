@@ -78,7 +78,9 @@ the hosts it reaches (see [Network access](#network-access)). It also:
 
 `env` cannot set `HOME` or `TMPDIR`, which are the command's own, nor
 `ATOMIC_TURN_TMPDIR`, which atomic uses to hand a turn's commands their
-`TMPDIR`. A codex atom may declare `env` too, for the commands its turn runs,
+`TMPDIR`, nor, on macOS, a variable the dynamic loader reads (`LD_*`,
+`DYLD_*`, `GCONV_PATH`, `GLIBC_TUNABLES`): there the program that starts the
+command runs outside the sandbox. A codex atom may declare `env` too, for the commands its turn runs,
 such as the tool homes (`RUSTUP_HOME`, `CARGO_HOME`, `PYENV_ROOT`) they no
 longer find through `HOME`; it cannot set `HOME`, `ZDOTDIR`, `TMPDIR` or
 `ATOMIC_TURN_TMPDIR`, nor a variable the dynamic loader reads (`LD_*`,
@@ -530,7 +532,7 @@ time rather than passing unchecked.
 | `kind` | `lite`, `codex` or `exec` |
 | `input`, `output` | Full JSON Schema or a local schema reference |
 | `model`, `sandbox` | Model selection and effective sandbox request |
-| `approvals` | What a Codex atom's turn does when a command needs an approval: `unattended`, the default, never asks; `attended`, on Linux only, waits for a person to approve the command once, refuse it or cancel the turn from a Codex client attached to the project's app-server, and an approved command still runs in the atom's sandbox (see [attach a Codex client](cli.md#attach-a-codex-client)). Attended covers commands only: a file change made with Codex's patch tool is refused before anyone is asked and never written, so an attended atom changes files with commands. Any other value, and `attended` on a lite or exec atom, fails the load |
+| `approvals` | What a Codex atom's turn does when a command needs an approval: `unattended`, the default, never asks; `attended`, on Linux and macOS only, waits for a person to approve the command once, refuse it or cancel the turn from a Codex client attached to the project's app-server, and an approved command still runs in the atom's sandbox (see [attach a Codex client](cli.md#attach-a-codex-client)). Attended covers commands only: a file change made with Codex's patch tool is refused before anyone is asked and never written, so an attended atom changes files with commands. Any other value, and `attended` on a lite or exec atom, fails the load |
 | `trust` | The riskiest input origin the atom accepts: `team`, `agent` or `external` (the default); any other value fails the load. A workflow that maps less trusted data into it fails to load, `atomic run <atom>`, whose input is external data, refuses it before anything runs unless the atom accepts external input, and `atomic eval` refuses a case whose [origin](eval-cases.md#where-a-cases-input-came-from) is less trusted than it accepts. Before a run's first step, every step is checked again, on what the run recorded and what its bindings read; a resumed or served run is checked on its recorded data. See [where each input came from](workflow-files.md#where-each-input-came-from) |
 | `validate` | Expression-bodied typed callbacks over `{input, output}` |
 | `examples` | Named `{input, output}` examples checked against full contracts |

@@ -174,6 +174,7 @@ tokio = { workspace = true, features = ["net", "io-util", "rt-multi-thread", "ma
 codex-exec-server = { workspace = true }
 codex-http-client = { workspace = true }
 codex-app-server-client = { workspace = true }
+socket2 = "0.6.3"
 tempfile = "=3.27.0"
 # Reads the licences of the syntaxes and themes Codex's terminal client
 # embeds through two-face, to check the copy release archives ship.

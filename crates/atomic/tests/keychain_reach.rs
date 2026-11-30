@@ -211,10 +211,18 @@ fn an_exec_command_with_network_cannot_reach_the_keychain() {
         .confine_held(&command, &dir.join("scratch"))
         .unwrap();
     assert!(held.is_some(), "a command with a host holds its bridge");
+    let profile = match confined.args.as_slice() {
+        [flag, profile, ..] if flag == "-p" => profile,
+        [launcher, flag, profile, ..]
+            if launcher == atomic_core::codex::SEATBELT_LAUNCHER_ARG && flag == "-p" =>
+        {
+            profile
+        }
+        _ => panic!("expected the Seatbelt profile after -p"),
+    };
     assert!(
-        confined.args[1].contains("(allow network-outbound (remote ip \"localhost:"),
-        "the command has network: {}",
-        confined.args[1]
+        profile.contains("(allow network-outbound (remote ip \"localhost:"),
+        "the command has network: {profile}"
     );
     let done = LocalBackend::default().run(&confined).unwrap();
     drop(held);

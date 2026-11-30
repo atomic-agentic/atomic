@@ -2452,7 +2452,7 @@ fn real_spelling(path: &Path) -> PathBuf {
 /// what the link points at, not on the link, so a command that may write
 /// there could remove the link, and once the list no longer finds it, read
 /// what it pointed at by its own path.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn writable_holding_link<'a>(writable: &'a [PathBuf], link: &Path) -> Option<&'a PathBuf> {
     let at = match (link.parent(), link.file_name()) {
         (Some(parent), Some(name)) => real_spelling(parent).join(name),
@@ -3254,6 +3254,10 @@ where
         std::env::set_var("CODEX_HOME", codex_home);
     }
     scrub_overrides();
+    // Every Seatbelt-confined command starts through atomic's launcher,
+    // which walks its denied places again.
+    #[cfg(target_os = "macos")]
+    name_seatbelt_launcher()?;
     let links = hold_helper_links(codex_home);
     #[cfg(target_os = "linux")]
     let helper = own_helper_link(codex_home);
@@ -3578,6 +3582,11 @@ pub fn is_helper(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
         return true;
     }
     let first = args.next().unwrap_or_default();
+    // atomic's own Seatbelt launcher, on any system: elsewhere than macOS
+    // it refuses ([`run_helper`]).
+    if first == SEATBELT_LAUNCHER_ARG {
+        return true;
+    }
     // Codex's Linux sandbox helper run as this executable under its own
     // name, as Codex runs it when it could not make its link to atomic
     // under the helper's name (see [`run_as_linux_sandbox`]).
@@ -3603,6 +3612,15 @@ pub fn is_helper(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
 /// A helper never returns; anything else is an error, and nothing was
 /// touched.
 pub fn run_helper() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == SEATBELT_LAUNCHER_ARG)
+    {
+        #[cfg(target_os = "macos")]
+        run_seatbelt_launcher();
+        #[cfg(not(target_os = "macos"))]
+        bail!("{SEATBELT_LAUNCHER_ARG} starts Seatbelt-confined commands, on macOS only");
+    }
     // The outer stage, started as atomic itself or by the helper's bare
     // name, as Codex starts it when it could not link atomic under that
     // name, runs again under one that is a path: a bubblewrap without
@@ -3727,6 +3745,248 @@ fn deny_links_made_since_the_list() {
     }
 }
 
+/// The first argument atomic runs under as its own Seatbelt launcher: the
+/// program Codex, and atomic's exec backend, start each Seatbelt-confined
+/// command through on macOS, in place of `/usr/bin/sandbox-exec` (see
+/// [`run_seatbelt_launcher`]).
+pub const SEATBELT_LAUNCHER_ARG: &str = "--atomic-run-as-seatbelt-launcher";
+
+/// Where macOS keeps `sandbox-exec`, the only one atomic runs.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// Name this executable as the program that starts every Seatbelt-confined
+/// command of this process, a turn's and an exec atom's, so that each is
+/// started by [`run_seatbelt_launcher`] ([`use_seatbelt_launcher`]).
+#[cfg(target_os = "macos")]
+fn name_seatbelt_launcher() -> anyhow::Result<()> {
+    let exe = std::env::current_exe()
+        .context("find atomic's own executable, which starts Seatbelt-confined commands")?;
+    use_seatbelt_launcher(&exe)
+}
+
+/// Name `atomic`, atomic's executable, as the program that starts every
+/// Seatbelt-confined command of this process, a turn's and an exec atom's,
+/// so that each is started by its Seatbelt launcher, which walks the
+/// command's denied places again. [`dispatch`] names its own executable; a
+/// process that runs turns without it, such as a test, names atomic's.
+/// Refused where the path is not UTF-8, or another launcher was named
+/// already. Until one is named, a turn's commands start under
+/// `/usr/bin/sandbox-exec` directly, with the list their thread built.
+#[cfg(target_os = "macos")]
+pub fn use_seatbelt_launcher(atomic: &Path) -> anyhow::Result<()> {
+    let program = atomic
+        .to_str()
+        .with_context(|| format!("{} is not UTF-8", atomic.display()))?
+        .to_owned();
+    codex_sandboxing::set_seatbelt_launcher(codex_sandboxing::SeatbeltLauncher {
+        program,
+        leading_args: vec![SEATBELT_LAUNCHER_ARG.to_owned()],
+    })
+    .map_err(|other| {
+        anyhow::anyhow!(
+            "another program ({}) already starts Seatbelt-confined commands in this process",
+            other.program
+        )
+    })
+}
+
+/// Run as atomic's Seatbelt launcher, started with exactly the arguments
+/// `sandbox-exec` would be given (`-p <policy>`, the policy's `-D`
+/// parameters, `--` and the command): deny what links made since the
+/// command's deny list was built point at, as the Linux sandbox helper does
+/// ([`late_targets`]), then start the command under `/usr/bin/sandbox-exec`
+/// with that policy, or exit without starting it. The places the list was
+/// built with come in [`PLACES`], which is taken out of the environment
+/// before anything else sees it.
+///
+/// What it cannot see, as on Linux: a link made between this walk and the
+/// sandbox's start, and one made while a long-lived command, such as a
+/// turn's unified-exec session, keeps running.
+#[cfg(target_os = "macos")]
+fn run_seatbelt_launcher() -> ! {
+    fn refuse(why: String) -> ! {
+        crate::log_line!("atomic: {why}; the command does not run");
+        std::process::exit(1);
+    }
+    // Only the socket a command's secret variables come on is kept.
+    let handed: Vec<_> = atomic_exec::inherited::handed_secret_fd()
+        .into_iter()
+        .collect();
+    let kept = atomic_exec::inherited::keep_from_children(&handed);
+    if let Err(e) = kept {
+        refuse(format!(
+            "the Seatbelt launcher cannot keep the descriptors it was started with from the \
+             command: {e}"
+        ));
+    }
+    let args: Vec<String> = match std::env::args_os()
+        .skip(2)
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<_, _>>()
+    {
+        Ok(args) => args,
+        // Not shown: after `--` the arguments name the command's environment.
+        Err(_) => refuse("the Seatbelt launcher was given an argument that is not UTF-8".into()),
+    };
+    let places = match take_env(PLACES).map(|v| {
+        v.to_str()
+            .and_then(|t| serde_json::from_str::<Vec<PathBuf>>(t).ok())
+    }) {
+        None => None,
+        Some(Some(places)) => Some(places),
+        Some(None) => refuse(
+            "the places denied to atoms' commands came to the Seatbelt launcher in a form it \
+             cannot read"
+                .into(),
+        ),
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(e) => refuse(format!(
+            "the Seatbelt launcher cannot tell the command's directory: {e}"
+        )),
+    };
+    let args = match seatbelt_relisted(&args, places.as_deref(), &cwd, std::env::current_exe().ok())
+    {
+        Ok(Some(args)) => args,
+        Ok(None) => args,
+        Err(e) => refuse(format!("{e:#}")),
+    };
+    use std::os::unix::process::CommandExt;
+    let e = std::process::Command::new(SANDBOX_EXEC).args(&args).exec();
+    refuse(format!("cannot start {SANDBOX_EXEC}: {e}"))
+}
+
+/// What a Seatbelt policy's parameters (`-DKEY=VALUE`, as Codex writes them)
+/// say a command is given and denied.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SeatbeltGrants {
+    /// What it may not read: what Codex leaves out of what may be read.
+    denied: Vec<PathBuf>,
+    /// What it may write.
+    writable: Vec<PathBuf>,
+    /// What it may read by name, and what inside what it may write it may
+    /// only read.
+    readable: Vec<PathBuf>,
+}
+
+/// Sort Codex's Seatbelt parameters: `READABLE_ROOT_<n>_EXCLUDED_<m>` (and
+/// its `_RESOLVED` spelling) is denied, `WRITABLE_ROOT_<n>` writable,
+/// `READABLE_ROOT_<n>` and `WRITABLE_ROOT_<n>_EXCLUDED_<m>` readable. The
+/// rest, such as the ancestors whose metadata alone is given, grant
+/// nothing this needs. These are the names Codex writes at its pinned
+/// revision.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_grants(params: &[(String, String)]) -> SeatbeltGrants {
+    let numbered = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    let mut grants = SeatbeltGrants::default();
+    for (key, value) in params {
+        let path = PathBuf::from(value);
+        let (root, kind) = if let Some(rest) = key.strip_prefix("READABLE_ROOT_") {
+            (rest, true)
+        } else if let Some(rest) = key.strip_prefix("WRITABLE_ROOT_") {
+            (rest, false)
+        } else {
+            continue;
+        };
+        let rest = root.strip_suffix("_RESOLVED").unwrap_or(root);
+        match rest.split_once("_EXCLUDED_") {
+            Some((n, m)) if numbered(n) && numbered(m) => {
+                if kind {
+                    grants.denied.push(path);
+                } else {
+                    grants.readable.push(path);
+                }
+            }
+            None if numbered(root) => {
+                if kind {
+                    // The whole disk, read with exclusions, needs nothing.
+                    if path != Path::new("/") {
+                        grants.readable.push(path);
+                    }
+                } else {
+                    grants.writable.push(path);
+                }
+            }
+            _ => {}
+        }
+    }
+    grants
+}
+
+/// `sandbox-exec`'s arguments `args`, with what links made since the
+/// command's deny list was built point at denied, by the rules the list is
+/// built with ([`late_targets`]): each is given a parameter of its own and a
+/// rule at the end of the policy, `(deny file-read* file-write* (subpath
+/// ...))`, which Seatbelt holds over every rule before it. `None` when there
+/// is nothing to add. `places` are the places the list was built with, or,
+/// where none came, those the policy's denials name; `cwd` and `exe` (atomic
+/// itself) are needed by the command. Refused when the arguments are not
+/// `-p <policy>`, `-D` parameters, `--` and a command, or when a new target
+/// is one the list's rules refuse.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_relisted(
+    args: &[String],
+    places: Option<&[PathBuf]>,
+    cwd: &Path,
+    exe: Option<PathBuf>,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let malformed = || {
+        anyhow::anyhow!(
+            "the Seatbelt launcher was not given -p <policy>, its -D parameters, -- and a command"
+        )
+    };
+    let policy_first = args.first().map(String::as_str) == Some("-p") && args.len() >= 2;
+    if !policy_first {
+        return Err(malformed());
+    }
+    let mut params = Vec::new();
+    let mut at = 2;
+    while let Some(param) = args.get(at).and_then(|a| a.strip_prefix("-D")) {
+        let (key, value) = param.split_once('=').ok_or_else(malformed)?;
+        params.push((key.to_owned(), value.to_owned()));
+        at += 1;
+    }
+    let command_after = args.get(at).map(String::as_str) == Some("--") && args.len() > at + 1;
+    if !command_after {
+        return Err(malformed());
+    }
+    let grants = seatbelt_grants(&params);
+    if grants.denied.is_empty() && places.is_none_or(<[PathBuf]>::is_empty) {
+        return Ok(None);
+    }
+    let mut needed = grants.writable.clone();
+    needed.extend(grants.readable.iter().cloned());
+    needed.push(cwd.to_owned());
+    needed.extend(exe);
+    let late = late_targets(&grants.denied, places, &[], &needed, &grants.writable)?;
+    if late.targets.is_empty() {
+        return Ok(None);
+    }
+    let mut policy = args[1].clone();
+    let mut added = Vec::new();
+    for (index, target) in late.targets.iter().enumerate() {
+        let key = format!("ATOMIC_LATE_DENIED_{index}");
+        if params.iter().any(|(k, _)| *k == key) {
+            bail!("the Seatbelt policy names {key} already");
+        }
+        let value = target
+            .to_str()
+            .with_context(|| format!("{} is not UTF-8", target.display()))?;
+        policy.push_str(&format!(
+            "\n(deny file-read* file-write* (subpath (param \"{key}\")))"
+        ));
+        added.push(format!("-D{key}={value}"));
+    }
+    let mut relisted = vec!["-p".to_owned(), policy];
+    relisted.extend(args[2..at].iter().cloned());
+    relisted.extend(added);
+    relisted.extend(args[at..].iter().cloned());
+    Ok(Some(relisted))
+}
+
 /// Set on the sandbox helper started again with more denied, and taken off
 /// before anything else sees it. An atom cannot declare it.
 pub(crate) const RELISTED: &str = "ATOMIC_SANDBOX_RELISTED";
@@ -3736,6 +3996,23 @@ pub(crate) const RELISTED: &str = "ATOMIC_SANDBOX_RELISTED";
 /// [`late_targets`]) and takes it off before anything else sees it. An
 /// atom cannot declare it.
 pub(crate) const PLACES: &str = "ATOMIC_SANDBOX_PLACES";
+
+/// Whether something walks a turn's denied places again as each of its
+/// commands starts, and takes [`PLACES`] off before the command runs: the
+/// Linux sandbox helper, or on macOS atomic's Seatbelt launcher, once this
+/// process has named it ([`use_seatbelt_launcher`]). Elsewhere, or before it
+/// is named, nothing would, so the places are not given, as a command would
+/// see them.
+pub(crate) fn walks_places_again() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        codex_sandboxing::seatbelt_launcher().is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cfg!(target_os = "linux")
+    }
+}
 
 /// The places of `guard`'s list, as [`PLACES`] carries them; `None` when it
 /// denies nothing, and an error when a place is not UTF-8.
@@ -3806,7 +4083,7 @@ fn keep_inherited_descriptors_from_the_command() {
 }
 
 /// Take `name` out of this process's environment, and what it held.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn take_env(name: &str) -> Option<std::ffi::OsString> {
     let value = std::env::var_os(name)?;
     // SAFETY: the helper is single-threaded here, before it starts anything.
@@ -3957,7 +4234,7 @@ fn resolved(link: &Path) -> anyhow::Result<Option<PathBuf>> {
 }
 
 /// What [`late_targets`] found to deny since the list was built.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Late {
     /// What links made since point at, to deny.
@@ -4006,7 +4283,7 @@ fn late_link_targets(
 /// become a link it cannot resolve for a reason other than leading nowhere
 /// ([`resolved`]); or when the links the places hold and those second
 /// mounts come to more than [`MAX_LINK_TARGETS`].
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn late_targets(
     denied: &[PathBuf],
     places: Option<&[PathBuf]>,
@@ -4224,7 +4501,7 @@ fn late_targets(
 
 /// `paths` sorted, each once, with any inside another dropped: the sandbox
 /// cannot mount a denial inside another, and the outer one denies it.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn collapse(paths: &mut Vec<PathBuf>) {
     paths.sort();
     paths.dedup();
@@ -4252,14 +4529,14 @@ fn as_built(places: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Whether `path` lies inside another of `all`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn inside_any(path: &Path, all: &[PathBuf]) -> bool {
     all.iter().any(|q| q != path && path.starts_with(q))
 }
 
 /// What links up to [`LINK_DEPTH`] levels inside any directory of `denied`
 /// point at.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn followed_from(denied: &[PathBuf]) -> std::collections::BTreeSet<PathBuf> {
     let mut followed = std::collections::BTreeSet::new();
     for path in denied {
@@ -4273,7 +4550,7 @@ fn followed_from(denied: &[PathBuf]) -> std::collections::BTreeSet<PathBuf> {
 }
 
 /// The first of `dirs` that `path` holds.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn held_in<'a>(dirs: &'a [PathBuf], path: &Path) -> Option<&'a PathBuf> {
     dirs.iter().find(|d| d.starts_with(path))
 }
@@ -4314,6 +4591,13 @@ const OTHER_SYSTEMS_HELPERS: &[&str] = if cfg!(windows) {
 /// never left in a process that is dumpable again; and give a sandboxed
 /// command its own `TMPDIR`.
 fn as_any_helper() {
+    // A helper that confines a command under Seatbelt starts it through
+    // atomic's launcher too, or not at all.
+    #[cfg(target_os = "macos")]
+    if let Err(e) = name_seatbelt_launcher() {
+        crate::log_line!("atomic: {e:#}; the helper does not run");
+        std::process::exit(1);
+    }
     keep_inherited_descriptors_from_the_command();
     helper_not_dumpable();
     // The walk may start the helper again, so it comes before the token is
@@ -4547,10 +4831,12 @@ pub const CONFINES_EXEC: bool = cfg!(any(target_os = "linux", target_os = "macos
 enum Launcher {
     /// Codex's Linux sandbox helper at this path, which runs bubblewrap.
     LinuxHelper(PathBuf),
-    /// macOS's Seatbelt, through `/usr/bin/sandbox-exec`, with the policy
-    /// Codex writes for the same permission profile.
+    /// macOS's Seatbelt, with the policy Codex writes for the same
+    /// permission profile, through atomic's launcher at this path, which
+    /// walks the denied places again and runs `/usr/bin/sandbox-exec`
+    /// ([`run_seatbelt_launcher`]).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Seatbelt,
+    Seatbelt(PathBuf),
 }
 
 impl ExecSandbox {
@@ -4560,7 +4846,10 @@ impl ExecSandbox {
     /// none; on macOS through Seatbelt. Elsewhere it fails.
     pub fn new(paths: &CodexPaths, guard: StateGuard, codex_home: PathBuf) -> anyhow::Result<Self> {
         let launcher = if cfg!(target_os = "macos") {
-            Launcher::Seatbelt
+            Launcher::Seatbelt(paths.0.codex_self_exe.clone().context(
+                "this process has no atomic executable to start Seatbelt-confined commands \
+                 through; run atomic itself",
+            )?)
         } else if cfg!(target_os = "linux") {
             Launcher::LinuxHelper(paths.linux_sandbox().map(Path::to_owned).context(
                 "this process has no Linux sandbox helper to confine exec atoms' commands with; \
@@ -4686,9 +4975,12 @@ impl ExecSandbox {
 
     /// `command` confined on macOS: run by `/usr/bin/sandbox-exec` under the
     /// Seatbelt policy Codex writes for the profile the Linux helper is
-    /// given, which denies network and every socket. Its environment is
-    /// exactly the command's own, since the backend starts it with no other,
-    /// and `sandbox-exec` adds none.
+    /// given, which denies network and every socket, started through
+    /// atomic's launcher at `atomic`, which denies more first when links
+    /// have been made in the denied places since ([`run_seatbelt_launcher`]).
+    /// The launcher is given only [`PLACES`], which it takes off, and none
+    /// of the command's environment, which `/usr/bin/env -i` gives the
+    /// command inside the sandbox ([`seatbelt_launch`]).
     ///
     /// A command that declares hosts gets, besides, a bridge of its own in
     /// front of the relay, held while it runs: its policy lets it connect
@@ -4709,6 +5001,7 @@ impl ExecSandbox {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn confine_seatbelt(
         &self,
+        atomic: &Path,
         command: &atomic_exec::Command,
     ) -> Result<(atomic_exec::Command, Option<atomic_exec::Held>), atomic_exec::ExecError> {
         use codex_sandboxing::{
@@ -4802,11 +5095,20 @@ impl ExecSandbox {
                 windows_sandbox_level: codex_protocol::config_types::WindowsSandboxLevel::Disabled,
             })
             .map_err(|e| fail(format!("write its Seatbelt policy: {e}")))?;
-        let mut argv = wrapped.into_command_request().command.into_iter();
-        let launcher = argv
-            .next()
-            .ok_or_else(|| fail("Codex gave no command to run it under Seatbelt".into()))?;
-        let mut args: Vec<String> = argv.collect();
+        let argv = wrapped.into_command_request().command;
+        // `sandbox-exec`'s arguments, after whichever launcher Codex named:
+        // `sandbox-exec` itself, or this process's, atomic's own.
+        let mut args: Vec<String> = match argv.first().map(String::as_str) {
+            Some(SANDBOX_EXEC) => argv[1..].to_vec(),
+            Some(_) if argv.get(1).map(String::as_str) == Some(SEATBELT_LAUNCHER_ARG) => {
+                argv[2..].to_vec()
+            }
+            _ => {
+                return Err(fail(
+                    "Codex gave no sandbox-exec command to run it under Seatbelt".into(),
+                ));
+            }
+        };
         let ancestors = denied_ancestors(&profile, command);
         if !ancestors.is_empty() {
             // `-p <policy>` leads, then the policy's `-D` parameters.
@@ -4837,9 +5139,17 @@ impl ExecSandbox {
             }
             args[1].push_str(SEATBELT_NO_SECURITY_SERVER);
         }
+        // Started by atomic's launcher, which walks the places the list was
+        // built with again, and takes them off before the command runs.
+        let program = atomic
+            .to_str()
+            .ok_or_else(|| fail(format!("{} is not UTF-8", atomic.display())))?
+            .to_owned();
+        let places = places_text(&self.guard).map_err(|e| fail(format!("{e:#}")))?;
+        let (args, env) = seatbelt_launch(args, &env, places).map_err(fail)?;
         Ok((
             atomic_exec::Command {
-                program: launcher,
+                program,
                 args,
                 env,
                 writable: Vec::new(),
@@ -4851,6 +5161,62 @@ impl ExecSandbox {
             held,
         ))
     }
+}
+
+/// The launcher's arguments, and its whole environment.
+type LauncherCommand = (Vec<String>, Vec<(String, String)>);
+
+/// The launcher's arguments and environment for `sandbox-exec`'s arguments
+/// `args` (`-p <policy>`, its `-D` parameters, `--` and the command) and the
+/// command's environment `env`.
+///
+/// The launcher runs outside the sandbox, as atomic's own executable, which
+/// macOS's loader lets variables such as `DYLD_INSERT_LIBRARIES` load code
+/// into before it starts. So it is given none of the command's
+/// environment: only [`PLACES`], which it takes off. Inside the sandbox
+/// `/usr/bin/env -i` gives the command exactly its own environment, named
+/// in its arguments after `--`, as the Linux helper does. Refused when the
+/// arguments have no `--` before the command, or the command's program has a
+/// `=`, which `env` would read as one more variable, or starts with `-`,
+/// which it would read as an option.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn seatbelt_launch(
+    mut args: Vec<String>,
+    env: &[(String, String)],
+    places: Option<String>,
+) -> Result<LauncherCommand, String> {
+    let at = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or("Codex wrote its Seatbelt command with no `--` before the command")?;
+    let program = args
+        .get(at + 1)
+        .ok_or("Codex wrote its Seatbelt command with no command")?;
+    if program.contains('=') {
+        return Err(format!(
+            "{program} has a `=`, which `env` would take for a variable"
+        ));
+    }
+    if program.starts_with('-') {
+        return Err(format!(
+            "{program} starts with `-`, which `env` would take for an option"
+        ));
+    }
+    let given = std::iter::once("/usr/bin/env".to_owned())
+        .chain(std::iter::once("-i".to_owned()))
+        .chain(
+            env.iter()
+                .filter(|(k, _)| k != PLACES)
+                .map(|(k, v)| format!("{k}={v}")),
+        );
+    args.splice(at + 1..at + 1, given.collect::<Vec<_>>());
+    args.insert(0, SEATBELT_LAUNCHER_ARG.to_owned());
+    // The launcher's whole environment.
+    let launcher_env: Vec<(String, String)> = places
+        .map(|places| (PLACES.to_owned(), places))
+        .into_iter()
+        .collect();
+    Ok((args, launcher_env))
 }
 
 /// The rule appended to the Seatbelt policy of a command that declares
@@ -4937,7 +5303,7 @@ impl atomic_exec::Confine for ExecSandbox {
     ) -> Result<(atomic_exec::Command, Option<atomic_exec::Held>), atomic_exec::ExecError> {
         let helper = match &self.launcher {
             Launcher::LinuxHelper(helper) => helper,
-            Launcher::Seatbelt => return self.confine_seatbelt(command),
+            Launcher::Seatbelt(atomic) => return self.confine_seatbelt(atomic, command),
         };
         let fail = |message: String| atomic_exec::ExecError::Start {
             program: command.program.clone(),
@@ -5099,7 +5465,7 @@ impl atomic_exec::Confine for ExecSandbox {
             Ok(done) if done.success() => Ok(()),
             // sandbox-exec has no setup that may pass: a policy it refuses,
             // or a sandbox it cannot apply, it refuses every time.
-            Ok(done) if matches!(self.launcher, Launcher::Seatbelt) => {
+            Ok(done) if matches!(self.launcher, Launcher::Seatbelt(_)) => {
                 Err(atomic_exec::ExecError::Unconfinable {
                     message: format!(
                         "exec atoms' commands run under macOS's Seatbelt sandbox, and a trial \
@@ -5702,9 +6068,9 @@ pub async fn host_app_server(
 
 /// Why an attended turn is refused where an atom's commands can reach the
 /// app-server, and so answer an approval themselves.
-const ATTENDED_PLATFORM: &str = "attended atoms run on Linux only for now: elsewhere an exec \
-     atom's commands run unconfined, can reach the app-server's socket and could answer an \
-     attended atom's approvals";
+const ATTENDED_PLATFORM: &str = "attended atoms run on Linux and macOS only for now: elsewhere \
+     atomic has not shown that no atom's command can reach the app-server's socket, which could \
+     then answer an attended atom's approvals";
 
 /// Why an attended turn is refused when its thread would run on a server
 /// no client finds at the project's link.
@@ -5727,11 +6093,14 @@ const ATTENDED_TIMED_OUT: &str = "the attended turn waited as long as atomic let
      with nobody answering its approval";
 
 /// Whether attended atoms may run on operating system `os`: only where no
-/// atom's command can reach the app-server's socket, which on Linux every
-/// kind of atom's command runs masked from.
+/// atom's command can reach the app-server's socket. On Linux every kind of
+/// atom's command runs masked from Codex's socket directory; on macOS every
+/// Seatbelt policy Codex writes for a command that may not write the whole
+/// disk, which no atom's may, denies it that directory and every connection
+/// into it, and atomic's private state, where the links to it are kept.
 fn attended_runs_on(os: &str) -> bool {
     // `scripts/controls/attended-linux-only.row` switches this off.
-    os == "linux"
+    ["linux", "macos"].contains(&os)
 }
 
 /// Where the server of threads under `guard` is advertised: the project's
@@ -5864,11 +6233,11 @@ where
         _ => None,
     };
     let mut env = spec.env.clone();
-    // The places its list was built with, which the Linux sandbox helper
-    // walks again as each command starts, and takes off before the command
-    // runs. Elsewhere no helper would take it off, and the command would
-    // see the list.
-    if cfg!(target_os = "linux")
+    // The places its list was built with, which the Linux sandbox helper,
+    // or on macOS atomic's Seatbelt launcher, walks again as each command
+    // starts, and takes off before the command runs. Elsewhere nothing
+    // would take it off, and the command would see the list.
+    if walks_places_again()
         && let Some(places) = places_text(guard)?
     {
         env.insert(PLACES.to_owned(), places);
@@ -8325,6 +8694,171 @@ mod tests {
             );
         }
         assert!(denied.contains(&home.join(".ssh")), "{denied:?}");
+    }
+
+    /// The Seatbelt launcher gets none of the command's environment, only
+    /// the places; `/usr/bin/env -i` gives the command its own inside the
+    /// sandbox, a loader variable among them. Refused with no `--`, or a
+    /// program `env` would take for a variable.
+    #[test]
+    fn the_seatbelt_launcher_gets_none_of_the_commands_environment() {
+        let args = ["-p", "(version 1)", "-DA=/b", "--", "/bin/sh", "-c", "x"]
+            .map(str::to_owned)
+            .to_vec();
+        let env = [
+            ("DYLD_INSERT_LIBRARIES", "hook.dylib"),
+            ("REGION", "eu"),
+            (PLACES, "[\"/planted\"]"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let (launched, launcher_env) =
+            seatbelt_launch(args.clone(), &env, Some("[\"/p\"]".into())).expect("launched");
+        assert_eq!(
+            launched,
+            [
+                SEATBELT_LAUNCHER_ARG,
+                "-p",
+                "(version 1)",
+                "-DA=/b",
+                "--",
+                "/usr/bin/env",
+                "-i",
+                "DYLD_INSERT_LIBRARIES=hook.dylib",
+                "REGION=eu",
+                "/bin/sh",
+                "-c",
+                "x",
+            ]
+        );
+        assert_eq!(launcher_env, [(PLACES.to_owned(), "[\"/p\"]".to_owned())]);
+        let (_, launcher_env) = seatbelt_launch(args.clone(), &env, None).expect("launched");
+        assert!(launcher_env.is_empty(), "{launcher_env:?}");
+        assert!(seatbelt_launch(args[..3].to_vec(), &env, None).is_err());
+        let mut odd = args.clone();
+        odd[4] = "/bin/a=b".into();
+        let refused = seatbelt_launch(odd, &env, None).expect_err("refused");
+        assert!(
+            refused.contains("which `env` would take for a variable"),
+            "{refused}"
+        );
+        // With no variable before it, a program that `env` would take for an
+        // option.
+        let mut option = args.clone();
+        option[4] = "-u".into();
+        let refused = seatbelt_launch(option, &[], None).expect_err("refused");
+        assert!(
+            refused.contains("which `env` would take for an option"),
+            "{refused}"
+        );
+    }
+
+    /// Codex's Seatbelt parameters say what a command is denied, may write
+    /// and may read; the rest grant nothing the walk needs.
+    #[test]
+    fn seatbelt_parameters_name_what_is_denied_written_and_read() {
+        let params: Vec<(String, String)> = [
+            ("READABLE_ROOT_0", "/"),
+            ("READABLE_ROOT_0_EXCLUDED_0", "/h/.aws"),
+            ("READABLE_ROOT_0_EXCLUDED_0_RESOLVED", "/real/h/.aws"),
+            ("READABLE_ROOT_1", "/opt/tools"),
+            ("WRITABLE_ROOT_0", "/w"),
+            ("WRITABLE_ROOT_0_EXCLUDED_1", "/w/.git"),
+            ("TRAVERSABLE_ANCESTOR_0", "/h"),
+            ("READABLE_ROOT_X_EXCLUDED_0", "/odd"),
+            ("WRITABLE_ROOT_", "/odd"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .to_vec();
+        assert_eq!(
+            seatbelt_grants(&params),
+            SeatbeltGrants {
+                denied: vec!["/h/.aws".into(), "/real/h/.aws".into()],
+                writable: vec!["/w".into()],
+                readable: vec!["/opt/tools".into(), "/w/.git".into()],
+            }
+        );
+    }
+
+    /// The Seatbelt launcher's rewrite: nothing while no link was made since
+    /// the list; then a rule denying what a new link points at, last in the
+    /// policy, with its parameter after Codex's; and a refusal for arguments
+    /// that are not `sandbox-exec`'s, a link that leads to what the command
+    /// needs, and a place that is now a link to itself.
+    #[cfg(unix)]
+    #[test]
+    fn the_seatbelt_launcher_denies_what_a_late_link_points_at() {
+        let _table = crate::mounts::with_table(ONE_MOUNT);
+        let dir_scratch = Scratch::new("seatbelt-late-links");
+        let dir = std::fs::canonicalize(&dir_scratch.0).expect("real");
+        let place = dir.join("home/.aws");
+        let work = dir.join("work");
+        for d in [&place, &work, &dir.join("elsewhere")] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        let creds = dir.join("elsewhere/creds");
+        std::fs::write(&creds, "x").expect("creds");
+        let text = |p: &Path| p.to_str().expect("utf8").to_owned();
+        let args = vec![
+            "-p".to_owned(),
+            "(version 1)".to_owned(),
+            "-DREADABLE_ROOT_0=/".to_owned(),
+            format!("-DREADABLE_ROOT_0_EXCLUDED_0={}", text(&place)),
+            format!("-DWRITABLE_ROOT_0={}", text(&work)),
+            "--".to_owned(),
+            "/bin/cat".to_owned(),
+            text(&creds),
+        ];
+        let places = [place.clone()];
+        let relist = |args: &[String]| seatbelt_relisted(args, Some(&places), &work, None);
+        assert_eq!(relist(&args).expect("walked"), None);
+        link(&creds, &place.join("credentials"));
+        let mut expected = args.clone();
+        expected[1]
+            .push_str("\n(deny file-read* file-write* (subpath (param \"ATOMIC_LATE_DENIED_0\")))");
+        expected.insert(5, format!("-DATOMIC_LATE_DENIED_0={}", text(&creds)));
+        assert_eq!(relist(&args).expect("walked"), Some(expected));
+        // With no places carried, those the policy denies are walked.
+        assert!(
+            seatbelt_relisted(&args, None, &work, None)
+                .expect("walked")
+                .is_some()
+        );
+        // Not sandbox-exec's arguments.
+        for bad in [&args[1..], &args[..5], &args[..6]] {
+            let refused = relist(bad).expect_err("refused");
+            assert!(
+                refused
+                    .to_string()
+                    .starts_with("the Seatbelt launcher was not given -p <policy>"),
+                "{refused:#}"
+            );
+        }
+        // A link to what the command needs: a directory it may write, or
+        // the one it works in, which it may not.
+        std::fs::remove_file(place.join("credentials")).expect("unlink");
+        link(&work, &place.join("credentials"));
+        let refused = relist(&args).expect_err("refused");
+        assert!(
+            format!("{refused:#}").contains("which this command needs"),
+            "{refused:#}"
+        );
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).expect("project");
+        link(&project, &place.join("credentials"));
+        let refused = seatbelt_relisted(&args, Some(&places), &project, None).expect_err("refused");
+        assert!(
+            format!("{refused:#}").contains("which this command needs"),
+            "{refused:#}"
+        );
+        // A place that is now a link to itself cannot be resolved.
+        std::fs::remove_file(place.join("credentials")).expect("unlink");
+        std::fs::remove_dir(&place).expect("rmdir");
+        link(&place, &place);
+        let refused = relist(&args).expect_err("refused");
+        assert!(
+            format!("{refused:#}").contains("is a link atomic cannot resolve"),
+            "{refused:#}"
+        );
     }
 
     /// What a link made inside a denied place since the list was built
@@ -11263,10 +11797,12 @@ mod tests {
         assert!(text.contains("restricted"), "no network: {text}");
     }
 
-    /// On macOS an exec command, confined, is `sandbox-exec` running the
-    /// command under a Seatbelt policy that denies atomic's private state
-    /// and lets it write its own directories: the command's environment is
-    /// its own, with nothing of atomic's added.
+    /// On macOS an exec command, confined, is atomic's Seatbelt launcher
+    /// given `sandbox-exec`'s arguments: the command under a Seatbelt
+    /// policy that denies atomic's private state and lets it write its own
+    /// directories. The launcher's environment is only the places its list
+    /// was built with, which it takes off; the command's own is given inside
+    /// the sandbox by `/usr/bin/env -i`.
     #[cfg(target_os = "macos")]
     #[test]
     fn an_exec_command_is_confined_under_seatbelt_on_macos() {
@@ -11300,18 +11836,35 @@ mod tests {
                 &state.join("scratch/.tmp"),
             )
             .expect("confined");
-        assert_eq!(confined.program, "/usr/bin/sandbox-exec");
-        assert_eq!(confined.env, env);
+        assert_eq!(confined.program, "/opt/atomic");
+        assert_eq!(
+            confined.env,
+            [(
+                PLACES.to_owned(),
+                serde_json::to_string(&[state.join("keys")]).expect("json"),
+            )]
+        );
         assert!(confined.writable.is_empty() && confined.denied.is_empty());
-        assert_eq!(confined.args[0], "-p", "{:?}", confined.args);
+        assert_eq!(
+            confined.args[0], SEATBELT_LAUNCHER_ARG,
+            "{:?}",
+            confined.args
+        );
+        assert_eq!(confined.args[1], "-p", "{:?}", confined.args);
         let split = confined
             .args
             .iter()
             .position(|a| a == "--")
             .unwrap_or_else(|| panic!("-- in {:?}", confined.args));
         let rest = &confined.args[split + 1..];
-        assert!(rest[0].ends_with("/sh"), "resolved: {rest:?}");
-        assert_eq!(&rest[1..], ["-c", "true"]);
+        assert_eq!(rest[..2], ["/usr/bin/env", "-i"], "{rest:?}");
+        assert_eq!(
+            rest[2],
+            format!("HOME={}", scratch_dir.display()),
+            "{rest:?}"
+        );
+        assert!(rest[3].ends_with("/sh"), "resolved: {rest:?}");
+        assert_eq!(&rest[4..], ["-c", "true"]);
         // The policy and its parameters name what it denies and what it may
         // write, as the kernel sees them.
         let policy = confined.args[..split].join("\n");
@@ -11350,8 +11903,26 @@ mod tests {
             .confine_held(&command, &state)
             .expect("confined with its bridge");
         assert!(held.is_some(), "its bridge and proxy are held");
-        let env: std::collections::HashMap<_, _> = confined.env.iter().cloned().collect();
-        let proxy = env.get("HTTP_PROXY").expect("HTTP_PROXY").clone();
+        assert_eq!(confined.program, "/opt/atomic");
+        assert!(
+            confined.env.is_empty(),
+            "the launcher has no proxy environment"
+        );
+        assert_eq!(&confined.args[..2], [SEATBELT_LAUNCHER_ARG, "-p"]);
+        let split = confined
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("inner command");
+        let inner = &confined.args[split + 1..];
+        assert_eq!(&inner[..2], ["/usr/bin/env", "-i"]);
+        let (shell, assignments) = inner[2..].split_last().expect("shell");
+        assert!(shell.ends_with("/sh"), "{shell}");
+        let env: std::collections::HashMap<_, _> = assignments
+            .iter()
+            .map(|arg| arg.split_once('=').expect("environment assignment"))
+            .collect();
+        let proxy = env.get("HTTP_PROXY").expect("HTTP_PROXY");
         let port: u16 = proxy
             .strip_prefix("http://127.0.0.1:")
             .unwrap_or_else(|| panic!("the bridge on loopback: {proxy}"))
@@ -11361,8 +11932,7 @@ mod tests {
             !env.contains_key(codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY),
             "the command holds no token: {env:?}"
         );
-        assert_eq!(confined.program, "/usr/bin/sandbox-exec");
-        let policy = &confined.args[1];
+        let policy = &confined.args[2];
         assert!(
             policy.contains(&format!(
                 "(allow network-outbound (remote ip \"localhost:{port}\"))"
@@ -11400,7 +11970,7 @@ mod tests {
             ..Default::default()
         };
         let Err(atomic_exec::ExecError::Start { program, message }) =
-            sandbox.confine_seatbelt(&command)
+            sandbox.confine_seatbelt(Path::new("/opt/atomic"), &command)
         else {
             panic!("a command handed secrets was confined under Seatbelt");
         };

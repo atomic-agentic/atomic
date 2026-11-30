@@ -599,18 +599,27 @@ mod tests {
         }
     }
 
-    /// Connect to the bridge at `addr`, send `bytes`, and return whether the
-    /// bridge closed the connection without a byte.
+    /// A test client whose read is bounded even if the peer closes immediately.
+    fn connect(addr: SocketAddr) -> std::io::Result<std::net::TcpStream> {
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        // Darwin can reject a timeout set on a connection the peer has reset.
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set test client read timeout before connecting");
+        socket.connect(&addr.into())?;
+        Ok(socket.into())
+    }
+
+    /// Connect to the bridge at `addr` and send `bytes`.
     fn send(addr: SocketAddr, bytes: &[u8]) -> std::net::TcpStream {
-        let mut client = std::net::TcpStream::connect(addr).expect("connect");
+        let mut client = connect(addr).expect("connect");
         std::io::Write::write_all(&mut client, bytes).expect("send");
         client
     }
 
     fn closed(mut client: std::net::TcpStream) -> bool {
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
         let mut byte = [0u8; 1];
         let got = client.read(&mut byte);
         match got {
@@ -732,7 +741,7 @@ mod tests {
             .expect("bridge");
         bridge.started(4242);
         let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, bridge.addr().port()));
-        match std::net::TcpStream::connect(v6) {
+        match connect(v6) {
             Ok(mut client) => {
                 std::io::Write::write_all(&mut client, b"GET / HTTP/1.1\r\n").ok();
                 assert!(closed(client), "the bridge closed it");
