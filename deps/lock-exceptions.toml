@@ -223,3 +223,8 @@ reason = "v8x 149.4.0-rc.4 (deno_v8's alternative backend, locked but never buil
 crate = "rustc-hash"
 version = "1.1.0"
 reason = "bindgen 0.70.1 requires ^1"
+
+[[exception]]
+crate = "libz-sys"
+version = "1.1.33"
+reason = "RUSTSEC-2026-0418 (its build script prints the environment into the build directory, <= 1.1.30) and RUSTSEC-2026-0544 (zlib's gz_vacate heap overflow, < 1.1.33); it is built for Windows only, under curl-sys in codex-http-client; remove when Codex's lockfile has libz-sys >= 1.1.33"

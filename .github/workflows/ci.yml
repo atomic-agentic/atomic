@@ -237,7 +237,7 @@ jobs:
               examples/13-review-evidence/score.test.mjs
 
   # deny.toml: a dependency with a disallowed licence, a banned crate or an
-  # unlisted source fails CI.
+  # unlisted source fails CI, on every target atomic is released for.
   deny:
     name: Dependency policy
     runs-on: ubuntu-24.04
@@ -255,6 +255,8 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Licences, bans and sources
         run: cargo deny --locked check bans licenses sources
+      - name: Every release target in the graph
+        run: scripts/deny-targets-test.sh
 
   # Advisories reach atomic through Codex's dependency tree and change daily,
   # so they are reported in a job of their own rather than mixed into the

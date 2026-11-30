@@ -136,6 +136,7 @@ scripts/deno-vendor-check.sh   # third_party/deno is the pinned crates.io releas
 scripts/dev.sh scripts/lock-check.sh v8-built   # each V8 version deps/v8.toml lists as unbuilt stays out of the build
 scripts/dev.sh scripts/lock-resolves.sh   # a fresh resolution keeps Codex's libsqlite3-sys
 scripts/dev.sh cargo deny --locked check bans licenses sources   # deny.toml
+scripts/dev.sh scripts/deny-targets-test.sh   # deny.toml checks every release target, Windows-only crates included
 scripts/dev.sh scripts/sbom.sh # the SBOM lists every fork at its pin
 ```
 
