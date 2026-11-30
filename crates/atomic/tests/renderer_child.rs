@@ -343,6 +343,46 @@ fn the_renderer_package_runs_an_agent_in_the_child_against_a_scripted_host() {
 }
 
 #[test]
+fn the_native_renderer_discards_uncommitted_effects_and_asks() {
+    const ENTRY: &str = "atomic-renderer:///discarded-requests.mjs";
+    let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
+    let mut modules = graph["modules"].as_object().expect("modules").clone();
+    modules.insert(
+        ENTRY.to_owned(),
+        include_str!("fixtures/renderer/discarded_requests.mjs").into(),
+    );
+    let mut host = ScriptedHost::default();
+    let run = run_graph(ENTRY, modules, move |call| host.answer(call));
+    let shown = format!("{:?}\n{}\n{:#?}", run.report, run.stderr, run.calls);
+    assert!(run.status.success(), "{shown}");
+    let report = run.report.as_ref().expect("a renderer report");
+    let renders = report["renders"].as_array().expect("render attempts");
+    assert!(
+        renders.starts_with(&[json!("requests"), json!("wait")]),
+        "{shown}"
+    );
+    assert_eq!(report["commits"], json!(["fallback"]), "{shown}");
+    assert_eq!(
+        report["settled"],
+        json!({"status": "done", "output": "replacement"}),
+        "{shown}"
+    );
+    assert_eq!(report["uncaught"], json!([]), "{shown}");
+    assert_eq!(report["issues"], json!([]), "{shown}");
+    let calls: Vec<_> = run
+        .calls
+        .iter()
+        .map(shape)
+        .filter(|call| call != "fold")
+        .collect();
+    assert_eq!(
+        calls,
+        ["hello", "append settle renderer-discarded-requests/$settle"],
+        "{shown}"
+    );
+}
+
+#[test]
 fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
     const ENTRY: &str = "atomic-renderer:///scope-keys.mjs";
     const SOURCE: &str = include_str!("fixtures/renderer/scope_keys.mjs");
