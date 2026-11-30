@@ -705,6 +705,11 @@ in turn:
 | Build, lockfile and SBOM | `cargo build`; the doctests without the test features, which must include the compile-fail doctest showing that `ExecSandbox`'s loopback method is absent without its feature; `scripts/v8-archive-test.sh`, `scripts/lock-resolves.sh`, `scripts/lock-check.sh v8-built` and `scripts/sbom.sh` |
 | Rust (ubuntu-24.04) | Passes only when every job above passes |
 
+Every pull request and merge group also runs "Check (macos-15)": Clippy over
+the whole workspace on macOS, every target, with the test features, and no
+tests. Code that only Linux builds, such as a call into a module
+`cfg(target_os = "linux")` keeps off macOS, fails it before it merges.
+
 Pushes to main also run two macOS jobs in parallel. "Clippy (macos-15)" runs
 formatting and Clippy while "Rust (macos-15)" builds and tests the workspace.
 A manual run, on main or on a branch, can add both jobs with the `macos`

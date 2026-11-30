@@ -2,9 +2,12 @@
 #
 # Linux and macOS are first-class platforms. Every push to main, every pull
 # request and every merge group of the merge queue runs the checks on Linux.
-# Pushes to main also run the macOS checks. A manual run, on main or on a
-# branch, can opt in with the "macos" input, so a change for macOS can be
-# checked there before it merges. Actions are pinned by commit SHA.
+# Every pull request and merge group also builds the workspace on macOS,
+# without its tests ("Check (macos-15)"), so code that names something built
+# only on Linux fails before it merges. Pushes to main also run the full macOS
+# checks. A manual run, on main or on a branch, can opt in to those with the
+# "macos" input, so a change for macOS can be tested there before it merges.
+# Actions are pinned by commit SHA.
 #
 # The Linux Rust checks are split into jobs that run at once, so a pull
 # request waits for the slowest of them rather than for their sum;
@@ -541,6 +544,27 @@ jobs:
   # manual run that asks for them. Pull requests and merge groups never start
   # them.
   # Linux jobs have the repository's Rust build cache.
+  # Builds and lints the workspace on macOS on every pull request and merge
+  # group, with the test features so their code is compiled too, and runs no
+  # tests. It catches code that only Linux builds, such as a call into a
+  # module `cfg(target_os = "linux")` keeps off macOS.
+  check-macos:
+    name: Check (macos-15)
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore Cargo downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-home-Linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - uses: ./.github/actions/rust-setup-macos
+      - run: cargo clippy --workspace --all-targets --locked --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests -- -D warnings
+
   clippy-macos:
     name: Clippy (macos-15)
     if: ${{ (github.ref == 'refs/heads/main' && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.macos) }}
