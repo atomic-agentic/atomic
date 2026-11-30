@@ -71,6 +71,12 @@ const START_PATIENCE: Duration = Duration::from_secs(60);
 /// How long a request waits for its reply.
 const REQUEST_PATIENCE: Duration = Duration::from_secs(120);
 
+/// How long atomic looks, on a connection made again, for the turn a
+/// `turn/start` whose answer was lost started. The server answers every
+/// request a connection sent before it closes it, so a turn that started is
+/// there by the time a new connection is.
+const RESYNC_PATIENCE: Duration = Duration::from_secs(5);
+
 /// How long a thread atomic stops after a failed or cut-off turn has to shut
 /// down: it may still be at work, and must make no further model call.
 pub(super) const STOP_PATIENCE: Duration = Duration::from_secs(10);
@@ -1565,7 +1571,10 @@ impl Hosted {
         // hooks are removed.
         let mut thread = HostedThread {
             hosted: Arc::clone(self),
-            client,
+            client: tokio::sync::Mutex::new(client),
+            answers,
+            turns: Mutex::new(Vec::new()),
+            reconnects: AtomicU64::new(0),
             id,
             thread_id,
             thread: codex_thread,
@@ -1576,7 +1585,6 @@ impl Hosted {
         };
         if let Some(name) = name {
             let named = thread
-                .client
                 .request(
                     "thread/name/set",
                     json!({ "threadId": thread.id, "name": name }),
@@ -1590,6 +1598,35 @@ impl Hosted {
         }
         Ok(thread)
     }
+}
+
+/// How long a thread no client follows stays loaded once idle: long enough
+/// for atomic, whose connection closed, to follow it again (see
+/// [`HostedThread::request`]). atomic stops its threads itself; this only
+/// bounds how long one it lost track of outlives it.
+const UNFOLLOWED_GRACE: Duration = Duration::from_secs(30);
+
+/// `config` for an atom's thread kept on the server, under a name for its
+/// step and run, so another client of the server lists and reads it, and
+/// so atomic can follow it again when its own connection closes; unloaded
+/// [`UNFOLLOWED_GRACE`] after no client follows it.
+pub(super) fn kept_for_clients(config: &mut Config) {
+    config.ephemeral = false;
+    // `scripts/controls/hosted-unfollowed-grace.row` switches this off.
+    config.thread_unload_delay = UNFOLLOWED_GRACE;
+}
+
+/// Whether `turn`, as `thread/read` reports it, is one whose user input is
+/// `prompt`, as a `turn/start` atomic sent asks.
+fn asks(turn: &Value, prompt: &str) -> bool {
+    turn["items"].as_array().into_iter().flatten().any(|item| {
+        item["type"] == "userMessage"
+            && item["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| part["type"] == "text" && part["text"] == prompt)
+    })
 }
 
 /// A configuration waiting under its key for the `thread/start` that names
@@ -1890,7 +1927,16 @@ async fn server_auth(
 /// dropped: a turn atomic stops waiting for never runs on.
 pub(super) struct HostedThread {
     hosted: Arc<Hosted>,
-    client: Client,
+    /// atomic's connection for this thread, made again when it closes (see
+    /// [`HostedThread::request`]).
+    client: tokio::sync::Mutex<Client>,
+    /// Which of the server's requests that connection answers.
+    answers: Answers,
+    /// The turns of the thread atomic started, in order: atomic's view of
+    /// it, which `thread/read` bears out.
+    turns: Mutex<Vec<String>>,
+    /// How often its connection was made again.
+    reconnects: AtomicU64,
     /// The thread's id, as the protocol spells it.
     pub(super) id: String,
     thread_id: ThreadId,
@@ -1950,7 +1996,6 @@ impl HostedThread {
         let until = std::time::Instant::now() + patience;
         loop {
             let read = self
-                .client
                 .request("thread/read", json!({ "threadId": self.id }))
                 .await
                 .context("read the Codex thread")?;
@@ -1974,15 +2019,130 @@ impl HostedThread {
         if let Some(schema) = &spec.output_schema {
             params["outputSchema"] = schema.clone();
         }
-        let started = self
-            .client
-            .request("turn/start", params)
+        let mut client = self.client.lock().await;
+        let mut started = client.request("turn/start", params.clone()).await;
+        // Never sent, on a connection that had closed: sent, once, on a new
+        // one.
+        if let Err(e) = &started
+            && gone(e) == Some(false)
+        {
+            // `scripts/controls/hosted-turn-sent-anew.row` switches this off.
+            self.reconnect(&mut client).await?;
+            started = client.request("turn/start", params).await;
+        }
+        let id = match started {
+            Ok(started) => started["turn"]["id"]
+                .as_str()
+                .map(str::to_owned)
+                .context("turn/start answered with no turn id")?,
+            // It may have started: it is found, never sent again.
+            // `scripts/controls/hosted-turn-resynced.row` switches this off.
+            Err(e) if gone(&e) == Some(true) => {
+                self.reconnect(&mut client).await?;
+                self.started_unanswered(&client, &spec.prompt)
+                    .await
+                    .with_context(|| format!("{e:#}"))?
+            }
+            Err(e) => return Err(e.context("submit user input")),
+        };
+        self.turns.lock().expect("thread turns").push(id.clone());
+        Ok(id)
+    }
+
+    /// Send `method` on atomic's connection for this thread. When that
+    /// connection has closed, as the server closes one whose queue of
+    /// messages fills, or closes before the answer comes, it is made again
+    /// and the request sent once more on the new one. Only a request that
+    /// changes nothing when sent twice comes here: `turn/start` never does.
+    async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let mut client = self.client.lock().await;
+        match client.request(method, params.clone()).await {
+            // `scripts/controls/hosted-request-resent.row` switches this off.
+            Err(lost) if gone(&lost).is_some() => {
+                self.reconnect(&mut client).await?;
+                client.request(method, params).await
+            }
+            answered => answered,
+        }
+    }
+
+    /// Make atomic's connection for this thread again, in place of
+    /// `client`, and follow the thread on it once more (`thread/resume` of
+    /// a running thread), so that the server keeps it loaded and sends it
+    /// what it sends the thread's clients.
+    async fn reconnect(&self, client: &mut Client) -> anyhow::Result<()> {
+        let fresh = Client::connect(&self.hosted.socket, self.answers)
             .await
-            .context("submit user input")?;
-        started["turn"]["id"]
-            .as_str()
-            .map(str::to_owned)
-            .context("turn/start answered with no turn id")
+            .context("connect to the app-server again")?;
+        // `scripts/controls/hosted-thread-followed-again.row` switches this off.
+        fresh
+            .request("thread/resume", json!({ "threadId": self.id }))
+            .await
+            .context("follow the Codex thread again")?;
+        *client = fresh;
+        self.reconnects.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The turn a `turn/start` whose answer was lost started, read from the
+    /// server: the one turn of the thread atomic does not know whose input
+    /// is `prompt`. None within [`RESYNC_PATIENCE`] means it did not start,
+    /// and it is not sent again; more than one, or a new turn that is not
+    /// atomic's, is refused, never guessed at.
+    async fn started_unanswered(&self, client: &Client, prompt: &str) -> anyhow::Result<String> {
+        let known = self.turns.lock().expect("thread turns").clone();
+        let until = std::time::Instant::now() + RESYNC_PATIENCE;
+        loop {
+            let read = client
+                .request(
+                    "thread/read",
+                    json!({ "threadId": self.id, "includeTurns": true }),
+                )
+                .await
+                .context("read the Codex thread again")?;
+            let new: Vec<&Value> = read["thread"]["turns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|turn| {
+                    turn["id"]
+                        .as_str()
+                        .is_some_and(|id| !known.iter().any(|k| k == id))
+                })
+                .collect();
+            match new.as_slice() {
+                [] if std::time::Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                [] => bail!(
+                    "the turn was not seen to start within {RESYNC_PATIENCE:?}, and is not sent \
+                     again"
+                ),
+                [turn] if asks(turn, prompt) => {
+                    return turn["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .context("a turn with no id");
+                }
+                _ => bail!(
+                    "the thread has {} turn(s) atomic did not start, and none is taken for the \
+                     one it sent",
+                    new.len()
+                ),
+            }
+        }
+    }
+
+    /// The turns of the thread atomic started, in order.
+    #[cfg(test)]
+    fn turns(&self) -> Vec<String> {
+        self.turns.lock().expect("thread turns").clone()
+    }
+
+    /// How often atomic's connection for the thread was made again.
+    #[cfg(test)]
+    fn reconnects(&self) -> u64 {
+        self.reconnects.load(Ordering::Relaxed)
     }
 
     /// Interrupt the thread's running turn, if it has one.
@@ -2094,6 +2254,34 @@ struct Client {
     replies: Replies,
     next: AtomicI64,
     reader: tokio::task::JoinHandle<()>,
+    /// Close the connection once the next request's answer has come,
+    /// before it is read, as a connection the server drops loses it.
+    #[cfg(test)]
+    cut_after_send: std::sync::atomic::AtomicBool,
+}
+
+/// Why a request got no answer: atomic's connection to the server had
+/// closed, so it was never sent, or it closed once the request may have
+/// gone out, before the answer came.
+#[derive(Debug)]
+struct Gone {
+    why: String,
+    /// Whether the server may have had the request.
+    sent: bool,
+}
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Gone {}
+
+/// Whether `e` says atomic's connection closed (see [`Gone`]): `Some`,
+/// with whether the request may have reached the server, if it did.
+fn gone(e: &anyhow::Error) -> Option<bool> {
+    e.downcast_ref::<Gone>().map(|gone| gone.sent)
 }
 
 impl Client {
@@ -2169,6 +2357,8 @@ impl Client {
             replies,
             next: AtomicI64::new(1),
             reader,
+            #[cfg(test)]
+            cut_after_send: std::sync::atomic::AtomicBool::new(false),
         };
         let initialized = client
             .request(
@@ -2192,6 +2382,23 @@ impl Client {
         Ok(client)
     }
 
+    /// Whether the connection has closed: its reader has seen it end.
+    #[cfg(test)]
+    fn closed(&self) -> bool {
+        self.reader.is_finished() || self.replies.lock().expect("app-server replies").is_none()
+    }
+
+    /// Close the connection, as a server that drops a client does, and wait
+    /// until its reader has seen it close.
+    #[cfg(test)]
+    async fn cut(&self) {
+        let _ = self.sink.lock().await.close().await;
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !self.closed() && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn notify(&self, method: &str) -> anyhow::Result<()> {
         let message = json!({ "method": method });
         self.sink
@@ -2208,7 +2415,12 @@ impl Client {
         let (tx, rx) = oneshot::channel();
         match self.replies.lock().expect("app-server replies").as_mut() {
             Some(replies) => replies.insert(id, tx),
-            None => bail!("the app-server closed atomic's connection before {method}"),
+            None => {
+                return Err(anyhow::Error::new(Gone {
+                    why: format!("the app-server closed atomic's connection before {method}"),
+                    sent: false,
+                }));
+            }
         };
         let message = json!({ "id": id, "method": method, "params": params });
         let sent = self
@@ -2221,7 +2433,22 @@ impl Client {
             if let Some(replies) = self.replies.lock().expect("app-server replies").as_mut() {
                 replies.remove(&id);
             }
-            return Err(anyhow::Error::new(e).context(format!("send {method} to the app-server")));
+            // Some of it may have gone out.
+            return Err(anyhow::Error::new(Gone {
+                why: format!("send {method} to the app-server: {e}"),
+                sent: true,
+            }));
+        }
+        // Its answer is lost: it comes, and the connection closes before it
+        // is read.
+        #[cfg(test)]
+        if self.cut_after_send.swap(false, Ordering::SeqCst) {
+            let _ = tokio::time::timeout(REQUEST_PATIENCE, rx).await;
+            self.cut().await;
+            return Err(anyhow::Error::new(Gone {
+                why: format!("the app-server closed atomic's connection during {method}"),
+                sent: true,
+            }));
         }
         match tokio::time::timeout(REQUEST_PATIENCE, rx).await {
             Ok(Ok(Ok(result))) => Ok(result),
@@ -2229,7 +2456,10 @@ impl Client {
             Ok(Ok(Err(error))) => {
                 bail!("{method} failed: {}", crate::redact::excerpt(&error, 4096))
             }
-            Ok(Err(_)) => bail!("the app-server closed atomic's connection during {method}"),
+            Ok(Err(_)) => Err(anyhow::Error::new(Gone {
+                why: format!("the app-server closed atomic's connection during {method}"),
+                sent: true,
+            })),
             Err(_) => {
                 if let Some(replies) = self.replies.lock().expect("app-server replies").as_mut() {
                     replies.remove(&id);
@@ -3229,6 +3459,226 @@ mod tests {
             std::fs::symlink_metadata(&socket).is_err(),
             "the socket stayed"
         );
+    }
+
+    /// The next turn's answer on `thread`, within a minute.
+    async fn answer(thread: &mut HostedThread) -> String {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                match thread.next_event().await.expect("an event").msg {
+                    EventMsg::TurnComplete(done) => {
+                        return done.last_agent_message.expect("an answer");
+                    }
+                    EventMsg::Error(e) => panic!("the turn failed: {}", e.message),
+                    EventMsg::TurnAborted(_) => panic!("the turn was aborted"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the turn ended within a minute")
+    }
+
+    /// atomic's connection for a thread, cut while the thread's turn waits
+    /// on the model, or cut once a request is sent and before its answer,
+    /// is made again, and nothing is lost: the turn's answer still arrives,
+    /// a read whose answer was lost is asked again, a `turn/start` sent on a
+    /// connection that had closed is sent on a new one, one whose answer
+    /// was lost is found on the server and not sent again, and the thread,
+    /// which no client followed while its turn ended, is still there to
+    /// follow. atomic's view of the thread's turns is what `thread/read`
+    /// gives, and the model is asked once for each turn.
+    #[test]
+    fn a_connection_cut_mid_turn_is_made_again_and_loses_nothing() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("cut");
+            let gate = home.join("gate");
+            let model = FakeModel::start(vec![
+                Reply::Gated {
+                    file: gate.clone(),
+                    reply: Box::new(Reply::Text("first".into())),
+                },
+                Reply::Text("second".into()),
+                Reply::Text("third".into()),
+            ])
+            .await
+            .expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let endpoint = endpoint_of(&model);
+            let mut config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+                .await
+                .expect("config");
+            kept_for_clients(&mut config);
+            let mut thread = hosted
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("a thread");
+            let spec = |prompt: &str| TurnSpec {
+                prompt: prompt.into(),
+                ..TurnSpec::default()
+            };
+            thread
+                .await_idle(Duration::from_secs(10))
+                .await
+                .expect("idle");
+            let first = thread
+                .start_turn(&spec("one"))
+                .await
+                .expect("the first turn");
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while model.calls() == 0 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the turn never asked the model"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            thread.client.lock().await.cut().await;
+            std::fs::write(&gate, "").expect("open the gate");
+            assert_eq!(answer(&mut thread).await, "first");
+            // A read whose answer is lost is asked again.
+            thread
+                .client
+                .lock()
+                .await
+                .cut_after_send
+                .store(true, Ordering::SeqCst);
+            thread
+                .await_idle(Duration::from_secs(10))
+                .await
+                .expect("idle, read on a connection made again");
+            assert_eq!(thread.reconnects(), 1);
+            let other = Client::connect(&hosted.socket, Answers::Refuse)
+                .await
+                .expect("another client");
+            // A turn sent on a connection that had closed goes on a new one.
+            thread.client.lock().await.cut().await;
+            let second = thread
+                .start_turn(&spec("two"))
+                .await
+                .expect("the second turn, sent anew");
+            assert_eq!(answer(&mut thread).await, "second");
+            assert_eq!(thread.reconnects(), 2);
+            // A turn whose answer is lost is found, not sent again.
+            thread
+                .await_idle(Duration::from_secs(10))
+                .await
+                .expect("idle");
+            thread
+                .client
+                .lock()
+                .await
+                .cut_after_send
+                .store(true, Ordering::SeqCst);
+            let third = thread
+                .start_turn(&spec("three"))
+                .await
+                .expect("the third turn, found");
+            assert_eq!(answer(&mut thread).await, "third");
+            assert_eq!(thread.reconnects(), 3);
+            assert_eq!(model.calls(), 3, "a turn was sent again");
+            let read = other
+                .request(
+                    "thread/read",
+                    json!({ "threadId": thread.id, "includeTurns": true }),
+                )
+                .await
+                .expect("the thread, read by another client");
+            let turns: Vec<String> = read["thread"]["turns"]
+                .as_array()
+                .expect("turns")
+                .iter()
+                .map(|turn| turn["id"].as_str().expect("an id").to_owned())
+                .collect();
+            assert_eq!(turns, vec![first, second, third], "{read}");
+            assert_eq!(thread.turns(), turns, "atomic's view of the thread");
+            thread.stop(STOP_PATIENCE).await.expect("stop the thread");
+        });
+    }
+
+    /// A turn another client started is never taken for the one atomic sent
+    /// whose answer was lost: atomic finds no turn of its own and says so.
+    #[test]
+    fn a_turn_atomic_did_not_send_is_not_taken_for_its_own() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("foreign-turn");
+            let model = FakeModel::start(vec![Reply::Text("theirs".into())])
+                .await
+                .expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let endpoint = endpoint_of(&model);
+            let mut config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+                .await
+                .expect("config");
+            kept_for_clients(&mut config);
+            let mut thread = hosted
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("a thread");
+            let other = Client::connect(&hosted.socket, Answers::Refuse)
+                .await
+                .expect("another client");
+            other
+                .request(
+                    "turn/start",
+                    json!({
+                        "threadId": thread.id,
+                        "input": [{ "type": "text", "text": "Someone else's." }],
+                    }),
+                )
+                .await
+                .expect("another client's turn");
+            assert_eq!(answer(&mut thread).await, "theirs");
+            let client = thread.client.lock().await;
+            let found = thread.started_unanswered(&client, "atomic's own").await;
+            let error = found.expect_err("another client's turn was taken for atomic's");
+            assert!(
+                format!("{error:#}").contains("turn(s) atomic did not start"),
+                "{error:#}"
+            );
+            drop(client);
+            thread.stop(STOP_PATIENCE).await.expect("stop the thread");
+        });
+    }
+
+    /// atomic's connection made again follows the thread again, so the
+    /// server keeps it loaded however long it is idle: here one that would
+    /// be unloaded a second after no client follows it.
+    #[test]
+    fn a_connection_made_again_follows_its_thread() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("follow-again");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let endpoint = endpoint_of(&model);
+            let mut config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+                .await
+                .expect("config");
+            kept_for_clients(&mut config);
+            config.thread_unload_delay = Duration::from_secs(1);
+            let mut thread = hosted
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("a thread");
+            thread.client.lock().await.cut().await;
+            thread
+                .await_idle(Duration::from_secs(10))
+                .await
+                .expect("idle, read on a connection made again");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let other = Client::connect(&hosted.socket, Answers::Refuse)
+                .await
+                .expect("another client");
+            let loaded = other
+                .request("thread/loaded/list", json!({}))
+                .await
+                .expect("the loaded threads");
+            assert!(
+                loaded["data"].to_string().contains(&thread.id),
+                "the thread was unloaded: {loaded}"
+            );
+            thread.stop(STOP_PATIENCE).await.expect("stop the thread");
+        });
     }
 
     /// A server stops when the runtime that started it ends, as it did when

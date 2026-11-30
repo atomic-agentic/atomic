@@ -25,6 +25,19 @@ and so can any client of the same user: it can read, resume, fork and start
 turns on atom threads, and answer an attended atom's approvals. Gate decisions
 do not go through it; they need atomic-admin's human credential.
 
+atomic holds one connection to the server for each of its threads, and keeps
+no fact it learns from the server's notifications, which the server may drop:
+it reads a thread's state with requests, and its turns' events in-process. When
+the server closes that connection, as it closes one whose queue of messages
+fills, atomic makes it again and follows the thread on it once more
+(`thread/resume` of the running thread); a thread no client follows stays
+loaded 30 seconds after it goes idle, so a turn that ends while atomic is away
+loses nothing. A read whose answer was lost is asked again. A `turn/start` is
+never sent twice: one that never left a closed connection is sent on the new
+one, and one whose answer was lost is found among the thread's turns by its
+input; if no such turn started, or another client's turn is all there is, the
+turn fails rather than be sent again.
+
 An approval inside a turn is Codex's own: the server sends it to every client
 following the thread and takes the first answer. An `attended` atom's thread
 runs under Codex's `untrusted` approval policy, asking before each command
