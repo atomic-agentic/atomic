@@ -1957,7 +1957,8 @@ fn denied_paths_with(
         // places listed. The files planted in it at start are listed as well,
         // so this is defence in depth for a home that holds them.
         // `scripts/controls/deny-linked-codex-home.row` switches this off.
-        let mut weighed = all.iter().chain([&codex]);
+        // Codex's home first, then what is denied inside it.
+        let mut weighed = std::iter::once(&codex).chain(all.iter());
         if let Some(place) = weighed.find(|p| p.starts_with(root)) {
             return Err(refuse(format!(
                 "{} is inside {}, which atoms' commands may write, named {} through a link, so \
@@ -1973,10 +1974,12 @@ fn denied_paths_with(
     // the list above is made: a pattern, expanded when each command starts,
     // covers it, under the home's real spelling, as every place is, and so
     // at each second mount of Codex's home.
+    // So too the temporary files Codex's terminal client writes beside an
+    // entry it rewrites (`mention_usage.json`) before it renames one over it.
     let home_spelled = real_spelling(codex_home);
-    let mut globs = vec![sqlite_glob(&home_spelled).map_err(|e| refuse(format!("{e:#}")))?];
+    let mut globs = home_globs(&home_spelled).map_err(|e| refuse(format!("{e:#}")))?;
     for alias in home_aliases {
-        globs.push(sqlite_glob(alias).map_err(|e| refuse(format!("{e:#}")))?);
+        globs.extend(home_globs(alias).map_err(|e| refuse(format!("{e:#}")))?);
     }
     // The cap again, counted as each command's sandbox helper counts it
     // (see `late_targets`): the second mounts of all the list denies, its
@@ -2000,6 +2003,24 @@ fn denied_paths_with(
         )));
     }
     Ok((all, globs))
+}
+
+/// The patterns that deny, in `home`, the databases Codex keeps there and
+/// the temporary files its terminal client writes there before renaming
+/// one over an entry; refused when `home` holds a character a pattern gives
+/// a meaning to, or is not UTF-8, since then a pattern may not match it and
+/// what it covers would go undenied.
+fn home_globs(home: &Path) -> anyhow::Result<Vec<String>> {
+    let home = sqlite_glob(home)?;
+    let home = home
+        .strip_suffix(SQLITE_FILES)
+        .and_then(|h| h.strip_suffix('/'))
+        .unwrap_or(&home);
+    Ok(vec![
+        format!("{home}/{SQLITE_FILES}"),
+        // `scripts/controls/client-temp-files-denied.row` switches this off.
+        format!("{home}/{TEMP_FILES}"),
+    ])
 }
 
 /// The pattern that denies the databases Codex keeps in `home`; refused
@@ -2035,6 +2056,10 @@ const GLOB_SPECIAL: &[char] = &['*', '?', '[', ']', '{', '}', '\\'];
 
 /// The databases Codex keeps in its home, as a pattern inside it.
 const SQLITE_FILES: &str = "*.sqlite*";
+
+/// The temporary files Codex writes in its home before renaming one over
+/// an entry there (`tempfile`'s default prefix), as a pattern inside it.
+const TEMP_FILES: &str = ".tmp*";
 
 /// Where [`walk_link`] found a link leads.
 enum Landing {
@@ -2820,9 +2845,11 @@ fn refuse_uncovered_store(
 pub(crate) const ATOMIC_OWN: [&str; 3] = ["ATOMIC_*", "DBOS__*", "OTEL_*"];
 
 /// The files Codex's terminal client writes in the Codex home: the prompts
-/// a person types and how often each `@` mention was used. Made, empty and
+/// a person types, how often each `@` mention was used and the lock it
+/// takes to rewrite that file. Made, empty and
 /// private, before any atom's thread starts (see [`make_client_records`]).
-pub(crate) const CLIENT_FILES: [&str; 2] = ["history.jsonl", "mention_usage.json"];
+pub(crate) const CLIENT_FILES: [&str; 3] =
+    ["history.jsonl", "mention_usage.json", "mention_usage.lock"];
 
 /// The directories Codex's terminal client writes in the Codex home: a
 /// marker for each thread it opens, a cache of the model a thread returns
@@ -4056,7 +4083,7 @@ fn late_targets(
     }
     let mut new_globs = Vec::new();
     for home in &new_homes {
-        new_globs.push(sqlite_glob(home).map_err(|e| DenyRefused(format!("{e:#}")))?);
+        new_globs.extend(home_globs(home).map_err(|e| DenyRefused(format!("{e:#}")))?);
     }
     late.globs.extend(new_globs);
     late.targets.extend(of_new);
@@ -7969,7 +7996,10 @@ mod tests {
             denied_paths(&named, &dir.join("linked-codex"), None, &[]).expect("denied");
         assert_eq!(
             globs,
-            vec![format!("{}/*.sqlite*", dir.join("codex").display())]
+            vec![
+                format!("{}/*.sqlite*", dir.join("codex").display()),
+                format!("{}/.tmp*", dir.join("codex").display()),
+            ]
         );
         let work = dir.join("work");
         link(&dir.join("real"), &work.join("link"));
@@ -7991,7 +8021,8 @@ mod tests {
             refused.contains("through a link, so its denial would not hold"),
             "{refused}"
         );
-        // And so is Codex's home there, whose databases a pattern denies.
+        // And so is Codex's home there, whose databases a pattern denies:
+        // the home itself, before what is in it.
         std::fs::create_dir_all(dir.join("real/codex-home")).expect("codex home");
         let refused = denied_paths(
             &private(vec![]),
@@ -8003,7 +8034,8 @@ mod tests {
         .map(|e| e.to_string())
         .unwrap_or_default();
         assert!(
-            refused.contains("through a link, so its denial would not hold"),
+            refused.contains("real/codex-home is inside")
+                && refused.contains("through a link, so its denial would not hold"),
             "{refused}"
         );
         let given_real = denied_paths(&inside, &dir.join("codex"), None, &[dir.join("real")]);

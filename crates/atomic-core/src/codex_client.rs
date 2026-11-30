@@ -17,8 +17,11 @@
 //! caller names (`ProjectState::codex_records`). Codex has no setting that
 //! moves the rest out of that Codex home: the prompt history
 //! (`history.jsonl`, capped at [`HISTORY_MAX_BYTES`] or the person's own
-//! cap, whichever is less), how often each mention was used
-//! (`mention_usage.json`, rewritten through a temporary file beside it), a
+//! cap, by `-c` or in the Codex home's `config.toml`, whichever is less),
+//! how often each mention was used
+//! (`mention_usage.json`, rewritten under `mention_usage.lock` through a
+//! temporary `.tmp*` file beside it, which atoms' commands are denied by
+//! pattern), a
 //! marker for each thread it opens (`tui-thread-reference-capabilities/`), a
 //! cache of the model a thread returns to (`tui-luna-reserve/`), its
 //! visualization viewers (`visualization-viewers/`) and, on an app-server

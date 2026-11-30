@@ -302,9 +302,10 @@ fn an_atoms_command_cannot_read_what_the_terminal_client_keeps() {
     support::require_sandbox();
     on_codex_runtime(async {
         const PROMPT: &str = "the person's own prompt";
-        const KEPT: [&str; 7] = [
+        const KEPT: [&str; 8] = [
             "history.jsonl",
             "mention_usage.json",
+            ".tmpAbC123",
             "tui-thread-reference-capabilities",
             "sessions/2026/11/30/rollout.jsonl",
             "attachments/a/pasted-text-1.txt",
@@ -326,6 +327,8 @@ fn an_atoms_command_cannot_read_what_the_terminal_client_keeps() {
                 )
                 .unwrap();
                 std::fs::write(codex.join("mention_usage.json"), PROMPT).unwrap();
+                // What the client writes before renaming it over that file.
+                std::fs::write(codex.join(".tmpAbC123"), PROMPT).unwrap();
                 for dir in [
                     "tui-thread-reference-capabilities",
                     "sessions/2026/11/30",
