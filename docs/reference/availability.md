@@ -202,7 +202,7 @@ the operator starts a new run; completed review turns remain checkpointed.
 For v0.3, `atomic serve`, and bare `atomic` in a project, serve the local web
 console from the binary on loopback (`atomic serve` not on a shared store unless
 `--console-addr` is given; bare `atomic` on any store), its Overview, Runs,
-Timeline and Decisions screens on the project's own runs, gates, questions and parks and its
+Timeline, Decisions, Work graph and Goals screens on the project's own runs, gates, questions and parks and its
 other pages on sample records for now
 ([CLI reference](cli.md#the-local-console)). A link printed on atomic's own
 terminal opens a browser session once, within 10 minutes, and the session
@@ -216,7 +216,7 @@ endpoint yet for definitions or eval reports; `atomic runs list` and
 the operator's credential enrolled, its Decisions screen approves, rejects,
 answers and releases through the same path as `atomic gates` and `atomic parks
 release`; elsewhere its controls are shown disabled with the reason. Its
-screens other than Overview, Runs, Timeline and Decisions on the project's own
+Atoms and workflows, Evals and Configuration screens on the project's own
 records are not built yet; the timeline links to no trace backend yet.
 For v0.3, `atomic exec` is built on Linux and macOS: Codex's non-interactive
 mode, linked unmodified, on one prompt in the working directory under session
@@ -389,7 +389,7 @@ Windows until they keep an operator credential.
 
 Codex atoms can run on a ChatGPT sign-in (`atomic model login`, `model status`,
 `model logout`), kept in the OS keyring or the opt-in credential file store, on Linux
-only, for the developer's own runs: a shared store and `atomic serve` refuse it.
+and macOS, for the developer's own runs: a shared store and `atomic serve` refuse it.
 Lite atoms need a model endpoint and say so.
 
 A project's artifact store takes a lock in its private state while it is
@@ -618,8 +618,11 @@ suite shows neither an exec atom's command nor a turn's finds atomic's
 credentials there. A command whose atom declares
 hosts is refused on macOS for now: there atomic cannot yet tell its
 connections from another command's, so it gives it no proxy. On Windows,
-atomic refuses standalone exec commands. Both platforms refuse credentialed
-gate decisions.
+atomic refuses standalone exec commands and credentialed gate decisions. On
+macOS, operator credentials are kept in the login keychain or the opt-in file
+store, and the macOS sandbox suites show that neither an exec command nor a
+turn's command can read a keychain item, the keychain files or the file
+store.
 
 An exec atom's command hands large results over by reference: it writes a
 file to its outputs directory and names it in its output, and the next step's

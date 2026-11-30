@@ -12,6 +12,8 @@
 //! | `GET /api/v0/parks` | `atomic parks list --json` |
 //! | `GET /api/v0/graph/ready[?limit=N]` | `atomic graph ready --json [--limit N]` |
 //! | `GET /api/v0/graph/items/<id>` | `atomic graph show <id> --json` |
+//! | `GET /api/v0/graph/items/<id>/criteria` | `atomic graph criteria show <id> --json` |
+//! | `GET /api/v0/graph/items/<id>/policy` | `atomic graph policy show <id> --json` |
 //! | `GET /api/v0/graph/search?q=<phrase>[&status=S][&limit=N]` | `atomic graph search <phrase> --json [--status S] [--limit N]` |
 //! | `GET /api/v0/goals` | `atomic goals list --json` |
 //! | `GET /api/v0/goals/<name>` | `atomic goals show <name> --json` |
@@ -295,6 +297,23 @@ impl Api {
                         crate::graph::not_found(id),
                     )),
                 }
+            }
+            ["graph", "items", id, "criteria"] if !id.is_empty() => {
+                none(query)?;
+                use atomic_graph::store::GraphStore;
+                let store = crate::graph::inspection_store(&self.state).await?;
+                let record = store.item_criteria(id).await.map_err(anyhow::Error::from)?;
+                Ok(crate::graph::criteria_json(id, record.as_ref()))
+            }
+            ["graph", "items", id, "policy"] if !id.is_empty() => {
+                none(query)?;
+                use atomic_graph::store::GraphStore;
+                let store = crate::graph::inspection_store(&self.state).await?;
+                let policy = store
+                    .item_close_policy(id)
+                    .await
+                    .map_err(anyhow::Error::from)?;
+                Ok(crate::graph::policy_json(id, policy.as_ref()))
             }
             ["graph", "search"] => {
                 let given = parameters(query, &["q", "status", "limit"])?;

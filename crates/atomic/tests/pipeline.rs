@@ -14318,7 +14318,9 @@ async fn rewrite_checkpointed_starts(rt: &Durare, run: &str, change: fn(&mut Val
             change(starts);
             let digest = format!(
                 "{:x}",
-                Sha256::digest(serde_json::to_vec(&found["proposal"]).expect("encode"))
+                <sha2::Sha256 as sha2::Digest>::digest(
+                    serde_json::to_vec(&found["proposal"]).expect("encode")
+                )
             );
             found["digest"] = Value::String(digest);
             let again = base64_encode(&serde_json::to_vec(&recorded).expect("encode"));

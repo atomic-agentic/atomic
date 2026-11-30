@@ -1172,9 +1172,20 @@ async fn stop(signals: &mut Signals, who: &str, exit: Exit) -> ! {
     }
     // Once more, for what started since, such as a model turn's command.
     atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("{who}: {what}"));
-    // Its socket goes with it: exiting drops nothing.
+    // Its socket goes with it: exiting drops nothing. Calls sent to it are
+    // answered first, unless another signal says to stop now.
     #[cfg(target_os = "linux")]
-    crate::admin::stop();
+    if forced.is_some() {
+        crate::admin::stop_now();
+    } else {
+        tokio::select! {
+            () = crate::admin::stop() => {}
+            again = signals.next() => {
+                atomic_core::log_line!("{who}: {again}: stopping now, without answering atomic-admin");
+                crate::admin::stop_now();
+            }
+        }
+    }
     // Exit here, not by returning: the runtime would wait for the blocked
     // threads of the stopped commands, which never return.
     std::process::exit(match exit {
