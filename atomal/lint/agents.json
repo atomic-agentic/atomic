@@ -1,0 +1,6 @@
+{
+  "lint": {
+    "plugins": ["./atomal_plugin.ts"],
+    "rules": { "tags": ["recommended", "react"] }
+  }
+}
