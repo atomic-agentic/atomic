@@ -7,10 +7,10 @@
 import { assert, assertEquals } from "@std/assert";
 import { Component, type ReactNode, StrictMode, Suspense, use, useState } from "react";
 import type { ToolRef } from "../host.ts";
-import type { EffectInstance } from "./host_config.ts";
+import type { Child, RequestInstance } from "./host_config.ts";
 import { Effect, Prompt } from "./elements.tsx";
 import { type AtomalRoot, createRoot } from "./root.ts";
-import { ScopePath } from "./runtime.ts";
+import { EffectConflict, ScopePath } from "./runtime.ts";
 import { FakeHost } from "./testing/fake_host.ts";
 
 const sink: ToolRef = { name: "sink", binding: { channel: "test" } };
@@ -35,12 +35,12 @@ function setup(): { host: FakeHost; root: AtomalRoot } {
 }
 
 /** Every effect instance in the committed tree, in order. */
-function committedEffects(root: AtomalRoot): EffectInstance[] {
-  const out: EffectInstance[] = [];
-  const walk = (children: readonly unknown[]) => {
-    for (const child of children as { kind: string; children?: unknown[] }[]) {
-      if (child.kind === "effect") out.push(child as EffectInstance);
-      else if (child.children) walk(child.children);
+function committedEffects(root: AtomalRoot): RequestInstance[] {
+  const out: RequestInstance[] = [];
+  const walk = (children: readonly Child[]) => {
+    for (const child of children) {
+      if (child.kind === "request" && child.current.operation.type === "atomal-effect") out.push(child);
+      else if (child.kind === "prompt") walk(child.children);
     }
   };
   walk(root.container.children);
@@ -183,7 +183,7 @@ Deno.test("a committed effect whose boundary suspends again is hidden, not held,
   assertEquals(send.hidden, true, "the boundary hid its committed content");
   assertEquals(committedEffects(root), [send], "hidden content stays in the committed tree");
   assertEquals(host.holds(), []);
-  assertEquals(host.stage(send.key), "proposed");
+  assertEquals(host.stage(send.current.key), "proposed");
 
   later.resolve("r1");
   await settle(root, 400);
@@ -214,6 +214,8 @@ Deno.test("removal from the committed tree holds the request, also inside a remo
   assertEquals(host.holds().sort(), ["direct:held", "nested:held"]);
   assertEquals(host.keys("propose"), ["direct", "nested"]);
   assertEquals(host.stage([{ name: "bead-1" }, { name: "nested" }]), "held");
+  root.unmount();
+  await root.idle();
 });
 
 // (e)
@@ -391,7 +393,7 @@ Deno.test("a committed boundary that suspends forever does not block a new effec
   await settle(root, 100);
   assertEquals(host.keys("propose"), ["left", "right#0", "right#1"]);
   assertEquals(host.holds(), [], "the hidden sibling is not held");
-  assertEquals(committedEffects(root).find((e) => e.props.name === "left")?.hidden, true);
+  assertEquals(committedEffects(root).find((e) => e.current.key.at(-1)?.name === "left")?.hidden, true);
   root.unmount();
   await root.idle();
 });
@@ -400,14 +402,22 @@ Deno.test("a committed boundary that suspends forever does not block a new effec
 Deno.test("a changed input under the same key is proposed again and the conflict is recorded", async () => {
   const host = new FakeHost();
   const seen: string[] = [];
-  const root = createRoot(host, "bead-1", 1, { onIssue: (issue) => seen.push(issue.kind) });
+  const caught: unknown[] = [];
+  const root = createRoot(host, "bead-1", 1, {
+    onIssue: (issue) => seen.push(issue.kind),
+    onCaughtError: (error) => caught.push(error),
+  });
   let setInput!: (n: number) => void;
   function App() {
     const [input, set] = useState(1);
     setInput = set;
     return <Effect name="send" tool={sink} input={{ n: input }} />;
   }
-  root.render(<App />);
+  root.render(
+    <Boundary>
+      <App />
+    </Boundary>,
+  );
   await settle(root);
   setInput(1);
   await settle(root);
@@ -420,8 +430,11 @@ Deno.test("a changed input under the same key is proposed again and the conflict
   const issue = root.issues[0];
   assert(issue.kind === "conflict");
   assertEquals(issue.key, [{ name: "bead-1" }, { name: "send" }]);
+  assert("recorded" in issue.result);
   assertEquals(issue.result.recorded.inputHash, '{"n":1}');
   assertEquals(seen, ["conflict"]);
+  assertEquals(caught.length, 1);
+  assert(caught[0] instanceof EffectConflict);
   root.unmount();
   await root.idle();
 });

@@ -6,71 +6,95 @@
 // which React calls in the layout phase of a commit, once for each new instance that is attached to
 // the committed tree. `finalizeInitialChildren` returns true for request elements to ask for it.
 //
-// What the host config does with a committed request:
+// Proposals and asks are held on removal and reissued when relevant props change. Cancel records
+// a command on mount and when its target changes. Result records a settlement on mount and checks
+// changed values against the first settlement. Hiding through Suspense leaves a request in force.
 //
-// - First commit: `propose`. If the host answers that the key is held (its element left the tree
-//   and has now come back), `hold({ held: false })`.
-// - Removed from the committed tree (directly, or inside a removed subtree): `hold({ held: true })`.
-// - Hidden by a Suspense boundary that suspended again: nothing. Hiding is not removal, and React
-//   does not run `commitMount` again when the instance is revealed.
-// - New props under the same key: `propose` again when the tool or the input changed. The host
-//   refuses a changed request with a `conflict` result, which is recorded as an issue.
-// - New props that change the key (name, id, attempt or scope): hold the old key, propose the new.
-//
-// Host calls are asynchronous and are never awaited inside a reconciler callback. They are queued
-// per key, so the calls for one key reach the host in the order the commits made them, and every
-// failure is recorded on the container, where a caller (and a test) can see it.
+// Host calls are queued per key and run outside the reconciler callbacks. Conflicts and duplicate
+// keys notify the affected wrapper so it can throw into a boundary on its next render.
 
 import { createContext } from "react";
 import { DefaultEventPriority, NoEventPriority } from "react-reconciler/constants";
 import type {
+  AskRequest,
+  AskResult,
+  CommandRequest,
   Epoch,
   Host,
   HostErrorCode,
   JournalId,
   Json,
   Key,
+  ProposeRequest,
   ProposeResult,
-  Segment,
+  SettlePayload,
   ToolRef,
 } from "../host.ts";
-import type { Runtime } from "./runtime.ts";
+import { checkAuthorName, encodeKey } from "../keys.ts";
+import { DuplicateKey, EffectConflict, namedKey, NotAllowed, type Runtime, settleKey } from "./runtime.ts";
 
-/** A proposed write. Serializes to nothing in the prompt. */
 export const EFFECT = "atomal-effect";
+export const ASK = "atomal-ask";
+export const CANCEL = "atomal-cancel";
+export const RESULT = "atomal-result";
 /** A neutral container for prompt text: the only element that may hold text. */
 export const PROMPT = "atomal-prompt";
 
-export type HostType = typeof EFFECT | typeof PROMPT;
+type RequestType = typeof EFFECT | typeof ASK | typeof CANCEL | typeof RESULT;
+export type HostType = RequestType | typeof PROMPT;
 
-/** The props of an `atomal-effect` element. */
-export interface EffectProps {
-  name: string;
-  tool: ToolRef;
-  input: Json;
-  /** Distinguishes a name that occurs more than once in a scope. Numbers are stringified. */
-  id?: string | number;
-  /** Marks work retried on purpose: a second attempt is a new request. */
-  attempt?: number;
-  /** The scope path above the request, journal first. Omitted: the journal alone. */
+interface RequestProps {
   scope?: Key;
+  /** Distinguishes wrappers subscribed to the same request key. */
+  token?: object;
+  children?: never;
 }
 
-/** The props of an `atomal-prompt` element. */
+interface NamedProps extends RequestProps {
+  name: string;
+  id?: string | number;
+  attempt?: number;
+}
+
+export interface EffectProps extends NamedProps {
+  tool: ToolRef;
+  input: Json;
+}
+
+export interface AskProps extends NamedProps {
+  question: Json;
+  to?: string;
+  timeoutMs?: number;
+  about?: AskRequest["about"];
+}
+
+export interface CancelProps extends RequestProps {
+  target: Key;
+  reason?: string;
+}
+
+export interface ResultProps extends RequestProps {
+  value: Json;
+}
+
 export interface PromptProps {
   children?: unknown;
 }
 
 // ---------------------------------------------------------------------------------------------------
-// Issues: what went wrong with a host call, recorded where a caller can see it.
+// Issues: what went wrong with a request, recorded where a caller can see it.
 
-export type ConflictResult = Extract<ProposeResult, { status: "conflict" }>;
+type RequestMethod = "propose" | "hold" | "ask" | "command" | "append";
+export type ConflictResult = Extract<ProposeResult | AskResult, { status: "conflict" }>;
 
 export type Issue =
   /** The host refused a changed request under a key it already recorded. */
   | { kind: "conflict"; key: Key; result: ConflictResult }
+  | { kind: "duplicate"; key: Key }
+  | { kind: "unissued"; key: Key }
+  | { kind: "resettled"; key: Key }
   /** A host call rejected. `code` is the `HostError` code, or "error" for anything else. */
-  | { kind: "failed"; method: "propose" | "hold"; key: Key; code: HostErrorCode | "error"; message: string };
+  | { kind: "failed"; method: RequestMethod; key: Key; code: HostErrorCode | "error"; message: string };
 
 // ---------------------------------------------------------------------------------------------------
 // The container: one per root, and so one per journal.
@@ -80,6 +104,10 @@ export class Container {
   readonly children: Instance[] = [];
   /** Every issue, in the order it happened. */
   readonly issues: Issue[] = [];
+  readonly ownedKeys = new Set<string>();
+  readonly updates = new Set<RequestInstance>();
+  readonly #requestErrors = new WeakMap<object, { text: string; error: Error }>();
+  readonly #requestListeners = new Map<string, Set<() => void>>();
   readonly #queues = new Map<string, Promise<void>>();
   readonly #pending = new Set<Promise<void>>();
   /** The runtime of the root this container belongs to. Set by `createRoot` before the first render. */
@@ -92,6 +120,34 @@ export class Container {
     readonly onIssue?: (issue: Issue) => void,
   ) {}
 
+  subscribeRequest(text: string, listener: () => void): () => void {
+    let listeners = this.#requestListeners.get(text);
+    if (!listeners) {
+      listeners = new Set();
+      this.#requestListeners.set(text, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) this.#requestListeners.delete(text);
+    };
+  }
+
+  requestError(text: string, token: object): Error | undefined {
+    const fault = this.#requestErrors.get(token);
+    return fault?.text === text ? fault.error : undefined;
+  }
+
+  clearRequestError(token: object | undefined): void {
+    if (token !== undefined) this.#requestErrors.delete(token);
+  }
+
+  rejectRequest({ text, token }: PreparedRequest, error: Error): void {
+    if (token === undefined) return;
+    this.#requestErrors.set(token, { text, error });
+    queueMicrotask(() => this.#requestListeners.get(text)?.forEach((listener) => listener()));
+  }
+
   /** Resolves once every host call queued so far, and any call queued while waiting, has settled. */
   async idle(): Promise<void> {
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
@@ -101,8 +157,8 @@ export class Container {
    * Runs `op` after every earlier op for the same key. Never throws and never blocks the caller; an
    * op that throws anyway (an `onIssue` callback that throws, say) is recorded as a failure.
    */
-  enqueue(method: "propose" | "hold", key: Key, op: () => Promise<void>): void {
-    const text = keyText(key);
+  enqueue(method: RequestMethod, key: Key, op: () => Promise<void>): void {
+    const text = encodeKey(key);
     const run: Promise<void> = (this.#queues.get(text) ?? Promise.resolve()).then(op).catch((error) => {
       this.issues.push(failure(method, key, error));
     }).finally(() => {
@@ -119,7 +175,7 @@ export class Container {
   }
 
   /** Calls the host, recording a rejection as a `failed` issue. Resolves with the result, or undefined. */
-  async call<T>(method: "propose" | "hold", key: Key, send: () => Promise<T>): Promise<T | undefined> {
+  async call<T>(method: RequestMethod, key: Key, send: () => Promise<T>): Promise<T | undefined> {
     try {
       return await send();
     } catch (error) {
@@ -129,7 +185,7 @@ export class Container {
   }
 }
 
-function failure(method: "propose" | "hold", key: Key, error: unknown): Issue {
+function failure(method: RequestMethod, key: Key, error: unknown): Issue {
   const code =
     typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
       ? error.code as HostErrorCode
@@ -141,21 +197,29 @@ function failure(method: "propose" | "hold", key: Key, error: unknown): Issue {
 // ---------------------------------------------------------------------------------------------------
 // Instances
 
-export interface EffectInstance {
-  kind: "effect";
-  container: Container;
-  props: EffectProps;
+interface PreparedRequest {
   key: Key;
-  keyText: string;
-  /**
-   * Set by `hideInstance`, which React calls only on the topmost host instances of a hidden subtree,
-   * so an effect nested in a hidden prompt keeps `false`. Informational: a hidden request stays in force.
-   */
+  text: string;
+  signature: string;
+  token?: object;
+  operation:
+    | { type: typeof EFFECT; args: Pick<ProposeRequest, "tool" | "input"> }
+    | { type: typeof ASK; args: Omit<AskRequest, "journal" | "epoch" | "key"> }
+    | { type: typeof CANCEL; args: Pick<CommandRequest, "command" | "reason"> }
+    | { type: typeof RESULT; args: { status: "done"; output: Json } };
+}
+
+export interface RequestInstance {
+  kind: "request";
+  container: Container;
+  current: PreparedRequest;
+  /** Hiding is informational. React only marks the topmost host instances in a hidden subtree. */
   hidden: boolean;
-  /** True once `commitMount` proposed it. */
-  issued: boolean;
-  /** True while it is in the committed tree after being issued. */
-  attached: boolean;
+  /** Commit handled the mount, whether it issued the request or refused it as a duplicate. */
+  mounted: boolean;
+  unissuedReported: boolean;
+  /** Unique to the lifetime of this instance's ownership of the key. */
+  claimedKey?: Key;
 }
 
 export interface PromptInstance {
@@ -171,11 +235,21 @@ export interface TextInstance {
   hidden: boolean;
 }
 
-export type Instance = EffectInstance | PromptInstance;
+export type Instance = RequestInstance | PromptInstance;
 export type Child = Instance | TextInstance;
 
 export interface HostContext {
   inPrompt: boolean;
+}
+
+/** The fields read from the internal handle passed by react-reconciler 0.33.0. */
+interface Fiber {
+  elementType: unknown;
+  return: Fiber | null;
+}
+
+function isRequestType(type: string): type is RequestType {
+  return type === EFFECT || type === ASK || type === CANCEL || type === RESULT;
 }
 
 const OUTSIDE_PROMPT: HostContext = { inPrompt: false };
@@ -184,26 +258,8 @@ const INSIDE_PROMPT: HostContext = { inPrompt: true };
 // ---------------------------------------------------------------------------------------------------
 // Keys and values
 
-/** The request's key: its scope, then a segment from its name, id and attempt. */
-export function effectKey(container: Container, props: EffectProps): Key {
-  const segment: Segment = { name: props.name };
-  if (props.id !== undefined) segment.id = String(props.id);
-  if (props.attempt !== undefined) segment.attempt = props.attempt;
-  const scope = props.scope ?? [{ name: container.journal }];
-  return [...scope.map(copySegment), segment];
-}
-
-function copySegment(s: Segment): Segment {
-  const out: Segment = { name: s.name };
-  if (s.id !== undefined) out.id = s.id;
-  if (s.attempt !== undefined) out.attempt = s.attempt;
-  return out;
-}
-
-/** An internal string form of a key, for queueing. Not the canonical form the host uses. */
-export function keyText(key: Key): string {
-  return JSON.stringify(key.map((s) => [s.name, s.id ?? null, s.attempt ?? null]));
-}
+/** Canonical key string, also used by the test host. */
+export { encodeKey as keyText };
 
 /** JSON with object fields sorted, so two equal values have one form. */
 export function canonical(value: Json): string {
@@ -225,93 +281,199 @@ function isJson(value: unknown): value is Json {
   return false;
 }
 
-/** Checked at render, so a malformed request throws into the nearest error boundary. */
-function checkEffectProps(props: EffectProps): void {
-  if (typeof props.name !== "string" || props.name === "") {
-    throw new TypeError(`${EFFECT} needs a name`);
-  }
-  if (props.name.startsWith("$")) throw new TypeError(`${EFFECT} name "${props.name}" is reserved`);
-  const tool = props.tool as unknown;
-  if (
-    typeof tool !== "object" || tool === null || typeof (tool as ToolRef).name !== "string" ||
-    !isJson((tool as ToolRef).binding)
-  ) {
-    throw new TypeError(`${EFFECT} "${props.name}" needs a tool { name, binding }`);
-  }
-  if (!isJson(props.input)) throw new TypeError(`${EFFECT} "${props.name}" input is not a JSON value`);
+function isTool(value: unknown): value is ToolRef {
+  return typeof value === "object" && value !== null && "name" in value &&
+    typeof value.name === "string" && "binding" in value && isJson(value.binding);
+}
+
+/** Checked at render for new host instances and in the wrapper on updates. */
+function namedRequestKey(scope: Key, props: NamedProps): Key {
+  checkAuthorName(props.name);
   if (props.id !== undefined && typeof props.id !== "string" && typeof props.id !== "number") {
-    throw new TypeError(`${EFFECT} "${props.name}" id must be a string or a number`);
+    throw new TypeError("request id must be a string or a number");
   }
-  if (props.attempt !== undefined && !Number.isInteger(props.attempt)) {
-    throw new TypeError(`${EFFECT} "${props.name}" attempt must be an integer`);
+  return namedKey(scope, props.name, props);
+}
+
+export function prepareRequest(
+  type: RequestType,
+  rawProps: unknown,
+  journal: JournalId,
+): PreparedRequest {
+  const props = rawProps as RequestProps;
+  if (props.children !== undefined) throw new TypeError(`<${type}> takes no children`);
+  const scope = props.scope ?? [{ name: journal }];
+  let key: Key;
+  let operation: PreparedRequest["operation"];
+  switch (type) {
+    case EFFECT: {
+      const { tool, input } = rawProps as EffectProps;
+      key = namedRequestKey(scope, rawProps as EffectProps);
+      if (!isTool(tool)) throw new TypeError(`<${type}> needs a tool { name, binding }`);
+      if (!isJson(input)) throw new TypeError(`<${type}> input is not a JSON value`);
+      operation = { type, args: { tool: { name: tool.name, binding: tool.binding }, input } };
+      break;
+    }
+    case ASK: {
+      const { question, to, timeoutMs, about } = rawProps as AskProps;
+      key = namedRequestKey(scope, rawProps as AskProps);
+      if (!isJson(question)) throw new TypeError(`<${type}> question is not a JSON value`);
+      if (to !== undefined && typeof to !== "string") throw new TypeError(`<${type}> to must be a string`);
+      if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 0)) {
+        throw new TypeError(`<${type}> timeoutMs must be a finite non-negative number`);
+      }
+      if (about !== undefined && (!about || !isTool(about.tool) || !isJson(about.input))) {
+        throw new TypeError(`<${type}> about must contain a tool and JSON input`);
+      }
+      operation = {
+        type,
+        args: {
+          question,
+          ...(to === undefined ? {} : { to }),
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
+          ...(about === undefined ? {} : {
+            about: { tool: { name: about.tool.name, binding: about.tool.binding }, input: about.input },
+          }),
+        },
+      };
+      break;
+    }
+    case CANCEL: {
+      const { target, reason } = rawProps as CancelProps;
+      key = target;
+      if (reason !== undefined && typeof reason !== "string") {
+        throw new TypeError(`<${type}> reason must be a string`);
+      }
+      operation = { type, args: { command: "cancel", ...(reason === undefined ? {} : { reason }) } };
+      break;
+    }
+    case RESULT: {
+      const { value } = rawProps as ResultProps;
+      key = settleKey(scope);
+      if (!isJson(value)) throw new TypeError(`<${type}> value is not a JSON value`);
+      const args = { status: "done", output: value } satisfies SettlePayload;
+      operation = { type, args };
+      break;
+    }
   }
+  const text = encodeKey(key);
+  if (key[0].name !== journal) throw new TypeError(`<${type}> key must belong to journal "${journal}"`);
+  return {
+    key: key.map((segment) => ({ ...segment })),
+    text,
+    token: props.token,
+    operation,
+    signature: operation.type === CANCEL ? "" : canonical(operation.args as Json),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------
 // What a committed request does
 
-function propose(inst: EffectInstance): void {
+function sendRequest(inst: RequestInstance, mounting: boolean): void {
   const c = inst.container;
-  const key = inst.key;
-  const { tool, input } = inst.props;
-  inst.issued = true;
-  inst.attached = true;
-  c.enqueue("propose", key, async () => {
-    const result = await c.call(
-      "propose",
-      key,
-      () => c.host.propose({ journal: c.journal, epoch: c.epoch, key, tool, input }),
-    );
-    if (result === undefined) return;
-    if (result.status === "conflict") {
-      c.report({ kind: "conflict", key, result });
-    } else if (result.stage === "held" && inst.attached && keyText(inst.key) === keyText(key)) {
-      // The element left the tree and came back under the same key.
-      await c.call("hold", key, () => c.host.hold({ journal: c.journal, epoch: c.epoch, key, held: false }));
-    }
-  });
+  const request = inst.current;
+  const { key, operation, text } = request;
+  const claim = inst.claimedKey;
+  const active = () => inst.claimedKey === claim;
+  const address = { journal: c.journal, epoch: c.epoch, key };
+
+  function conflict(result: ConflictResult): void {
+    if (active()) c.rejectRequest(request, new EffectConflict(key, `Conflicting request for key "${text}"`));
+    c.report({ kind: "conflict", key, result });
+  }
+
+  function resume(): Promise<unknown> {
+    return c.call("hold", key, () => c.host.hold({ ...address, held: false }));
+  }
+
+  switch (operation.type) {
+    case EFFECT:
+      c.enqueue("propose", key, async () => {
+        const result = await c.call("propose", key, () => c.host.propose({ ...address, ...operation.args }));
+        if (result?.status === "conflict") conflict(result);
+        else if (result?.stage === "held" && active()) await resume();
+      });
+      break;
+    case ASK:
+      c.enqueue("ask", key, async () => {
+        const result = await c.call("ask", key, () => c.host.ask({ ...address, ...operation.args }));
+        if (result?.status === "conflict") conflict(result);
+        // AskResult has no stage. Resuming an existing Ask is idempotent.
+        else if (result?.status === "existing" && mounting && active()) await resume();
+      });
+      break;
+    case CANCEL:
+      c.enqueue("command", key, async () => {
+        await c.call("command", key, () => c.host.command({ ...address, ...operation.args }));
+      });
+      break;
+    case RESULT:
+      c.enqueue("append", key, async () => {
+        const recorded = await c.call("append", key, async () => {
+          if (!c.runtime) throw new Error("settlement requires an atomal runtime");
+          const [entry] = await c.runtime.store.append([{ key, kind: "settle", payload: operation.args }]);
+          const payload = entry?.payload;
+          if (!payload || typeof payload !== "object" || Array.isArray(payload) || !("output" in payload)) {
+            throw new TypeError("settlement append did not return an output");
+          }
+          return payload;
+        });
+        if (recorded && canonical(recorded.output) !== canonical(operation.args.output)) {
+          c.report({ kind: "resettled", key });
+        }
+      });
+      break;
+  }
 }
 
-function hold(inst: EffectInstance): void {
-  if (!inst.issued || !inst.attached) return;
-  inst.attached = false;
+function issueRequest(inst: RequestInstance): void {
   const c = inst.container;
-  const key = inst.key;
+  const { key, text } = inst.current;
+  if (c.ownedKeys.has(text)) {
+    queueMicrotask(() => c.report({ kind: "duplicate", key }));
+    c.rejectRequest(inst.current, new DuplicateKey(key, `Duplicate request key "${text}"`));
+    return;
+  }
+  c.ownedKeys.add(text);
+  inst.claimedKey = key;
+  sendRequest(inst, true);
+}
+
+function releaseRequest(inst: RequestInstance): void {
+  const c = inst.container;
+  c.updates.delete(inst);
+  c.clearRequestError(inst.current.token);
+  if (!inst.claimedKey) return;
+  const { key, text, operation } = inst.current;
+  c.ownedKeys.delete(text);
+  inst.claimedKey = undefined;
+  if (operation.type !== EFFECT && operation.type !== ASK) return;
   c.enqueue("hold", key, async () => {
     await c.call("hold", key, () => c.host.hold({ journal: c.journal, epoch: c.epoch, key, held: true }));
   });
 }
 
-/** Holds every issued request in a subtree that left the committed tree. */
-function holdSubtree(child: Child): void {
-  if (child.kind === "effect") hold(child);
-  else if (child.kind === "prompt") child.children.forEach(holdSubtree);
+/** Includes requests inside a prompt whose top-level instance React removed or hid. */
+function* subtreeRequests(child: Child): Iterable<RequestInstance> {
+  if (child.kind === "request") yield child;
+  else if (child.kind === "prompt") {
+    for (const nested of child.children) yield* subtreeRequests(nested);
+  }
 }
 
-function updateEffect(inst: EffectInstance, next: EffectProps): void {
-  const prev = inst.props;
-  inst.props = next;
-  if (!inst.issued) {
-    // Not committed yet (React calls `commitUpdate` before `commitMount` on a first mount).
-    inst.key = effectKey(inst.container, next);
-    inst.keyText = keyText(inst.key);
-    return;
-  }
-  const key = effectKey(inst.container, next);
-  const text = keyText(key);
-  if (text !== inst.keyText) {
-    const wasAttached = inst.attached;
-    hold(inst);
-    inst.key = key;
-    inst.keyText = text;
-    if (wasAttached) propose(inst);
-    return;
-  }
-  if (
-    canonical(prev.tool as unknown as Json) !== canonical(next.tool as unknown as Json) ||
-    canonical(prev.input) !== canonical(next.input)
-  ) {
-    propose(inst);
+function holdSubtree(child: Child): void {
+  for (const inst of subtreeRequests(child)) releaseRequest(inst);
+}
+
+function updateRequest(inst: RequestInstance, next: PreparedRequest): void {
+  const previous = inst.current;
+  const changedKey = previous.text !== next.text;
+  if (changedKey) releaseRequest(inst);
+  inst.current = next;
+  if (!inst.mounted) return;
+  if (changedKey || (inst.claimedKey && previous.signature !== next.signature)) {
+    inst.container.updates.add(inst);
   }
 }
 
@@ -331,7 +493,7 @@ function insert(list: Child[], child: Child, before: Child | null): void {
 }
 
 function childrenOf(parent: Instance): Child[] {
-  if (parent.kind !== "prompt") throw new TypeError(`${EFFECT} takes no children`);
+  if (parent.kind !== "prompt") throw new TypeError(`<${parent.current.operation.type}> takes no children`);
   return parent.children;
 }
 
@@ -369,7 +531,13 @@ export interface AtomalHostConfig {
   preparePortalMount(container: Container): void;
 
   // Render phase: nothing here may issue a request.
-  createInstance(type: string, props: unknown, container: Container, ctx: HostContext): Instance;
+  createInstance(
+    type: string,
+    props: unknown,
+    container: Container,
+    ctx: HostContext,
+    handle: Fiber,
+  ): Instance;
   createTextInstance(text: string, container: Container, ctx: HostContext): TextInstance;
   appendInitialChild(parent: Instance, child: Child): void;
   finalizeInitialChildren(instance: Instance, type: string, props: unknown): boolean;
@@ -447,26 +615,44 @@ export const hostConfig: AtomalHostConfig = {
   getChildHostContext: (
     parent,
     type,
-  ) => (type === PROMPT ? INSIDE_PROMPT : type === EFFECT ? OUTSIDE_PROMPT : parent),
+  ) => (type === PROMPT ? INSIDE_PROMPT : isRequestType(type) ? OUTSIDE_PROMPT : parent),
   getPublicInstance: (instance) => instance,
   prepareForCommit: () => null,
-  resetAfterCommit() {},
+  resetAfterCommit(container) {
+    // All mutation-phase releases have happened. An update can claim a key freed in this commit.
+    for (const inst of container.updates) {
+      if (inst.claimedKey) sendRequest(inst, false);
+      else issueRequest(inst);
+    }
+    container.updates.clear();
+
+    // React calls this before the layout phase, where commitMount handles each new request.
+    queueMicrotask(() => {
+      for (const child of container.children) {
+        for (const inst of subtreeRequests(child)) {
+          if (inst.mounted || inst.unissuedReported) continue;
+          inst.unissuedReported = true;
+          container.report({ kind: "unissued", key: inst.current.key });
+        }
+      }
+    });
+  },
   preparePortalMount() {},
 
-  createInstance(type, props, container) {
-    if (type === EFFECT) {
-      const p = props as EffectProps;
-      checkEffectProps(p);
-      const key = effectKey(container, p);
+  createInstance(type, props, container, _ctx, handle) {
+    if (isRequestType(type)) {
+      for (let fiber = handle.return; fiber !== null; fiber = fiber.return) {
+        if (fiber.elementType === Symbol.for("react.activity")) {
+          throw new NotAllowed(`<${type}> cannot be rendered inside <Activity>`);
+        }
+      }
       return {
-        kind: "effect",
+        kind: "request",
         container,
-        props: p,
-        key,
-        keyText: keyText(key),
+        current: prepareRequest(type, props, container.journal),
         hidden: false,
-        issued: false,
-        attached: false,
+        mounted: false,
+        unissuedReported: false,
       };
     }
     if (type === PROMPT) return { kind: "prompt", container, children: [], hidden: false };
@@ -480,18 +666,18 @@ export const hostConfig: AtomalHostConfig = {
     childrenOf(parent).push(child);
   },
   // Returning true asks React to call `commitMount` for this instance once it commits.
-  finalizeInitialChildren: (instance) => instance.kind === "effect",
+  finalizeInitialChildren: (instance) => instance.kind === "request",
   shouldSetTextContent: () => false,
 
-  commitMount(instance, _type, props) {
-    if (instance.kind !== "effect") return;
-    updateEffect(instance, props as EffectProps);
-    propose(instance);
+  commitMount(instance) {
+    if (instance.kind !== "request" || instance.mounted) return;
+    instance.mounted = true;
+    issueRequest(instance);
   },
-  commitUpdate(instance, _type, _oldProps, newProps) {
-    // On a first mount React calls this before `commitMount`, with oldProps === newProps; an
-    // instance that has not been issued only takes the new props.
-    if (instance.kind === "effect") updateEffect(instance, newProps as EffectProps);
+  commitUpdate(instance, type, oldProps, newProps) {
+    if (instance.kind === "request" && isRequestType(type) && oldProps !== newProps) {
+      updateRequest(instance, prepareRequest(type, newProps, instance.container.journal));
+    }
   },
   commitTextUpdate(text, _old, next) {
     text.text = next;
