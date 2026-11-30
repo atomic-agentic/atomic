@@ -1,0 +1,1 @@
+exec-in-atomic-home|crates/atomic/src/main.rs|                too_broad::refuse(&root, "exec", false)?;|                // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_a_project_in_the_atomic_home
