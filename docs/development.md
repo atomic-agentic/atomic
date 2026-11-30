@@ -636,7 +636,7 @@ printf 'atomic: 1\nname: console-check\n' > atomic.yaml
 cat > atoms/echo.atom.astro <<'EOF'
 ---
 export const config = {
-  description: 'Hand the note back as it came.',
+  description: 'Hand the note back <b>as it came</b>.',
   kind: 'exec',
   exec: {command: ['python3', 'tools/echo.py']},
 };
@@ -687,7 +687,9 @@ network panel with the log preserved, and then:
    those characters. On Decisions, the gate's title and its note show the same
    characters. On the Work graph, the ready item reads
    `Fix <script>alert(1)</script> in titles`, and opening it shows the body
-   `Body <b>bold</b>` with its tags as characters. No alert opens at any point.
+   `Body <b>bold</b>` with its tags as characters. On Atoms and workflows, the
+   `echo` atom's description reads `Hand the note back <b>as it came</b>.` with
+   its tags as characters. No alert opens at any point.
 3. Approve the gate on Decisions with a comment. The first terminal's run goes
    on and ends. On Runs, the run's "Input and output" shows its input and its
    output, each holding `"text": "<script>alert(1)</script>"` as characters,

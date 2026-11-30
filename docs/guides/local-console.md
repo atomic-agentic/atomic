@@ -2,7 +2,8 @@
 
 From v0.3, running atomic in a project also serves a web console on your
 machine. It shows the project's runs, the gates, questions and parked runs
-waiting for you, the work graph and goals, and you decide gates in it. The
+waiting for you, the work graph and goals, the atoms and workflows, the eval
+reports kept and the resolved settings, and you decide gates in it. The
 pages are built into the atomic binary. They read the project's own store
 through the same code that prints the matching `--json` commands, and contact
 no other host. This guide is a short tour; the
@@ -52,14 +53,21 @@ alone, without executing runs.
 | Decisions | `/decisions/`, `/decisions/history/` | Waiting gates, questions and parked runs, and the decisions already made |
 | Work graph | `/graph/`, `/graph/?item=<id>` | The items ready to claim, a search, and one item with its body, criteria, checks, blockers, edges, handoffs and notes, and who holds its lease |
 | Goals | `/goals/`, `/goals/?goal=<name>` | Each goal's limits left this period, its measure, its wakes, its work items and its feedback |
+| Atoms and workflows | `/atoms/`, `/atoms/?workflow=<name>`, `/atoms/?atom=<name>` | Each workflow's steps in order, and each atom's kind, file, schemas and permissions, with the variables it sets by name only, as `atomic definitions` lists them |
+| Evals | `/evals/`, `/evals/?atom=<name>` | Each atom's newest eval report that `atomic eval` kept, failing atoms first, and for one atom its pass rate against its threshold, where its answers came from and each case's failed assertions and output, as `atomic evals list` lists them |
+| Configuration | `/config/`, `/config/?profile=<name>` | Every resolved setting with its source, values masked as `atomic config` masks them |
 
-The Atoms and workflows, Evals and Configuration pages still show sample
-records, marked "Sample data".
+On the Configuration screen, the profile picker shows the settings of another
+of the project's profiles, each an `atomic.<name>.yaml` beside its manifest.
+Picking one changes nothing that runs: the process keeps the settings it
+started with.
 
-The screens on the project's records read the console's API again every five
-seconds, so a run that moves on, or a gate decided from a terminal, shows up
-without a reload. What a record says (a title, a step's output, a handoff) is
-shown as text, not as markup.
+The Overview, Runs, Timeline, Decisions, Work graph and Goals screens read
+the console's API again every five seconds, and the Atoms and workflows, Evals
+and Configuration screens every 15, so a run that moves on, a gate decided
+from a terminal or an edited definition shows up without a reload. What a
+record says (a title, a description, a step's output, a handoff) is shown as
+text, not as markup.
 
 A run killed and resumed shows both executions on the Runs screen, the steps
 the second one took from checkpoints and the ones it ran itself, with the same
