@@ -1562,6 +1562,10 @@ async fn prompt(
         meter: atomic_core::usage::Metering::none(),
         guard: codex::StateGuard::for_project(state)?,
         caches: None,
+        sessions: Some(atomic_core::runtime::SessionRoot {
+            root: state.root().to_owned(),
+            denied: state.denied_scratch(),
+        }),
     };
     let spec = codex::TurnSpec {
         prompt: args.prompt.join(" "),

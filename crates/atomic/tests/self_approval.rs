@@ -345,6 +345,7 @@ async fn try_sandboxed(
         meter: atomic_core::usage::Metering::none(),
         guard: guard.clone(),
         caches: None,
+        sessions: None,
     };
     let backend =
         atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(scratch)).unwrap();
@@ -1230,6 +1231,7 @@ fn a_signed_in_threads_command_cannot_read_the_sign_in_trusting_the_test_ca() {
                 private: state.join("private"),
                 also: vec![dir.join("credentials")],
             }),
+            sessions: None,
         };
         let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
             dir.join("scratch-root"),

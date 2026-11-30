@@ -72,6 +72,7 @@ fn runtimes(dir: &Path, base_url: &str) -> Arc<Runtimes> {
             artifacts: Artifacts::none(),
             meter: atomic_core::usage::Metering::none(),
             caches: None,
+            sessions: None,
         },
         lite: LiteRuntime::new(endpoint, AtomConfig::default()),
         // Its turns run without Codex's sandbox helper, so nothing may be

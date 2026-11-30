@@ -167,6 +167,7 @@ async fn sandboxed_with(
         meter: Metering::none(),
         guard: guard.clone(),
         caches: None,
+        sessions: None,
     };
     let backend =
         atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(scratch_root())).unwrap();

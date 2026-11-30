@@ -797,6 +797,12 @@ fn runtimes(
             meter: atomic_core::usage::Metering::none(),
             guard: atomic_core::codex::StateGuard::for_project(state)?,
             caches: None,
+            // Sessions work in the project's root, whatever directory a
+            // step's turn runs in, denied every backend's scratch.
+            sessions: Some(atomic_core::runtime::SessionRoot {
+                root: state.root().to_owned(),
+                denied: state.denied_scratch(),
+            }),
         },
         lite,
         backend: exec.clone(),

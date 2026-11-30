@@ -609,6 +609,12 @@ pub async fn open(
             // Atoms' commands are kept out of atomic's private state.
             guard: atomic_core::codex::StateGuard::for_project(state)?,
             caches: None,
+            // Sessions work in the project's root, whatever directory a
+            // step's turn runs in, denied every backend's scratch.
+            sessions: Some(atomic_core::runtime::SessionRoot {
+                root: state.root().to_owned(),
+                denied: state.denied_scratch(),
+            }),
         },
         lite: LiteRuntime::new(endpoint, AtomConfig::default()),
         backend: exec,
