@@ -109,6 +109,8 @@ interface InputRecord {
   /** The `Turn` content this attempt carried, to tell whether it changed since. */
   turn: string;
   after?: TurnRequest["after"];
+  /** Null means no reservation was requested. Only older records omit the field. */
+  reserveTokens?: number | null;
 }
 
 interface AgentView {
@@ -377,7 +379,12 @@ function act(
   const text = encodeKey(key);
   if (done.has(text)) return;
   done.add(text);
-  const record: InputRecord = { input, turn: prompt.turn, ...(after === undefined ? {} : { after }) };
+  const record: InputRecord = {
+    input,
+    turn: prompt.turn,
+    ...(after === undefined ? {} : { after }),
+    reserveTokens: tokenReservation(props.maxTokens, view.turns) ?? null,
+  };
   const entries: AppendEntry[] = [];
   if (view.spec === undefined) {
     entries.push({ key: threadKey(scope), kind: "read", payload: { value: { ...spec } } });
@@ -394,6 +401,16 @@ function act(
   });
 }
 
+function tokenReservation(maxTokens: number | undefined, turns: readonly JournalEntry[]): number | undefined {
+  if (maxTokens === undefined) return undefined;
+  let spent = 0;
+  for (const entry of turns) {
+    const { usage } = entry.payload as unknown as TurnPayload;
+    spent += usage.inputTokens + usage.outputTokens;
+  }
+  return Math.max(0, maxTokens - spent);
+}
+
 async function send(
   runtime: Runtime,
   key: Key,
@@ -402,11 +419,9 @@ async function send(
   maxTokens: number | undefined,
   view: AgentView,
 ): Promise<void> {
-  let spent = 0;
-  for (const entry of view.turns) {
-    const { usage } = entry.payload as unknown as TurnPayload;
-    spent += usage.inputTokens + usage.outputTokens;
-  }
+  const reservation = record.reserveTokens === undefined
+    ? tokenReservation(maxTokens, view.turns)
+    : record.reserveTokens;
   const request: TurnRequest = {
     journal: runtime.journal,
     epoch: runtime.epoch,
@@ -414,7 +429,7 @@ async function send(
     agent,
     input: record.input,
     ...(record.after === undefined ? {} : { after: record.after }),
-    ...(maxTokens === undefined ? {} : { reserveTokens: Math.max(0, maxTokens - spent) }),
+    ...(reservation == null ? {} : { reserveTokens: reservation }),
   };
   // "parked": the bead's own cap was reached. Nothing in agent code acts on it; a person raises it.
   await runtime.host.turn(request);
