@@ -1,0 +1,1 @@
+deno-read-declared|crates/atomic-core/src/deno/child.rs|        allow_read: list(read),|        allow_read: Some(Vec::new()), // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::reads_outside_the_project_and_writes_outside_scratch_are_refused_by_name

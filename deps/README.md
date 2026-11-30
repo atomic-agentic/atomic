@@ -9,6 +9,7 @@ against it.
 | [`codex.toml`](codex.toml) | [openai/codex](https://github.com/openai/codex), the `codex-rs` workspace, built from atomic's fork [atomic-agentic/codex](https://github.com/atomic-agentic/codex) |
 | [`lock-exceptions.toml`](lock-exceptions.toml) | Where `Cargo.lock` differs from Codex's lockfile at the pinned revision, each with its reason. `Cargo.lock` starts from Codex's, and `scripts/lock-check.sh` fails on any unlisted difference |
 | [`v8.toml`](v8.toml) | The prebuilt V8 archives atomic links, pinned by SHA-256 per target (`scripts/v8-archive.sh` verifies them), and V8 versions `Cargo.lock` holds but never builds, each with its reason. `scripts/lock-check.sh` fails when more than one other V8 version is locked; see [one V8](#one-v8) |
+| [`kept-out.toml`](kept-out.toml) | Crates `Cargo.lock` holds (Codex's lockfile has them) that no atomic build may compile, each with its reason; `scripts/dev.sh scripts/lock-check.sh kept-out` proves with `cargo tree` that none is in the build graph |
 | [`forks.toml`](forks.toml) | Every fork the build uses, with its pinned revision: atomic's Codex and durare forks, and the forks Codex uses (sqlx, rusty_v8, crossterm) or Astro's compiler uses (Oxc). `scripts/forks-check.sh` checks it against `Cargo.lock`, and `scripts/lock-check.sh` checks that every crate Codex's lockfile takes from git resolves to Codex's version and source |
 
 ## Codex
@@ -38,6 +39,8 @@ Codex's files from the fork at that commit.
 | `5760a33` | `app-server`: the host may refuse a request that moves a thread's environments (`thread_environment_refused`): `turn/start`, `thread/settings/update` and `turn/settings/update` naming a working directory, workspace roots or environments; without a host nothing changes | atomic keeps every thread on its server where it started, since a new working directory moves what its sandbox lets it write without the checks atomic made when it built the thread | To offer |
 | `fa9eaa5` | `app-server`: unit tests of both refusals, at each call site; the host's refusal of a resume comes before the stored thread is looked up, and only for a thread that is not running | The two commits above, tested | With those commits |
 | `782a2fb` | `sandboxing`: on macOS, each directory from an unreadable root down to a writable root inside it gives its metadata alone (`file-read-metadata` on the literal path), so the writable root can be looked up from `/`; what is in those directories stays unreadable | atomic denies its whole `scratch/` and gives a turn its home inside it: without this, `mkdir -p "$HOME/.cache"` and `realpath "$HOME"` fail in a workspace-write turn on macOS, where Linux's sandbox reopens the path | To offer |
+| `b132923` | `sandboxing`: a host may name the program that starts Seatbelt-confined commands (`set_seatbelt_launcher`), given exactly the arguments `sandbox-exec` would be, after leading arguments of its own; unset, nothing changes | atomic does not set it yet, so nothing changes; it is in the fork for atomic's own Seatbelt launcher | To offer |
+| `b9760f8` | `windows-sandbox`: a root-only directory ACL update (`ensure_allow_mask_aces_with_inheritance` with zero inheritance) opens the directory for `READ_CONTROL \| WRITE_DAC` and writes the DACL with `SetKernelObjectSecurity`, in place of a `MAXIMUM_ALLOWED` open and `SetSecurityInfo`; children still gain nothing | `MAXIMUM_ALLOWED` includes delete access for the owner, so a handle on the directory without delete sharing, such as a process's current directory or the setup's background read-ACL helper, refused atomic's grant of traversal on the worktree's profile parents with a sharing violation (os error 32); share modes do not govern ACL access | To offer |
 
 Keep the branch small and each commit something upstream could take: when a
 release includes a commit's change, drop the commit at the next bump, and when
@@ -92,12 +95,14 @@ and target.
 
 The one V8 is Codex's: its patch block points `v8` at Codex's rusty_v8 fork,
 152.2.0 plus one Rust-only commit. atomic's Astro compiler worker and
-captured helpers run on it through `deno_core`. The latest `deno_core`
-release (0.413.0) requires `v8` 150.4.0 through `deno_v8` 0.5.0, so atomic
-carries those two releases in [`third_party/deno`](../third_party/deno/README.md)
-with the upstream change that moves them to 152.2.0 (denoland/deno pull
-request 36665), and `scripts/codex-pin.sh` patches them in after Codex's
-entries. When Codex moves to another V8, that change has to be carried for
+captured helpers run on it through `deno_core`, and scripts through the
+embedded Deno runtime (`deno_runtime`) on the same `deno_core`. The latest
+`deno_core` release (0.413.0) requires `v8` 150.4.0 through `deno_v8` 0.5.0,
+so atomic carries those two releases in
+[`third_party/deno`](../third_party/deno/README.md) with the upstream change
+that moves them to 152.2.0 (denoland/deno pull request 36665), along with a
+trimmed `deno_runtime` and the Deno crates it needs, and
+`scripts/codex-pin.sh` patches them in after Codex's entries. When Codex moves to another V8, that change has to be carried for
 the new version too, unless a `deno_core` release already reaches it; until
 then the bump fails `scripts/lock-check.sh`.
 

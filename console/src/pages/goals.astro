@@ -1,45 +1,9 @@
 ---
 import Console from '../layouts/Console.astro';
 import PageHeader from '../components/PageHeader.astro';
-import StatePill from '../components/StatePill.astro';
-import Disclosure from '../components/Disclosure.astro';
-import { samples, wakes, children, feedback, ignores } from '../data/goals';
-import { tall } from '../lib/geometry';
-const measure = samples.at(-1);
+import Work from '../components/react/Work';
 ---
-<Console active="goals" title="Goals · Atomic">
-  <PageHeader title="Goals"><StatePill tone="green">Active</StatePill></PageHeader>
-  <div class="record-heading goal-heading">
-    <h2>Keep the test suite green</h2>
-    <span class="mono-secondary">Wakes on CI failure and daily</span>
-  </div>
-  <div class="goal-workspace">
-    <section aria-label="Goal measure" class="console-panel goal-measure">
-      <div class="panel-bar"><h2>Failing tests on main</h2></div>
-      <div class="panel-content stack-12">
-        <div class="metric-pair"><strong>{measure}</strong><small>Down from {samples[0]} over the last 14 wakes</small></div>
-        <div role="img" aria-label={`Failing tests over ${samples.length} wakes, from ${samples[0]} to ${measure}`} class="sample-chart">
-          {samples.map((sample) => <span class:list={['sample-bar', tall(sample / Math.max(...samples) * 100)]} title={`${sample} failing tests`} />)}
-        </div>
-      </div>
-    </section>
-    <section aria-label="Recent wakes" class="console-panel">
-      <div class="panel-bar"><h2>Recent wakes</h2></div>
-      {wakes.map((wake) => <div class="line-item wake-line">
-        <div class="record-stack"><strong>{wake.reason}</strong><code>{wake.when}</code></div>
-        <StatePill tone={wake.outcome === 'acted' ? 'blue' : 'neutral'}>{wake.outcome === 'acted' ? 'Acted' : 'No action'}</StatePill>
-      </div>)}
-    </section>
-  </div>
-  <section aria-label="Goal items" class="console-panel">
-    <div class="panel-bar"><h2>Work items</h2></div>
-    {children.map((child) => <div class="line-item history-line"><span class="record-stack"><strong>{child.title}</strong><code>{child.id}</code></span><StatePill>{child.state}</StatePill></div>)}
-  </section>
-  <Disclosure title="Feedback" detail={`${feedback.length} entries`}>
-    {feedback.map((entry) => <div class="feedback-entry"><span class="feedback-meta"><span class="feedback-kind" data-kind={entry.kind}>{entry.kind}</span>{entry.when}</span><span>{entry.text}</span></div>)}
-  </Disclosure>
-  <Disclosure title="Rules and limits">
-    <dl class="compact-facts"><div><dt>Weekly budget</dt><dd>$6.40 / $20.00</dd></div><div><dt>Approver</dt><dd>Local operator</dd></div><div><dt>Atoms</dt><dd>plan-task, implement-step, review-patch</dd></div></dl>
-    {ignores.map((ignore) => <div class="ignore-entry"><code class="digest">{ignore.key}</code><small>{ignore.until}</small></div>)}
-  </Disclosure>
+<Console active="goals" title="Goals · Atomic" live>
+  <PageHeader title="Goals" />
+  <Work mode="goals" client:only="react" />
 </Console>

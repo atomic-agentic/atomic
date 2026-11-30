@@ -10,9 +10,10 @@ import { useEffect, useState } from 'react';
 import type { Gate } from '../../lib/atomic.ts';
 import { decisionView, resolutionText, valueText } from '../../lib/decision-view.ts';
 import type { Park } from '../../lib/decision-view.ts';
-import { executionRows, startedText, statusTone, stepRows, usageText } from '../../lib/runs-view.ts';
+import { executionRows, runPath, startedText, statusTone, stepRows, usageText } from '../../lib/runs-view.ts';
 import type { RunListed, RunShown } from '../../lib/runs-view.ts';
 import { api } from '../../lib/session.ts';
+import { timeline } from '../../lib/timeline.ts';
 
 const POLL = 5000;
 
@@ -79,11 +80,15 @@ function RunRows({ runs, limit }: { runs: RunListed[]; limit?: number }) {
   );
 }
 
-function RunDetail({ id }: { id: string }) {
-  const loaded = usePolled([`/api/v0/runs/${encodeURIComponent(id)}`]);
+function RunDetail({ path }: { path: string }) {
+  const loaded = usePolled([path]);
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The run could not be read: {loaded.message}</p>;
-  const run = loaded.value[0] as RunShown;
+  return <RunDetailView run={loaded.value[0] as RunShown} />;
+}
+
+/** One run's page, from its `atomic runs show --json` document. */
+export function RunDetailView({ run }: { run: RunShown }) {
   const gates = run.gates as Gate[];
   return (
     <div className="stack-12" data-run-detail={run.run}>
@@ -93,7 +98,10 @@ function RunDetail({ id }: { id: string }) {
           <h1>{run.workflow}</h1>
           <span className="screen-context">{run.run}</span>
         </div>
-        <div className="screen-actions"><Pill status={run.status} /></div>
+        <div className="screen-actions">
+          <a className="action-secondary" href={`/timeline/?run=${encodeURIComponent(run.run)}`}>Timeline</a>
+          <Pill status={run.status} />
+        </div>
       </header>
       {run.error && <div className="context-callout" data-tone="red"><span className="attention-icon" aria-hidden="true">!</span><div className="record-stack"><strong>The run failed</strong><code>{run.error}</code></div></div>}
       <div className="run-facts" aria-label="Run usage">
@@ -154,14 +162,107 @@ function RunDetail({ id }: { id: string }) {
   );
 }
 
+function RunTimeline({ path }: { path: string }) {
+  const loaded = usePolled([path]);
+  if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
+  if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The run could not be read: {loaded.message}</p>;
+  return <RunTimelineView run={loaded.value[0] as RunShown} now={Date.now()} />;
+}
+
+/** One run's timeline at `now`, from its `atomic runs show --json` document. */
+export function RunTimelineView({ run, now }: { run: RunShown; now: number }) {
+  const line = timeline(run, now);
+  return (
+    <div className="stack-12" data-timeline={run.run}>
+      <header className="screen-header">
+        <div className="screen-heading">
+          <a className="screen-parent" href="/timeline/">Timeline<span aria-hidden="true">/</span></a>
+          <h1>{run.workflow}</h1>
+          <span className="screen-context">{run.run}</span>
+        </div>
+        <div className="screen-actions">
+          <a className="action-secondary" href={`/runs/?run=${encodeURIComponent(run.run)}`}>Run</a>
+          <Pill status={run.status} />
+        </div>
+      </header>
+      <section className="console-panel" aria-label="Recovery points">
+        <div className="panel-bar"><h2>Executions</h2><span className="panel-count">{line.recoveries.length}</span></div>
+        {line.recoveries.map((r) => (
+          <div className="line-item history-line" key={r.execution} data-recovery={r.execution}>
+            <strong>{r.recovered ? 'Recovered' : 'Started'}</strong>
+            <span className="mono-secondary">{startedText(r.at)} · {r.said}</span>
+          </div>
+        ))}
+      </section>
+      <section className="console-panel" aria-label="Step timeline">
+        <div className="panel-bar"><h2>Steps</h2><span className="mono-secondary">{startedText(line.start)} to {startedText(line.end)}</span></div>
+        <div className="waterfall trace-waterfall">
+          <div className="span-row" aria-hidden="true">
+            <span className="span-name">Executions</span>
+            <span className="waterfall-track">
+              {line.recoveries.map((r) => <span key={r.execution} className={`waterfall-bar ${r.place}`} data-kind={r.recovered ? 'gate' : 'chat'} />)}
+            </span>
+            <span className="span-time"></span>
+          </div>
+          {line.bars.map((bar, index) => (
+            <div className="span-row" key={`${bar.label}-${index}`} data-bar={bar.label} data-execution={bar.execution ?? undefined} data-reused={bar.reused || undefined}>
+              <span className={`span-name depth-${bar.kind === 'workflow' ? 0 : bar.kind === 'step' ? 1 : 2}`} data-kind={bar.failed ? 'error' : undefined} data-root={bar.kind === 'workflow' || undefined}>
+                {bar.label}
+                {bar.execution !== null && <small className="mono-secondary"> · execution {bar.execution}{bar.reused ? ', reused later' : ''}</small>}
+              </span>
+              <span role="img" aria-label={`${bar.label}: ${startedText(bar.start)}, ${bar.duration}`} className="waterfall-track">
+                <span className={`waterfall-bar ${bar.place}`} data-kind={bar.failed ? 'error' : bar.kind === 'turn' ? 'chat' : undefined} />
+              </span>
+              <span className="span-time">{bar.duration}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function TimelineList() {
+  const loaded = usePolled(['/api/v0/runs']);
+  if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
+  if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The runs could not be read: {loaded.message}</p>;
+  return <TimelineListView runs={loaded.value[0] as RunListed[]} />;
+}
+
+/** The runs to pick a timeline of. */
+export function TimelineListView({ runs }: { runs: RunListed[] }) {
+  return (
+    <>
+      <header className="screen-header"><div className="screen-heading"><h1>Timeline</h1></div></header>
+      <section className="console-panel run-list" aria-label="Runs to see the timeline of">
+        {runs.map((run) => (
+          <a className="run-list-row record-link" key={run.run} href={`/timeline/?run=${encodeURIComponent(run.run)}`} data-run={run.run}>
+            <span className="record-stack"><strong>{run.workflow}</strong><code>{run.run}</code></span>
+            <span><Pill status={run.status} /></span>
+            <span className="run-start mono-secondary">{startedText(run.started_at)}</span>
+            <span></span>
+            <span className="record-arrow" aria-hidden="true">›</span>
+          </a>
+        ))}
+        {runs.length === 0 && <p className="empty-state">No runs yet.</p>}
+      </section>
+    </>
+  );
+}
+
 function RunsList() {
   const loaded = usePolled(['/api/v0/runs']);
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The runs could not be read: {loaded.message}</p>;
+  return <RunsListView runs={loaded.value[0] as RunListed[]} />;
+}
+
+/** The project's runs, the newest first. */
+export function RunsListView({ runs }: { runs: RunListed[] }) {
   return (
     <>
       <header className="screen-header"><div className="screen-heading"><h1>Runs</h1></div></header>
-      <section className="console-panel run-list" aria-label="Run records"><RunRows runs={loaded.value[0] as RunListed[]} /></section>
+      <section className="console-panel run-list" aria-label="Run records"><RunRows runs={runs} /></section>
     </>
   );
 }
@@ -171,6 +272,11 @@ function Overview() {
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The project's records could not be read: {loaded.message}</p>;
   const [gates, parks, runs] = loaded.value as [Gate[], Park[], RunListed[]];
+  return <OverviewView gates={gates} parks={parks} runs={runs} />;
+}
+
+/** What waits for a person, and the recent runs. */
+export function OverviewView({ gates, parks, runs }: { gates: Gate[]; parks: Park[]; runs: RunListed[] }) {
   const waiting = decisionView(gates, parks).waiting;
   return (
     <div className="overview-workspace">
@@ -194,8 +300,11 @@ function Overview() {
   );
 }
 
-export default function Runs({ mode }: { mode: 'overview' | 'runs' }) {
+export default function Runs({ mode }: { mode: 'overview' | 'runs' | 'timeline' }) {
   if (mode === 'overview') return <Overview />;
   const id = new URLSearchParams(window.location.search).get('run');
-  return id === null ? <RunsList /> : <RunDetail id={id} />;
+  if (id === null) return mode === 'timeline' ? <TimelineList /> : <RunsList />;
+  const path = runPath(id);
+  if (path === null) return <p className="console-panel empty-state" role="alert">No run has that id. <a className="quiet-link" href="/runs/">See the runs</a>.</p>;
+  return mode === 'timeline' ? <RunTimeline path={path} /> : <RunDetail path={path} />;
 }

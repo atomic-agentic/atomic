@@ -1,0 +1,1 @@
+eval-reports-private-dir|crates/atomic/src/eval_reports.rs|    state.private_dir().join("evals")|    state.dir().join("evals") // CONTROL_OFF|-p atomic-agentic --test eval_cli -- each_evals_reports_are_kept_privately_and_listed_newest_first

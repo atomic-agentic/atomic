@@ -12,10 +12,14 @@
 //! | `GET /api/v0/parks` | `atomic parks list --json` |
 //! | `GET /api/v0/graph/ready[?limit=N]` | `atomic graph ready --json [--limit N]` |
 //! | `GET /api/v0/graph/items/<id>` | `atomic graph show <id> --json` |
+//! | `GET /api/v0/graph/items/<id>/criteria` | `atomic graph criteria show <id> --json` |
+//! | `GET /api/v0/graph/items/<id>/policy` | `atomic graph policy show <id> --json` |
 //! | `GET /api/v0/graph/search?q=<phrase>[&status=S][&limit=N]` | `atomic graph search <phrase> --json [--status S] [--limit N]` |
 //! | `GET /api/v0/goals` | `atomic goals list --json` |
 //! | `GET /api/v0/goals/<name>` | `atomic goals show <name> --json` |
-//! | `GET /api/v0/config` | `atomic config --json`, with the flags this process was started with |
+//! | `GET /api/v0/definitions` | `atomic definitions --json` |
+//! | `GET /api/v0/evals[?atom=A][&limit=N]` | `atomic evals list --json [--atom A] [--limit N]` |
+//! | `GET /api/v0/config[?profile=P]` | `atomic config --json [--profile P]`, with the other flags this process was started with |
 //!
 //! An error the command would report is answered with the document its
 //! `--json` prints, `{"error": {kind, description, action}}`: status 404 for
@@ -50,7 +54,22 @@ pub struct Api {
     /// The store, opened at the first request that needs it; one that cannot
     /// be opened is tried again at the next.
     store: Mutex<Option<Arc<Durare>>>,
+    /// The last definitions listing, with the fingerprint of the files it
+    /// was made from: answered again while they are unchanged.
+    definitions: Arc<Mutex<Option<(crate::definitions::Fingerprint, Value)>>>,
+    /// The last eval reports listing, with the fingerprint of the records
+    /// and the query it was made for.
+    evals: Arc<Mutex<Option<EvalsListed>>>,
 }
+
+/// A kept listing of eval reports: the records' fingerprint, the atom and
+/// limit asked for, and the document.
+type EvalsListed = (
+    crate::eval_reports::Fingerprint,
+    Option<String>,
+    usize,
+    Value,
+);
 
 impl std::fmt::Debug for Api {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,6 +118,18 @@ impl Refused {
             Self::Request(status, failure) => (*status, failure::document(failure)),
             Self::Command(status, e) => (*status, failure::document(&failure::analyze(e))),
         }
+    }
+}
+
+/// Refused with 404, as the item's own page is, unless item `id` is in the
+/// graph; a store that fails to say is the process's error, 500.
+async fn known_item(store: &atomic_graph::sqlite::SqliteStore, id: &str) -> Result<(), Refused> {
+    match crate::graph::show_document(store, id).await? {
+        Some(_) => Ok(()),
+        None => Err(Refused::Command(
+            StatusCode::NOT_FOUND,
+            crate::graph::not_found(id),
+        )),
     }
 }
 
@@ -188,6 +219,8 @@ impl Api {
             engine,
             lately: Mutex::new(None),
             store: Mutex::new(None),
+            definitions: Arc::new(Mutex::new(None)),
+            evals: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -296,6 +329,25 @@ impl Api {
                     )),
                 }
             }
+            ["graph", "items", id, "criteria"] if !id.is_empty() => {
+                none(query)?;
+                use atomic_graph::store::GraphStore;
+                let store = crate::graph::inspection_store(&self.state).await?;
+                known_item(&store, id).await?;
+                let record = store.item_criteria(id).await.map_err(anyhow::Error::from)?;
+                Ok(crate::graph::criteria_json(id, record.as_ref()))
+            }
+            ["graph", "items", id, "policy"] if !id.is_empty() => {
+                none(query)?;
+                use atomic_graph::store::GraphStore;
+                let store = crate::graph::inspection_store(&self.state).await?;
+                known_item(&store, id).await?;
+                let policy = store
+                    .item_close_policy(id)
+                    .await
+                    .map_err(anyhow::Error::from)?;
+                Ok(crate::graph::policy_json(id, policy.as_ref()))
+            }
             ["graph", "search"] => {
                 let given = parameters(query, &["q", "status", "limit"])?;
                 let Some(phrase) = given.get("q") else {
@@ -325,15 +377,82 @@ impl Api {
                 let store = crate::goals::inspection_store(&self.state).await?;
                 Ok(crate::goals::show_document(&store, name).await?)
             }
-            ["config"] => {
+            ["definitions"] => {
                 none(query)?;
-                let (engine, root) = (self.engine.clone(), self.state.root().to_owned());
-                let doc = tokio::task::spawn_blocking(move || {
-                    crate::settings::config_document(&engine, Some(&root))
+                let (root, kept) = (self.state.root().to_owned(), self.definitions.clone());
+                let doc = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                    // A listing from the same files is the same listing.
+                    let print = crate::definitions::fingerprint(&root)?;
+                    if let Some((made, doc)) = &*kept.lock().unwrap_or_else(|e| e.into_inner())
+                        && *made == print
+                    {
+                        return Ok(doc.clone());
+                    }
+                    let doc = crate::definitions::listed(&root)?;
+                    *kept.lock().unwrap_or_else(|e| e.into_inner()) = Some((print, doc.clone()));
+                    Ok(doc)
                 })
                 .await
                 .map_err(anyhow::Error::from)??;
                 Ok(doc)
+            }
+            ["evals"] => {
+                let given = parameters(query, &["atom", "limit"])?;
+                let limit = number(&given, "limit", crate::eval_reports::LIST_LIMIT)?;
+                crate::eval_reports::check_limit(limit)
+                    .map_err(|e| Refused::Command(StatusCode::BAD_REQUEST, e))?;
+                let (state, atom) = (self.state.clone(), given.get("atom").cloned());
+                let kept = self.evals.clone();
+                let doc = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                    // The same records, asked the same way, list the same.
+                    let print = crate::eval_reports::fingerprint(&state)?;
+                    if let Some((made, a, l, doc)) =
+                        &*kept.lock().unwrap_or_else(|e| e.into_inner())
+                        && *made == print
+                        && *a == atom
+                        && *l == limit
+                    {
+                        return Ok(doc.clone());
+                    }
+                    let doc = crate::eval_reports::listed(&state, atom.as_deref(), limit)?;
+                    *kept.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((print, atom, limit, doc.clone()));
+                    Ok(doc)
+                })
+                .await
+                .map_err(anyhow::Error::from)??;
+                Ok(doc)
+            }
+            ["config"] => {
+                let given = parameters(query, &["profile"])?;
+                let (mut engine, root) = (self.engine.clone(), self.state.root().to_owned());
+                // Another profile's settings, for the page to show: what
+                // `atomic config --profile <name>` prints. Nothing this
+                // process runs changes.
+                let other = given.get("profile").cloned();
+                if other.is_some() {
+                    engine.profile = other.clone();
+                }
+                let answered = tokio::task::spawn_blocking(move || {
+                    // Only a profile the project's files do not have; a
+                    // listing that fails is the process's error, not the request's.
+                    let refused = other.as_ref().is_some_and(|name| {
+                        crate::settings::profile_names(&crate::settings::config_dir(&root))
+                            .is_ok_and(|names| !names.contains(name))
+                    });
+                    (
+                        crate::settings::config_document(&engine, Some(&root)),
+                        refused,
+                    )
+                })
+                .await
+                .map_err(anyhow::Error::from)?;
+                match answered {
+                    (Ok(doc), _) => Ok(doc),
+                    // A profile the project does not have is the request's doing.
+                    (Err(e), true) => Err(Refused::Command(StatusCode::BAD_REQUEST, e)),
+                    (Err(e), false) => Err(e.into()),
+                }
             }
             _ => Err(Refused::no_endpoint()),
         }

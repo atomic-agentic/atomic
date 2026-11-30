@@ -11,15 +11,17 @@ use atomic_core::codex::{self, CodexPaths, ModelEndpoint};
 use atomic_core::project;
 use atomic_core::state::ProjectState;
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 mod admin;
 mod client;
 mod console;
+mod definitions;
 mod delivery;
 mod delivery_remote;
 mod engine;
+mod eval_reports;
 mod evals;
 mod failure;
 mod gates;
@@ -35,6 +37,7 @@ mod show;
 mod shown;
 mod skills;
 mod target;
+mod too_broad;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -66,6 +69,10 @@ enum Command {
         #[arg(long)]
         profile: Option<String>,
     },
+    /// List the project's atoms and workflows, as atomic check loads them,
+    /// writing nothing: each atom's kind, file, schemas and permissions, and
+    /// each workflow's steps.
+    Definitions,
     /// Render an Astro prompt without calling a model or running scripts.
     Render(RenderArgs),
     /// Show every setting the project resolves to here; with --explain,
@@ -80,6 +87,9 @@ enum Command {
     /// Run atoms' eval cases and fail when an atom's pass rate is below its
     /// threshold; model calls are answered from cassettes unless --live.
     Eval(evals::EvalArgs),
+    /// Read back the reports `atomic eval` kept.
+    #[command(subcommand)]
+    Evals(Evals),
     /// Continue runs.
     #[command(subcommand)]
     Runs(Runs),
@@ -145,6 +155,13 @@ enum Runs {
     /// List the project's runs, the newest first: each run's workflow,
     /// status and when it started.
     List(show::ListArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum Evals {
+    /// List the eval reports kept in the project's state, the newest first:
+    /// one per atom per `atomic eval`, with its revision and pass rate.
+    List(eval_reports::ListArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -371,6 +388,36 @@ fn real_main() -> anyhow::Result<()> {
         failure::report(&refused, cli.json);
         std::process::exit(1);
     }
+    // Bare `atomic` works in the project, or in a directory with no
+    // manifest: refused, before any state is made for it, when that is too
+    // broad to work in, and otherwise given the directory as resolved.
+    let mut cli = cli;
+    let broad = match &cli.command {
+        Some(Command::Serve(runs::ServeArgs {
+            bare: true,
+            directory: Some(directory),
+            ..
+        })) => {
+            // `scripts/controls/bare-too-broad.row` switches this off.
+            too_broad::refuse(directory, "bare", true).map(Some)
+        }
+        Some(Command::Serve(runs::ServeArgs { bare: true, .. })) => state_root(Some(&cli))
+            .and_then(bare_project_root)
+            .map(|_| None),
+        _ => Ok(None),
+    };
+    match broad {
+        Ok(Some(resolved)) => {
+            if let Some(Command::Serve(args)) = &mut cli.command {
+                args.directory = Some(resolved);
+            }
+        }
+        Ok(None) => {}
+        Err(refused) => {
+            failure::report(&failure::analyze(&refused), cli.json);
+            std::process::exit(1);
+        }
+    }
     // Resolve and create the state directory before Codex starts, so its home
     // is never the user's own. Without one, nothing starts: there is no Codex
     // home to give it.
@@ -400,7 +447,7 @@ fn real_main() -> anyhow::Result<()> {
         let ran = run(cli, paths, state).await;
         // The atomic-admin it served, if any, stops with the command.
         #[cfg(target_os = "linux")]
-        admin::stop();
+        admin::stop_unless_signalled().await;
         if let Err(e) = ran {
             failure::report(&failure::analyze(&e), json);
             flush_spans().await;
@@ -418,13 +465,50 @@ fn real_main() -> anyhow::Result<()> {
 }
 
 /// Bare `atomic` in a project is `atomic serve` with the console, and says
-/// so if another process is executing the project's runs. Outside a project,
-/// or where finding one fails, it stays bare, to print help or that failure.
+/// so if another process is executing the project's runs. In a directory
+/// with no manifest, on a terminal where Codex's terminal client opens, it
+/// serves that directory the same way, so the client's session works there.
+/// Anywhere else outside a project, or where finding one fails, it stays
+/// bare, to print help or that failure.
 fn bare_serves(mut cli: Cli) -> Cli {
-    if cli.command.is_none() && matches!(found_project(&cli), Ok(Some(_))) {
-        cli.command = Some(Command::Serve(runs::ServeArgs::bare()));
+    if cli.command.is_some() {
+        return cli;
+    }
+    match found_project(&cli) {
+        Ok(Some(_)) => cli.command = Some(Command::Serve(runs::ServeArgs::bare())),
+        // `scripts/controls/bare-directory-serves.row` and
+        // `scripts/controls/bare-directory-terminal.row` switch this off.
+        Ok(None) if client::wanted() => {
+            if let Ok(cwd) = std::env::current_dir() {
+                cli.command = Some(Command::Serve(runs::ServeArgs::bare_in(cwd)));
+            }
+        }
+        _ => {}
     }
     cli
+}
+
+/// Bare `atomic` in the project at `root`: refused when that is in the
+/// atomic home, such as an atom's worktree.
+fn bare_project_root(root: PathBuf) -> anyhow::Result<PathBuf> {
+    // `scripts/controls/bare-in-atomic-home.row` switches this off.
+    too_broad::refuse(&root, "bare", false)
+}
+
+/// The project `cwd` is in, if there is one: `None` outside any project.
+fn found_project_in(cwd: &Path) -> anyhow::Result<Option<PathBuf>> {
+    match target::project_for(None, None, cwd) {
+        Ok(p) => Ok(Some(p.root().to_owned())),
+        Err(e)
+            if matches!(
+                e.downcast_ref::<project::ProjectError>(),
+                Some(project::ProjectError::NotFound(_))
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The project a command names or is run in, if there is one: `None` outside
@@ -449,6 +533,15 @@ fn found_project(cli: &Cli) -> anyhow::Result<Option<PathBuf>> {
 /// The project root a command's state belongs to: the project it works on,
 /// or, outside any project, the working directory.
 fn state_root(cli: Option<&Cli>) -> anyhow::Result<PathBuf> {
+    // Bare `atomic` in a directory with no manifest: that directory, as
+    // it was resolved when it was checked.
+    if let Some(Command::Serve(runs::ServeArgs {
+        directory: Some(directory),
+        ..
+    })) = cli.and_then(|c| c.command.as_ref())
+    {
+        return Ok(directory.clone());
+    }
     let cwd = std::env::current_dir().context("read the working directory")?;
     let flag = cli.and_then(|c| c.project.as_deref());
     let target = match cli.and_then(|c| c.command.as_ref()) {
@@ -477,7 +570,21 @@ fn state_root(cli: Option<&Cli>) -> anyhow::Result<PathBuf> {
 /// in the state of the project the working directory is in (or of the
 /// directory itself), exiting with its code.
 fn exec_session(args: Vec<std::ffi::OsString>) -> ! {
-    let state = state_root(None)
+    // The session's state is the project's, or outside one the
+    // directory's, which must not be too broad to give it: resolved once,
+    // here, and checked before any state is made.
+    let root = std::env::current_dir()
+        .context("read the working directory")
+        .and_then(|cwd| match found_project_in(&cwd)? {
+            // `scripts/controls/exec-too-broad.row` switches this off.
+            None => too_broad::refuse(&cwd, "exec", true),
+            Some(root) => {
+                // `scripts/controls/exec-in-atomic-home.row` switches this off.
+                too_broad::refuse(&root, "exec", false)?;
+                Ok(root)
+            }
+        });
+    let state = root
         .and_then(|root| ProjectState::resolve(&root).map_err(anyhow::Error::from))
         .and_then(|s| s.create().map(|()| s).map_err(anyhow::Error::from));
     let state = match state {
@@ -526,6 +633,7 @@ async fn exec_run(
         records: state.codex_records(),
         endpoint,
         guard,
+        denied: state.denied_scratch(),
         root: state.root().to_owned(),
     }
     .run(paths)
@@ -596,8 +704,13 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
             let path = path.or_else(|| project.map(|_| state.root().to_path_buf()));
             tokio::task::spawn_blocking(move || check_with_profile(path, profile, json)).await?
         }
+        Some(Command::Definitions) => {
+            let root = state.root().to_path_buf();
+            tokio::task::spawn_blocking(move || definitions::command(&root, json)).await?
+        }
         Some(Command::Run(args)) => runs::run(args, project, &paths, json).await,
         Some(Command::Eval(args)) => evals::run(args, project, &paths, json).await,
+        Some(Command::Evals(Evals::List(args))) => eval_reports::list(args, &state, json),
         Some(Command::Runs(Runs::Resume(args))) => runs::resume(args, project, &paths, json).await,
         Some(Command::Runs(Runs::Show(args))) => show::show(args, project, json).await,
         Some(Command::Runs(Runs::List(args))) => show::list(args, project, json).await,

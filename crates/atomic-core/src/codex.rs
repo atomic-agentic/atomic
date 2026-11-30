@@ -76,7 +76,9 @@ use std::sync::Arc;
 
 mod app_server;
 mod atomic_mcp;
-pub use app_server::{APP_SERVER_LINK, advertise_app_server, app_server_answers};
+pub use app_server::{
+    APP_SERVER_LINK, advertise_app_server, app_server_answers, stop_servers as stop_app_servers,
+};
 pub use atomic_mcp::MODEL_SAFE_TOOLS;
 
 /// Run a command as Codex's terminal client runs a person's `!` command,
@@ -336,6 +338,9 @@ pub const HOME_SECRETS: &[&str] = &[
     ".config/rclone/rclone.conf",
     ".password-store",
     ".local/share/keyrings",
+    // The login and other keychains on macOS: encrypted, but a copy can be
+    // attacked offline.
+    "Library/Keychains",
     ".profile",
     ".bash_profile",
     ".bash_login",
@@ -1403,6 +1408,106 @@ impl StateGuard {
             also,
         }))
     }
+}
+
+/// Where a session would work, `dir` resolved, and why it may not work
+/// there, or `None` when it may. Resolved first, so a link to one of these
+/// is refused as the place itself, and the resolved directory is what the
+/// caller works in.
+///
+/// Every session is refused a directory in the atomic home, such as an
+/// atom's worktree under `<home>/projects/`. With `no_manifest`, a session
+/// working in a directory that is no project's, a directory is also refused
+/// that is a filesystem root, the home directory, one that holds the home
+/// directory, the atomic home or a place `guard` denies every atom's
+/// commands (such as `/home`, or the directory above `ATOMIC_HOME`), or one
+/// inside such a place (such as `~/.ssh`): a session there may write all of
+/// it, and its commands read whatever in it they are not denied. A
+/// directory that cannot be resolved is an error.
+pub fn too_broad_to_work_in(
+    dir: &Path,
+    guard: &StateGuard,
+    no_manifest: bool,
+) -> anyhow::Result<(PathBuf, Option<String>)> {
+    // A place resolved as far as it exists, the rest of its path kept as it
+    // is: one not made yet is caught under a linked parent all the same.
+    let real = |p: &Path| {
+        let mut rest = Vec::new();
+        let mut existing = p;
+        loop {
+            if let Ok(resolved) = std::fs::canonicalize(existing) {
+                return rest
+                    .iter()
+                    .rev()
+                    .fold(resolved, |path, part| path.join(part));
+            }
+            match (existing.parent(), existing.file_name()) {
+                (Some(parent), Some(name)) => {
+                    rest.push(name.to_owned());
+                    existing = parent;
+                }
+                _ => return p.to_owned(),
+            }
+        }
+    };
+    let here = std::fs::canonicalize(dir).with_context(|| format!("resolve {}", dir.display()))?;
+    let atomic_home = real(&crate::state::base_dir()?);
+    let why = |why: String| Ok((here.clone(), Some(why)));
+    // `scripts/controls/too-broad-atomic-home.row` switches this off.
+    if here.starts_with(&atomic_home) {
+        return why(format!(
+            "it is in the atomic home, {}, which holds atomic's own state",
+            atomic_home.display()
+        ));
+    }
+    if !no_manifest {
+        return Ok((here, None));
+    }
+    // `scripts/controls/too-broad-root.row` switches this off.
+    if here.parent().is_none() {
+        return why("it is a filesystem root".into());
+    }
+    let homes: Vec<PathBuf> = [
+        std::env::var_os("HOME").map(PathBuf::from),
+        crate::state::passwd_home(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|home| home.is_absolute())
+    .map(|home| real(&home))
+    .collect();
+    let is_home = homes.contains(&here);
+    // `scripts/controls/too-broad-home.row` switches this off.
+    if is_home {
+        return why("it is your home directory".into());
+    }
+    let mut held = homes;
+    held.push(atomic_home);
+    let mut denied = Vec::new();
+    if let StateGuard::Deny(private) = guard {
+        denied.push(private.private.clone());
+        denied.extend(private.also.iter().cloned());
+    }
+    for place in &denied {
+        let inside = here.starts_with(real(place)) || here.starts_with(place);
+        // `scripts/controls/too-broad-denied.row` switches this off.
+        if inside {
+            return why(format!(
+                "it is in {}, which atomic denies every atom's commands",
+                place.display()
+            ));
+        }
+    }
+    held.extend(denied.iter().map(|place| real(place)));
+    let holds = held.iter().find(|place| place.starts_with(&here));
+    // `scripts/controls/too-broad-holds.row` switches this off.
+    if let Some(place) = holds {
+        return why(format!(
+            "it holds {}, which a session there could write",
+            place.display()
+        ));
+    }
+    Ok((here, None))
 }
 
 /// The person's `CODEX_HOME`, as the process was started with it, before
@@ -2620,7 +2725,22 @@ fn writes_more(
 /// every command of its turn. That fails closed, and is what supporting
 /// scratch or state directories moved elsewhere and linked back would have to
 /// settle -- by resolving them here, before they are denied.
-fn deny_also(profile: PermissionProfile, denied: &[PathBuf]) -> anyhow::Result<PermissionProfile> {
+/// Make each of `dirs`, scratch roots a session's commands are denied, if
+/// missing, as a workspace makes them: a root that appeared later, while the
+/// session ran, would not be denied to its commands. Made private, as
+/// [`crate::state`] makes its own.
+pub(crate) fn make_denied(dirs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    for dir in dirs {
+        crate::state::private_dir(dir)
+            .with_context(|| format!("create {}, which its commands are denied", dir.display()))?;
+    }
+    Ok(dirs.to_vec())
+}
+
+pub(crate) fn deny_also(
+    profile: PermissionProfile,
+    denied: &[PathBuf],
+) -> anyhow::Result<PermissionProfile> {
     use codex_protocol::permissions::{
         FileSystemAccessMode, FileSystemPath, FileSystemSandboxEntry,
     };
@@ -4545,19 +4665,40 @@ impl ExecSandbox {
         ))
     }
 
+    /// The hosts `command` declares, checked again here, whoever built the
+    /// command: only atomic's policy decides what a command may reach, and
+    /// a loopback address only for a test that asked for it. With them, the
+    /// loopback addresses among them that a test allowed.
+    fn declared_hosts(
+        &self,
+        command: &atomic_exec::Command,
+        fail: &dyn Fn(String) -> atomic_exec::ExecError,
+    ) -> Result<(Vec<String>, Vec<String>), atomic_exec::ExecError> {
+        let (loopback, hosts): (Vec<String>, Vec<String>) = command
+            .network
+            .iter()
+            .cloned()
+            .partition(|h| self.loopback_for_tests.contains(h));
+        let hosts = crate::network::check_hosts(&hosts);
+        let hosts = hosts.map_err(|e| fail(format!("its network: {e}")))?;
+        Ok((hosts, loopback))
+    }
+
     /// `command` confined on macOS: run by `/usr/bin/sandbox-exec` under the
     /// Seatbelt policy Codex writes for the profile the Linux helper is
     /// given, which denies network and every socket. Its environment is
     /// exactly the command's own, since the backend starts it with no other,
     /// and `sandbox-exec` adds none.
     ///
-    /// A command that declares hosts is refused. On Linux the helper's
-    /// bridge marks each of its connections with a token so the relay can
-    /// count them against that command; on macOS no bridge runs, so the
-    /// relay could not tell its connections from another command's.
+    /// A command that declares hosts gets, besides, a bridge of its own in
+    /// front of the relay, held while it runs: its policy lets it connect
+    /// to the bridge's loopback port alone, its proxy variables name the
+    /// bridge, and the bridge adds the token the Linux helper's bridge adds,
+    /// for connections from the command's own processes only. Its policy
+    /// also denies the security server Codex's network rules allow.
     ///
     /// A command handed secret variables ([`atomic_exec::SecretEnv`]) is
-    /// refused too. On macOS any process of the same user, another atom's
+    /// refused. On macOS any process of the same user, another atom's
     /// confined command among them, can read a running command's arguments
     /// and environment through `sysctl` (`KERN_PROCARGS2`), which Seatbelt
     /// does not mediate; on Linux atomic's sandbox helper takes them from
@@ -4569,7 +4710,7 @@ impl ExecSandbox {
     fn confine_seatbelt(
         &self,
         command: &atomic_exec::Command,
-    ) -> Result<atomic_exec::Command, atomic_exec::ExecError> {
+    ) -> Result<(atomic_exec::Command, Option<atomic_exec::Held>), atomic_exec::ExecError> {
         use codex_sandboxing::{
             SandboxCommand, SandboxManager, SandboxSelection, SandboxTransformRequest, SandboxType,
         };
@@ -4577,12 +4718,29 @@ impl ExecSandbox {
             program: command.program.clone(),
             message,
         };
+        // With no hosts declared the command has no network at all. With
+        // some, its only way out is a bridge atomic runs for it alone, in
+        // front of the proxy that forwards to those hosts: its policy lets
+        // it connect to the bridge's port and nothing else, and its proxy
+        // variables name the bridge (see [`crate::network`]).
+        let mut env = command.env.clone();
+        let mut managed_network = None;
+        let mut held: Option<atomic_exec::Held> = None;
         if !command.network.is_empty() {
-            return Err(fail(format!(
-                "it declares hosts ({}), and on macOS atomic cannot yet give a confined command \
-                 a network proxy of its own; run it on Linux",
-                command.network.join(", ")
-            )));
+            let (hosts, loopback) = self.declared_hosts(command, &fail)?;
+            let (bridged, context, lease) = self
+                .proxies
+                .prepare_bridged(&hosts, &loopback, command.env.iter().cloned().collect())
+                .map_err(|e| {
+                    fail(format!(
+                        "start the proxy for the hosts it declares ({}): {e:#}",
+                        command.network.join(", ")
+                    ))
+                })?;
+            env = bridged.into_iter().collect();
+            env.sort();
+            managed_network = Some(context);
+            held = Some(lease);
         }
         let handed_secrets = !command.secret_env.is_empty();
         if handed_secrets {
@@ -4628,14 +4786,14 @@ impl ExecSandbox {
                     args: command.args.clone(),
                     cwd: cwd.clone(),
                     env: std::collections::HashMap::new(),
-                    managed_network: None,
+                    managed_network: managed_network.clone(),
                     additional_permissions: None,
                 },
                 permissions: &profile,
                 workspace_roots: None,
                 runtime_readable_paths: &[],
                 selection: SandboxSelection::Explicit(SandboxType::MacosSeatbelt),
-                enforce_managed_network: false,
+                enforce_managed_network: managed_network.is_some(),
                 environment_id: None,
                 network: None,
                 sandbox_policy_cwd: &cwd,
@@ -4668,17 +4826,41 @@ impl ExecSandbox {
                 args.insert(2 + index, format!("-D{key}={value}"));
             }
         }
-        Ok(atomic_exec::Command {
-            program: launcher,
-            args,
-            writable: Vec::new(),
-            read_only: Vec::new(),
-            network: Vec::new(),
-            denied: Vec::new(),
-            ..command.clone()
-        })
+        if managed_network.is_some() {
+            // Codex's network policy lets a command look up the security
+            // server, which answers keychain queries itself: denied after
+            // it, so the denial is the rule that holds.
+            if args.first().map(String::as_str) != Some("-p") || args.len() < 2 {
+                return Err(fail(
+                    "Codex wrote its Seatbelt command without a policy first".into(),
+                ));
+            }
+            args[1].push_str(SEATBELT_NO_SECURITY_SERVER);
+        }
+        Ok((
+            atomic_exec::Command {
+                program: launcher,
+                args,
+                env,
+                writable: Vec::new(),
+                read_only: Vec::new(),
+                network: Vec::new(),
+                denied: Vec::new(),
+                ..command.clone()
+            },
+            held,
+        ))
     }
 }
+
+/// The rule appended to the Seatbelt policy of a command that declares
+/// hosts: Codex's network rules let it look up `com.apple.SecurityServer`
+/// for TLS, and the security server reads keychain items for whoever asks,
+/// whatever the policy says of the keychain files. A later rule takes
+/// precedence in a Seatbelt policy.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SEATBELT_NO_SECURITY_SERVER: &str =
+    "\n(deny mach-lookup (global-name \"com.apple.SecurityServer\"))";
 
 /// The directories inside a denied one that lie above a directory `command`
 /// is given (its working directory, and those it may write or read), each
@@ -4755,7 +4937,7 @@ impl atomic_exec::Confine for ExecSandbox {
     ) -> Result<(atomic_exec::Command, Option<atomic_exec::Held>), atomic_exec::ExecError> {
         let helper = match &self.launcher {
             Launcher::LinuxHelper(helper) => helper,
-            Launcher::Seatbelt => return self.confine_seatbelt(command).map(|c| (c, None)),
+            Launcher::Seatbelt => return self.confine_seatbelt(command),
         };
         let fail = |message: String| atomic_exec::ExecError::Start {
             program: command.program.clone(),
@@ -4818,16 +5000,7 @@ impl atomic_exec::Confine for ExecSandbox {
         let mut held = None;
         let mut secret = atomic_exec::SecretEnv::default();
         if !command.network.is_empty() {
-            // Checked again here, whoever built the command: only atomic's
-            // policy decides what a command may reach, and a loopback
-            // address only for a test that asked for it.
-            let (loopback, hosts): (Vec<String>, Vec<String>) = command
-                .network
-                .iter()
-                .cloned()
-                .partition(|h| self.loopback_for_tests.contains(h));
-            let hosts = crate::network::check_hosts(&hosts)
-                .map_err(|e| fail(format!("its network: {e}")))?;
+            let (hosts, loopback) = self.declared_hosts(command, &fail)?;
             let (prepared, lease) = self
                 .proxies
                 .prepare(&hosts, &loopback, command.env.iter().cloned().collect())
@@ -4837,7 +5010,9 @@ impl atomic_exec::Confine for ExecSandbox {
                         command.network.join(", ")
                     ))
                 })?;
-            held = Some(lease as atomic_exec::Held);
+            held = Some(
+                std::sync::Arc::new(crate::network::Leasing { _lease: lease }) as atomic_exec::Held,
+            );
             let context = serde_json::to_string(&prepared.sandbox_context)
                 .map_err(|e| fail(format!("encode the network context: {e}")))?;
             args.extend(["--managed-network".to_owned(), context]);
@@ -4891,6 +5066,12 @@ impl atomic_exec::Confine for ExecSandbox {
             },
             held,
         ))
+    }
+
+    /// Only with a guard that denies atomic's private state: one for no
+    /// project state denies nothing beyond each command's own list.
+    fn keeps_out_private_state(&self) -> bool {
+        matches!(self.guard, StateGuard::Deny(_))
     }
 
     /// Run `true` confined: the helper, bubblewrap and the user namespaces
@@ -5794,11 +5975,7 @@ where
         }
         None => None,
     };
-    // Kept, under a name for its step and run, so another client of the
-    // server lists and reads it; gone from the server once atomic stops
-    // listening to it.
-    config.ephemeral = false;
-    config.thread_unload_delay = std::time::Duration::ZERO;
+    app_server::kept_for_clients(&mut config);
     let mut thread = hosted
         .start_thread(
             config,
@@ -5818,6 +5995,8 @@ where
     // The thread's running totals as last reported: each turn's usage is
     // what they grew by, so each reported token is charged once.
     let mut seen = (0_i64, 0_i64);
+    // How the thread's stop went, once a turn that did not answer stopped it.
+    let mut stopped = None;
     let outcome = loop {
         // Admitted before the turn is submitted, settled once after it.
         let (ticket, limit) = match meter
@@ -5853,7 +6032,7 @@ where
             warnings: 0,
             said: None,
         };
-        let (turn, progress) = span
+        let (turn, mut progress) = span
             .run(run_turn(
                 &mut thread,
                 &current,
@@ -5868,24 +6047,20 @@ where
             crate::usage::note_step_failure(e);
             crate::usage::record_error(&span, e);
         }
-        let totals = progress.totals(seen);
-        // Codex repeats the last totals in every token count, so a turn
-        // whose requests reported nothing shows them unchanged; a request
-        // that reports usage always grows them. A turn with nothing reported
-        // spent something unknown and stays charged at its reservation.
-        let fresh = totals.filter(|(input, output, _)| *input > seen.0 || *output > seen.1);
-        // A turn stopped with a provider request in flight, which has
-        // reported nothing yet, spent more than the thread grew by: it is
-        // charged the growth and one more request's bound (see
-        // [`Progress::in_flight`]).
+        // A turn that did not answer may still be running: one whose
+        // interrupt landed before its input did runs on. Its thread is
+        // stopped before the turn is settled, so that each model call it
+        // completed before it stopped is charged.
+        if turn.is_err() {
+            stopped = Some(stop_observing(&mut thread, &mut progress).await);
+        }
         let cut_off = matches!(&turn, Err(e) if e.downcast_ref::<CutOff>().is_some());
-        let in_flight = progress.in_flight(cut_off, turn.is_err());
-        let outcome = match fresh {
-            Some((input, output, total)) => {
-                let grown = Usage {
-                    input_tokens: (input - seen.0).max(0),
-                    output_tokens: (output - seen.1).max(0),
-                };
+        let outcome = match settled_as(&progress, seen, cut_off, turn.is_err()) {
+            Some(Settled {
+                outcome,
+                grown,
+                totals: (input, output, total),
+            }) => {
                 seen = (input, output);
                 if let Some(span) = span.span() {
                     crate::usage::record_usage(&span, &grown);
@@ -5893,17 +6068,7 @@ where
                 report.input_tokens = input;
                 report.output_tokens = output;
                 report.total_tokens = total;
-                if in_flight {
-                    Outcome::Partial {
-                        reported: grown,
-                        last: progress.last.map(|(input_tokens, output_tokens)| Usage {
-                            input_tokens,
-                            output_tokens,
-                        }),
-                    }
-                } else {
-                    Outcome::Reported(grown)
-                }
+                outcome
             }
             None => Outcome::Unknown,
         };
@@ -5943,7 +6108,10 @@ where
     } else {
         app_server::STOP_PATIENCE
     };
-    let stopped = thread.stop(patience).await;
+    let stopped = match stopped {
+        Some(stopped) => stopped,
+        None => thread.stop(patience).await,
+    };
     match (outcome, stopped) {
         (Ok(outcome), Ok(())) => Ok(outcome),
         (Ok(_), Err(stop)) => Err(stop),
@@ -6609,6 +6777,10 @@ struct Progress {
     streaming: bool,
     /// Whether the turn completed.
     completed: bool,
+    /// Whether the turn said it failed. Codex completes a turn after its
+    /// error too, and a turn read on until its thread stopped is seen to,
+    /// but its broken response's usage stays unreported.
+    errored: bool,
 }
 
 impl Progress {
@@ -6638,6 +6810,7 @@ impl Progress {
             | EventMsg::PlanDelta(_)
             | EventMsg::StreamError(_) => self.streaming = true,
             EventMsg::TurnComplete(_) => self.completed = true,
+            EventMsg::Error(_) => self.errored = true,
             _ => {}
         }
     }
@@ -6663,18 +6836,72 @@ impl Progress {
 
     /// Whether the turn stopped with a provider request in flight: one sent
     /// whose usage is not in the totals. A turn cut off at its time is taken
-    /// to be waiting on one unless it had completed: a tool that yields to
+    /// to be waiting on one unless it had completed without an error, as
+    /// Codex completes a failed turn too: a tool that yields to
     /// the model while it runs, as a unified exec session does, leaves no
     /// sign of the requests made meanwhile, so a turn cut off while a tool
     /// ran may be charged one request too many, never one too few. A turn
     /// that failed was, only if a response had begun streaming and broke
     /// off, not if the provider refused the request outright.
     fn in_flight(&self, cut_off: bool, failed: bool) -> bool {
-        if self.completed {
+        // `scripts/controls/codex-error-then-complete.row` switches this off.
+        if self.completed && !self.errored {
             return false;
         }
         cut_off || (failed && self.streaming)
     }
+}
+
+/// What a turn reported, as it is settled (see [`settled_as`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settled {
+    /// What the turn is settled with.
+    outcome: Outcome,
+    /// What the thread's totals grew by.
+    grown: Usage,
+    /// The thread's totals after the turn (input, output, total).
+    totals: (i64, i64, i64),
+}
+
+/// How a turn that got to `progress`, on a thread whose totals were `seen`
+/// before it, is settled; `None` when it reported nothing. `cut_off` and
+/// `failed` are how it ended.
+fn settled_as(
+    progress: &Progress,
+    seen: (i64, i64),
+    cut_off: bool,
+    failed: bool,
+) -> Option<Settled> {
+    // Codex repeats the last totals in every token count, so a turn whose
+    // requests reported nothing shows them unchanged; a request that reports
+    // usage always grows them. A turn with nothing reported spent something
+    // unknown and stays charged at its reservation.
+    let (input, output, total) = progress
+        .totals(seen)
+        .filter(|(input, output, _)| *input > seen.0 || *output > seen.1)?;
+    let grown = Usage {
+        input_tokens: (input - seen.0).max(0),
+        output_tokens: (output - seen.1).max(0),
+    };
+    // A turn stopped with a provider request in flight, which has reported
+    // nothing yet, spent more than the thread grew by: it is charged the
+    // growth and one more request's bound (see [`Progress::in_flight`]).
+    let outcome = if progress.in_flight(cut_off, failed) {
+        Outcome::Partial {
+            reported: grown,
+            last: progress.last.map(|(input_tokens, output_tokens)| Usage {
+                input_tokens,
+                output_tokens,
+            }),
+        }
+    } else {
+        Outcome::Reported(grown)
+    };
+    Some(Settled {
+        outcome,
+        grown,
+        totals: (input, output, total),
+    })
 }
 
 /// Where a running turn sends a line it has to say: production gives the
@@ -6843,6 +7070,20 @@ async fn interrupt(thread: &mut app_server::HostedThread, progress: &mut Progres
         }
     })
     .await;
+}
+
+/// Stop `thread`, whose turn did not answer, keeping in `progress` what
+/// the turn reports until the thread has stopped.
+async fn stop_observing(
+    thread: &mut app_server::HostedThread,
+    progress: &mut Progress,
+) -> anyhow::Result<()> {
+    thread
+        .stop_observing(app_server::STOP_PATIENCE, |msg| {
+            // `scripts/controls/codex-meter-until-stopped.row` switches this off.
+            progress.observe(msg);
+        })
+        .await
 }
 
 async fn turn(
@@ -11083,11 +11324,13 @@ mod tests {
         }
     }
 
-    /// On macOS a command that declares hosts is refused: atomic cannot yet
-    /// give it a proxy of its own there.
+    /// On macOS a command that declares hosts is confined with a bridge of
+    /// its own held: its proxy variables name the bridge, it holds no
+    /// token, and its policy lets it reach the bridge's port alone, and
+    /// denies it the security server.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_command_with_hosts_is_refused_on_macos() {
+    fn a_command_with_hosts_is_confined_through_its_bridge_on_macos() {
         use atomic_exec::Confine;
         let state_scratch = Scratch::new("exec-hosts-macos");
         let state = state_scratch.0.clone();
@@ -11103,15 +11346,35 @@ mod tests {
             network: vec!["allowed.invalid".into()],
             ..Default::default()
         };
-        let Err(error) = sandbox.confine_held(&command, &state) else {
-            panic!("a command that declares hosts was confined on macOS");
-        };
+        let (confined, held) = sandbox
+            .confine_held(&command, &state)
+            .expect("confined with its bridge");
+        assert!(held.is_some(), "its bridge and proxy are held");
+        let env: std::collections::HashMap<_, _> = confined.env.iter().cloned().collect();
+        let proxy = env.get("HTTP_PROXY").expect("HTTP_PROXY").clone();
+        let port: u16 = proxy
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap_or_else(|| panic!("the bridge on loopback: {proxy}"))
+            .parse()
+            .expect("a port");
         assert!(
-            error
-                .to_string()
-                .contains("declares hosts (allowed.invalid)"),
-            "{error}"
+            !env.contains_key(codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY),
+            "the command holds no token: {env:?}"
         );
+        assert_eq!(confined.program, "/usr/bin/sandbox-exec");
+        let policy = &confined.args[1];
+        assert!(
+            policy.contains(&format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))"
+            )),
+            "{policy}"
+        );
+        assert_eq!(
+            policy.matches("(remote ip ").count(),
+            1,
+            "the bridge's port alone: {policy}"
+        );
+        assert!(policy.ends_with(SEATBELT_NO_SECURITY_SERVER), "{policy}");
     }
 
     /// A command handed secret variables is refused under Seatbelt, naming
@@ -12325,8 +12588,22 @@ mod tests {
         // when a request was refused outright.
         assert!(at(true, false).in_flight(false, true));
         assert!(!at(false, false).in_flight(false, true));
-        // A completed turn never is.
+        // A completed turn never is, unless it said it failed first: Codex
+        // completes a failed turn too, its broken response unreported.
         assert!(!at(false, true).in_flight(false, false));
+        let errored = Progress {
+            errored: true,
+            ..at(true, true)
+        };
+        assert!(errored.in_flight(false, true));
+        assert!(errored.in_flight(true, true));
+        assert!(
+            !Progress {
+                streaming: false,
+                ..errored
+            }
+            .in_flight(false, true)
+        );
     }
 
     #[test]

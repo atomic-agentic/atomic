@@ -7,7 +7,7 @@ export type Screen =
   | 'atoms'
   | 'evals'
   | 'config'
-  | 'traces';
+  | 'timeline';
 function item(id: Screen, label: string) {
   return { id, label, href: id === 'overview' ? '/' : `/${id}/` };
 }
@@ -29,5 +29,5 @@ export const groups = [
   },
   // Fleet, across projects, is not in this single-project console; its page
   // is kept in later/fleet/ and is not built.
-  { label: 'Observe', items: [item('traces', 'Traces')] },
+  { label: 'Observe', items: [item('timeline', 'Timeline')] },
 ] as const;

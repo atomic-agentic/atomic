@@ -1,0 +1,12 @@
+.cargo_vcs_info.json
+Cargo.lock
+Cargo.toml
+Cargo.toml.orig
+LICENSE
+README.md
+build.rs
+src
+nghttp2/AUTHORS
+nghttp2/COPYING
+nghttp2/LICENSE
+nghttp2/lib

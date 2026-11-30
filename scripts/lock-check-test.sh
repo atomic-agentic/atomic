@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Tests for the V8 rule and the git-source rule in scripts/lock-check.sh,
+# Tests for the V8, git-source and registry-version rules in scripts/lock-check.sh,
 # against small lockfiles.
 #
 #   scripts/lock-check-test.sh
@@ -75,5 +75,34 @@ expect_git fail "a crate Codex takes from git, at another revision here" "${code
 expect_git fail "a crate Codex takes from git, from another repository here" "${codex_lock}" "$(package crossterm 0.29.0 "git+https://example.invalid/other?rev=aaaa#aaaa")"
 expect_git fail "a crate Codex takes from git, with a second version from crates.io here" "${codex_lock}" "$(package crossterm 0.29.0 "${fork}")$(package crossterm 0.28.1)"
 
-[ "${failures}" -eq 0 ] && echo "lock-check V8 and git-source rules: all cases pass"
+# expect_registry pass|fail NAME CODEX-LOCKFILE-CONTENT LOCKFILE-CONTENT EXCEPTIONS-CONTENT
+expect_registry() {
+    local want="$1" name="$2"
+    printf '%s' "$3" >"${WORK}/codex.lock"
+    printf '%s' "$4" >"${WORK}/Cargo.lock"
+    printf '%s' "$5" >"${WORK}/exceptions.toml"
+    local got=pass
+    "${ROOT}/scripts/lock-check.sh" registry "${WORK}/codex.lock" "${WORK}/Cargo.lock" "${WORK}/exceptions.toml" >"${WORK}/out" 2>&1 || got=fail
+    if [ "${got}" = "${want}" ]; then
+        echo "ok   ${name}"
+    else
+        echo "FAIL ${name}: expected ${want}, got ${got}"
+        sed 's/^/    /' "${WORK}/out"
+        failures=$((failures + 1))
+    fi
+}
+exception() {
+    printf '\n[[exception]]\ncrate = "%s"\nversion = "%s"\nreason = "test"\n' "$1" "$2"
+}
+
+codex_lock="$(package libz-sys 1.1.29)$(package serde 1.0.0)"
+expect_registry pass "Codex's own versions" "${codex_lock}" "$(package libz-sys 1.1.29)$(package serde 1.0.0)" ""
+expect_registry pass "a crate Codex does not have" "${codex_lock}" "$(package libz-sys 1.1.29)$(package other 2.0.0)" ""
+expect_registry fail "a version replacing Codex's, unlisted" "${codex_lock}" "$(package libz-sys 1.1.33)" ""
+expect_registry pass "a version replacing Codex's, listed" "${codex_lock}" "$(package libz-sys 1.1.33)" "$(exception libz-sys 1.1.33)"
+expect_registry fail "a second version beside Codex's, unlisted" "${codex_lock}" "$(package libz-sys 1.1.29)$(package libz-sys 1.1.33)" ""
+expect_registry fail "a listed replacement of another version than the one locked" "${codex_lock}" "$(package libz-sys 1.1.34)" "$(exception libz-sys 1.1.33)"
+expect_registry fail "an exception that no longer differs" "${codex_lock}" "$(package libz-sys 1.1.29)" "$(exception libz-sys 1.1.33)"
+
+[ "${failures}" -eq 0 ] && echo "lock-check V8, git-source and registry rules: all cases pass"
 exit "$([ "${failures}" -eq 0 ] && echo 0 || echo 1)"

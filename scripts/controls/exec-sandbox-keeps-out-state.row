@@ -1,0 +1,1 @@
+exec-sandbox-keeps-out-state|crates/atomic-core/src/codex.rs|        matches!(self.guard, StateGuard::Deny(_))|        true // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test deno_confined -- under_the_os_sandbox_a_script_is_held_to_its_declaration_whatever_deno_allows

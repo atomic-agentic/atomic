@@ -272,6 +272,15 @@ pub trait Confine: Send + Sync {
         Ok((self.confine(command, tmp)?, None))
     }
 
+    /// Whether it keeps commands out of atomic's private state (its
+    /// databases, credentials and keys), not only out of what each command
+    /// is denied: what a command that runs only confined needs
+    /// ([`ExecutionBackend::run_confined`]). One that does not say, the
+    /// default, does not.
+    fn keeps_out_private_state(&self) -> bool {
+        false
+    }
+
     /// Verify that commands can be confined on this machine. The backend
     /// caches a successful check for this confinement implementation.
     fn check(&self, _tmp: &std::path::Path) -> Result<(), ExecError> {
@@ -283,7 +292,22 @@ pub trait Confine: Send + Sync {
 
 /// What a confined command needs while it runs (see
 /// [`Confine::confine_held`]): kept until it has ended, then dropped.
-pub type Held = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+pub type Held = std::sync::Arc<dyn Holds>;
+
+/// What a [`Held`] is: kept while its command runs, and told the process
+/// group the command started in, so that what serves the command can tell
+/// its processes from others. A backend that starts the command in a group
+/// of its own, or in that of a runner that runs it, says so once the group
+/// exists, and again for each runner it starts in place of one that ended.
+pub trait Holds: std::any::Any + Send + Sync {
+    /// The command, or the runner that runs it, started as the leader of
+    /// process group `group`.
+    fn started(&self, _group: u32) {}
+
+    /// The process that led group `group`, the command or its runner, has
+    /// ended.
+    fn ended(&self, _group: u32) {}
+}
 
 /// How a command ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,6 +425,17 @@ pub enum ExecError {
 }
 
 impl ExecError {
+    /// The refusal of `command`, which runs only confined, by a backend
+    /// that cannot confine it here.
+    fn unconfined(command: &Command) -> Self {
+        Self::Unconfinable {
+            message: format!(
+                "{} runs only under an OS sandbox, and this backend cannot confine commands here",
+                command.program
+            ),
+        }
+    }
+
     fn criterion_unconfined() -> Self {
         Self::Unconfinable {
             message: "executable criteria require a confined backend".into(),
@@ -438,6 +473,16 @@ pub trait ExecutionBackend: Send + Sync {
     /// criterion in a host-prepared directory. Backends must explicitly support it.
     fn criterion_exclusions(&self, _cwd: &std::path::Path) -> Result<Vec<PathBuf>, ExecError> {
         Err(ExecError::criterion_unconfined())
+    }
+
+    /// Run `command` as [`run`](Self::run) does, but only under this
+    /// backend's confinement: one that cannot confine it here refuses it
+    /// with [`ExecError::Unconfinable`], and nothing runs. For a command that
+    /// must never run unconfined, such as a script on atomic's embedded
+    /// runtime. A backend that does not say it confines, the default,
+    /// refuses.
+    fn run_confined(&self, command: &Command) -> Result<Completed, ExecError> {
+        Err(ExecError::unconfined(command))
     }
 
     /// Release `workspace`. Closing one that is closed already succeeds.
@@ -526,6 +571,10 @@ impl ExecutionBackend for Backend {
 
     fn criterion_exclusions(&self, cwd: &std::path::Path) -> Result<Vec<PathBuf>, ExecError> {
         self.inner.criterion_exclusions(cwd)
+    }
+
+    fn run_confined(&self, command: &Command) -> Result<Completed, ExecError> {
+        self.inner.run_confined(command)
     }
 
     fn close(&self, workspace: &Workspace) -> Result<(), ExecError> {
@@ -636,6 +685,25 @@ impl LocalBackend {
             #[cfg(not(windows))]
             None => Ok((command.clone(), None)),
         }
+    }
+
+    /// Refuse `command`, which runs only confined, unless this backend
+    /// confines commands and its confinement has been seen to work here
+    /// ([`Confine::check`]).
+    pub fn verified_confinement(&self, command: &Command) -> Result<(), ExecError> {
+        let confine = self
+            .confine
+            .as_deref()
+            .ok_or_else(|| ExecError::unconfined(command))?;
+        if !confine.keeps_out_private_state() {
+            return Err(ExecError::Unconfinable {
+                message: format!(
+                    "{} runs only under an OS sandbox that keeps it out of atomic's private state, and this backend's does not",
+                    command.program
+                ),
+            });
+        }
+        self.verify_confinement(confine, &command.program)
     }
 
     fn verify_confinement(&self, confine: &dyn Confine, label: &str) -> Result<(), ExecError> {
@@ -795,8 +863,15 @@ impl ExecutionBackend for LocalBackend {
     /// Runs `command` under this backend's confinement, if it has one, in a
     /// process group of its own.
     fn run(&self, command: &Command) -> Result<Completed, ExecError> {
-        let (command, _held) = self.prepare(command)?;
-        Self::run_in(process::Group::Own, &command)
+        let (command, held) = self.prepare(command)?;
+        Self::run_held(process::Group::Own, &command, held.as_ref())
+    }
+
+    /// As [`run`](ExecutionBackend::run), once its confinement has been
+    /// seen to work here ([`Confine::check`]); a backend with none refuses.
+    fn run_confined(&self, command: &Command) -> Result<Completed, ExecError> {
+        self.verified_confinement(command)?;
+        self.run(command)
     }
 }
 
@@ -804,11 +879,21 @@ impl LocalBackend {
     /// Run `command` as it is, unconfined, in `group`: what
     /// [`ExecutionBackend::run`] does once the command is confined.
     pub fn run_in(group: process::Group, command: &Command) -> Result<Completed, ExecError> {
+        Self::run_held(group, command, None)
+    }
+
+    /// [`run_in`](Self::run_in), telling `held` the process group the
+    /// command starts in when it has one of its own.
+    fn run_held(
+        group: process::Group,
+        command: &Command,
+        held: Option<&Held>,
+    ) -> Result<Completed, ExecError> {
         let program = process::resolve(&command.program).map_err(|message| ExecError::Start {
             program: command.program.clone(),
             message,
         })?;
-        process::run_in_with_secret(
+        process::run_in_reporting(
             group,
             &program,
             &command.args,
@@ -822,6 +907,15 @@ impl LocalBackend {
                 stderr: process::STDERR_LIMIT,
                 cpu_seconds: command.cpu_seconds,
                 data_bytes: command.data_bytes,
+            },
+            &|group, started| {
+                if let Some(held) = held {
+                    if started {
+                        held.started(group);
+                    } else {
+                        held.ended(group);
+                    }
+                }
             },
         )
     }

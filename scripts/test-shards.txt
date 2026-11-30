@@ -51,6 +51,7 @@ test epic_run
 test entry_point
 test examples
 test exec_private_state
+test keychain_reach
 test late_links
 test macos_turn_home
 test second_mounts
@@ -59,6 +60,7 @@ test exec_caches
 test exec_network
 test exec_scratch
 test exec_network_fds
+test exec_network_macos
 test exec_network_relist
 test exec_network_syn_drop
 test exec_limits
@@ -89,6 +91,8 @@ test shell_env
 test state_cli
 test console_cli
 test console_shell
+test deno_runtime
+test deno_confined
 test turn_workspace
 test sandbox_registry
 test worktree_step

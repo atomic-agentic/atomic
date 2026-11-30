@@ -1,0 +1,1 @@
+deno-cache-contained|crates/atomic-core/src/deno/child.rs|inside(&path, &self.packages, "the package cache")|Ok::<_, JsErrorBox>(path) /* CONTROL_OFF */|-p atomic-agentic-core --lib -- deno::tests::a_package_cache_file_that_leads_outside_the_cache_is_refused

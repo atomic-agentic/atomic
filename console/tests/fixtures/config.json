@@ -1,0 +1,15 @@
+{
+  "project": "/home/dev/work/tickets",
+  "profile": null,
+  "profiles": ["ci"],
+  "settings": [
+    { "setting": "model.base_url", "value": "http://***@127.0.0.1:9/v1", "source": "environment variable ATOMIC_MODEL_BASE_URL" },
+    { "setting": "model.name", "value": "fixture-model", "source": "environment variable ATOMIC_MODEL" },
+    { "setting": "model.api_key_env", "value": "CONSOLE_API_TEST_KEY", "source": "environment variable ATOMIC_MODEL_API_KEY_ENV" },
+    { "setting": "runner", "value": "local", "source": "default" },
+    { "setting": "exec.connections_per_command", "value": 3, "source": "/home/dev/work/tickets/atomic.ci.yaml:2" },
+    { "setting": "backend_wait", "value": 30, "source": "/home/dev/work/tickets/atomic.yaml:4" },
+    { "setting": "executor_id", "value": null, "source": "flag --executor-id" }
+  ],
+  "notes": ["profile ci selected by --profile"]
+}

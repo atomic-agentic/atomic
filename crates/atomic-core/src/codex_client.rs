@@ -20,8 +20,8 @@
 //! cap, by `-c` or in the Codex home's `config.toml`, whichever is less),
 //! how often each mention was used
 //! (`mention_usage.json`, rewritten under `mention_usage.lock` through a
-//! temporary `.tmp*` file beside it, which atoms' commands are denied by
-//! pattern), a
+//! temporary `.tmp*` file beside it; Linux matches these files as each
+//! command starts), a
 //! marker for each thread it opens (`tui-thread-reference-capabilities/`), a
 //! cache of the model a thread returns to (`tui-luna-reserve/`), its
 //! visualization viewers (`visualization-viewers/`) and, on an app-server
@@ -325,20 +325,20 @@ pub const HISTORY_MAX_BYTES: usize = 1024 * 1024;
 /// `-c history.max_bytes=` among `overrides`, else in the Codex home's
 /// `config.toml`. `None` when neither sets a positive one, which Codex reads
 /// as no cap, or what is set cannot be read: atomic's cap then holds alone.
-fn persons_history_cap(overrides: &[String], codex_home: &Path) -> Option<usize> {
-    let flagged = overrides.iter().rev().find_map(|o| {
-        let (key, value) = o.split_once('=')?;
-        (key.trim() == "history.max_bytes").then(|| value.trim().parse::<usize>().ok())
-    });
-    let set = match flagged {
-        Some(value) => value,
-        None => std::fs::read_to_string(codex_home.join("config.toml"))
-            .ok()
-            .and_then(|text| text.parse::<toml::Table>().ok())
-            .and_then(|config| config.get("history")?.get("max_bytes")?.as_integer())
-            .and_then(|n| usize::try_from(n).ok()),
-    };
-    set.filter(|n| *n > 0)
+fn persons_history_cap(
+    overrides: &codex_utils_cli::CliConfigOverrides,
+    codex_home: &Path,
+) -> Option<usize> {
+    let mut config = std::fs::read_to_string(codex_home.join("config.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .map(codex_config::TomlValue::Table)
+        .unwrap_or_else(|| codex_config::TomlValue::Table(Default::default()));
+    let overrides = overrides.parse_overrides().ok()?;
+    let layer = codex_config::build_cli_overrides_layer(&overrides);
+    codex_config::merge_toml_values(&mut config, &layer);
+    let cap = config.get("history")?.get("max_bytes")?.as_integer()?;
+    usize::try_from(cap).ok().filter(|n| *n > 0)
 }
 
 /// The client's settings: the person's root `-c` overrides first, then the
@@ -368,7 +368,7 @@ fn client_cli(
         .config_overrides
         .raw_overrides
         .splice(0..0, config_overrides.raw_overrides);
-    let persons = persons_history_cap(&inner.config_overrides.raw_overrides, codex_home);
+    let persons = persons_history_cap(&inner.config_overrides, codex_home);
     // `scripts/controls/codex-client-history-persons-cap.row` switches this off.
     let history_cap = persons.unwrap_or(HISTORY_MAX_BYTES).min(HISTORY_MAX_BYTES);
     let atomic = [
@@ -474,6 +474,24 @@ mod tests {
             ),
             "history.max_bytes=1000"
         );
+        for args in [
+            vec!["-c", "history.max_bytes=1_024"],
+            vec!["-c", "history={max_bytes=1024}"],
+            vec![
+                "-c",
+                "history.max_bytes=9",
+                "-c",
+                "history={max_bytes=1024}",
+            ],
+            vec![
+                "-c",
+                "history={max_bytes=9}",
+                "-c",
+                "history.max_bytes=1_024",
+            ],
+        ] {
+            assert_eq!(cap(&args, none), "history.max_bytes=1024", "{args:?}");
+        }
         for kept in ["0", "5000000", "lots"] {
             let set = format!("history.max_bytes={kept}");
             assert_eq!(
