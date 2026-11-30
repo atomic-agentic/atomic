@@ -103,6 +103,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+mod bridge;
 mod relay;
 
 pub use relay::{CONNECT_TIMEOUT, DEFAULT_CONNECTIONS_PER_COMMAND, MAX_CONNECTIONS_PER_COMMAND};
@@ -537,6 +538,46 @@ struct Leased {
     _running: Arc<Running>,
 }
 
+/// A command's [`Lease`], held for it by a backend: the same hold, which
+/// needs to know nothing of where the command runs.
+pub(crate) struct Leasing {
+    pub(crate) _lease: Lease,
+}
+
+impl atomic_exec::Holds for Leasing {}
+
+/// What a command confined under Seatbelt holds while it runs: its bridge,
+/// told the process group the command starts in, and its lease on the
+/// proxy, given up after the bridge has stopped.
+pub(crate) struct Bridged {
+    bridge: bridge::Bridge,
+    _lease: Lease,
+}
+
+impl atomic_exec::Holds for Bridged {
+    fn started(&self, group: u32) {
+        self.bridge.started(group);
+    }
+}
+
+/// How a bridge tells which process holds a connection: from the kernel's
+/// own tables on macOS, the only system a command runs under Seatbelt.
+/// Elsewhere nothing is attributed, so every connection is refused.
+fn seatbelt_attribution() -> bridge::Attribute {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(bridge::attribution::held)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(|_, _, _| {
+            Err(std::io::Error::other(
+                "atomic attributes bridge connections on macOS only",
+            ))
+        })
+    }
+}
+
 /// A token for one command's bridge to open its connections with: 32 random
 /// bytes, in hexadecimal.
 fn token() -> anyhow::Result<String> {
@@ -761,6 +802,78 @@ impl Proxies {
             _running: running,
         });
         Ok((prepared, lease))
+    }
+
+    /// For a command confined under Seatbelt, which has no network
+    /// namespace and no sandbox helper's bridge: [`prepare`](Self::prepare),
+    /// with a bridge of the command's own in front of the relay. The
+    /// command's environment names the bridge wherever the proxy's names the
+    /// relay, and holds no token: the bridge adds it. The sandbox context
+    /// lets the command reach the bridge's port alone, with no local
+    /// binding and no Unix socket. Refused when the proxy prepared anything
+    /// else. Called from a blocking thread, never from inside an async task.
+    pub(crate) fn prepare_bridged(
+        &self,
+        hosts: &[String],
+        loopback: &[String],
+        env: HashMap<String, String>,
+    ) -> anyhow::Result<(
+        HashMap<String, String>,
+        codex_network_proxy::ManagedNetworkSandboxContext,
+        Arc<Bridged>,
+    )> {
+        self.prepare_bridged_with(hosts, loopback, env, seatbelt_attribution())
+    }
+
+    /// [`prepare_bridged`](Self::prepare_bridged), with `attribute` to tell
+    /// whose a connection is.
+    fn prepare_bridged_with(
+        &self,
+        hosts: &[String],
+        loopback: &[String],
+        env: HashMap<String, String>,
+        attribute: bridge::Attribute,
+    ) -> anyhow::Result<(
+        HashMap<String, String>,
+        codex_network_proxy::ManagedNetworkSandboxContext,
+        Arc<Bridged>,
+    )> {
+        let (prepared, lease) = self.prepare(hosts, loopback, env)?;
+        let context = &prepared.sandbox_context;
+        anyhow::ensure!(
+            !context.allow_local_binding
+                && context.allow_unix_sockets.is_empty()
+                && !context.dangerously_allow_all_unix_sockets,
+            "the proxy would let the command bind or reach local sockets"
+        );
+        let [relay_port] = context.loopback_ports[..] else {
+            anyhow::bail!(
+                "the proxy routes the command to the ports {:?}, not only its relay's",
+                context.loopback_ports
+            );
+        };
+        let relay = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, relay_port));
+        let token = prepared
+            .env
+            .get(codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY)
+            .cloned()
+            .unwrap_or_default();
+        let bridge = runtime()?.block_on(bridge::Bridge::start(relay, token, attribute))?;
+        let (env, _token) = bridge::bridged_env(prepared.env, relay, bridge.addr())?;
+        let context = codex_network_proxy::ManagedNetworkSandboxContext {
+            loopback_ports: vec![bridge.addr().port()],
+            allow_local_binding: false,
+            allow_unix_sockets: Vec::new(),
+            dangerously_allow_all_unix_sockets: false,
+        };
+        Ok((
+            env,
+            context,
+            Arc::new(Bridged {
+                bridge,
+                _lease: lease,
+            }),
+        ))
     }
 
     /// This machine's addresses now, or, in a test that set them, the

@@ -570,8 +570,12 @@ suite shows such a command cannot read a project's database or write a gate
 decision into it, cannot read the operator credential store, a ChatGPT
 sign-in, another project's database or a key in your home directory, and
 cannot open a socket or a network connection. A command whose atom declares
-hosts is refused on macOS for now: there atomic cannot yet tell its
-connections from another command's, so it gives it no proxy. On Windows,
+hosts reaches them on macOS through a bridge of its own in front of the
+proxy, which passes on only its own processes' connections (see
+[atom files](atom-files.md#network-access)); the macOS sandbox suite shows it
+fetches from the host it is given, is refused another, opens no connection
+of its own and holds no proxy token, and that its bridge closes a
+connection from a process outside the command. On Windows,
 atomic refuses standalone exec commands. Both platforms refuse credentialed
 gate decisions.
 

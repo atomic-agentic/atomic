@@ -1362,6 +1362,34 @@ pub fn run_in_with_secret(
     stdin: &[u8],
     limits: Limits,
 ) -> Result<Completed, ExecError> {
+    run_in_reporting(
+        group,
+        program,
+        args,
+        cwd,
+        env,
+        secret,
+        stdin,
+        limits,
+        &|_| {},
+    )
+}
+
+/// [`run_in_with_secret`], calling `started` with the child's process id
+/// once it has started, when `group` is [`Group::Own`]: the id of the
+/// process group it leads.
+#[allow(clippy::too_many_arguments)]
+pub fn run_in_reporting(
+    group: Group,
+    program: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    secret: &crate::SecretEnv,
+    stdin: &[u8],
+    limits: Limits,
+    started: &dyn Fn(u32),
+) -> Result<Completed, ExecError> {
     let name = program.display().to_string();
     #[cfg(unix)]
     let cpu = checked_rlimit(&name, "CPU", limits.cpu_seconds, 1)?;
@@ -1500,6 +1528,9 @@ pub fn run_in_with_secret(
     let own = (group != Group::Inherit).then(|| child.id());
     running.extend(own);
     drop(running);
+    if let Some(own) = own {
+        started(own);
+    }
     let done = finish(child, &name, stdin, limits, own);
     if let Some(own) = own {
         RUNNING

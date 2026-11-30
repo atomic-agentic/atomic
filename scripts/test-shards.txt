@@ -57,6 +57,7 @@ test exec_caches
 test exec_network
 test exec_scratch
 test exec_network_fds
+test exec_network_macos
 test exec_network_relist
 test exec_network_syn_drop
 test exec_limits

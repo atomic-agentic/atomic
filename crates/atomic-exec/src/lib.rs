@@ -283,7 +283,18 @@ pub trait Confine: Send + Sync {
 
 /// What a confined command needs while it runs (see
 /// [`Confine::confine_held`]): kept until it has ended, then dropped.
-pub type Held = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+pub type Held = std::sync::Arc<dyn Holds>;
+
+/// What a [`Held`] is: kept while its command runs, and told the process
+/// group the command started in, so that what serves the command can tell
+/// its processes from others. A backend that starts the command in a group
+/// of its own, or in that of a runner that runs it, says so once the group
+/// exists, and again for each runner it starts in place of one that ended.
+pub trait Holds: std::any::Any + Send + Sync {
+    /// The command, or the runner that runs it, started as the leader of
+    /// process group `group`.
+    fn started(&self, _group: u32) {}
+}
 
 /// How a command ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -795,8 +806,8 @@ impl ExecutionBackend for LocalBackend {
     /// Runs `command` under this backend's confinement, if it has one, in a
     /// process group of its own.
     fn run(&self, command: &Command) -> Result<Completed, ExecError> {
-        let (command, _held) = self.prepare(command)?;
-        Self::run_in(process::Group::Own, &command)
+        let (command, held) = self.prepare(command)?;
+        Self::run_held(process::Group::Own, &command, held.as_ref())
     }
 }
 
@@ -804,11 +815,21 @@ impl LocalBackend {
     /// Run `command` as it is, unconfined, in `group`: what
     /// [`ExecutionBackend::run`] does once the command is confined.
     pub fn run_in(group: process::Group, command: &Command) -> Result<Completed, ExecError> {
+        Self::run_held(group, command, None)
+    }
+
+    /// [`run_in`](Self::run_in), telling `held` the process group the
+    /// command starts in when it has one of its own.
+    fn run_held(
+        group: process::Group,
+        command: &Command,
+        held: Option<&Held>,
+    ) -> Result<Completed, ExecError> {
         let program = process::resolve(&command.program).map_err(|message| ExecError::Start {
             program: command.program.clone(),
             message,
         })?;
-        process::run_in_with_secret(
+        process::run_in_reporting(
             group,
             &program,
             &command.args,
@@ -822,6 +843,11 @@ impl LocalBackend {
                 stderr: process::STDERR_LIMIT,
                 cpu_seconds: command.cpu_seconds,
                 data_bytes: command.data_bytes,
+            },
+            &|group| {
+                if let Some(held) = held {
+                    held.started(group);
+                }
             },
         )
     }

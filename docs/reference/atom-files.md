@@ -317,9 +317,15 @@ Know what a listed host can get:
   and a shared host missing from the list is not caught. List exact names
   where you can.
 
-The rule is enforced on Linux only. On macOS an exec atom that declares hosts
-is refused for now, since its command, confined under Seatbelt, has no network
-at all; on Windows exec commands are refused.
+The rule is enforced on Linux and macOS. On macOS there is no network
+namespace: atomic runs a bridge of the command's own on this machine's
+loopback interface, in front of the same proxy, and the command's Seatbelt
+policy lets it connect to that bridge's port and nothing else. The bridge
+passes on only connections held by a process in the command's process group,
+which it reads from the kernel's tables for each connection; one held by any
+other process, including one that left the group, is closed. The policy also
+denies the command the security server, which would answer keychain queries
+for it. On Windows exec commands are refused.
 
 Only exec atoms declare network access at this version; a codex or lite atom
 that declares `network.allow` is refused, and its commands run with none.
