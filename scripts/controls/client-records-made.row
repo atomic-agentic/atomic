@@ -1,0 +1,1 @@
+client-records-made|crates/atomic-core/src/codex.rs|    make_client_records(codex_home)?;|    let _ = make_client_records; // CONTROL_OFF: what the client keeps is made only by the client|-p atomic-agentic --features sandbox-tests --test app_server_socket -- an_atoms_command_cannot_read_what_the_terminal_client_keeps
