@@ -8,7 +8,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 
 | Command | Purpose | Planned stage |
 | --- | --- | --- |
-| `atomic` | In a project, `atomic serve` with the local console; elsewhere, print help. Later, open the interactive coding client with the console beside it | v0.3 console, built; v0.5 interactive CLI |
+| `atomic` | In a project, `atomic serve` with the local console; on a terminal (Linux and macOS), Codex's terminal client too, in a project or in a directory with no manifest that is not too broad to work in; elsewhere, print help | v0.3 console, built; v0.5 interactive CLI |
 | `atomic exec "<prompt>"` | Run Codex's non-interactive mode on one prompt in the working directory, under session permissions, with Codex's own flags, output (`--json` for its event stream) and exit codes. See [one prompt with Codex](#one-prompt-with-codex) | v0.3, built (Linux and macOS) |
 | `atomic init` | Create a manifest and starter definitions | v0.1, built |
 | `atomic run <name-or-file> --input <file.json>` | Run an atom or workflow with typed input, by its name or by the path to its file | v0.1 |
@@ -349,7 +349,10 @@ revision it runs Codex's app-server inside the command, not attached to a
 running atomic's. Windows is refused.
 
 It works in the directory it is run in, or `--cd`, with or without a project
-manifest; its state is the project's, or the directory's outside one. It runs
+manifest; its state is the project's, or the directory's outside one. Outside
+a project it refuses a directory too broad to work in (`exec.too_broad`), and
+in one a project in the atomic home, as bare `atomic` does (see [the local
+console](#the-local-console)). It runs
 under **session permissions**:
 
 - **Writes** go only to the working directory and a temporary directory of the
@@ -360,7 +363,9 @@ under **session permissions**:
   `--sandbox read-only` writes nothing.
 - **Reads** reach everything else except what every atom's commands are
   denied: atomic's private state, its credential store and checkpoint keys,
-  your own atomic configuration, another atomic home's state, and the places
+  your own atomic configuration, another atomic home's state, the atomic
+  home's `scratch/`, where every project's atoms keep their scratch homes
+  and temporary directories, and the places
   in your home directory that hold credentials, shell startup files and
   history, and browser profiles. Codex's home is readable and never writable.
 - **No network** for commands, local sockets included, and **no approvals**:
@@ -559,7 +564,11 @@ its Timeline (`/timeline/?run=<id>`: the run's span, each step's and each
 turn's from its recorded start to its finish, each execution's start, and the
 steps a recovered execution reused from checkpoints, each drawn once, where
 the execution that ran it ran it; no link to a trace backend yet), its Work
-graph (`/graph/`: the items ready to claim, a search, and one item at
+graph (`/graph/`: the items ready to claim; a search, `/graph/?q=<phrase>`
+with `&status=<status>` for one state, through the same search as `atomic
+graph search` and with its default limit of 20, of committed titles,
+descriptions and released handoffs or an exact id, each item found shown with
+its matching excerpt as text and opening at `/graph/?item=<id>`; and one item at
 `/graph/?item=<id>` with its body, acceptance criteria, its checks (its close
 policy and structured criteria), blockers, edges, handoffs and notes, and who
 holds its lease) and its Goals (`/goals/`, one goal
@@ -804,7 +813,19 @@ project's console, bare `atomic` names it and its URL, and, on a terminal,
 prints a link that opens that console once, and exits; otherwise it serves the
 console alone, at the default address or a free port, saying so and naming the
 process, with a link of its own. `atomic serve` itself is refused then, as
-below. Outside a project, bare `atomic` prints help.
+below. Outside a project, bare `atomic` prints help, except on a terminal
+where it opens Codex's terminal client (below): in a directory with no
+manifest it then serves that directory as it would a project, its state kept
+under the atomic home for the directory as `atomic exec`'s is, with no
+workflows to run, and opens the client there, whose session works in that
+directory under the permissions below. It writes nothing of its own into the
+directory. It refuses, before it makes any state, a directory too broad to
+work in (`bare.too_broad`), resolved first so a link to one is refused too: a
+filesystem root, your home directory itself, the atomic home or anything in
+it, anything in a place atomic denies every atom's commands, such as
+`~/.ssh`, and a directory that holds your home, the atomic home or such a
+place, such as `/home`. In a project it refuses one in the atomic home, such
+as an atom's worktree, the same way.
 
 On Linux and macOS, when its standard input and standard output are both a
 terminal, bare `atomic` also opens Codex's terminal client, linked into atomic
@@ -880,12 +901,22 @@ Before the runtime recovers any run, atomic checks what the client starts
 with (its arguments and the configuration it loads), so that an error there
 is said before anything runs rather than ending the process once it does.
 
-Codex's client makes two calls of its own. As it starts it fetches an
-announcement from `raw.githubusercontent.com`, through the machine's proxy
-settings, which no setting turns off; with no network it waits at most two
-seconds and opens without one. Each new session also asks the model for a
-title, a second model call on the project's endpoint that atomic does not yet
-count in its usage records.
+Codex's client makes calls of its own besides the person's turns:
+
+- As it starts it fetches an announcement from `raw.githubusercontent.com`,
+  through the machine's proxy settings, which no setting turns off; with no
+  network it waits at most two seconds and opens without one.
+- To give a session a title it would ask the model on a hidden thread of its
+  own. That turn would be a model call on the project's endpoint that no
+  budget or usage record of atomic's counts, so atomic's server refuses the
+  thread and no title call is made. The session then has no name, and the
+  client shows its first prompt in its place; asked to rename it, the client
+  suggests none. It asks again with each prompt while the session has no
+  name, each time refused before any model is called.
+- To recap a session, after a while away and then every few turns, or for
+  `/recap`, it would ask the model on another hidden thread. atomic's server
+  refuses that thread too, so no recap call is made, and `/recap` says it
+  could not make one.
 
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,
