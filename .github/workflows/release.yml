@@ -29,7 +29,9 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           repo="repos/${GITHUB_REPOSITORY}"
-          gh api -H "Accept: application/vnd.github.raw+json" "$repo/contents/scripts/macos-release-smoke.py?ref=$GITHUB_SHA" > scripts/macos-release-smoke.py
+          for script in macos-release-smoke.py release-exec-smoke.py; do
+            gh api -H "Accept: application/vnd.github.raw+json" "$repo/contents/scripts/$script?ref=$GITHUB_SHA" > "scripts/$script"
+          done
           gh api "$repo/actions/runs/$SOURCE_RUN" | jq -e \
             --arg sha "$SOURCE_SHA" --arg branch "$SOURCE_BRANCH" \
             '.head_sha == $sha and .head_branch == $branch and .path == ".github/workflows/release.yml" and .event == "workflow_dispatch" and .conclusion == "success"'
