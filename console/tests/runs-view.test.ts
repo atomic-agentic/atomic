@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { executionRows, startedText, statusTone, stepRows, stepsTotal, usageText } from '../src/lib/runs-view.ts';
+import { executionRows, runPath, startedText, statusTone, stepRows, stepsTotal, usageText } from '../src/lib/runs-view.ts';
 import type { RunShown } from '../src/lib/runs-view.ts';
 
 // In the shape `atomic runs show --json` prints; crates/atomic's tests check
@@ -41,4 +41,10 @@ test('statuses and times read plainly', () => {
   assert.equal(statusTone('unfinished'), 'blue');
   assert.equal(statusTone('parked'), 'amber');
   assert.equal(startedText(null), '—');
+});
+
+test("a run's id is asked for as itself, and one no run has is not asked for", () => {
+  assert.equal(runPath('shown-1'), '/api/v0/runs/shown-1');
+  assert.equal(runPath('a:b/c'), '/api/v0/runs/a%3Ab%2Fc');
+  for (const id of ['', '.', '..']) assert.equal(runPath(id), null, id);
 });

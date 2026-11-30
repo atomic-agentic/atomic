@@ -37,10 +37,6 @@
 //! own atomic may hold: a test build reads its default from
 //! `ATOMIC_TEST_CONSOLE_DEFAULT_ADDR`, and each test gives its own free port.
 
-// The read API's test needs operator credentials, which only Linux keeps
-// for now, so on other platforms the helpers only it uses are unused.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -819,8 +815,10 @@ fn bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere() {
     let html = String::from_utf8_lossy(&page.body);
     assert!(!html.contains("Sample data"), "{html}");
     assert!(html.contains("client=\"only\""), "{html}");
-    // So do the Overview and the Runs screens.
-    for path in ["/", "/runs/"] {
+    // So do the Overview, the Runs screen and the step timeline, which
+    // takes the place of the sample Traces screen.
+    assert_eq!(get(addr, "/traces/").status, 404);
+    for path in ["/", "/runs/", "/timeline/"] {
         let page = get(addr, path);
         assert_eq!(page.status, 200, "{path}");
         let html = String::from_utf8_lossy(&page.body);
@@ -2353,8 +2351,7 @@ fn api_get(browser: &Browser, path: &str) -> (u16, Option<String>, serde_json::V
     (response.status, etag, doc)
 }
 
-// Its fixture enrolls an operator, whose credential store only Linux opens.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     let dir = scratch("api");

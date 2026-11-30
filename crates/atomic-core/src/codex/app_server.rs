@@ -92,14 +92,22 @@ const SERVER_STOPPED: &str = "Codex's app-server stopped while the turn ran";
 /// Why a turn ends when its thread stops under it.
 const THREAD_STOPPED: &str = "the Codex thread stopped while the turn ran";
 
-/// One app-server for one Codex home and sign-in, hosted on the runtime
-/// that started it. It stops with that runtime; stopping it sooner, and
-/// atomic's own signal handling around it, are left to the process's
-/// shutdown (the server is started without signal handlers of its own).
+/// One app-server for one Codex home and sign-in, on a runtime of its own
+/// ([`ServerRuntime`]), with every task it spawns. It stops when atomic
+/// stops it ([`stop_servers`], at atomic's own shutdown), or when the
+/// runtime that started it ends, as a test's does; it has no signal
+/// handlers of its own, so atomic keeps its own handling of SIGINT, SIGTERM
+/// and SIGHUP.
 pub(super) struct Hosted {
+    /// The real socket, in Codex's own socket directory.
     socket: PathBuf,
+    /// Where the socket is advertised by its own name,
+    /// `app-server-<pid>-<n>.sock`: a link to [`Hosted::socket`], or on
+    /// Windows the socket itself.
+    advertised: PathBuf,
     host: Arc<AtomHost>,
     server: tokio::task::JoinHandle<std::io::Result<AppServerExit>>,
+    runtime: Arc<ServerRuntime>,
     /// atomic's `atomic` MCP server for this server's threads, started with
     /// it, on the same runtime, or why it did not start: then only a thread
     /// given atomic tools fails, and the server is not tried again while
@@ -112,6 +120,129 @@ pub(super) struct Hosted {
 type ServerKey = (PathBuf, Option<PathBuf>);
 
 static SERVERS: Mutex<Option<HashMap<ServerKey, Arc<Hosted>>>> = Mutex::new(None);
+
+/// The runtime one hosted server runs on, and nothing else: a thread of
+/// its own runs it until the server is stopped, then shuts it down, which
+/// ends every task the server spawned (its listener, its connections, its
+/// threads' work), however long they would otherwise run.
+struct ServerRuntime {
+    handle: tokio::runtime::Handle,
+    /// Asks the runtime's thread to shut the runtime down. Dropped unsent,
+    /// it asks the same.
+    stop: Mutex<Option<oneshot::Sender<()>>>,
+    /// The runtime's thread, which ends once the runtime is shut down.
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ServerRuntime {
+    /// A new runtime, on a thread named for server `n`.
+    async fn start(n: u64) -> anyhow::Result<Arc<Self>> {
+        let (handle_tx, handle_rx) = oneshot::channel();
+        let (stop, stopped) = oneshot::channel::<()>();
+        // Codex's own entry point gives its futures this much stack.
+        const STACK: usize = 16 * 1024 * 1024;
+        let thread = std::thread::Builder::new()
+            .name(format!("codex-app-server-{n}"))
+            .stack_size(STACK)
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .thread_name(format!("codex-app-server-{n}"))
+                    .thread_stack_size(STACK)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => {
+                        let _ = handle_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if handle_tx.send(Ok(runtime.handle().clone())).is_err() {
+                    return;
+                }
+                // Sent or dropped, either way the server is to stop.
+                let _ = runtime.block_on(stopped);
+                runtime.shutdown_timeout(STOP_PATIENCE);
+            })
+            .context("start the app-server's runtime")?;
+        let handle = handle_rx
+            .await
+            .context("the app-server's runtime did not start")?
+            .context("build the app-server's runtime")?;
+        Ok(Arc::new(Self {
+            handle,
+            stop: Mutex::new(Some(stop)),
+            thread: Mutex::new(Some(thread)),
+        }))
+    }
+
+    /// Ask the runtime to shut down, without waiting for it.
+    fn request_stop(&self) {
+        // `scripts/controls/hosted-runtime-stopped.row` switches this off.
+        let stop = self.stop.lock().expect("server stop").take();
+        if let Some(stop) = stop {
+            let _ = stop.send(());
+        }
+    }
+
+    /// Shut it down and wait, at most `patience`, for its thread to end:
+    /// whether it did. Nothing is left waiting on the thread when it does
+    /// not, so a runtime this is called on can still shut down.
+    async fn stop(&self, patience: Duration) -> bool {
+        self.request_stop();
+        let until = tokio::time::Instant::now() + patience;
+        loop {
+            {
+                let mut thread = self.thread.lock().expect("server thread");
+                match thread.as_ref() {
+                    // Joined already, by an earlier stop.
+                    None => return true,
+                    Some(running) if running.is_finished() => {
+                        return thread.take().is_some_and(|ended| ended.join().is_ok());
+                    }
+                    Some(_) => {}
+                }
+            }
+            if tokio::time::Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// Asks a server's runtime to stop when it is dropped: held by a task on
+/// the runtime that started the server, so that the server ends with that
+/// runtime, as it did when it ran there.
+struct StopWith(Arc<ServerRuntime>);
+
+impl Drop for StopWith {
+    fn drop(&mut self) {
+        self.0.request_stop();
+    }
+}
+
+/// Stop every app-server this process hosts, each with every task it
+/// spawned, giving each `patience`, and remove its socket and the links
+/// that name it: its own, `app-server-<pid>-<n>.sock`, and the project's
+/// [`APP_SERVER_LINK`] where it names that server. For atomic's own
+/// shutdown, once its steps have stopped; a turn that starts later starts a
+/// server again. Returns how many did not stop within `patience`.
+pub async fn stop_servers(patience: Duration) -> usize {
+    let servers: Vec<Arc<Hosted>> = SERVERS
+        .lock()
+        .expect("hosted servers")
+        .as_mut()
+        .map(|servers| servers.drain().map(|(_, server)| server).collect())
+        .unwrap_or_default();
+    let mut late = 0;
+    for server in servers {
+        if !server.stop(patience).await {
+            late += 1;
+        }
+    }
+    late
+}
 
 /// Held, for one key, while its server is looked up and, if need be,
 /// started: two turns never start two servers for one home, and a start
@@ -262,7 +393,7 @@ fn publish(dir: &Path, hosted: &Arc<Hosted>) {
     let running = named
         .as_ref()
         .and_then(Weak::upgrade)
-        .is_some_and(|h| !h.server.is_finished());
+        .is_some_and(|h| h.running());
     if running {
         return;
     }
@@ -1130,7 +1261,7 @@ impl Hosted {
             publish(plan.socket_dir, &running);
             return Ok(running);
         }
-        let started = Arc::new(Self::start(&plan).await?);
+        let started = Self::start_on_own_runtime(&plan).await?;
         SERVERS
             .lock()
             .expect("hosted servers")
@@ -1140,8 +1271,74 @@ impl Hosted {
         Ok(started)
     }
 
-    async fn start(plan: &ServerPlan<'_>) -> anyhow::Result<Self> {
+    /// A server for `plan`, started on a runtime of its own: everything it
+    /// starts as it starts (its authentication, its environments, atomic's
+    /// MCP server, the app-server itself) runs there, and stops with it. It
+    /// stops, too, when the runtime this is called on ends.
+    async fn start_on_own_runtime(plan: &ServerPlan<'_>) -> anyhow::Result<Arc<Self>> {
         let n = STARTED.fetch_add(1, Ordering::Relaxed);
+        let runtime = ServerRuntime::start(n).await?;
+        let owned = OwnedPlan::of(plan);
+        let on = Arc::clone(&runtime);
+        let started = runtime
+            .handle
+            .spawn(async move { Self::start(&owned.plan(), n, on).await })
+            .await;
+        let started = match started {
+            Ok(Ok(started)) => Arc::new(started),
+            Ok(Err(e)) => {
+                runtime.stop(STOP_PATIENCE).await;
+                return Err(e);
+            }
+            Err(e) => {
+                runtime.stop(STOP_PATIENCE).await;
+                bail!("Codex's app-server did not start: {e}");
+            }
+        };
+        let with = StopWith(Arc::clone(&runtime));
+        tokio::spawn(async move {
+            let _with = with;
+            std::future::pending::<()>().await;
+        });
+        Ok(started)
+    }
+
+    /// Stop this server, with every task it spawned, giving it `patience`,
+    /// and remove its socket and every link this process made to it:
+    /// whether it stopped in time. What is removed is only what still names
+    /// this server; whatever cannot be removed is said.
+    async fn stop(&self, patience: Duration) -> bool {
+        let stopped = self.runtime.stop(patience).await;
+        // `scripts/controls/hosted-socket-removed.row` switches this off.
+        self.forget_files();
+        stopped
+    }
+
+    /// Remove the project links that name this server, its own link and
+    /// its socket.
+    fn forget_files(&self) {
+        {
+            let mut advertised = ADVERTISED.lock().expect("advertised servers");
+            for (dir, named) in advertised.iter_mut().flatten() {
+                if named
+                    .as_ref()
+                    .is_some_and(|named| std::ptr::eq(named.as_ptr(), self))
+                {
+                    *named = None;
+                    remove_link_to(&dir.join(APP_SERVER_LINK), &self.socket);
+                }
+            }
+        }
+        #[cfg(unix)]
+        remove_link_to(&self.advertised, &self.socket);
+        remove_socket(&self.socket);
+    }
+
+    async fn start(
+        plan: &ServerPlan<'_>,
+        n: u64,
+        runtime: Arc<ServerRuntime>,
+    ) -> anyhow::Result<Self> {
         let home = plan.records.unwrap_or(plan.codex_home);
         // The socket's link sits in the project's state directory, which no
         // denial walks: the real socket it points at is in the directory
@@ -1261,6 +1458,7 @@ impl Hosted {
         // On Windows the advertised path is the socket, which Windows's
         // `read_link` reads as a reparse point of a kind it does not know.
         // `scripts/controls/hosted-socket-real.row` switches this off.
+        let advertised = socket.clone();
         #[cfg(unix)]
         let socket = match std::fs::read_link(&socket) {
             Ok(real) => socket_dir.join(real),
@@ -1276,8 +1474,10 @@ impl Hosted {
         };
         Ok(Self {
             socket,
+            advertised,
             host,
             server,
+            runtime,
             atomic_mcp,
         })
     }
@@ -1578,6 +1778,94 @@ fn server_overrides(config: &Config) -> codex_utils_cli::CliConfigOverrides {
         ));
     }
     codex_utils_cli::CliConfigOverrides { raw_overrides }
+}
+
+/// Remove the link `link` if it still names `socket`: one that names
+/// another, or is no link, is another's, and stays.
+fn remove_link_to(link: &Path, socket: &Path) {
+    let Ok(target) = std::fs::read_link(link) else {
+        return;
+    };
+    let target = link
+        .parent()
+        .map_or(target.clone(), |dir| dir.join(&target));
+    if target != socket {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(link)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::log_line!(
+            "atomic: warning: cannot remove the app-server's link {}: {e}",
+            link.display()
+        );
+    }
+}
+
+/// Remove the stopped server's socket, if a socket is still there.
+fn remove_socket(socket: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(socket) {
+            Ok(meta) if meta.file_type().is_socket() => {}
+            _ => return,
+        }
+    }
+    if let Err(e) = std::fs::remove_file(socket)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::log_line!(
+            "atomic: warning: cannot remove the app-server's socket {}: {e}",
+            socket.display()
+        );
+    }
+}
+
+/// A [`ServerPlan`] owned, for a server started on a runtime of its own.
+struct OwnedPlan {
+    paths: CodexPaths,
+    codex_home: PathBuf,
+    records: Option<PathBuf>,
+    endpoint: ModelEndpoint,
+    instructions: Arc<dyn UserInstructionsProvider>,
+    socket_dir: PathBuf,
+    guard: StateGuard,
+    project: Option<PathBuf>,
+    denied: Vec<PathBuf>,
+    windows_sockets_in: PathBuf,
+}
+
+impl OwnedPlan {
+    fn of(plan: &ServerPlan<'_>) -> Self {
+        Self {
+            paths: plan.paths.clone(),
+            codex_home: plan.codex_home.to_owned(),
+            records: plan.records.map(Path::to_owned),
+            endpoint: plan.endpoint.clone(),
+            instructions: Arc::clone(&plan.instructions),
+            socket_dir: plan.socket_dir.to_owned(),
+            guard: plan.guard.clone(),
+            project: plan.project.map(Path::to_owned),
+            denied: plan.denied.to_vec(),
+            windows_sockets_in: plan.windows_sockets_in.to_owned(),
+        }
+    }
+
+    fn plan(&self) -> ServerPlan<'_> {
+        ServerPlan {
+            paths: &self.paths,
+            codex_home: &self.codex_home,
+            records: self.records.as_deref(),
+            endpoint: &self.endpoint,
+            instructions: Arc::clone(&self.instructions),
+            socket_dir: &self.socket_dir,
+            guard: &self.guard,
+            project: self.project.as_deref(),
+            denied: &self.denied,
+            windows_sockets_in: &self.windows_sockets_in,
+        }
+    }
 }
 
 /// Why a server is not started when atomic cannot tell whether a stale
@@ -2847,6 +3135,151 @@ mod tests {
                 "a server with no MCP server was used again"
             );
             first.server.abort();
+        });
+    }
+
+    /// Stopping a server ends every task it spawned: a client's connection
+    /// to it closes, nothing answers at its socket any more, and its socket,
+    /// its own link and the project's link that names it are gone, while a
+    /// link that names another server stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_server_leaves_no_task_or_socket_behind() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("stopped");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            advertise_app_server(&home);
+            let server = hosted(&home, &model).await;
+            let project_link = home.join(APP_SERVER_LINK);
+            assert_eq!(
+                std::fs::read_link(&project_link).expect("the project's link"),
+                server.socket
+            );
+            assert!(std::fs::symlink_metadata(&server.advertised).is_ok());
+            let client = Client::connect(&server.socket, Answers::Refuse)
+                .await
+                .expect("a client");
+            client
+                .request("thread/loaded/list", json!({}))
+                .await
+                .expect("an answer while it runs");
+            let other = home.join("another-link.sock");
+            std::os::unix::fs::symlink(home.join("elsewhere.sock"), &other).expect("a link");
+
+            assert!(
+                server.stop(STOP_PATIENCE).await,
+                "the server stopped in time"
+            );
+            assert!(server.server.is_finished(), "the server's task ended");
+            assert!(!server.running());
+            let asked = client.request("thread/loaded/list", json!({})).await;
+            assert!(
+                asked.is_err(),
+                "the connection outlived the server: {asked:?}"
+            );
+            let connected = codex_uds::UnixStream::connect(&server.socket).await;
+            assert!(connected.is_err(), "something answers at the socket");
+            for gone in [&server.socket, &server.advertised, &project_link] {
+                assert!(
+                    matches!(
+                        std::fs::symlink_metadata(gone),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    ),
+                    "{} is still there",
+                    gone.display()
+                );
+            }
+            assert!(
+                std::fs::symlink_metadata(&other).is_ok(),
+                "another's link was removed"
+            );
+            let again = hosted(&home, &model).await;
+            assert!(
+                !Arc::ptr_eq(&again, &server),
+                "a stopped server was used again"
+            );
+            assert!(again.stop(STOP_PATIENCE).await);
+        });
+    }
+
+    /// Stopping removes a link only while it names the stopped server's
+    /// socket, and the socket only while it is one: a directory where a link
+    /// was, a link to another socket, a link in a directory atomic may not
+    /// change, and a file that is no socket all stay.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_removes_only_what_names_its_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("forget");
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let socket = dir.join("server.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+        let not_a_link = dir.join("not-a-link");
+        std::fs::create_dir(&not_a_link).expect("a directory");
+        remove_link_to(&not_a_link, &socket);
+        assert!(not_a_link.is_dir(), "a directory was taken for a link");
+        let other = dir.join("other");
+        std::os::unix::fs::symlink(dir.join("elsewhere.sock"), &other).expect("a link");
+        remove_link_to(&other, &socket);
+        assert!(
+            std::fs::symlink_metadata(&other).is_ok(),
+            "another's link was removed"
+        );
+        let locked = dir.join("locked");
+        std::fs::create_dir(&locked).expect("a directory");
+        let held = locked.join("app-server.sock");
+        std::os::unix::fs::symlink(&socket, &held).expect("a link");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("mode");
+        remove_link_to(&held, &socket);
+        let kept = std::fs::symlink_metadata(&held).is_ok();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        assert!(kept, "a link atomic may not remove was removed");
+        let named = dir.join("named");
+        std::os::unix::fs::symlink("server.sock", &named).expect("a relative link");
+        remove_link_to(&named, &socket);
+        assert!(
+            std::fs::symlink_metadata(&named).is_err(),
+            "the link naming it stayed"
+        );
+        let file = dir.join("file.sock");
+        std::fs::write(&file, "no socket").expect("a file");
+        remove_socket(&file);
+        assert!(file.is_file(), "a file that is no socket was removed");
+        remove_socket(&socket);
+        assert!(
+            std::fs::symlink_metadata(&socket).is_err(),
+            "the socket stayed"
+        );
+    }
+
+    /// A server stops when the runtime that started it ends, as it did when
+    /// it ran on that runtime: nothing answers at its socket afterwards.
+    #[test]
+    fn a_server_stops_with_the_runtime_that_started_it() {
+        let home = scratch("stops-with");
+        let started = Arc::new(Mutex::new(None));
+        let keep = Arc::clone(&started);
+        crate::testing::on_codex_runtime(async move {
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            *keep.lock().expect("started") =
+                Some((hosted.socket.clone(), Arc::clone(&hosted.runtime)));
+        });
+        let (socket, runtime) = started.lock().expect("started").take().expect("a server");
+        let thread = runtime.thread.lock().expect("server thread").take();
+        let thread = thread.expect("its thread");
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !thread.is_finished() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the server's runtime ran on after the runtime that started it"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        thread.join().expect("its thread ended");
+        crate::testing::on_codex_runtime(async move {
+            let connected = codex_uds::UnixStream::connect(&socket).await;
+            assert!(connected.is_err(), "something answers at the socket");
         });
     }
 
