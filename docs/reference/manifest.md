@@ -154,7 +154,9 @@ of a script must match `lock`, taken from the manifest's directory (for
 `.atomic/atomic.yaml`, inside `.atomic/`): a package the lockfile does not pin
 cannot be loaded, whether it is imported as `npm:`, by a `file:` URL or a path
 into the package cache, or with `require()`, though a script may still read
-the package cache's files as data. `allow_packages` governs only the
+the package cache's files as data. `allow_packages` is a supply-chain policy on what the
+project imports, not a boundary against a hostile script: that is what the
+script's declaration and its sandbox are for. `allow_packages` governs only the
 project's direct imports: what an allowed package imports is its own
 business, and a `require()` of a package's file by its path is held to the
 lockfile but not to the list, since `require()` does not say which module

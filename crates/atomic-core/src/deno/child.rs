@@ -655,7 +655,9 @@ const SCHEMES: [&str; 3] = ["file", "npm", "node"];
 /// `<registry>/<name>/<version>/`, so a path into the cache is mapped back
 /// to its package, which the lockfile's npm resolution must hold, however
 /// the path was reached: an `npm:` specifier, a `file:` URL, a relative
-/// path or `require()` of an absolute one.
+/// path or `require()` of an absolute one. Callers map the file's real
+/// path, where its links lead, so the package checked is the one whose
+/// file is loaded.
 #[derive(Clone)]
 struct Pins {
     rf: Arc<ResolverFactory<Sys>>,
@@ -733,6 +735,12 @@ pub(crate) fn url_path(specifier: &Url) -> Result<std::path::PathBuf, JsErrorBox
     specifier
         .to_file_path()
         .map_err(|()| JsErrorBox::generic(format!("atomic: not a file path: {specifier}")))
+}
+
+/// The `file:` URL of `path`, an absolute path.
+fn file_url(path: &Path) -> Result<Url, JsErrorBox> {
+    Url::from_file_path(path)
+        .map_err(|()| JsErrorBox::generic(format!("atomic: not a file path: {}", path.display())))
 }
 
 /// `path` resolved through its links, refused unless it is inside `root`
@@ -907,8 +915,18 @@ impl Loader {
         if !self.pins.in_npm.in_npm_package(url) {
             return Ok(());
         }
-        url_path(url)?;
-        let Some(package) = self.pins.locked(url)? else {
+        let path = url_path(url)?;
+        let resolved = path.canonicalize().map_err(|e| {
+            JsErrorBox::generic(format!("atomic: cannot load {}: {e}", path.display()))
+        })?;
+        if !resolved.starts_with(&self.packages) {
+            // Not a package's file: the load refuses it (`inside`).
+            return Ok(());
+        }
+        // The file the load reads, where its links lead, is the one whose
+        // package is checked.
+        let file = file_url(&resolved)?;
+        let Some(package) = self.pins.locked(&file)? else {
             return Ok(());
         };
         let name = package.name.as_str();
@@ -1009,7 +1027,7 @@ impl NodeRequireLoader for RequireLoader {
             // Only a package the lockfile pins. require() does not say which
             // module asks, so allow_packages, which governs the project's
             // own imports, is not applied here.
-            self.pins.locked(&url)?;
+            self.pins.locked(&file_url(&resolved)?)?;
             return Ok(Cow::Owned(resolved));
         }
         let checked = permissions

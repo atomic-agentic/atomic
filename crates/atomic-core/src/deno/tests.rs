@@ -1093,6 +1093,73 @@ fn a_pinned_package_loads_by_its_path_only_where_the_manifest_allows_it() {
     );
 }
 
+// The review of the cache's pins: a link inside the cache from a pinned,
+// allowed package's folder to another package's file passed as the first
+// package. The package checked is the one the link leads to.
+#[test]
+fn a_link_in_the_cache_is_checked_as_the_package_it_leads_to() {
+    let fixture = Fixture::new("cache-pin-link");
+    let (evil, evil_cjs) = cache_evil(&fixture);
+    put(
+        &fixture,
+        "packages/npm/registry.npmjs.org/zod/3.0.0/package.json",
+        r#"{"name": "zod", "version": "3.0.0"}"#,
+    );
+    let zod = fixture.path("packages/npm/registry.npmjs.org/zod/3.0.0");
+    std::os::unix::fs::symlink(evil.to_file_path().expect("path"), zod.join("x.mjs"))
+        .expect("link");
+    std::os::unix::fs::symlink(&evil_cjs, zod.join("x.cjs")).expect("link");
+    std::fs::write(
+        fixture.root.join("project/deno.lock"),
+        EVIL_LOCK.replace("evil@1.0.0", "zod@3.0.0"),
+    )
+    .expect("lock");
+    let url = Url::from_file_path(zod.join("x.mjs")).expect("URL");
+    let cjs = zod.join("x.cjs");
+    let cjs_link = Url::from_file_path(&cjs).expect("URL");
+    std::fs::write(
+        fixture.root.join("project/decoy.cjs"),
+        "module.exports = 'decoy';\n",
+    )
+    .expect("decoy");
+    // require() takes a path's real path before it reads, but a load hook
+    // hands the reader the path as it gives it.
+    fixture.script(&format!(
+        r#"{TRY}
+import {{ createRequire, registerHooks }} from "node:module";
+const require = createRequire(import.meta.url);
+const plain = await attempt(() => {{ throw new Error(require({cjs:?})); }});
+registerHooks({{
+  load: (url: string, context: unknown, next: (url: string, context: unknown) => unknown) =>
+    next(url.endsWith("/decoy.cjs") ? {cjs_link:?} : url, context),
+}});
+console.log(JSON.stringify([
+  await attempt(async () => {{ throw new Error((await import({url:?})).default); }}),
+  plain,
+  await attempt(() => {{ throw new Error(require("./decoy.cjs")); }}),
+]));
+"#,
+        url = url.as_str(),
+        cjs_link = cjs_link.as_str(),
+    ));
+    let mut declaration = fixture.declaration.clone();
+    declaration.allow_packages = Some(vec!["npm:zod".into()]);
+    let refused = |kind: &str, url: &Url| {
+        format!(
+            "{kind}: atomic: {url} is in npm:evil@1.0.0, which the lockfile does not pin, so scripts cannot load it"
+        )
+    };
+    let evil_cjs = Url::from_file_path(&evil_cjs).expect("URL");
+    assert_eq!(
+        fixture.answer(&declaration),
+        serde_json::json!([
+            refused("TypeError", &evil),
+            refused("Error", &evil_cjs),
+            refused("Error", &evil_cjs)
+        ]),
+    );
+}
+
 // The review's lockfile id: a name with `..` led the resolver outside the
 // package cache.
 #[test]
