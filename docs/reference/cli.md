@@ -548,8 +548,9 @@ turn's from its recorded start to its finish, each execution's start, and the
 steps a recovered execution reused from checkpoints, each drawn once, where
 the execution that ran it ran it; no link to a trace backend yet), its Work
 graph (`/graph/`: the items ready to claim, a search, and one item at
-`/graph/?item=<id>` with its body, acceptance criteria, blockers, edges,
-handoffs and notes, and who holds its lease) and its Goals (`/goals/`, one goal
+`/graph/?item=<id>` with its body, acceptance criteria, its checks (its close
+policy and structured criteria), blockers, edges, handoffs and notes, and who
+holds its lease) and its Goals (`/goals/`, one goal
 at `/goals/?goal=<name>` with its limits left this period, its measure and
 last sample, its wakes, its work items and its feedback)
 show the project's own records; the Decisions screen its gates,
@@ -692,6 +693,8 @@ in the JSON the matching `--json` command prints, made by the same code:
 | `/api/v0/parks` | `atomic parks list --json` |
 | `/api/v0/graph/ready`, `?limit=<n>` | `atomic graph ready --json`, `--limit <n>` |
 | `/api/v0/graph/items/<id>` | `atomic graph show <id> --json` |
+| `/api/v0/graph/items/<id>/criteria` | `atomic graph criteria show <id> --json` |
+| `/api/v0/graph/items/<id>/policy` | `atomic graph policy show <id> --json` |
 | `/api/v0/graph/search?q=<phrase>`, `&status=<status>`, `&limit=<n>` | `atomic graph search <phrase> --json`, `--status`, `--limit` |
 | `/api/v0/goals` | `atomic goals list --json` |
 | `/api/v0/goals/<name>` | `atomic goals show <name> --json` |

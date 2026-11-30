@@ -6,8 +6,8 @@
 
 import { useEffect, useState } from 'react';
 import { api } from '../../lib/session.ts';
-import { goalCounts, goalName, holderText, itemCounts, kindOf, limitsText, measureText } from '../../lib/work-view.ts';
-import type { GoalBrief, GoalListed, GraphItem, ReadyItem, SearchHit } from '../../lib/work-view.ts';
+import { checksText, goalCounts, goalName, holderText, itemCounts, kindOf, limitsText, measureText } from '../../lib/work-view.ts';
+import type { GoalBrief, GoalListed, GraphItem, ItemCriteria, ItemPolicy, ReadyItem, SearchHit } from '../../lib/work-view.ts';
 import { startedText } from '../../lib/runs-view.ts';
 
 const POLL = 5000;
@@ -60,7 +60,7 @@ function segment(id: string | null): string | null {
   return encodeURIComponent(id);
 }
 
-function ItemDetail({ item }: { item: GraphItem }) {
+function ItemDetail({ item, criteria, policy }: { item: GraphItem; criteria: ItemCriteria; policy: ItemPolicy }) {
   const counts = itemCounts(item);
   return (
     <section className="console-panel" aria-labelledby="item-title" data-item={item.id}>
@@ -75,6 +75,11 @@ function ItemDetail({ item }: { item: GraphItem }) {
       <div className="decision-body">
         {item.body && <pre className="patch" aria-label="Body">{item.body}</pre>}
         {item.acceptance_criteria && <div className="record-stack"><strong>Acceptance criteria</strong><pre className="patch">{item.acceptance_criteria}</pre></div>}
+        <div className="record-stack" data-checks>
+          <strong>Checks</strong>
+          {checksText(criteria, policy).map((line) => <span key={line} className="mono-secondary">{line}</span>)}
+          {criteria.criteria.length > 0 && <pre className="patch" aria-label="Criteria">{JSON.stringify(criteria.criteria, null, 2)}</pre>}
+        </div>
         <div className="record-stack" data-blockers={counts.blockers}>
           <strong>Blocked by ({counts.blockers})</strong>
           {item.blocked_by.length === 0 ? <small>Nothing</small> : item.blocked_by.map((id) => <a key={id} className="quiet-link" href={`/graph/?item=${encodeURIComponent(id)}`}>{id}</a>)}
@@ -98,10 +103,12 @@ function Graph() {
   const loaded = usePolled([
     '/api/v0/graph/ready',
     item === null ? null : `/api/v0/graph/items/${item}`,
+    item === null ? null : `/api/v0/graph/items/${item}/criteria`,
+    item === null ? null : `/api/v0/graph/items/${item}/policy`,
     query === null || query.trim() === '' ? null : `/api/v0/graph/search?q=${encodeURIComponent(query)}`,
   ]);
   if (loaded.state !== 'ready') return <Blocked loaded={loaded} what="work graph" />;
-  const [ready, shown, found] = loaded.value as [ReadyItem[], GraphItem | null, { results: SearchHit[] } | null];
+  const [ready, shown, criteria, policy, found] = loaded.value as [ReadyItem[], GraphItem | null, ItemCriteria | null, ItemPolicy | null, { results: SearchHit[] } | null];
   return (
     <div className="decision-workspace" data-subpage={item !== null || undefined}>
       <section className="console-panel decision-queue" aria-label="Ready items">
@@ -129,7 +136,7 @@ function Graph() {
         ))}
         {ready.length === 0 && <p className="empty-state">Nothing is ready to claim.</p>}
       </section>
-      {shown ? <ItemDetail item={shown} /> : <p className="console-panel empty-state decision-detail">Pick an item to see its blockers, edges and handoffs.</p>}
+      {shown && criteria && policy ? <ItemDetail item={shown} criteria={criteria} policy={policy} /> : <p className="console-panel empty-state decision-detail">Pick an item to see its blockers, edges and handoffs.</p>}
     </div>
   );
 }

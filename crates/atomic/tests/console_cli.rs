@@ -2411,6 +2411,14 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
             vec!["graph", "search", "Held item"],
         ),
         (
+            "/api/v0/graph/items/bd-blocked/criteria".into(),
+            vec!["graph", "criteria", "show", "bd-blocked"],
+        ),
+        (
+            "/api/v0/graph/items/bd-blocked/policy".into(),
+            vec!["graph", "policy", "show", "bd-blocked"],
+        ),
+        (
             "/api/v0/graph/search?q=item&status=open&limit=1".into(),
             vec![
                 "graph", "search", "item", "--status", "open", "--limit", "1",
@@ -2502,7 +2510,11 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     let (_, _, item) = api_get(&browser, "/api/v0/graph/items/bd-blocked");
     let (_, _, found) = api_get(&browser, "/api/v0/graph/search?q=Held+item");
     let (_, _, brief) = api_get(&browser, "/api/v0/goals/review");
+    let (_, _, criteria) = api_get(&browser, "/api/v0/graph/items/bd-blocked/criteria");
+    let (_, _, policy) = api_get(&browser, "/api/v0/graph/items/bd-blocked/policy");
     for (what, real, theirs) in [
+        ("criteria", &criteria, &graph["criteria"]),
+        ("policy", &policy, &graph["policy"]),
         ("item", &item, &graph["item"]),
         ("edge", &item["edges"][0], &graph["item"]["edges"][0]),
         ("hit", &found["results"][0], &graph["search"]["results"][0]),

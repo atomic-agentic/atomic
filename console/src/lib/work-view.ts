@@ -118,3 +118,28 @@ export function goalCounts(goal: GoalBrief): { wakes: number; acted: number; ope
     feedback: goal.feedback.length,
   };
 }
+
+/** An item's structured criteria, as `atomic graph criteria show --json` prints them. */
+export interface ItemCriteria {
+  item_id: string;
+  criteria: unknown[];
+  set_by: string | null;
+}
+
+/** An item's close policy, as `atomic graph policy show --json` prints it. */
+export interface ItemPolicy {
+  item_id: string;
+  policy: { requires: string[]; authorized_branch: string | null; source: string; set_by: string } | null;
+}
+
+/** What an item must have to close, for a person: its close policy and criteria. */
+export function checksText(criteria: ItemCriteria, policy: ItemPolicy): string[] {
+  const said: string[] = [];
+  if (policy.policy === null) said.push('No close policy of its own');
+  else {
+    const branch = policy.policy.authorized_branch ? ` on ${policy.policy.authorized_branch}` : '';
+    said.push(`Closes with ${policy.policy.requires.join(', ')}${branch} (${policy.policy.source}, set by ${policy.policy.set_by})`);
+  }
+  said.push(criteria.criteria.length === 0 ? 'No structured criteria' : `${criteria.criteria.length} structured criteria, set by ${criteria.set_by ?? 'unknown'}`);
+  return said;
+}

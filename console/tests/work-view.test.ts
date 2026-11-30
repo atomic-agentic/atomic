@@ -2,12 +2,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { goalCounts, goalName, holderText, itemCounts, kindOf, limitsText, measureText } from '../src/lib/work-view.ts';
-import type { GoalBrief, GoalListed, GraphItem, ReadyItem, SearchHit } from '../src/lib/work-view.ts';
+import { checksText, goalCounts, goalName, holderText, itemCounts, kindOf, limitsText, measureText } from '../src/lib/work-view.ts';
+import type { GoalBrief, GoalListed, GraphItem, ItemCriteria, ItemPolicy, ReadyItem, SearchHit } from '../src/lib/work-view.ts';
 
 // In the shapes `atomic graph` and `atomic goals --json` print; crates/atomic's
 // tests check each against a real document.
-const graph = JSON.parse(readFileSync(new URL('./fixtures/graph.json', import.meta.url), 'utf8')) as { ready: ReadyItem[]; item: GraphItem; search: { results: SearchHit[] } };
+const graph = JSON.parse(readFileSync(new URL('./fixtures/graph.json', import.meta.url), 'utf8')) as { ready: ReadyItem[]; item: GraphItem; search: { results: SearchHit[] }; criteria: ItemCriteria; policy: ItemPolicy };
 const goals = JSON.parse(readFileSync(new URL('./fixtures/goals.json', import.meta.url), 'utf8')) as { goals: GoalListed[]; brief: GoalBrief };
 
 test('a ready item of either shape shows its kind, and an item its blockers, edges and handoffs', () => {
@@ -24,4 +24,15 @@ test('a goal shows its limits, measure, wakes, work items and feedback as the CL
   assert.equal(measureText(goals.brief), 'CEL 1 + 1; last 2 at 00:00:00 UTC');
   assert.equal(measureText({ ...goals.brief, measure: null }), 'CEL 1 + 1; not sampled yet');
   assert.deepEqual(goals.goals.map((g) => g.active), [true, false]);
+});
+
+test("an item's checks are its close policy and its criteria", () => {
+  assert.deepEqual(checksText(graph.criteria, graph.policy), [
+    'Closes with commit (item, set by local:operator)',
+    '1 structured criteria, set by local:operator',
+  ]);
+  assert.deepEqual(checksText({ ...graph.criteria, criteria: [], set_by: null }, { ...graph.policy, policy: null }), [
+    'No close policy of its own',
+    'No structured criteria',
+  ]);
 });
