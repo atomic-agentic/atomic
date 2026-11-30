@@ -16,6 +16,149 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Sysinternals Handle 5.0, to name a process that holds a smoke directory open
+# when the sandbox's ACL update meets a sharing violation (os error 32).
+HANDLE_ZIP = ("https://download.sysinternals.com/files/Handle.zip",
+              "279aaf8eccb6f79147f4dcc6ba091fb895c4cb8b199a0dd186a4c76bc519d2cd")
+HANDLE_EXE = ("handle64.exe", "24bafcc570cc9bbb6b6e6652a57a519e0464e3996891aaba6f55299cce20b04f")
+
+
+def fetch_handle(tools):
+    """Handle's executable, checked against its pinned digests, or None. Diagnostics only."""
+    import io
+    import urllib.request
+    try:
+        with urllib.request.urlopen(HANDLE_ZIP[0], timeout=60) as response:
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != HANDLE_ZIP[1]:
+            raise ValueError("Handle.zip does not match its pinned SHA-256")
+        exe = ZipFile(io.BytesIO(data)).read(HANDLE_EXE[0])
+        if hashlib.sha256(exe).hexdigest() != HANDLE_EXE[1]:
+            raise ValueError(f"{HANDLE_EXE[0]} does not match its pinned SHA-256")
+        tools.mkdir(parents=True, exist_ok=True)
+        path = tools / HANDLE_EXE[0]
+        path.write_bytes(exe)
+        return path
+    except Exception as error:  # the smoke itself must not depend on this download
+        print(f"diagnostics: Handle is unavailable: {error}", flush=True)
+        return None
+
+
+def handle_lines(handle, args):
+    if handle is None:
+        return []
+    try:
+        result = subprocess.run([handle, "-accepteula", "-nobanner", *args],
+                                capture_output=True, text=True, errors="replace", timeout=60)
+        return result.stdout.splitlines()
+    except Exception as error:
+        return [f"diagnostics: Handle failed: {error}"]
+
+
+class Holders:
+    """Samples, while a turn runs, which processes hold a directory under the
+    smoke root open, with each handle's share flags (a cwd lacks D)."""
+
+    def __init__(self, handle, scratch, state):
+        self.handle = handle
+        self.scratch = scratch
+        self.root = str(scratch).lower()
+        self.seen = {}
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def holders(self):
+        found = []
+        for line in handle_lines(self.handle, [str(self.scratch)]):
+            match = re.match(r"\s*(.+?)\s+pid:\s*(\d+)\s+type:\s*File\s+.*?:\s+(.+?)\s*$", line)
+            # Directory handles only: a process's current directory, or a
+            # directory opened to read or change its ACL or to watch it.
+            if match and match.group(3).lower().startswith(self.root) and Path(match.group(3)).is_dir():
+                found.append((match.group(2), match.group(1), match.group(3)))
+        return found
+
+    def detail(self, pid, path):
+        """The holder's own handle line for `path`, which carries its share flags."""
+        return [line.strip() for line in handle_lines(self.handle, ["-p", pid])
+                if line.rstrip().lower().endswith(path.lower())]
+
+    def record(self, when):
+        for pid, name, path in self.holders():
+            key = (pid, path.lower())
+            if key not in self.seen:
+                self.seen[key] = (when, name, path, self.detail(pid, path))
+
+    def run(self):
+        import datetime
+        while not self.stop.is_set():
+            self.record(datetime.datetime.now(datetime.timezone.utc).isoformat())
+            self.stop.wait(0.2)
+
+    def __enter__(self):
+        if self.handle is not None:
+            self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=120)
+        self.report()
+
+    def report(self):
+        if self.handle is None:
+            return
+        if not self.seen:
+            print("diagnostics: no process was seen holding a directory under the smoke root", flush=True)
+        for (pid, _), (when, name, path, detail) in sorted(self.seen.items(), key=lambda item: item[1][0]):
+            print(f"diagnostics: {when} {name} pid {pid} holds {path}: {detail}", flush=True)
+        if self.seen:
+            processes(sorted({pid for pid, _ in self.seen}))
+
+
+def processes(pids=None, name=None):
+    """Print processes with their parents and command lines: those in `pids`,
+    those whose name matches `name`, or all of them."""
+    if pids is not None:
+        select = f" | Where-Object {{ @({','.join(pids)}) -contains $_.ProcessId }}"
+    elif name is not None:
+        select = f" | Where-Object {{ $_.Name -match '{name}' }}"
+    else:
+        select = ""
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = ("Get-CimInstance Win32_Process" + select +
+              " | Sort-Object CreationDate | ForEach-Object { '{0} pid {1} parent {2} started {3}: {4}' -f "
+              "$_.Name, $_.ProcessId, $_.ParentProcessId, "
+              "$(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { '?' }), "
+              "$_.CommandLine }")
+    try:
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
+                                capture_output=True, text=True, errors="replace", timeout=120)
+        for line in (result.stdout + result.stderr).splitlines():
+            print(f"diagnostics: process {line[:600]}", flush=True)
+    except Exception as error:
+        print(f"diagnostics: cannot list processes: {error}", flush=True)
+
+
+def diagnose(handle, scratch, state):
+    """After a failed turn: who holds anything under the smoke root, every process,
+    and the tail of each Codex sandbox log with its timestamps."""
+    import datetime
+    print(f"diagnostics: turn failed at {datetime.datetime.now(datetime.timezone.utc).isoformat()}", flush=True)
+    for line in handle_lines(handle, [str(scratch)])[:300]:
+        print(f"diagnostics: handle {line}", flush=True)
+    processes()
+    logs = sorted({*scratch.rglob(".sandbox/*.log"), *(Path.home() / ".codex").rglob(".sandbox/*.log")})
+    for log in logs:
+        try:
+            lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as error:
+            print(f"diagnostics: cannot read {log}: {error}", flush=True)
+            continue
+        print(f"diagnostics: {log} ({len(lines)} lines), its last 120:", flush=True)
+        for line in lines[-120:]:
+            print(f"diagnostics:   {line[:600]}", flush=True)
+
 
 def context_checkpoint(exe, env):
     """Exercise direct checkpoint publication through the extracted CLI."""
@@ -238,10 +381,21 @@ def main():
         context_checkpoint(exe, env)
         # The catalog checks and a captured helper renders with PATH empty.
         subprocess.run([sys.executable, ROOT / "scripts/release-helper-smoke.py", exe], check=True, timeout=900)
+        handle = fetch_handle(scratch / "diagnostics")
         # Reuse the project to cover Codex's already-provisioned helper cache.
-        for _ in range(2):
-            coding_turn(exe, project, dest / "repository", state, env)
-        coding_turn(exe, project, dest / "repository", state, env, "powershell")
+        for shell_kind in ["cmd", "cmd", "powershell"]:
+            # A setup helper still running from an earlier turn shows here.
+            print(f"diagnostics: before the {shell_kind} turn", flush=True)
+            processes(name=r"^(codex|atomic|git)")
+            try:
+                with Holders(handle, scratch, state):
+                    coding_turn(exe, project, dest / "repository", state, env, shell_kind)
+            except subprocess.CalledProcessError:
+                try:
+                    diagnose(handle, scratch, state)
+                except Exception as error:
+                    print(f"diagnostics: failed: {error}", flush=True)
+                raise
 
     finally:
         # Codex can still hold a setup helper open for a background read-ACL refresh.
