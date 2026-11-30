@@ -2465,8 +2465,13 @@ async fn prepare_windows_turn(config: &mut Config) -> anyhow::Result<()> {
     .await
     .context("join Windows sandbox setup")?
     .context("prepare the Windows sandbox for this turn")?;
-    crate::windows_cwd::allow_private_profile_cwd_ancestors(&grant_cwd, &grant_home)
-        .context("allow PowerShell to resolve its sandbox worktree")
+    // Off the async workers: a sharing violation is waited out with sleeps.
+    tokio::task::spawn_blocking(move || {
+        crate::windows_cwd::allow_private_profile_cwd_ancestors(&grant_cwd, &grant_home)
+    })
+    .await
+    .context("join the Windows sandbox worktree grant")?
+    .context("allow PowerShell to resolve its sandbox worktree")
 }
 
 #[cfg(windows)]
