@@ -1,10 +1,12 @@
 import { assert, assertEquals } from "@std/assert";
 import { setTimeout as delay } from "node:timers/promises";
 import { createElement } from "react";
-import type { AppendEntry, EntryKind, FoldResult } from "../src/host.ts";
+import type { AppendEntry, EntryKind, FoldResult, OutcomePayload, ProposalPayload } from "../src/host.ts";
 import { encodeKey } from "../src/keys.ts";
+import { openFakeSink } from "../src/refhost/testing/fake_sink.ts";
 import { openRoot } from "../src/renderer/root.ts";
 import { stateKey } from "../src/renderer/runtime.ts";
+import { crashEffectSteps, crashEffectTool } from "./agents/crash_effect.tsx";
 import { CrashWork, expectedOutput, type Observation, observations } from "./agents/crash_work.tsx";
 import { settledOutput, spike, startWorker, tempDb, type TestDb, type Worker } from "./harness.ts";
 import type { WorkerArgs } from "./renderer_worker.ts";
@@ -308,12 +310,199 @@ spike(1, "SIGKILL between a child settlement and its callback changes state once
   }
 });
 
-spike(1, "SIGKILL after an effect intent row", async () => {}, {
-  blocked: "requires the reference host effect ledger and a host-side failpoint after intent",
+const effectAgent = new URL("./agents/crash_effect.tsx", import.meta.url).href;
+const effectTtlMs = 400;
+type EffectFailpointName = NonNullable<WorkerArgs["failpoint"]>["name"];
+
+async function exitEffectWorker(worker: Worker, killAfterMs?: number): Promise<Deno.CommandStatus> {
+  const clock = new AbortController();
+  try {
+    const exit = killAfterMs === undefined ? worker.exit : Promise.race([
+      worker.exit,
+      worker.next(({ event }) => event === "rendered", 15_000).then(async () => {
+        await delay(killAfterMs, undefined, { signal: clock.signal });
+        return await worker.kill();
+      }, () => worker.exit),
+    ]);
+    return await Promise.race([
+      exit,
+      delay(15_000, undefined, { signal: clock.signal }).then(() => {
+        throw new Error(`${worker.name} exceeded the effect attempt deadline`);
+      }),
+    ]);
+  } finally {
+    clock.abort();
+    await worker.kill();
+  }
+}
+
+function assertFinishedEffect(fold: FoldResult, key: string, operationId: string): Omit<
+  OutcomePayload,
+  "outcomeId"
+> {
+  const proposal = entry(fold, key, "proposal");
+  const outcome = entry(fold, key, "outcome");
+  assertEquals((proposal.payload as unknown as ProposalPayload).operationId, operationId);
+  assert(outcome.seq > proposal.seq, `outcome must follow the proposal at ${key}`);
+  const { outcomeId, ...payload } = outcome.payload as unknown as OutcomePayload;
+  assert(typeof outcomeId === "string" && outcomeId !== "", `missing outcome id at ${key}`);
+  return payload;
+}
+
+async function killAtEffectPoint(name: EffectFailpointName, dedupesById: boolean): Promise<void> {
+  const db = await tempDb();
+  const bead = "effect";
+  const key = `${bead}/send`;
+  const tool = { name: crashEffectTool.name, path: `${db.dir}/sink.sqlite`, dedupesById };
+  try {
+    using sink = {
+      ...openFakeSink(tool.path, tool),
+      [Symbol.dispose]() {
+        this.close();
+      },
+    };
+    await db.host.createBead({ journal: bead, effects: { [tool.name]: { max: 1 } } });
+    const args = {
+      db: db.path,
+      journal: bead,
+      agent: `${effectAgent}#CrashEffect`,
+      ttlMs: effectTtlMs,
+      tools: [tool],
+    };
+    const failpoint = { name, action: "kill" } as const;
+    const first = startWorker({ ...args, worker: "first-effect", failpoint });
+    assertEquals((await exitEffectWorker(first)).signal, "SIGKILL", await first.stderr());
+    assertEquals(first.events.at(-1), { event: "effect-failpoint", at: failpoint });
+
+    const sent = name === "effect:after-send";
+    const rows = await db.host.ledger(bead);
+    assertEquals(rows.length, 1);
+    const [crashed] = rows;
+    assertEquals(encodeKey(crashed.key), key);
+    assertEquals(crashed.stage, sent ? "dispatched" : "intent");
+    assertEquals(sink.count(crashed.operationId), sent ? 1 : 0);
+    assertEquals(sink.total(), sent ? 1 : 0);
+    const before = await db.host.fold({ journal: bead });
+    entry(before, key, "proposal");
+    assertEquals(before.entries.filter(({ kind }) => kind === "outcome" || kind === "settle"), []);
+
+    const recovered = startWorker({ ...args, worker: "recovered-effect" });
+    const status = await exitEffectWorker(recovered);
+    assertEquals(status.code, 0, await recovered.stderr());
+    const held = recovered.events.find(({ event }) => event === "held");
+    assert(held?.event === "held", "the second worker must hold the journal");
+    assertEquals(held.epoch, before.epoch + 1);
+    assertEquals(recovered.events.at(-1), { event: "closed", status: "done" });
+
+    // Without keyed resend or reconciliation the host parks a reclaimed intent as unknown.
+    const output = dedupesById ? { status: "done", value: "one" } as const : { status: "unknown" } as const;
+    const delivered = sent || dedupesById ? 1 : 0;
+    const after = await db.host.fold({ journal: bead });
+    assertEquals(after.entries.slice(0, before.entries.length), before.entries);
+    assertEquals(await db.host.ledger(bead), [{ ...crashed, stage: output.status }]);
+    assertEquals(after.entries.filter(({ kind }) => kind === "proposal" || kind === "outcome").length, 2);
+    const outcome = assertFinishedEffect(after, key, crashed.operationId);
+    assertEquals(
+      outcome,
+      dedupesById ? output : { ...output, reason: "Effect delivery could not be confirmed" },
+    );
+    const recorded = entry(after, key, "outcome");
+    assertEquals(recorded.epoch, held.epoch);
+    // The second host can recover the outcome before its renderer loads the journal.
+    assert([before.head, recorded.seq].includes(held.head), `unexpected recovery head ${held.head}`);
+    assertEquals(sink.count(crashed.operationId), delivered);
+    assertEquals(sink.total(), delivered);
+    assertEquals<unknown>(settledOutput(recovered), output);
+    assertEquals<unknown>(entry(after, `${bead}/$settle`, "settle").payload, { status: "done", output });
+  } finally {
+    await db.close();
+  }
+}
+
+spike(1, "SIGKILL after an effect intent row", async () => {
+  for (const dedupesById of [true, false]) await killAtEffectPoint("effect:after-intent", dedupesById);
 });
-spike(1, "SIGKILL after an effect send and before its outcome", async () => {}, {
-  blocked: "requires the reference host effect ledger and a host-side failpoint after send",
+
+spike(1, "SIGKILL after an effect send and before its outcome", async () => {
+  for (const dedupesById of [true, false]) await killAtEffectPoint("effect:after-send", dedupesById);
 });
-spike(1, "no effect is delivered twice across crashes", async () => {}, {
-  blocked: "requires the reference host effect ledger and a sink that counts effect deliveries",
+
+spike(1, "no effect is delivered twice across crashes", async () => {
+  const target = setting("ATOMAL_KILLS", 100, 1, Number.MAX_SAFE_INTEGER);
+  const seed = setting("ATOMAL_KILL_SEED", 0x6b696c6c, 0, 0xffffffff);
+  const next = random(seed);
+  const db = await tempDb();
+  const bead = "effect-crashes";
+  const tool = { name: crashEffectTool.name, path: `${db.dir}/sink.sqlite`, dedupesById: true };
+  let kills = 0;
+  let interruptedKills = 0;
+  try {
+    using sink = {
+      ...openFakeSink(tool.path, tool),
+      [Symbol.dispose]() {
+        this.close();
+      },
+    };
+    await db.host.createBead({ journal: bead, effects: { [tool.name]: { max: crashEffectSteps.length } } });
+    const args = {
+      db: db.path,
+      journal: bead,
+      agent: `${effectAgent}#CrashEffectSequence`,
+      ttlMs: effectTtlMs,
+    };
+    const inFlight = db.sql.prepare(`
+      SELECT operation_id FROM effect_requests
+      WHERE journal = ? AND COALESCE(dispatch_epoch, intent_epoch) = ? AND outcome_id IS NULL
+    `);
+    while (kills < target) {
+      const worker = startWorker({
+        ...args,
+        worker: `effect-kill-${kills + 1}`,
+        tools: [{ ...tool, delayAfterSendMs: 100 }],
+        props: { finishDelayMs: 5_000 },
+      });
+      const waitMs = 20 + Math.floor(next() * 160);
+      const status = await exitEffectWorker(worker, waitMs);
+      assertEquals(status.signal, "SIGKILL", `${worker.name}: ${await worker.stderr()}`);
+      const held = worker.events.find(({ event }) => event === "held");
+      assert(held?.event === "held", `${worker.name} never held the journal`);
+      kills++;
+      assertEquals(held.epoch, kills, `${worker.name} must reclaim the previous worker's journal`);
+      if (inFlight.get(bead, held.epoch) !== undefined) interruptedKills++;
+    }
+
+    const finished = startWorker({ ...args, worker: "last-effect", tools: [tool] });
+    assertEquals((await exitEffectWorker(finished)).code, 0, await finished.stderr());
+    assertEquals(finished.events.at(-1), { event: "closed", status: "done" });
+    assertEquals(settledOutput(finished), { effects: crashEffectSteps.length });
+    const fold = await db.host.fold({ journal: bead });
+    assertEquals(fold.epoch, kills + 1);
+    const ledger = await db.host.ledger(bead);
+    assertEquals(
+      ledger.map(({ key }) => encodeKey(key)).sort(),
+      crashEffectSteps.map((name) => `${bead}/effects/${name}/send`).sort(),
+    );
+    for (const kind of ["proposal", "outcome"] as const) {
+      assertEquals(fold.entries.filter((item) => item.kind === kind).length, crashEffectSteps.length, kind);
+    }
+    assertEquals(new Set(ledger.map(({ operationId }) => operationId)).size, crashEffectSteps.length);
+    let previousOutcome = 0;
+    for (const name of crashEffectSteps) {
+      const key = `${bead}/effects/${name}/send`;
+      const row = ledger.find((row) => encodeKey(row.key) === key);
+      assert(row, `missing ledger row at ${key}`);
+      assertEquals(row.stage, "done", key);
+      const outcome = assertFinishedEffect(fold, key, row.operationId);
+      assertEquals(outcome, { status: "done", value: name }, key);
+      assert(entry(fold, key, "proposal").seq > previousOutcome, `${key} ran before the previous outcome`);
+      previousOutcome = entry(fold, key, "outcome").seq;
+      assertEquals(sink.count(row.operationId), 1, `deliveries for ${key} (${row.operationId})`);
+    }
+    assertEquals(sink.total(), crashEffectSteps.length);
+  } finally {
+    console.log(
+      `seed=${seed} targetKills=${target} kills=${kills} intentBeforeOutcomeKills=${interruptedKills}`,
+    );
+    await db.close();
+  }
 });

@@ -4,11 +4,14 @@
 // `outcome_unknown`.
 //
 // Parts (a) and (b) run pool workers (`pool_worker.ts`) against one SQLite file, and kill or pause
-// them with real signals. Parts (c) and (d) need what this host does not have yet.
+// them with real signals. Part (d) pauses a renderer worker at the effect intent.
 
 import { assert, assertEquals } from "@std/assert";
 import type { DatabaseSync } from "node:sqlite";
-import { spike, tempDb } from "./harness.ts";
+import type { OutcomePayload, ProposalPayload } from "../src/host.ts";
+import { openFakeSink } from "../src/refhost/testing/fake_sink.ts";
+import { crashEffectTool } from "./agents/crash_effect.tsx";
+import { settledOutput, spike, startWorker, tempDb, type Worker } from "./harness.ts";
 import { type PoolArgs, type PoolEvent, type PoolProcess, startPool } from "./pool_worker.ts";
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -294,10 +297,105 @@ spike(
 spike(
   6,
   "reclaim (d): with the first holder paused between intent and send, at most one effect is delivered or it parks as outcome_unknown",
-  () => {
-    // Needs the reference host's effect ledger: pause a holder after its intent row and before the
-    // send, reclaim, resume, and count deliveries at the fake sink by operation id.
-    return Promise.reject(new Error("not written yet"));
+  async () => {
+    const db = await tempDb();
+    const bead = "paused-effect";
+    const tool = { name: crashEffectTool.name, path: `${db.dir}/sink.sqlite`, dedupesById: false };
+    const workers: Worker[] = [];
+    try {
+      using sink = {
+        ...openFakeSink(tool.path, tool),
+        [Symbol.dispose]() {
+          this.close();
+        },
+      };
+      await db.host.createBead({ journal: bead, effects: { [tool.name]: { max: 1 } } });
+      const args = {
+        db: db.path,
+        journal: bead,
+        agent: new URL("./agents/crash_effect.tsx", import.meta.url).href + "#CrashEffect",
+        ttlMs: 1_200,
+        tools: [tool],
+      };
+      const failpoint = { name: "effect:after-intent", action: "stop" } as const;
+      const first = startWorker({ ...args, worker: "paused-holder", failpoint });
+      workers.push(first);
+      assertEquals(await first.next(({ event }) => event === "effect-failpoint"), {
+        event: "effect-failpoint",
+        at: failpoint,
+      });
+
+      // Verify that the stopped process left the write transaction before trying to reclaim.
+      db.sql.exec("PRAGMA busy_timeout = 0");
+      try {
+        db.sql.exec("BEGIN IMMEDIATE");
+        db.sql.exec("ROLLBACK");
+      } finally {
+        db.sql.exec("PRAGMA busy_timeout = 5000");
+      }
+      const frozen = await db.host.fold({ journal: bead });
+      assertEquals(frozen.epoch, 1);
+      const rows = await db.host.ledger(bead);
+      assertEquals(rows.length, 1);
+      const [intent] = rows;
+      assertEquals(intent.stage, "intent");
+      assertEquals(frozen.entries.map(({ kind }) => kind), ["proposal"]);
+      const [proposal] = frozen.entries;
+      assertEquals(proposal.key, intent.key);
+      assertEquals((proposal.payload as unknown as ProposalPayload).operationId, intent.operationId);
+      assertEquals(sink.total(), 0);
+
+      const second = startWorker({ ...args, worker: "reclaimed-holder" });
+      workers.push(second);
+      const finished = await within(second.exit, 15_000, "the second effect holder to finish");
+      assertEquals(finished.code, 0, await second.stderr());
+      const held = second.events.find(({ event }) => event === "held");
+      assert(held?.event === "held", "the second worker must hold the journal");
+      assertEquals(held.epoch, 2);
+      assertEquals(second.events.at(-1), { event: "closed", status: "done" });
+      assertEquals(settledOutput(second), { status: "unknown" });
+
+      // A non-deduplicating sink makes even a late resend observable as a new delivery.
+      assertEquals(await db.host.ledger(bead), [{ ...intent, stage: "unknown" }]);
+      const reclaimed = await db.host.fold({ journal: bead });
+      assertEquals(reclaimed.entries.slice(0, frozen.entries.length), frozen.entries);
+      const outcomes = reclaimed.entries.filter(({ kind }) => kind === "outcome");
+      assertEquals(outcomes.length, 1);
+      const [outcome] = outcomes;
+      assertEquals(outcome.key, intent.key);
+      assertEquals(outcome.epoch, held.epoch);
+      assert([frozen.head, outcome.seq].includes(held.head), `unexpected recovery head ${held.head}`);
+      const payload = outcome.payload as unknown as OutcomePayload;
+      assert(typeof payload.outcomeId === "string" && payload.outcomeId !== "");
+      assertEquals(payload, {
+        outcomeId: payload.outcomeId,
+        status: "unknown",
+        reason: "Effect delivery could not be confirmed",
+      });
+      assertEquals(sink.count(intent.operationId), 0);
+      const closed = journalRow(db.sql, bead);
+      assertEquals(closed, {
+        epoch: 2,
+        holder: second.name,
+        status: "closed",
+        close_result: JSON.stringify({ status: "done", result: { status: "unknown" } }),
+      });
+
+      first.resume();
+      const stale = await within(first.exit, 10_000, "the resumed effect holder to lose its claim");
+      assertEquals(stale.code, 3, await first.stderr());
+      assertEquals(first.events.find(({ event }) => event === "lost"), {
+        event: "lost",
+        code: "stale-epoch",
+        reason: `Epoch 1 is stale for journal ${bead}`,
+      });
+      assertEquals(await db.host.fold({ journal: bead }), reclaimed);
+      assertEquals(journalRow(db.sql, bead), closed);
+      assertEquals(sink.count(intent.operationId), 0, "the resumed holder sent nothing after reclaim");
+      assertEquals(sink.total(), 0);
+    } finally {
+      for (const worker of workers) await worker.kill();
+      await db.close();
+    }
   },
-  { blocked: "the reference host's effect ledger is not merged yet" },
 );
