@@ -1,0 +1,1 @@
+argument-area-zeroed-span|crates/atomic-core/src/argument_area.rs|    if unzeroed {|    if false && unzeroed { // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- argument_area::tests::an_area_that_still_holds_a_zeroed_byte_refuses

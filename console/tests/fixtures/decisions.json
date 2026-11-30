@@ -1,0 +1,100 @@
+{
+  "gates": [
+    {
+      "id": "run-1:ship",
+      "run": "run-1",
+      "workflow": "release",
+      "step": "ship",
+      "title": "Ship <script>alert(1)</script> 1.2.3",
+      "show": {"version": "1.2.3", "notes": "<b>bold</b>"},
+      "evidence": [
+        "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      ],
+      "proposal": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "approvers": ["local:operator"],
+      "tier": "high",
+      "opened_at": 1795046400000,
+      "deadline": 1795050000000,
+      "on_timeout": "reject",
+      "resolution": null
+    },
+    {
+      "id": "run-2:tone",
+      "run": "run-2",
+      "workflow": "reply",
+      "step": "tone",
+      "title": "Which tone?",
+      "show": null,
+      "evidence": [],
+      "proposal": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "approvers": ["local:operator", "group:support"],
+      "tier": "low",
+      "opened_at": 1795046500000,
+      "deadline": null,
+      "on_timeout": "default",
+      "question": {"answer": {"enum": ["warm", "plain"]}, "remember": true, "default": "plain"},
+      "resolution": null
+    },
+    {
+      "id": "run-3:accept",
+      "run": "run-3",
+      "workflow": "release",
+      "step": "accept",
+      "title": "Accept the plan",
+      "show": {"plan": "one step"},
+      "evidence": ["sha256:3333333333333333333333333333333333333333333333333333333333333333"],
+      "proposal": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "approvers": ["local:operator"],
+      "tier": "high",
+      "opened_at": 1795040000000,
+      "deadline": null,
+      "on_timeout": "reject",
+      "resolution": {"decided": {"verdict": "approve", "by": "local:operator", "comment": "looks right", "command": "cli-0123", "at": 1795041000000}}
+    },
+    {
+      "id": "run-4:wait",
+      "run": "run-4",
+      "workflow": "release",
+      "step": "wait",
+      "title": "Waited too long",
+      "show": null,
+      "evidence": [],
+      "proposal": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "approvers": ["local:operator"],
+      "tier": "low",
+      "opened_at": 1795030000000,
+      "deadline": 1795033600000,
+      "on_timeout": "reject",
+      "resolution": {"expired": {"at": 1795033600000, "on_timeout": "reject"}}
+    },
+    {
+      "id": "run-5:pick",
+      "run": "run-5",
+      "workflow": "reply",
+      "step": "pick",
+      "title": "Pick a channel",
+      "show": null,
+      "evidence": [],
+      "proposal": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "approvers": ["local:operator"],
+      "tier": "low",
+      "opened_at": 1795020000000,
+      "deadline": 1795023600000,
+      "on_timeout": "default",
+      "question": {"answer": {"type": "string"}, "remember": false, "default": "email"},
+      "resolution": {"defaulted": {"at": 1795023600000, "answer": "email"}}
+    }
+  ],
+  "parks": [
+    {
+      "id": "run-6:3",
+      "run": "run-6",
+      "step": "draft.park",
+      "reason": "the run's token cap of 5000 has no room for this call",
+      "scope": "run",
+      "project": "notes/project-1",
+      "parked_at": 1795046000000
+    }
+  ]
+}

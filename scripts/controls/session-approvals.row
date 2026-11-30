@@ -1,0 +1,1 @@
+session-approvals|crates/atomic-core/src/codex/app_server.rs|        if matches!(self.sessions, Sessions::Built(_)) {|        if false { // CONTROL_OFF: a session's approvals are its clients' alone|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_session_keeps_what_atomic_gave_it

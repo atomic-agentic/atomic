@@ -1,0 +1,1 @@
+console-decisions-available|crates/atomic/src/console/api.rs|        decisions(&self.state).map_err(Refused::unavailable)?;|        let _ = decisions(&self.state); // CONTROL_OFF|-p atomic-agentic --test console_cli -- a_console_without_an_enrolled_operator_decides_nothing

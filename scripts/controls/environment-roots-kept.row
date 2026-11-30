@@ -1,0 +1,1 @@
+environment-roots-kept|crates/atomic-core/src/codex/app_server.rs|        let roots_kept = roots_within(&asked, &had);|        let roots_kept = true; // CONTROL_OFF: any workspace root is taken|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_session_keeps_what_atomic_gave_it an_atoms_thread_keeps_what_atomic_gave_it
