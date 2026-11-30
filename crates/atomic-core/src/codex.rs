@@ -7476,7 +7476,9 @@ async fn turn(
     // window is short: wait, for a bounded time, until the server says the
     // thread is idle.
     thread.await_idle(NOT_IDLE_PATIENCE).await?;
-    thread.start_turn(spec).await?;
+    thread
+        .start_turn_metered(spec, recorder.meter, recorder.ticket)
+        .await?;
 
     loop {
         let event = thread.next_event().await.context("read Codex event")?;

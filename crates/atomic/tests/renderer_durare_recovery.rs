@@ -25,7 +25,7 @@ use atomic_durable::{
     },
 };
 use atomic_graph::{
-    renderer_admission::{TurnAuthority, TurnDecline, advance_journal_head},
+    renderer_admission::{DispatchState, TurnAuthority, TurnDecline, advance_journal_head},
     sqlite::SqliteStore,
     store::{Actor, Draft, GraphStore, Lease},
     transactional_claim,
@@ -1281,6 +1281,98 @@ async fn finish_scripted_turn(
         .await?,
         GuardedAdmission::Declined(TurnDecline::Existing)
     ));
+    let authority = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(runtime).await,
+        params.clone(),
+    )
+    .expect("the reserved renderer turn has usable parameters");
+    assert_eq!(
+        authority
+            .dispatch_state(runtime)
+            .await
+            .expect("read before dispatch"),
+        Some(DispatchState::Reserved)
+    );
+    assert!(
+        authority
+            .begin_dispatch(
+                runtime,
+                &request,
+                attempt + 1,
+                "scripted-fork",
+                "opaque-input",
+                false
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        authority
+            .begin_dispatch(
+                runtime,
+                &request,
+                attempt,
+                "scripted-fork",
+                "opaque-input",
+                false,
+            )
+            .await
+            .expect("persist the handoff before the scripted turn"),
+        None
+    );
+    assert!(
+        authority
+            .begin_dispatch(
+                runtime,
+                &request,
+                attempt,
+                "scripted-fork",
+                "different-input",
+                false
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        authority
+            .begin_dispatch(
+                runtime,
+                &request,
+                attempt,
+                "scripted-fork",
+                "different-input",
+                true
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        authority
+            .begin_dispatch(
+                runtime,
+                &request,
+                attempt,
+                "scripted-fork",
+                "opaque-input",
+                true,
+            )
+            .await
+            .expect("only the original definitely unsent call can retry"),
+        None
+    );
+    assert_eq!(
+        authority
+            .dispatch_state(runtime)
+            .await
+            .expect("read after dispatch"),
+        Some(DispatchState::MayHaveSent {
+            attempt,
+            thread_id: "scripted-fork".into(),
+            input_id: "opaque-input".into(),
+        })
+    );
     let restored = prepare_scripted_follow_up(runtime, lease, params, worktrees).await?;
     assert_ne!(restored.path.as_path(), old_checkout);
     assert_eq!(
@@ -1347,24 +1439,28 @@ async fn finish_scripted_turn(
     Ok(json!({"status": "started"}))
 }
 
+async fn seed_first_turn(runtime: &Durare, lease: &Lease) -> Value {
+    let spec = json!({"model": "pinned-model", "worktree": CODEX_WORKTREE, "sandbox": "read-only", "instructions": ""});
+    let inputs = send(runtime, Request::append("first-turn-input".into(), lease.clone(), vec![
+        json!({ "kind": "read", "key": [{"name": RUN}, {"name": "coder"}, {"name": "$thread"}], "payload": { "value": spec } }),
+        json!({ "kind": "read", "key": codex_key("$input", "1"), "payload": { "value": { "input": "recorded task", "reserveTokens": 64 } } }),
+    ])).await;
+    assert_eq!(inputs.into_entries().count(), 2);
+    json!({
+        "journal": RUN, "epoch": lease.epoch, "key": codex_key("$turn", "1"),
+        "agent": spec, "input": "recorded task", "reserveTokens": 64,
+    })
+}
+
 #[tokio::test]
 async fn a_cancelled_renderer_scope_never_reserves_usage() {
     let (scratch, graph, _, runtime) = setup().await;
     let lease = claim(&graph, "cancelled-renderer").await;
     let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
     running(&runtime).await;
-    let spec = json!({"model": "pinned-model", "worktree": CODEX_WORKTREE, "sandbox": "read-only", "instructions": ""});
-    let inputs = send(&runtime, Request::append("cancelled-input".into(), lease.clone(), vec![
-        json!({ "kind": "read", "key": [{"name": RUN}, {"name": "coder"}, {"name": "$thread"}], "payload": { "value": spec } }),
-        json!({ "kind": "read", "key": codex_key("$input", "1"), "payload": { "value": { "input": "recorded task", "reserveTokens": 64 } } }),
-    ])).await;
-    assert_eq!(inputs.into_entries().count(), 2);
+    let params = seed_first_turn(&runtime, &lease).await;
     record_operator_command(&runtime, &lease, "cancel").await;
     record_operator_command(&runtime, &lease, "resume").await;
-    let params = json!({
-        "journal": RUN, "epoch": lease.epoch, "key": codex_key("$turn", "1"),
-        "agent": spec, "input": "recorded task", "reserveTokens": 64,
-    });
     let result = admit_scripted_turn(
         &runtime,
         &lease,
@@ -1399,6 +1495,154 @@ async fn a_cancelled_renderer_scope_never_reserves_usage() {
         .count(),
         1
     );
+    assert_worker_finished(worker.output().await);
+}
+
+#[tokio::test]
+async fn renderer_releases_and_retries_only_an_attempt_closed_before_send() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let lease = claim(&graph, "rearmed-renderer").await;
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
+    running(&runtime).await;
+    let mut params = seed_first_turn(&runtime, &lease).await;
+    let old = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(&runtime).await,
+        params.clone(),
+    )
+    .expect("build first authority");
+    let GuardedAdmission::Ledger(UsageAdmission::Admitted {
+        request,
+        attempt: 1,
+        ..
+    }) = admit_scripted_turn(
+        &runtime,
+        &lease,
+        &params,
+        durable_projection(&runtime).await,
+    )
+    .await
+    .expect("reserve the first attempt")
+    else {
+        panic!("expected the first reservation");
+    };
+    // A write on an unrelated scope advances the head after admission but before the send.
+    assert_eq!(send(&runtime, Request::append("sibling-progress".into(), lease.clone(), vec![json!({
+        "kind": "read", "key": [{"name": RUN}, {"name": "sibling"}, {"name": "progress"}],
+        "payload": {"value": 1},
+    })])).await.into_entries().count(), 1);
+    let fenced = old
+        .begin_dispatch(runtime.as_ref(), &request, 1, "thread", "input", false)
+        .await;
+    assert_eq!(
+        fenced.expect("a typed refold response"),
+        Some(TurnDecline::Refold)
+    );
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let lease = claim(&graph, "replacement-renderer").await;
+    assert!(matches!(
+        old.release_undispatched(runtime.as_ref(), &request, 1)
+            .await,
+        Err(DurableError::Parked { .. })
+    ));
+    runtime
+        .ledger()
+        .settle(&request, 1, Settlement::Unknown)
+        .await
+        .expect("record the old meter's uncertain settlement");
+    params["epoch"] = json!(lease.epoch);
+    let fresh = TurnAuthority::new(
+        lease.clone(),
+        RUN.into(),
+        durable_projection(&runtime).await,
+        params.clone(),
+    )
+    .expect("build replacement authority");
+    assert!(
+        fresh
+            .release_undispatched(runtime.as_ref(), &request, 1)
+            .await
+            .expect("release unused attempt")
+    );
+    assert!(
+        fresh
+            .release_undispatched(runtime.as_ref(), &request, 1)
+            .await
+            .expect("repeat the same release")
+    );
+    assert_eq!(
+        fresh
+            .dispatch_state(runtime.as_ref())
+            .await
+            .expect("read release marker"),
+        Some(DispatchState::ClosedBeforeSend { attempt: 1 })
+    );
+    let after = runtime
+        .ledger()
+        .attempts(RUN)
+        .await
+        .expect("released usage");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].state, "released");
+    assert_eq!(after[0].charged.tokens, 0);
+
+    let GuardedAdmission::Ledger(UsageAdmission::Admitted {
+        request: retried,
+        attempt: 2,
+        ..
+    }) = admit_scripted_turn(
+        &runtime,
+        &lease,
+        &params,
+        durable_projection(&runtime).await,
+    )
+    .await
+    .expect("rearm the released attempt")
+    else {
+        panic!("expected a second reservation");
+    };
+    assert_eq!(retried, request);
+    assert!(
+        fresh
+            .begin_dispatch(runtime.as_ref(), &request, 1, "thread", "old", false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fresh
+            .begin_dispatch(runtime.as_ref(), &request, 2, "thread", "new", false)
+            .await
+            .expect("arm current attempt"),
+        None
+    );
+    assert!(
+        !fresh
+            .release_undispatched(runtime.as_ref(), &request, 2)
+            .await
+            .expect("refuse ambiguous release")
+    );
+    assert_eq!(
+        runtime
+            .ledger()
+            .attempts(RUN)
+            .await
+            .expect("active reservation")[1]
+            .state,
+        "reserved"
+    );
+    send(
+        &runtime,
+        Request::append(
+            "rearmed-finish".into(),
+            lease,
+            vec![json!({
+                "kind": "settle", "key": [{"name": RUN}, {"name": "$settle"}],
+                "payload": {"status": "done", "output": null},
+            })],
+        ),
+    )
+    .await;
     assert_worker_finished(worker.output().await);
 }
 

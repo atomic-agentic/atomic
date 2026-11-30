@@ -1095,6 +1095,46 @@ async fn settle_in(
 }
 
 impl Ledger {
+    /// Verify an unsettled reservation and lock it until the caller's control transaction ends.
+    pub async fn lock_active_reservation(
+        tx: &mut Tx<'_, '_>,
+        run: &str,
+        request: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        Ok(tx.execute(
+            "UPDATE atomic_usage_attempts SET attempt=attempt WHERE run=? AND request_id=? AND attempt=? AND state='reserved' AND settled_at IS NULL",
+            &[Param::Text(run.into()), Param::Text(request.into()), Param::Int(attempt)],
+        ).await? == 1)
+    }
+
+    /// Hold the ledger row of an attempt that was proven unused until this transaction ends.
+    pub async fn lock_released_reservation(
+        tx: &mut Tx<'_, '_>,
+        run: &str,
+        request: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        Ok(tx.execute(
+            "UPDATE atomic_usage_attempts SET attempt=attempt WHERE run=? AND request_id=? AND attempt=? AND state='released'",
+            &[Param::Text(run.into()), Param::Text(request.into()), Param::Int(attempt)],
+        ).await? == 1)
+    }
+
+    /// Lock an attempt with no reported usage, even if its time was settled as unknown.
+    /// The caller must hold independent proof that dispatch was closed before the send.
+    pub async fn lock_releasable_reservation(
+        tx: &mut Tx<'_, '_>,
+        run: &str,
+        request: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        Ok(tx.execute(
+            "UPDATE atomic_usage_attempts SET attempt=attempt WHERE run=? AND request_id=? AND attempt=? AND state='reserved' AND input_tokens IS NULL",
+            &[Param::Text(run.into()), Param::Text(request.into()), Param::Int(attempt)],
+        ).await? == 1)
+    }
+
     pub(crate) fn new(db: Reads) -> Self {
         Self {
             db,
