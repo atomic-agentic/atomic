@@ -56,6 +56,11 @@ const SUBSCRIBED: &str = "renderer-subscribed";
 const RELEASE: &str = "renderer-release";
 const WAIT: Duration = Duration::from_secs(30);
 const LEASE_TTL: Duration = Duration::from_secs(30);
+const LOAD_TURNS: usize = 1_000;
+const LOAD_BATCH_TURNS: usize = 50;
+const LOAD_CHECKPOINT_TURN: usize = 900;
+// The openRoot-to-commit budget declared by atomal/spike/test_09_load.ts.
+const LOAD_RECOVERY_LIMIT_MS: u64 = 5_000;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Request {
@@ -121,6 +126,7 @@ struct SignalDelivery {
 enum Scenario {
     Baseline,
     Recover,
+    RecoverLoad,
     Signal,
     Codex(Worktrees, PathBuf),
 }
@@ -482,6 +488,7 @@ async fn render(
         .clone();
     let signal = matches!(scenario, Scenario::Signal);
     let recover = matches!(scenario, Scenario::Recover);
+    let recover_load = matches!(scenario, Scenario::RecoverLoad);
     let (entry, source, codex) = match scenario {
         Scenario::Signal => (
             SIGNAL_ENTRY,
@@ -506,13 +513,19 @@ async fn render(
             "NODE_ENV": "production",
             "EPOCH": lease.epoch.to_string(),
             "RECOVER": recover.to_string(),
+            "LOAD_TURNS": if recover_load { LOAD_TURNS } else { 0 }.to_string(),
+            "LOAD_RECOVERY_LIMIT_MS": LOAD_RECOVERY_LIMIT_MS.to_string(),
         });
         let mut signal_published = false;
         let mut paused_first_turn = false;
         process::run_graph(entry, modules, env, move |call| {
             handle.block_on(async {
                 let params = &call["params"];
-                match call["method"].as_str() {
+                let method = call["method"].as_str();
+                if recover_load && !matches!(method, Some("hello" | "fold")) {
+                    return Err(("invalid", "load recovery has fold-only authority"));
+                }
+                match method {
                     Some("hello") => Ok(json!({ "protocol": 1, "host": "durare-test" })),
                     Some("fold") => {
                         assert_eq!(params["journal"], RUN);
@@ -1051,6 +1064,114 @@ async fn assert_callback_recovery(
         runtime.status(RUN).await.expect("recovered status"),
         Some(RunStatus::Succeeded)
     );
+}
+
+#[tokio::test]
+async fn native_renderer_recovers_one_thousand_turns_with_and_without_checkpoint() {
+    let (scratch, graph, _, runtime) = setup().await;
+    let lease = claim(&graph, "load-recovery").await;
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
+    running(&runtime).await;
+
+    // Use the same read, Advance marker, and delivery keys as M61 test 9.
+    // Group history construction into real Durare append checkpoints and keep
+    // it outside the openRoot-to-commit measurement.
+    for batch in (0..LOAD_TURNS).step_by(LOAD_BATCH_TURNS) {
+        let end = (batch + LOAD_BATCH_TURNS).min(LOAD_TURNS);
+        let mut entries = Vec::with_capacity((end - batch) * 3);
+        for turn in batch..end {
+            let marker = json!([{"name": RUN}, {"name": "$advance", "id": "next"}, {"name": "$id", "id": turn.to_string()}]);
+            entries.extend([
+                json!({"kind": "read", "key": [{"name": RUN}, {"name": "turn", "id": turn.to_string()}],
+                    "payload": {"value": turn + 1}}),
+                json!({"kind": "read", "key": marker, "payload": {"value": null}}),
+                json!({"kind": "delivery", "key": marker, "answers": turn * 3 + 2,
+                    "payload": {"sets": [{"key": [{"name": RUN}, {"name": "$state", "id": "turn"}], "value": turn + 1}]}}),
+            ]);
+        }
+        let committed = send(
+            &runtime,
+            Request::append(format!("load:{batch}"), lease.clone(), entries),
+        )
+        .await;
+        assert_eq!(committed.into_entries().count(), (end - batch) * 3);
+    }
+
+    let head = (LOAD_TURNS * 3) as u64;
+    let up_to = (LOAD_CHECKPOINT_TURN * 3) as u64;
+    for checkpoint in [None, Some(up_to)] {
+        if let Some(up_to) = checkpoint {
+            let params = json!({"journal": RUN, "epoch": lease.epoch, "upTo": up_to,
+                "state": {"format": SNAPSHOT_FORMAT}});
+            assert_eq!(
+                record_snapshot(&runtime, &lease, "load-checkpoint".into(), &params).await,
+                Ok(Value::Null)
+            );
+        }
+        let reader = Arc::new(
+            Durare::sqlite(&scratch.0.join("bead.sqlite"))
+                .await
+                .expect("reopen the durable journal for native replay"),
+        );
+        let run = render(reader, lease.clone(), Scenario::RecoverLoad, None).await;
+        let [hello, first, continuations @ ..] = run.calls.as_slice() else {
+            panic!("expected hello and paged recovery: {:?}", run.calls);
+        };
+        assert_eq!(hello["method"], "hello");
+        assert_eq!(first["method"], "fold");
+        assert_eq!(first["params"]["page"], json!({}));
+        assert!(!continuations.is_empty());
+        assert!(
+            continuations
+                .iter()
+                .all(|call| call["method"] == "fold" && call["params"]["page"]["through"] == head)
+        );
+        let recovered = report(run);
+        assert_eq!(recovered["loadedEntries"], head, "{recovered}");
+        assert_eq!(recovered["snapshotUpTo"], json!(checkpoint), "{recovered}");
+        assert_eq!(recovered["evaluations"], json!([]), "{recovered}");
+        assert_eq!(recovered["errors"], json!([]), "{recovered}");
+        assert_eq!(recovered["issues"], json!([]), "{recovered}");
+        assert_eq!(recovered["storeErrors"], json!([]), "{recovered}");
+        assert_eq!(
+            recovered["committed"]["state"],
+            json!({"turns": LOAD_TURNS, "first": 1, "last": LOAD_TURNS}),
+            "{recovered}"
+        );
+        assert_eq!(
+            recovered["text"],
+            format!("completed {LOAD_TURNS} turns, first result 1, last result {LOAD_TURNS}"),
+            "{recovered}"
+        );
+        let total = recovered["committed"]["elapsedMs"]
+            .as_f64()
+            .expect("the replayed tree committed");
+        let fold = recovered["foldMs"]
+            .as_f64()
+            .expect("the durable journal folded");
+        eprintln!(
+            "native load recovery: turns={LOAD_TURNS} checkpoint={checkpoint:?} fold={fold:.1} ms openRoot-to-commit={total:.1} ms limit={LOAD_RECOVERY_LIMIT_MS} ms"
+        );
+        assert!(
+            (fold..=LOAD_RECOVERY_LIMIT_MS as f64).contains(&total),
+            "{recovered}"
+        );
+    }
+
+    assert_eq!(durable_projection(&runtime).await.head(), head);
+    send(
+        &runtime,
+        Request::append(
+            "load-finish".into(),
+            lease,
+            vec![json!({
+                "kind": "settle", "key": [{"name": RUN}, {"name": "$settle"}],
+                "payload": {"status": "done", "output": LOAD_TURNS},
+            })],
+        ),
+    )
+    .await;
+    assert_worker_finished(worker.output().await);
 }
 
 async fn seed_large_history(runtime: &Durare, lease: &Lease) {

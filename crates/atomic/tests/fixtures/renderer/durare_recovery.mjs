@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import React from "atomic-renderer:///npm/react.mjs";
 import { connectHostObjects } from "atomic-renderer:///atomal/src/channel/host_client.ts";
-import { Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
+import { Prompt, Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
 import { step } from "atomic-renderer:///atomal/src/renderer/reads.ts";
 import { openRoot } from "atomic-renderer:///atomal/src/renderer/root.ts";
 import { settleKey } from "atomic-renderer:///atomal/src/renderer/runtime.ts";
@@ -12,6 +12,7 @@ const channel = globalThis.__atomicChannel;
 const host = connectHostObjects(channel);
 const journal = "renderer-recovery";
 const recovered = process.env.RECOVER === "true";
+const loadTurns = Number(process.env.LOAD_TURNS ?? 0);
 const epoch = Number(process.env.EPOCH);
 const evaluations = [];
 const callbacks = [];
@@ -50,10 +51,21 @@ function Agent() {
         h(Read, { name }),
       )
     ),
-    values.a !== undefined && values.z !== undefined && zDone > 0
-      ? h(Result, { value: values })
-      : null,
+    values.a !== undefined && values.z !== undefined && zDone > 0 ? h(Result, { value: values }) : null,
   );
+}
+
+function LoadReplay({ onCommit }) {
+  const [turns] = useAgentState("turn", 0);
+  const read = (id) =>
+    step("turn", async () => {
+      evaluations.push(id);
+      return -1;
+    }, { id });
+  const first = read(0);
+  const last = read(loadTurns - 1);
+  React.useLayoutEffect(() => onCommit({ turns, first, last }), [turns, first, last, onCommit]);
+  return h(Prompt, null, `completed ${turns} turns, first result ${first}, last result ${last}`);
 }
 
 let resolveError;
@@ -61,6 +73,7 @@ const failure = new Promise((resolve) => {
   resolveError = resolve;
 });
 await host.hello({ protocol: 1, worker: "renderer-recovery" });
+const openedAt = performance.now();
 const root = await openRoot(host, journal, epoch, {
   retry: false,
   onIssue(issue) {
@@ -71,26 +84,64 @@ const root = await openRoot(host, journal, epoch, {
     resolveError(undefined);
   },
 });
-root.render(h(Agent));
-let timer;
-const settled = await Promise.race([
-  root.store.waitFor(settleKey([{ name: journal }]), "settle"),
-  failure,
-  new Promise((resolve) => {
-    timer = setTimeout(resolve, 20000);
-  }),
-]);
-clearTimeout(timer);
-await root.idle();
-root.unmount();
-await root.idle();
-channel.send({
-  report: {
-    settled: settled?.payload ?? null,
-    evaluations,
-    callbacks,
-    errors,
-    issues: root.issues,
-    storeErrors: root.store.errors.map(String),
-  },
-});
+if (loadTurns > 0) {
+  const foldMs = performance.now() - openedAt;
+  const commit = Promise.withResolvers();
+  const limitMs = Number(process.env.LOAD_RECOVERY_LIMIT_MS);
+  root.render(h(LoadReplay, {
+    onCommit(state) {
+      commit.resolve({ state, elapsedMs: performance.now() - openedAt });
+    },
+  }));
+  let timer;
+  const committed = await Promise.race([
+    commit.promise,
+    failure,
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, limitMs - foldMs));
+    }),
+  ]);
+  clearTimeout(timer);
+  await root.idle();
+  const [prompt] = root.container.children;
+  const text = prompt?.children?.[0]?.text ?? null;
+  root.unmount();
+  await root.idle();
+  channel.send({
+    report: {
+      committed: committed ?? null,
+      text,
+      foldMs,
+      loadedEntries: root.store.all().length,
+      snapshotUpTo: root.store.snapshot?.upTo ?? null,
+      evaluations,
+      errors,
+      issues: root.issues,
+      storeErrors: root.store.errors.map(String),
+    },
+  });
+} else {
+  root.render(h(Agent));
+  let timer;
+  const settled = await Promise.race([
+    root.store.waitFor(settleKey([{ name: journal }]), "settle"),
+    failure,
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, 20000);
+    }),
+  ]);
+  clearTimeout(timer);
+  await root.idle();
+  root.unmount();
+  await root.idle();
+  channel.send({
+    report: {
+      settled: settled?.payload ?? null,
+      evaluations,
+      callbacks,
+      errors,
+      issues: root.issues,
+      storeErrors: root.store.errors.map(String),
+    },
+  });
+}
