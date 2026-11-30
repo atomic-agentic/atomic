@@ -545,7 +545,11 @@ it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see
 answers the project's records in the CLI's JSON. In **v0.3** its Decisions
 screen (`/decisions/`, `/decisions/history/`), its Overview (`/`) and its Runs
 screen (`/runs/`, and one run at `/runs/?run=<id>`, with its executions, its
-steps with what each step's calls used, its gates and its recorded turns)
+steps with what each step's calls used, its gates and its recorded turns) and
+its Timeline (`/timeline/?run=<id>`: the run's span, each step's and each
+turn's from its recorded start to its finish, each execution's start, and the
+steps a recovered execution reused from checkpoints, each drawn once, where
+the execution that ran it ran it; no link to a trace backend yet)
 show the project's own records; the Decisions screen its gates,
 questions and parked runs, read from that API in the tab that opened a link:
 for each gate its proposal digest, evidence digests, approvers, tier, deadline
