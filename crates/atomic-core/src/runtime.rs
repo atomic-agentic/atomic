@@ -2727,6 +2727,7 @@ async fn run_command(
         output_limit: EXEC_OUTPUT_LIMIT,
         cpu_seconds: None,
         data_bytes: None,
+        supervise_worker: false,
         // A confining backend lets it write its scratch directory and its
         // run's build caches only.
         writable: workspace

@@ -633,6 +633,9 @@ made there, and need atomic-admin's human credential.
 
 ### The local console
 
+For a tour of the screens, see
+[Supervise runs in the local console](../guides/local-console.md).
+
 `atomic serve` serves the local web console, embedded in the binary, at
 `http://127.0.0.1:7357/`, and names that URL once it has started. On a terminal
 it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see
@@ -774,19 +777,18 @@ atom's command reaches no loopback address at all (see
 console and its links are in the project's private state, which every atom's
 commands are denied.
 
-Three limits. On macOS an exec atom's commands run unconfined (Windows refuses
-them; see [availability](availability.md)), so there they can read and write
-the project's private state, where a link file can be left, as they can its
-store. A browser sends a cookie to every port of the host it was set for, so
+On macOS a standalone exec command runs under Seatbelt, which denies access
+to the project's private state. Windows refuses standalone exec commands
+(see [availability](availability.md)). A browser sends a cookie to every port of the host it was set for, so
 the session cookie also reaches another server you open in that browser at
 `127.0.0.1` on another port; without the page key, which that server never
 receives, it reads nothing from the API, but such a server can still learn
 that a console session is open. And a browser keeps its cookies on disk, in its
 profile. On Linux atoms' commands cannot read the profiles and caches of the
-browsers listed under [configuration](atom-files.md#configuration), but a
-browser not listed there, or a profile kept elsewhere, they can read, as
-they can on macOS, where their commands are not confined yet: while a
-session is open, a command that reads the cookie and the page key there (a
+browsers listed under [configuration](atom-files.md#configuration). The
+deny list also names default macOS browser directories. A browser or profile
+outside the protected directories can expose an open session. A command
+that reads the cookie and the page key there (a
 browser can keep session storage on disk to restore a tab) and reaches the
 port can use them.
 
@@ -871,7 +873,7 @@ command's error document.
 
 `GET /api/v0/session` also says whether this process can decide:
 `{"csrf": …, "decisions": {"available": true}}`, or `available: false` with a
-`reason`, where credentialed decisions are not kept (outside Linux) or no
+`reason`, where credentialed decisions are not supported (outside Linux and macOS) or no
 operator credential is enrolled here; it is found again at most every 30
 seconds for the page, and afresh for each decision. Then the screen shows its controls
 disabled with that reason, and every decision request gets 403
@@ -974,8 +976,27 @@ When the client closes it prints the session's token usage, and no hint to
 
 What the client records, its state databases, is in the project's private
 state, `codex-client/`; it writes no log of its own, its tracing being set to
-go nowhere, and its prompt history stays in the project's Codex home, as any
-Codex client's there would. While the client is open, whatever the process
+go nowhere. The files you attach or paste, a plan you approve and the
+feedback logs it stages go to the app-server's own home, which on atomic's
+server is the project's private state too. The rest stays in the project's
+Codex home, as any Codex client's there would, since Codex has no setting that
+moves it: the prompts you type (`history.jsonl`, readable by you alone; past
+1 MiB, or your own `history.max_bytes`, set with `-c` or in the Codex home's
+`config.toml`, if that is less, Codex drops the oldest prompts down to four
+fifths of it, keeping the newest whatever its size), how often you used each
+mention (`mention_usage.json`, and the lock it takes to rewrite it,
+`mention_usage.lock`), a marker for each session
+the client opens (`tui-thread-reference-capabilities/`), a cache of the model
+a session returns to (`tui-luna-reserve/`) and the viewers of inline
+visualizations (`visualization-viewers/`). atomic makes each of these, empty
+and private, before any atom's thread starts, with `attachments/` and
+`sessions/` for a client on an app-server of its own, and atoms' commands are
+denied every entry of the Codex home but its `tmp/`, and the temporary files
+(`.tmp*`) the client writes there before renaming one over `mention_usage.json`.
+On Linux these file denials take effect when each command starts. A command
+already running when the client creates a temporary mention-history file can
+read the new file, including after the client renames it to `mention_usage.json`. One already there as something else, such as a link, refuses the atom's
+turn. A session's transcript is kept by atomic's app-server in memory, never on disk. While the client is open, whatever the process
 writes to standard error, atomic's own lines included, goes to
 `terminal-client-<pid>.log` in the project's private state, each line
 redacted, instead of drawing over the client: a line longer than 64 KiB is

@@ -6315,6 +6315,7 @@ async fn reviewed<C: WorkflowContext>(
                             output_limit: 64 * 1024,
                             cpu_seconds: None,
                             data_bytes: None,
+                            supervise_worker: false,
                             writable: vec![scratch.clone(), cache.dir().to_path_buf()],
                             read_only: cargo
                                 .iter()
