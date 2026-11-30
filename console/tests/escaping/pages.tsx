@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Every console screen's view but the Work graph's and Goals' (which stay
-// as they are while their search changes), rendered to HTML from records
-// the test gives: what tests/escaping.test.mjs bundles, then reads for markup the
+// Every console screen's view, rendered to HTML from records the test
+// gives: what tests/escaping.test.mjs bundles, then reads for markup the
 // records carried in.
 
 import type { ReactElement } from 'react';
@@ -14,6 +13,8 @@ import type { RunListed, RunShown } from '../../src/lib/runs-view.ts';
 import type { Definitions } from '../../src/lib/definitions-view.ts';
 import type { KeptReports } from '../../src/lib/evals-view.ts';
 import type { Configuration } from '../../src/lib/config-view.ts';
+import type { GoalBrief, GoalListed, GraphItem, ItemCriteria, ItemPolicy, ReadyItem, SearchHit } from '../../src/lib/work-view.ts';
+import { GoalsView, GraphView } from '../../src/components/react/Work.tsx';
 import { OverviewView, RunDetailView, RunsListView, RunTimelineView, TimelineListView } from '../../src/components/react/Runs.tsx';
 import { Detail, History, WaitingList } from '../../src/components/react/Decisions.tsx';
 import { AtomsView, ConfigView, EvalsView } from '../../src/components/react/Build.tsx';
@@ -23,6 +24,8 @@ export interface Records {
   decisions: { gates: Gate[]; parks: Park[] };
   run: RunShown;
   runs: RunListed[];
+  graph: { ready: ReadyItem[]; item: GraphItem; search: { results: SearchHit[] }; criteria: ItemCriteria; policy: ItemPolicy };
+  goals: { goals: GoalListed[]; brief: GoalBrief };
   definitions: Definitions;
   evals: KeptReports;
   config: Configuration;
@@ -42,6 +45,9 @@ export function pages(r: Records): [string, string][] {
     ['timeline', <RunTimelineView run={r.run} now={Date.now()} />],
     ['decision queue', <WaitingList waiting={view.waiting} selected={view.waiting[0]?.id ?? null} />],
     ['decision history', <History gates={view.history} />],
+    ['work graph', <GraphView ready={r.graph.ready} shown={r.graph.item} criteria={r.graph.criteria} policy={r.graph.policy} found={r.graph.search} named={r.graph.item.id} subpage query={r.graph.item.title} state={null} />],
+    ['work graph, nothing found', <GraphView ready={r.graph.ready} shown={null} criteria={null} policy={null} found={{ results: [] }} named={null} subpage={false} query={r.graph.item.title} state="open" />],
+    ['goals', <GoalsView goals={r.goals.goals} shown={r.goals.brief} chosen={r.goals.goals[0]?.id ?? null} subpage />],
     ['error', <Blocked loaded={{ state: 'error', message: r.error }} what="records" />],
   ];
   for (const item of view.waiting) {

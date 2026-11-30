@@ -110,8 +110,27 @@ function Graph() {
   ]);
   if (loaded.state !== 'ready') return <Blocked loaded={loaded} what="work graph" />;
   const [ready, shown, criteria, policy, found] = loaded.value as [ReadyItem[], GraphItem | null, ItemCriteria | null, ItemPolicy | null, { results: SearchHit[] } | null];
+  return <GraphView ready={ready} shown={shown} criteria={criteria} policy={policy} found={found} named={param('item')} subpage={item !== null} query={query} state={state} />;
+}
+
+interface GraphProps {
+  ready: ReadyItem[];
+  shown: GraphItem | null;
+  criteria: ItemCriteria | null;
+  policy: ItemPolicy | null;
+  found: { results: SearchHit[] } | null;
+  /** The item the address names, as it names it. */
+  named: string | null;
+  /** Whether the address names an item the API can be asked for. */
+  subpage: boolean;
+  query: string | null;
+  state: string | null;
+}
+
+/** The Work graph: what is ready, what a search found, and one item. */
+export function GraphView({ ready, shown, criteria, policy, found, named, subpage, query, state }: GraphProps) {
   return (
-    <div className="decision-workspace" data-subpage={item !== null || undefined}>
+    <div className="decision-workspace" data-subpage={subpage || undefined}>
       <section className="console-panel decision-queue" aria-label="Ready items">
         <form className="action-form" action="/graph/" method="get" role="search">
           <label className="form-label" htmlFor="graph-search">Search titles, descriptions and handoffs</label>
@@ -126,7 +145,7 @@ function Graph() {
           <>
             <div className="panel-bar"><h2>Found</h2><span className="panel-count">{found.results.length}</span></div>
             {found.results.map((hit) => (
-              <a className="decision-row record-link" key={hit.id} href={foundLink(hit.id, query, state)} aria-current={param('item') === hit.id ? 'page' : undefined} data-found={hit.id}>
+              <a className="decision-row record-link" key={hit.id} href={foundLink(hit.id, query, state)} aria-current={named === hit.id ? 'page' : undefined} data-found={hit.id}>
                 <span className="record-stack"><strong>{hit.title}</strong><small>{hit.id} · {hit.status}</small><small data-excerpt>{hit.excerpt}</small></span>
                 <span className="record-arrow" aria-hidden="true">›</span>
               </a>
@@ -136,7 +155,7 @@ function Graph() {
         )}
         <div className="panel-bar"><h2>Ready to claim</h2><span className="panel-count" data-ready={ready.length}>{ready.length}</span></div>
         {ready.map((r) => (
-          <a className="decision-row record-link" key={r.id} href={`/graph/?item=${encodeURIComponent(r.id)}`} aria-current={param('item') === r.id ? 'page' : undefined}>
+          <a className="decision-row record-link" key={r.id} href={`/graph/?item=${encodeURIComponent(r.id)}`} aria-current={named === r.id ? 'page' : undefined}>
             <span className="record-stack"><strong>{r.title}</strong><small>{r.id} · {kindOf(r)} · priority {r.priority} · {r.status}</small></span>
             <span className="record-arrow" aria-hidden="true">›</span>
           </a>
@@ -184,12 +203,17 @@ function Goals() {
   const loaded = usePolled(['/api/v0/goals', goal === null ? null : `/api/v0/goals/${goal}`]);
   if (loaded.state !== 'ready') return <Blocked loaded={loaded} what="goals" />;
   const [goals, shown] = loaded.value as [GoalListed[], GoalBrief | null];
+  return <GoalsView goals={goals} shown={shown} chosen={param('goal')} subpage={goal !== null} />;
+}
+
+/** The goals, and one goal. */
+export function GoalsView({ goals, shown, chosen, subpage }: { goals: GoalListed[]; shown: GoalBrief | null; chosen: string | null; subpage: boolean }) {
   return (
-    <div className="decision-workspace" data-subpage={goal !== null || undefined}>
+    <div className="decision-workspace" data-subpage={subpage || undefined}>
       <section className="console-panel decision-queue" aria-label="Goals">
         <div className="panel-bar"><h2>Goals</h2><span className="panel-count" data-goals={goals.length}>{goals.length}</span></div>
         {goals.map((g) => (
-          <a className="decision-row record-link" key={g.id} href={`/goals/?goal=${encodeURIComponent(goalName(g.id))}`} aria-current={param('goal') === goalName(g.id) ? 'page' : undefined}>
+          <a className="decision-row record-link" key={g.id} href={`/goals/?goal=${encodeURIComponent(goalName(g.id))}`} aria-current={chosen === goalName(g.id) ? 'page' : undefined}>
             <span className="record-stack"><strong>{g.title}</strong><small>{g.id} · {g.active ? 'active' : 'paused'}</small></span>
             <span className="record-arrow" aria-hidden="true">›</span>
           </a>

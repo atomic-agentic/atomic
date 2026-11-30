@@ -1127,7 +1127,7 @@ why nothing fetches it (XML namespace names and React's error link in the React
 DOM chunk, and the icon's namespace): the console is served under a
 Content-Security-Policy without `'unsafe-inline'`, and contacts no outside
 host. `npm test` includes `console/tests/escaping.test.mjs`, which bundles
-every screen's view but the Work graph's and Goals' with rolldown, renders each from the test fixtures with
+every screen's view with rolldown, renders each from the test fixtures with
 markup added to every string they hold, and fails when any of it comes out as
 an element, a handler or a link off the console, or when a console source
 writes HTML from a string. CI's Console job mounts only
