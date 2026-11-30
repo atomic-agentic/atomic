@@ -5310,6 +5310,7 @@ where
         endpoint,
         &Metering::none(),
         guard,
+        None,
         first,
         |answer| std::future::ready(next(&answer)),
     )
@@ -5461,6 +5462,9 @@ fn approval_policy(approvals: crate::typed::Approvals) -> AskForApproval {
 
 /// Conversation with asynchronous checks between turns. Each turn is
 /// admitted by `meter` before it is submitted and settled once after it.
+/// `project` is the project's root, where a session another client starts
+/// on the server this turn may start works (see
+/// [`app_server::ServerPlan::project`]); `None` refuses such sessions.
 #[allow(clippy::too_many_arguments)] // each is one thing every thread needs
 pub(crate) async fn converse_async<F, Fut>(
     paths: &CodexPaths,
@@ -5469,6 +5473,7 @@ pub(crate) async fn converse_async<F, Fut>(
     endpoint: &ModelEndpoint,
     meter: &Metering,
     guard: &StateGuard,
+    project: Option<&Path>,
     first: &TurnSpec,
     mut next: F,
 ) -> anyhow::Result<(String, ThreadReport)>
@@ -5628,7 +5633,11 @@ where
         instructions: user_instructions_provider,
         socket_dir: socket_dir_of(guard, codex_home),
         guard,
-        project: None,
+        // The project the turn runs for, so that a server this turn starts
+        // first builds sessions as `atomic serve`'s does, its sessions denied
+        // what the turn's workspace denies (the project's scratch).
+        // `scripts/controls/turn-server-knows-project.row` switches this off.
+        project,
         denied: &spec.denied,
         windows_sockets_in: windows_sockets_in(guard, codex_home),
     })
@@ -11976,6 +11985,7 @@ mod tests {
             &endpoint,
             &meter,
             &StateGuard::NoProjectState,
+            None,
             &TurnSpec {
                 prompt: "t0".into(),
                 ..TurnSpec::default()

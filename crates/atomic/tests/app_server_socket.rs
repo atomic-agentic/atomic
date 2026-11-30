@@ -659,6 +659,72 @@ fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
     });
 }
 
+/// A project's server that an atom's turn started first, as under `atomic
+/// run`, before anything asked for it to be hosted, builds a session a
+/// stock client then starts there as `atomic serve`'s does: in the project,
+/// denied what the turn's commands are, the project's scratch among it.
+#[test]
+fn a_session_on_a_server_an_atoms_turn_started_is_built_as_on_serve() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let model = reader_of(Arc::clone(&commands)).await;
+        let (dir, state, runtime) = sandboxed("turn-first", &model);
+        std::fs::write(state.join("private/canary.txt"), "PRIVATE-CANARY\n").unwrap();
+        std::fs::write(dir.join("project/notes.txt"), "PROJECT-READABLE\n").unwrap();
+        let scratch = dir.join("scratch-root");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("left.txt"), "SCRATCH-CANARY\n").unwrap();
+        // The atom's turn starts the server; nothing has hosted it before.
+        let exec = atomic_exec::Backend::connect(
+            atomic_exec::LocalBackend::in_dir(scratch.clone())
+                .denying(std::iter::once(scratch.clone())),
+        )
+        .unwrap();
+        let spec = TurnSpec {
+            prompt: "Answer.".into(),
+            sandbox: Sandbox::ReadOnly,
+            ..TurnSpec::default()
+        };
+        let answer = atomic_core::runtime::run_turn(&runtime, &exec, &spec)
+            .await
+            .unwrap();
+        assert_eq!(answer, "Ready.");
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        *commands.lock().unwrap() = vec![
+            format!("cat {}", state.join("private/canary.txt").display()),
+            format!("cat {}", scratch.join("left.txt").display()),
+            "cat notes.txt".to_owned(),
+        ];
+        let before = model.requests().len();
+        let started = client
+            .try_request("thread/start", json!({ "ephemeral": true }))
+            .await
+            .unwrap_or_else(|refused| panic!("the session was refused: {refused}"));
+        assert_eq!(
+            Path::new(started["cwd"].as_str().expect("its directory")),
+            dir.join("project"),
+            "{started}"
+        );
+        let id = started["thread"]["id"].as_str().unwrap().to_owned();
+        client
+            .request(
+                "turn/start",
+                json!({
+                    "threadId": id,
+                    "input": [{ "type": "text", "text": KEYLESS_PROMPT }],
+                }),
+            )
+            .await;
+        let outcomes = keyless_outcomes(&model, before, 3).await;
+        assert!(outcomes.contains("PROJECT-READABLE"), "{outcomes}");
+        assert!(!outcomes.contains("PRIVATE-CANARY"), "{outcomes}");
+        assert!(!outcomes.contains("SCRATCH-CANARY"), "{outcomes}");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 /// The requests a client may send to move a thread out of what atomic gave
 /// it, each with what its refusal says: full access, the network, a
 /// writable root outside, no approvals, another directory, another

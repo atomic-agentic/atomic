@@ -356,9 +356,9 @@ fn sessions(plan: &ServerPlan<'_>) -> Sessions {
     }
     let Some(project) = plan.project else {
         return Sessions::Refused(
-            "this process started its app-server for an atom's turn, and knows no project \
-             directory for a session to work in"
-                .into(),
+            "this app-server was started knowing no project directory for a session to work \
+             in"
+            .into(),
         );
     };
     Sessions::Built(Box::new(SessionPlan {
@@ -2322,6 +2322,7 @@ mod tests {
                 &endpoint,
                 &Metering::none(),
                 &StateGuard::NoProjectState,
+                None,
                 &TurnSpec {
                     prompt: "ping".into(),
                     thread_name: Some("implement · item-42".into()),
@@ -2383,6 +2384,7 @@ mod tests {
             &endpoint_of(model),
             meter,
             &StateGuard::NoProjectState,
+            None,
             &TurnSpec {
                 prompt: prompt.into(),
                 native_tools: tools,
@@ -2870,8 +2872,8 @@ mod tests {
         .expect("a hosted app-server")
     }
 
-    /// A server started for an atom's turn knows no project directory, and
-    /// refuses a thread another client starts there, before it starts.
+    /// A server started knowing no project directory refuses a thread
+    /// another client starts there, before it starts.
     #[test]
     fn a_thread_another_client_starts_is_refused_where_it_cannot_be_built() {
         crate::testing::on_codex_runtime(async {
@@ -2888,8 +2890,8 @@ mod tests {
             let why = format!("{refused:#}");
             assert!(
                 why.contains(&format!(
-                    "{KEYLESS_REFUSED}: this process started its app-server for an atom's \
-                     turn, and knows no project directory for a session to work in"
+                    "{KEYLESS_REFUSED}: this app-server was started knowing no project \
+                     directory for a session to work in"
                 )),
                 "{why}"
             );
@@ -3394,6 +3396,7 @@ mod tests {
                 &endpoint,
                 &Metering::none(),
                 &guard,
+                None,
                 &spec,
                 |_| std::future::ready(None),
             )
@@ -4005,6 +4008,7 @@ mod tests {
                 &endpoint_of(&model),
                 &Metering::none(),
                 &StateGuard::NoProjectState,
+                None,
                 &TurnSpec {
                     prompt: "Run it.".into(),
                     approvals: crate::typed::Approvals::Attended,

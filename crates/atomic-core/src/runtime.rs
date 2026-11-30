@@ -1013,6 +1013,7 @@ async fn run_contract(
                     &rt.endpoint,
                     &rt.meter,
                     &rt.guard,
+                    Some(&rt.cwd),
                     &spec,
                     next,
                 )
@@ -1310,6 +1311,7 @@ pub async fn run_turn(
             &runtime.endpoint,
             &runtime.meter,
             &runtime.guard,
+            Some(&runtime.cwd),
             &spec,
             |_| std::future::ready(None),
         )
