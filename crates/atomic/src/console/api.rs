@@ -6,7 +6,8 @@
 //!
 //! | Request | The same as |
 //! | --- | --- |
-//! | `GET /api/v0/runs/<run-id>` | `atomic runs show <run-id> --json`, its steps' times included |
+//! | `GET /api/v0/runs[?limit=N]` | `atomic runs list --json [--limit N]` |
+//! | `GET /api/v0/runs/<run-id>` | `atomic runs show <run-id> --json`, its steps' times and usage included |
 //! | `GET /api/v0/gates[?all=true]` | `atomic gates list --json [--all]` |
 //! | `GET /api/v0/parks` | `atomic parks list --json` |
 //! | `GET /api/v0/graph/ready[?limit=N]` | `atomic graph ready --json [--limit N]` |
@@ -234,6 +235,14 @@ impl Api {
         // Parameters are refused where an endpoint takes none.
         let none = |query| parameters(query, &[]).map(|_| ());
         match segments.as_slice() {
+            ["runs"] => {
+                let given = parameters(query, &["limit"])?;
+                let limit = number(&given, "limit", crate::show::LIST_LIMIT)?;
+                crate::show::check_list_limit(limit)
+                    .map_err(|e| Refused::Command(StatusCode::BAD_REQUEST, e))?;
+                let rt = self.store().await?;
+                Ok(crate::show::listed(&rt, limit).await?)
+            }
             ["runs", id] if !id.is_empty() => {
                 none(query)?;
                 let rt = self.store().await?;

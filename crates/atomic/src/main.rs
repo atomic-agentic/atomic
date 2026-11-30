@@ -141,6 +141,9 @@ enum Runs {
     /// attempt ran each and which came from checkpoints, its input and
     /// output, its spend, its gates and its transcripts.
     Show(show::ShowArgs),
+    /// List the project's runs, the newest first: each run's workflow,
+    /// status and when it started.
+    List(show::ListArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -577,6 +580,7 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
         Some(Command::Eval(args)) => evals::run(args, project, &paths, json).await,
         Some(Command::Runs(Runs::Resume(args))) => runs::resume(args, project, &paths, json).await,
         Some(Command::Runs(Runs::Show(args))) => show::show(args, project, json).await,
+        Some(Command::Runs(Runs::List(args))) => show::list(args, project, json).await,
         Some(Command::Serve(args)) => runs::serve(args, project, &paths).await,
         Some(Command::Runner) => Ok(()),
         // Taken before atomic's parser runs when it comes first; after one

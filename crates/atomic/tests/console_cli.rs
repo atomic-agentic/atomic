@@ -2260,6 +2260,39 @@ fn api_fixture(dir: &Path, project: &Path) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         rt.shutdown(Duration::from_secs(5)).await.expect("stopped");
+        // Another project's run in the same store, which this project's
+        // lists never show. This project's store, opened first, takes in
+        // the runs recorded for no project, as atomic's own first open does.
+        Durare::open(
+            &atomic_durable::Database::Sqlite(database.clone()),
+            None,
+            atomic_app::pipeline::LAYOUT_VERSION,
+            &format!("notes/{state_id}"),
+        )
+        .await
+        .expect("this project's store");
+        let mut other = Durare::open(
+            &atomic_durable::Database::Sqlite(database.clone()),
+            None,
+            atomic_app::pipeline::LAYOUT_VERSION,
+            "other/elsewhere",
+        )
+        .await
+        .expect("another project's store");
+        other.register("other", |_ctx: DurareContext, (): ()| async move {
+            Ok("done".to_owned())
+        });
+        other.launch().await.expect("launched");
+        other
+            .start("other", "elsewhere-1", ())
+            .await
+            .expect("started");
+        let done: String = other.result("elsewhere-1").await.expect("its result");
+        assert_eq!(done, "done");
+        other
+            .shutdown(Duration::from_secs(5))
+            .await
+            .expect("stopped");
     });
     let jsonl = dir.join("items.jsonl");
     std::fs::write(
@@ -2333,6 +2366,11 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
 
     let gate = "api-gated";
     let pairs: Vec<(String, Vec<&str>)> = vec![
+        ("/api/v0/runs".into(), vec!["runs", "list"]),
+        (
+            "/api/v0/runs?limit=1".into(),
+            vec!["runs", "list", "--limit", "1"],
+        ),
         (format!("/api/v0/runs/{gate}"), vec!["runs", "show", gate]),
         (
             "/api/v0/runs/api-parked".into(),
@@ -2391,6 +2429,29 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     assert_eq!(run["status"], "unfinished", "{run}");
     assert!(!run["steps"].as_array().expect("steps").is_empty(), "{run}");
     assert!(run["steps"][0]["started_at"].is_i64(), "{run}");
+    // The project's own runs, the newest first, each with the fields its
+    // own document starts with; another project's run is not one.
+    let (_, _, runs) = api_get(&browser, "/api/v0/runs");
+    let listed: Vec<&str> = runs
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|r| r["run"].as_str().expect("a run id"))
+        .collect();
+    assert_eq!(listed, ["api-parked", "api-gated"], "{runs}");
+    for run in runs.as_array().expect("a list") {
+        let (_, _, shown) = api_get(
+            &browser,
+            &format!("/api/v0/runs/{}", run["run"].as_str().expect("an id")),
+        );
+        for field in ["run", "workflow", "status", "error", "layout", "executor"] {
+            assert_eq!(run[field], shown[field], "{field}: {run} {shown}");
+        }
+        assert_eq!(
+            run["started_at"], shown["attempts"][0]["started_at"],
+            "{run}"
+        );
+    }
     let (_, _, gates) = api_get(&browser, "/api/v0/gates");
     assert_eq!(
         gates[0]["title"], "Ship <script>alert(1)</script>",
@@ -2424,6 +2485,11 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         (
             "/api/v0/graph/ready?limit=0",
             vec!["graph", "ready", "--limit", "0"],
+            400,
+        ),
+        (
+            "/api/v0/runs?limit=0",
+            vec!["runs", "list", "--limit", "0"],
             400,
         ),
         (
@@ -2472,7 +2538,6 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         ("/api/v0/session?anything=1", 400, "console.bad_request"),
         ("/api/v0/", 404, "console.no_endpoint"),
         ("/api/v0", 404, "console.no_endpoint"),
-        ("/api/v0/runs", 404, "console.no_endpoint"),
         ("/api/v0/runs/", 404, "console.no_endpoint"),
         ("/api/v0/definitions", 404, "console.no_endpoint"),
     ] {
