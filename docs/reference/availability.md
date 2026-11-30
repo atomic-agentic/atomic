@@ -311,7 +311,10 @@ attached, where closing the client leaves the holder running. The client opens
 a new session in the directory atomic was started in; while it is open, the
 process's standard error goes, redacted, to a private log, and atomic keeps
 its redacting panic hook in place of the one Codex's client installs. Off a
-terminal and on Windows, bare `atomic` opens no client. Attaching to a remote
+terminal and on Windows, bare `atomic` opens no client. On a terminal in a
+directory with no manifest it does the same for that directory, whose state is
+kept under the atomic home as a project's is, so the session edits and runs
+the directory's code there; anywhere else it prints help there. Attaching to a remote
 control plane is not built yet. A thread a client starts on that server
 without atomic's key, the person's own session among them, is configured by
 atomic as an atom's thread is, each time one starts: workspace-write in the
@@ -391,7 +394,7 @@ Windows until they keep an operator credential.
 
 Codex atoms can run on a ChatGPT sign-in (`atomic model login`, `model status`,
 `model logout`), kept in the OS keyring or the opt-in credential file store, on Linux
-only, for the developer's own runs: a shared store and `atomic serve` refuse it.
+and macOS, for the developer's own runs: a shared store and `atomic serve` refuse it.
 Lite atoms need a model endpoint and say so.
 
 A project's artifact store takes a lock in its private state while it is
@@ -620,8 +623,11 @@ suite shows neither an exec atom's command nor a turn's finds atomic's
 credentials there. A command whose atom declares
 hosts is refused on macOS for now: there atomic cannot yet tell its
 connections from another command's, so it gives it no proxy. On Windows,
-atomic refuses standalone exec commands. Both platforms refuse credentialed
-gate decisions.
+atomic refuses standalone exec commands and credentialed gate decisions. On
+macOS, operator credentials are kept in the login keychain or the opt-in file
+store, and the macOS sandbox suites show that neither an exec command nor a
+turn's command can read a keychain item, the keychain files or the file
+store.
 
 An exec atom's command hands large results over by reference: it writes a
 file to its outputs directory and names it in its output, and the next step's
