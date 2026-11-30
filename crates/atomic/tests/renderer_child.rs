@@ -865,6 +865,7 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
                             meter,
                             guard: StateGuard::NoProjectState,
                             caches: None,
+                            sessions: None,
                         };
                         let spec = TurnSpec {
                             developer_instructions: Some(params["agent"]["instructions"].as_str()
