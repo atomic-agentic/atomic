@@ -1,0 +1,52 @@
+# M52a, embedded scripts and packages. Linux runs this manifest in the
+# Acceptance and backends job. Native macOS also runs exec_script under
+# Seatbelt. Every package fixture uses a local registry or archive.
+
+## An exec atom runs its script on the embedded runtime through both the local and process runners without an installed Deno executable.
+exec_script an_exec_script_runs_on_the_embedded_runtime_under_its_atom
+deno_runtime the_atomic_binary_needs_no_source_tree
+
+## A script reaches its declared host and reports an undeclared host by name.
+atomic_core deno::tests::a_declared_host_is_reached_and_an_undeclared_one_refused_by_name
+
+## A script reads declared environment variables and sees undeclared ones as unset.
+atomic_core deno::tests::an_undeclared_variable_reads_as_unset
+atomic_core deno::tests::the_child_drops_undeclared_variables_from_its_process
+exec_script an_exec_script_runs_on_the_embedded_runtime_under_its_atom
+
+## Atomic redacts secrets in script diagnostics before publishing them.
+atomic_core deno::tests::a_scripts_stderr_is_redacted_before_atomic_passes_it_on
+telemetry a_key_in_a_commands_stderr_is_redacted_in_its_tail
+telemetry a_key_in_a_steps_error_is_redacted_in_its_spans
+
+## An import missing from the frozen lockfile fails the run.
+atomic_core deno::lock_tests::an_import_missing_from_the_lockfile_fails_the_run
+exec_script runtimes_lock_writes_the_lockfile_a_script_then_runs_on
+
+## Locking refuses a release younger than `minimum_dependency_age`, and loading refuses an import outside `allow_packages`.
+atomic_core deno::lock_tests::a_release_younger_than_the_minimum_age_is_not_locked
+atomic_core runtime::tests::a_script_importing_a_package_the_manifest_does_not_allow_fails_to_load
+
+## An offline archive installs the locked packages without fetching and preserves the lockfile. An archive with mismatching contents installs nothing.
+atomic_core deno::lock_tests::install_from_an_archive_fetches_nothing_and_the_script_runs
+atomic_core deno::lock_tests::an_archive_that_differs_from_the_lockfile_installs_nothing
+atomic_core deno::lock_tests::offline_install_shares_peer_tarballs_and_distinguishes_matching_basenames
+
+## A run missing a locked package names `atomic runtimes install --from` and sends no request to the registry, including when run by a server.
+# The script worker uses the same cache-only loader for local and server
+# execution. The registry records every request before and after this run.
+atomic_core deno::lock_tests::a_run_missing_a_locked_package_names_atomic_runtimes_install
+
+## The manifest refuses `runtime.deno.binary`, `install_scripts` and `audit_permissions` by name.
+atomic_core project::tests::runtime_deno_settings_this_version_does_not_read_are_refused
+
+## A retried create-only write returns its earlier result and replaces nothing.
+atomic_core deno::tests::a_repeated_create_only_write_reports_its_earlier_result_and_replaces_nothing
+pipeline an_interrupted_exec_step_declared_idempotent_runs_again
+
+## Evals refuse exec atoms that declare external writes, and rendering an atom runs no exec script.
+eval_cli atoms_it_cannot_run_yet_are_listed_and_the_rest_run
+# By hand: render an exec atom with effects.external set to idempotent and an
+# exec.script containing only a throw. With its valid input, run
+# atomic render <atom> --input <input.json>. It reports the exec atom sends
+# no model prompt; the script's error is never emitted.

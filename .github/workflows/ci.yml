@@ -440,6 +440,9 @@ jobs:
       - name: M49a acceptance
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 scripts/acceptance.py m49a
+      - name: M52a acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/acceptance.py m52a
       - name: Pin SQLite-capable bd for M5 acceptance
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |

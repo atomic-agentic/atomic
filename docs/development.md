@@ -992,6 +992,8 @@ access denied when reading private Atomic state. A full release also tests the
 Apple Silicon archive on a fresh macOS runner before signing. It verifies the
 extracted binary against the SBOM, checks and renders a fixture project, reuses
 a frozen context snapshot, and renders the helper catalog with an empty PATH.
+A coding turn copies a fixture file in its assigned worktree and returns its
+SHA-256 to the scripted model.
 
 To package a build locally, build it as `release.yml` does, with the
 checkout's and cargo's home's paths remapped; `scripts/release-package.sh`
