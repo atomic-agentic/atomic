@@ -9,7 +9,15 @@
 import { createElement, type ReactNode, useEffect, useState } from "react";
 import Reconciler from "react-reconciler";
 import { ConcurrentRoot } from "react-reconciler/constants";
-import type { Epoch, Host, JournalEntry, JournalId, Key, Seq } from "../host.ts";
+import {
+  type Epoch,
+  type Host,
+  HostError,
+  type JournalEntry,
+  type JournalId,
+  type Key,
+  type Seq,
+} from "../host.ts";
 import { createDeliverer } from "./delivery.ts";
 import { Container, hostConfig, type Issue } from "./host_config.ts";
 import { retryingHost } from "./host_retry.ts";
@@ -22,6 +30,7 @@ import {
   RuntimeContext,
   ScopeContext,
 } from "./runtime.ts";
+import { registryFor } from "./scope_registry.ts";
 
 /** The part of react-reconciler 0.33.0 this module uses. The package ships no types. */
 interface ReconcilerApi {
@@ -40,6 +49,7 @@ interface ReconcilerApi {
   updateContainer(element: ReactNode, root: unknown, parent: null, callback: (() => void) | null): number;
   updateContainerSync(element: ReactNode, root: unknown, parent: null, callback: null): number;
   flushSyncWork(): void;
+  flushPassiveEffects(): boolean;
 }
 
 const reconciler = (Reconciler as (config: unknown) => ReconcilerApi)(hostConfig);
@@ -136,6 +146,8 @@ export function createRoot(
     chaos: options.chaos ?? {},
   };
   container.runtime = runtime;
+  const registry = registryFor(runtime);
+  const onUncaughtError = options.onUncaughtError ?? ((error: unknown) => console.error(error));
   const root = reconciler.createContainer(
     container,
     ConcurrentRoot,
@@ -143,8 +155,16 @@ export function createRoot(
     options.strict ?? false,
     null,
     "",
-    options.onUncaughtError ?? ((error) => console.error(error)),
-    options.onCaughtError ?? (() => {}),
+    (error) => {
+      registry.setStopping(true);
+      onUncaughtError(error);
+    },
+    (error) => {
+      // Renderer boundaries pass host errors up to the root. Their interim fallback has already
+      // removed the failed subtree by the time the root's uncaught handler runs.
+      if (error instanceof HostError) registry.setStopping(true);
+      options.onCaughtError?.(error);
+    },
     options.onRecoverableError ?? (() => {}),
     () => {},
   );
@@ -152,6 +172,7 @@ export function createRoot(
   let stopWatch: (() => void) | undefined;
   const atomalRoot: AtomalRoot = {
     render(element, onCommit) {
+      registry.setStopping(false);
       const tree = createElement(
         RuntimeContext.Provider,
         { value: runtime },
@@ -165,8 +186,11 @@ export function createRoot(
     },
     unmount() {
       stopWatch?.();
+      reconciler.flushPassiveEffects();
+      registry.setStopping(true);
       reconciler.updateContainerSync(null, root, null, null);
       reconciler.flushSyncWork();
+      reconciler.flushPassiveEffects();
     },
     watch(waitMs) {
       stopWatch ??= store.watch(waitMs);

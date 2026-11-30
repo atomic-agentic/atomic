@@ -22,11 +22,11 @@
 // retirement is noted from a passive effect's cleanup, because React keeps passive effects when a
 // Suspense boundary hides committed content (it only clears layout effects), and it is checked a
 // microtask later, so an unmount and a mount in one commit (a remount, or StrictMode's double
-// mount) is not a retry. Retirement is held in memory: it covers one process, and a recovered root
-// starts with none.
+// mount) is not a retry. A committed retirement is journaled and folded before a recovered root
+// registers scopes. Stopping the root itself does not retire its scopes.
 
 import { useEffect, useLayoutEffect, useState } from "react";
-import type { Key } from "../host.ts";
+import type { Key, RetirementPayload } from "../host.ts";
 import { encodeKey } from "../keys.ts";
 import { currentRuntime, DuplicateKey, type Runtime } from "./runtime.ts";
 
@@ -50,10 +50,22 @@ function describe(slot: Slot): string {
   return `${what} with the key ${encodeKey(slot.key)} under one parent`;
 }
 
-/** The live and retired slots of one root. */
+function retirementKey(scope: Key): Key {
+  return [...scope, { name: "$retired" }];
+}
+
+/** Tracks the live slots of a root and consults its journal for retirements. */
 export class ScopeRegistry {
   readonly #live = new Map<string, object>();
-  readonly #retired = new Set<string>();
+  readonly #retiring = new Set<string>();
+  #stopping = false;
+
+  constructor(private readonly runtime: Runtime) {}
+
+  /** Passive cleanup from root teardown leaves the recorded tree replayable. */
+  setStopping(stopping: boolean): void {
+    this.#stopping = stopping;
+  }
 
   /**
    * Registers every slot for `owner`, or none of them. Returns the error to throw when a slot is
@@ -66,7 +78,7 @@ export class ScopeRegistry {
       if (holder !== undefined && holder !== owner) {
         return new DuplicateKey(slot.key, `${describe(slot)}: give each its own name, id or key`);
       }
-      if (this.#retired.has(text)) {
+      if (this.isRetired(slot)) {
         return new DuplicateKey(
           slot.key,
           `the scope ${encodeKey(slot.key)} already finished and left the tree; a retry needs a new attempt`,
@@ -86,23 +98,27 @@ export class ScopeRegistry {
 
   /**
    * A scope left the tree (or may have: StrictMode and remounts also come here). A microtask later,
-   * if nothing holds the slot and the scope had finished, the key is retired.
+   * if nothing holds the slot and the scope had finished, record the retirement under this epoch.
    */
   retire(slot: Slot, finished: () => boolean): void {
+    if (this.#stopping) return;
     const text = slotText(slot);
-    queueMicrotask(() => {
-      if (!this.#live.has(text) && finished()) this.#retired.add(text);
+    const key = retirementKey(slot.key);
+    this.runtime.container.enqueue("append", key, async () => {
+      if (this.#live.has(text) || this.isRetired(slot) || !finished()) return;
+      // Prevent a local registration from racing the append. If it fails, stop reuse in this root
+      // and let the container report the host error. Only the folded record survives a restart.
+      this.#retiring.add(text);
+      const payload: RetirementPayload = { retired: true };
+      await this.runtime.store.append([{ key, kind: "admission", payload: { ...payload } }]);
+      this.#retiring.delete(text);
     });
   }
 
-  /** True while a component holds the slot. */
-  isLive(slot: Slot): boolean {
-    return this.#live.has(slotText(slot));
-  }
-
-  /** True once the slot was retired. */
-  isRetired(slot: Slot): boolean {
-    return this.#retired.has(slotText(slot));
+  private isRetired(slot: Slot): boolean {
+    return slot.kind === "scope" &&
+      (this.#retiring.has(slotText(slot)) ||
+        this.runtime.store.first(retirementKey(slot.key), "admission") !== undefined);
   }
 }
 
@@ -112,7 +128,7 @@ const registries = new WeakMap<Runtime, ScopeRegistry>();
 export function registryFor(runtime: Runtime): ScopeRegistry {
   let registry = registries.get(runtime);
   if (registry === undefined) {
-    registry = new ScopeRegistry();
+    registry = new ScopeRegistry(runtime);
     registries.set(runtime, registry);
   }
   return registry;
