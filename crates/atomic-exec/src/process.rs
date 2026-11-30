@@ -38,6 +38,15 @@ fn kill_group(group: u32) {
     let _ = group;
 }
 
+/// This process's own process group, when this process leads it.
+#[cfg(target_os = "macos")]
+fn runner_group() -> Option<u32> {
+    // SAFETY: getpgrp and getpid take nothing and cannot fail.
+    #[allow(unsafe_code)]
+    let (group, own) = unsafe { (libc::getpgrp(), libc::getpid()) };
+    (group == own).then(|| u32::try_from(own).ok()).flatten()
+}
+
 /// A command's writable-data limit on macOS, held by the process that waits
 /// on it.
 ///
@@ -50,34 +59,57 @@ fn kill_group(group: u32) {
 /// its limit. As on Linux the limit is each process's own, not the total.
 ///
 /// The command's processes are found again at each reading: the command
-/// itself, the members of its process group when it has one, every process
-/// found at an earlier reading that is still the same process (by its start
-/// time), and every descendant of those, through their children. So a
-/// process the command started in a runner's group, or one that left the
-/// command's group, is read as well once it has been found. When the watch
-/// stops, because the command ended, ran out of time or was stopped, every
-/// process it found that is still running is killed: none is left running
-/// without its limit. A process that cannot be listed, identified or read
-/// stops the command.
+/// itself, the members of its process group (for a runner's command, of the
+/// runner's group, which holds the runner and that one command), every
+/// process found at an earlier reading that is still the same process, and
+/// every descendant of those, through their children. A process is known by
+/// the identifier macOS gives it, which no later process shares before the
+/// machine restarts, and which it gives for any user's process. A listed
+/// process counts only while macOS still says it is what it was listed as,
+/// a child of that parent or a member of that group, so a process that took
+/// a listed id meanwhile is neither read nor killed. So a process the
+/// command started, one that left its group included, is read as well once
+/// it has been found. When the watch stops, because the command ended, ran
+/// out of time or was stopped, every process it found that is still running
+/// is killed: none is left running without its limit. A process that cannot
+/// be listed, identified or read stops the command; the rest are still
+/// found first, and one that cannot be identified is killed with them.
 ///
 /// The kernel does not hold the limit, so between two readings a process
-/// can go past it by what it writes in that time; and a process whose parent
-/// ended before any reading found it, as a double fork can make one between
-/// two readings, is no longer a descendant of any process the watch knows,
-/// and is not found.
+/// can go past it by what it writes in that time. A process outside the
+/// command's group whose parent ended before any reading found it, as a
+/// double fork and `setsid` can make one between two readings, or between
+/// the listing that names it and the look that identifies it, is no longer
+/// a descendant of any process the watch knows, and is not found. And a
+/// process whose footprint cannot be read stops the command, as one of
+/// another user's, such as a set-user-ID program's, may be refused.
 #[cfg(any(target_os = "macos", test))]
 mod memory {
+    use std::collections::{HashSet, VecDeque};
+
     /// A process id.
     pub(super) type Pid = i32;
 
-    /// When a process started, which no later process with its id shares.
-    pub(super) type Started = (u64, u64);
+    /// A process's identity, which no other process shares before the
+    /// machine restarts.
+    pub(super) type Unique = u64;
+
+    /// What the system says of a process.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Identity {
+        /// Who it is.
+        pub(super) id: Unique,
+        /// Its parent's process id.
+        pub(super) parent: Pid,
+        /// Its process group.
+        pub(super) group: Pid,
+    }
 
     /// What the watch asks the system about processes.
     pub(super) trait Processes {
-        /// When `pid` started, or `None` for a process that has ended or is
-        /// ending.
-        fn started(&self, pid: Pid) -> std::io::Result<Option<Started>>;
+        /// Who `pid` is, its parent and its group, or `None` for a process
+        /// that has ended or is ending.
+        fn identify(&self, pid: Pid) -> std::io::Result<Option<Identity>>;
         /// The processes whose parent is `pid`.
         fn children(&self, pid: Pid) -> std::io::Result<Vec<Pid>>;
         /// The processes in process group `group`.
@@ -89,29 +121,50 @@ mod memory {
         fn kill(&self, pid: Pid);
     }
 
+    /// How a process came to be looked at, which is what makes it the
+    /// command's.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Via {
+        /// The command itself, which its parent has not reaped.
+        Command,
+        /// Found at the last reading, as the process with this identity, or
+        /// one that could not be identified then.
+        Seen(Option<Unique>),
+        /// Listed in this process group.
+        Member(Pid),
+        /// Listed as a child of this process.
+        Child(Pid),
+    }
+
     /// The watch over one command's processes (see the module's
     /// documentation). Dropped, it looks once more and kills every process
     /// it found that is still running.
     pub(super) struct Watch<P: Processes> {
         limit: u64,
         procs: P,
-        /// Every process found at the last reading, with when it started.
-        seen: Vec<(Pid, Started)>,
+        /// The process the watch runs in, which is never the command's.
+        own: Pid,
+        /// Every process found at the last reading, with who it is, or
+        /// `None` for one that could not be identified.
+        seen: Vec<(Pid, Option<Unique>)>,
     }
 
     impl<P: Processes> Watch<P> {
-        pub(super) fn new(limit: u64, procs: P) -> Self {
+        /// A watch, run in process `own`, of what may hold `limit` bytes.
+        pub(super) fn new(limit: u64, procs: P, own: Pid) -> Self {
             Self {
                 limit,
                 procs,
+                own,
                 seen: Vec::new(),
             }
         }
 
         /// Why the command must stop: one of its processes holds more than
         /// the limit, or cannot be listed, identified or read. `child` is the
-        /// command's process, not yet reaped, and `group` its process group,
-        /// when it has one of its own.
+        /// command's process, not yet reaped, and `group` the process group
+        /// whose members are the command's: its own, or, for a runner's
+        /// command, the runner's, whose leader is the watch's own process.
         pub(super) fn over(&mut self, child: u32, group: Option<u32>) -> Option<String> {
             let pid = |id: u32| {
                 Pid::try_from(id).map_err(|_| format!("process {id} has no valid process id"))
@@ -128,59 +181,101 @@ mod memory {
 
         /// Find the command's processes: `child` and the members of `group`
         /// when given, the processes found before that are still the same,
-        /// and the descendants of all of them.
+        /// and the descendants of all of them. A listed process counts only
+        /// while the system still says it is what it was listed as: a child
+        /// of the process it was listed under, a member of the group. An
+        /// error does not end the walk: what is left is still found, a
+        /// process that cannot be identified is kept as found, so that it is
+        /// killed, and the first error is returned at the end.
         fn find(&mut self, child: Option<Pid>, group: Option<Pid>) -> Result<(), String> {
-            let mut queue: Vec<Pid> = child.into_iter().collect();
-            if let Some(group) = group {
-                let members = self.procs.members(group).map_err(|e| {
-                    format!("its processes could not be listed to hold its memory limit ({e})")
-                })?;
-                queue.extend(members.into_iter().filter(|p| *p > 0));
-            }
-            let mut found: Vec<(Pid, Started)> = Vec::new();
+            let mut first: Option<String> = None;
+            let mut queue: VecDeque<(Pid, Via)> = VecDeque::new();
+            let mut queued: HashSet<(Pid, Via)> = HashSet::new();
+            let mut push = |queue: &mut VecDeque<(Pid, Via)>, pid: Pid, via: Via| {
+                if pid > 0 && pid != self.own && queued.insert((pid, via)) {
+                    queue.push_back((pid, via));
+                }
+            };
+            // What was found before first, so a process that is already
+            // known by who it is is not taken for something else.
             for &(pid, started) in &self.seen {
-                let same = self.identify(pid)? == Some(started);
-                if same {
-                    found.push((pid, started));
+                push(&mut queue, pid, Via::Seen(started));
+            }
+            if let Some(child) = child {
+                push(&mut queue, child, Via::Command);
+            }
+            if let Some(group) = group {
+                match self.procs.members(group) {
+                    Ok(members) => {
+                        for member in members {
+                            push(&mut queue, member, Via::Member(group));
+                        }
+                    }
+                    Err(e) => {
+                        let ungrouped = format!(
+                            "its processes could not be listed to hold its memory limit ({e})"
+                        );
+                        // The walk goes on from the rest.
+                        first.get_or_insert(ungrouped);
+                    }
                 }
             }
-            queue.extend(found.iter().map(|(pid, _)| *pid));
-            let mut at = 0;
-            while let Some(&pid) = queue.get(at) {
-                at += 1;
-                if !found.iter().any(|(p, _)| *p == pid) {
-                    let Some(started) = self.identify(pid)? else {
-                        // Ended: what it started is no longer its child.
-                        continue;
-                    };
-                    found.push((pid, started));
+            let mut found: Vec<(Pid, Option<Unique>)> = Vec::new();
+            let mut taken: HashSet<Pid> = HashSet::new();
+            while let Some((pid, via)) = queue.pop_front() {
+                if taken.contains(&pid) {
+                    continue;
                 }
-                let children = self.children_of(pid)?;
-                for child in children {
-                    if child > 0 && !queue.contains(&child) {
-                        queue.push(child);
+                let id = match self.procs.identify(pid) {
+                    // Ended: what it started is no longer its child.
+                    Ok(None) => continue,
+                    Ok(Some(now)) => {
+                        let ours = match via {
+                            Via::Command => true,
+                            Via::Seen(Some(started)) => now.id == started,
+                            // Still unknown: kept as found, never trusted.
+                            Via::Seen(None) => true,
+                            Via::Member(group) => now.group == group,
+                            Via::Child(parent) => now.parent == parent,
+                        };
+                        if !ours {
+                            continue;
+                        }
+                        match via {
+                            Via::Seen(None) => None,
+                            _ => Some(now.id),
+                        }
+                    }
+                    Err(e) => {
+                        let unidentified = format!(
+                            "process {pid} could not be identified to hold its memory limit ({e})"
+                        );
+                        // Kept as found, so that it is killed, and the walk
+                        // goes on.
+                        first.get_or_insert(unidentified);
+                        None
+                    }
+                };
+                taken.insert(pid);
+                found.push((pid, id));
+                match self.procs.children(pid) {
+                    Ok(children) => {
+                        for child in children {
+                            push(&mut queue, child, Via::Child(pid));
+                        }
+                    }
+                    Err(e) => {
+                        let unlisted = format!(
+                            "the processes process {pid} started could not be listed to hold \
+                             its memory limit ({e})"
+                        );
+                        // The walk goes on from the rest.
+                        first.get_or_insert(unlisted);
                     }
                 }
             }
             self.seen = found;
-            Ok(())
-        }
-
-        /// The processes whose parent is `pid`.
-        fn children_of(&self, pid: Pid) -> Result<Vec<Pid>, String> {
-            self.procs.children(pid).map_err(|e| {
-                format!(
-                    "the processes process {pid} started could not be listed to hold its memory \
-                     limit ({e})"
-                )
-            })
-        }
-
-        /// When `pid` started, or `None` once it has ended.
-        fn identify(&self, pid: Pid) -> Result<Option<Started>, String> {
-            self.procs.started(pid).map_err(|e| {
-                format!("process {pid} could not be identified to hold its memory limit ({e})")
-            })
+            first.map_or(Ok(()), Err)
         }
 
         /// Read the footprint of every process found.
@@ -209,15 +304,15 @@ mod memory {
     impl<P: Processes> Drop for Watch<P> {
         fn drop(&mut self) {
             // Once more, from what it found alone: the command's own id may
-            // be another process's by now. Where that fails, what it found
-            // before is killed.
+            // be another process's by now. What cannot be identified stays
+            // found, and is killed.
             let _ = self.find(None, None);
             for &(pid, started) in &self.seen {
                 // Killed unless it is known to have ended or to be another
                 // process: one that cannot be identified is killed too.
-                match self.procs.started(pid) {
-                    Ok(Some(now)) if now != started => {}
-                    Ok(None) => {}
+                match (self.procs.identify(pid), started) {
+                    (Ok(Some(now)), Some(started)) if now.id != started => {}
+                    (Ok(None), _) => {}
                     _ => self.procs.kill(pid),
                 }
             }
@@ -228,8 +323,86 @@ mod memory {
     #[cfg(target_os = "macos")]
     pub(super) struct System;
 
+    /// `proc_pidinfo`'s short BSD information about a process
+    /// (`struct proc_bsdshortinfo` in `<sys/proc_info.h>`), which, unlike
+    /// the full one, it gives for any user's process.
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)] // Laid out as the kernel writes it; some unread.
+    struct ShortInfo {
+        pid: u32,
+        parent: u32,
+        group: u32,
+        status: u32,
+        command: [libc::c_char; 16],
+        flags: u32,
+        ids: [u32; 6],
+        reserved: u32,
+    }
+
+    /// `proc_pidinfo`'s identifiers of a process
+    /// (`struct proc_uniqidentifierinfo`), given for any user's process:
+    /// `unique` is never another process's before the machine restarts.
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)] // Laid out as the kernel writes it; some unread.
+    struct UniqueInfo {
+        executable: [u8; 16],
+        unique: u64,
+        parent_unique: u64,
+        version: i32,
+        reserved: [u32; 5],
+    }
+
+    // The sizes `<sys/proc_info.h>` gives them.
+    #[cfg(target_os = "macos")]
+    const _: () = assert!(std::mem::size_of::<ShortInfo>() == 64);
+    #[cfg(target_os = "macos")]
+    const _: () = assert!(std::mem::size_of::<UniqueInfo>() == 56);
+
+    #[cfg(target_os = "macos")]
+    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+    #[cfg(target_os = "macos")]
+    const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
     #[cfg(target_os = "macos")]
     impl System {
+        /// What `proc_pidinfo` says of `pid` in `flavor`, a `T`, or `None`
+        /// for a process that has ended.
+        #[allow(unsafe_code)]
+        fn info<T: Copy>(pid: Pid, flavor: libc::c_int) -> std::io::Result<Option<T>> {
+            let mut info = std::mem::MaybeUninit::<T>::zeroed();
+            let size =
+                libc::c_int::try_from(std::mem::size_of::<T>()).map_err(std::io::Error::other)?;
+            // SAFETY: `info` is writable storage of `size` bytes, the
+            // structure this flavor fills, and lives until the call returns.
+            let wrote =
+                unsafe { libc::proc_pidinfo(pid, flavor, 0, info.as_mut_ptr().cast(), size) };
+            if wrote != size {
+                let error = std::io::Error::last_os_error();
+                return if error.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(None)
+                } else if wrote > 0 {
+                    Err(std::io::Error::other(format!(
+                        "it gave {wrote} bytes of {size}"
+                    )))
+                } else {
+                    Err(error)
+                };
+            }
+            // SAFETY: the call filled the structure, whose fields are plain
+            // numbers that zeroed storage is valid for in any case.
+            Ok(Some(unsafe { info.assume_init() }))
+        }
+
+        /// The identifier no other process shares before the machine
+        /// restarts, or `None` for a process that has ended.
+        fn unique_id(pid: Pid) -> std::io::Result<Option<Unique>> {
+            Ok(Self::info::<UniqueInfo>(pid, PROC_PIDUNIQIDENTIFIERINFO)?.map(|u| u.unique))
+        }
+
         /// The processes `listing` lists for `id`, with more room until
         /// the list fits.
         fn listed(
@@ -261,38 +434,31 @@ mod memory {
 
     #[cfg(target_os = "macos")]
     impl Processes for System {
-        #[allow(unsafe_code)]
-        fn started(&self, pid: Pid) -> std::io::Result<Option<Started>> {
-            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-            let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
-                .map_err(std::io::Error::other)?;
-            // SAFETY: `info` is writable storage of `size` bytes, the
-            // structure this flavor fills, and lives until the call returns.
-            let wrote = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDTBSDINFO,
-                    0,
-                    info.as_mut_ptr().cast(),
-                    size,
-                )
+        fn identify(&self, pid: Pid) -> std::io::Result<Option<Identity>> {
+            // Who it is, then its parent and group, then who it is again: the
+            // same both times, so all three are of one process, even if its
+            // id was taken again in between.
+            let Some(before) = Self::unique_id(pid)? else {
+                return Ok(None);
             };
-            if wrote != size {
-                let error = std::io::Error::last_os_error();
-                return if error.raw_os_error() == Some(libc::ESRCH) {
-                    Ok(None)
-                } else if wrote > 0 {
-                    Err(std::io::Error::other(format!(
-                        "it gave {wrote} bytes of {size}"
-                    )))
-                } else {
-                    Err(error)
-                };
+            let Some(short) = Self::info::<ShortInfo>(pid, PROC_PIDT_SHORTBSDINFO)? else {
+                return Ok(None);
+            };
+            if Self::unique_id(pid)? != Some(before) {
+                return Ok(None);
             }
-            // SAFETY: the call filled the structure, whose fields are plain
-            // numbers that zeroed storage is valid for in any case.
-            let info = unsafe { info.assume_init() };
-            Ok(Some((info.pbi_start_tvsec, info.pbi_start_tvusec)))
+            // A zombie holds no memory and starts nothing more.
+            if short.status == libc::SZOMB {
+                return Ok(None);
+            }
+            let id = |n: u32| {
+                Pid::try_from(n).map_err(|_| std::io::Error::other(format!("it named process {n}")))
+            };
+            Ok(Some(Identity {
+                id: before,
+                parent: id(short.parent)?,
+                group: id(short.group)?,
+            }))
         }
 
         fn children(&self, pid: Pid) -> std::io::Result<Vec<Pid>> {
@@ -2144,9 +2310,16 @@ fn finish(
     #[cfg(target_os = "macos")]
     let mut breach: Option<String> = None;
     #[cfg(target_os = "macos")]
-    let mut watch = limits
-        .data_bytes
-        .map(|limit| memory::Watch::new(limit, memory::System));
+    let mut watch = limits.data_bytes.map(|limit| {
+        let own = memory::Pid::try_from(std::process::id()).unwrap_or(0);
+        memory::Watch::new(limit, memory::System, own)
+    });
+    // The group whose members are the command's: its own, or, for a
+    // runner's command, which runs in the runner's group, that group, when
+    // the runner leads it, as the runner atomic starts does: then the group
+    // holds the runner and what its one command started alone.
+    #[cfg(target_os = "macos")]
+    let members = group.or_else(runner_group);
     let status = loop {
         match exited(&mut child).map_err(io)? {
             Some(true) => {
@@ -2182,7 +2355,7 @@ fn finish(
                 #[cfg(target_os = "macos")]
                 if breach.is_none()
                     && let Some(watch) = watch.as_mut()
-                    && let Some(why) = watch.over(child.id(), group)
+                    && let Some(why) = watch.over(child.id(), members)
                 {
                     // Everything it started; the next look collects it.
                     if let Some(group) = group {
