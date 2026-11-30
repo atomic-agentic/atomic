@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rehearsal-only branch for a previously signed archive. Never merge over Release.
-name: Fresh macOS archive consumer
+name: Disposable macOS file sign-in rehearsal
 on:
   workflow_dispatch:
 
@@ -29,9 +29,8 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           repo="repos/${GITHUB_REPOSITORY}"
-          for script in macos-release-smoke.py release-exec-smoke.py; do
-            gh api -H "Accept: application/vnd.github.raw+json" "$repo/contents/scripts/$script?ref=$GITHUB_SHA" > "scripts/$script"
-          done
+          script=macos-file-signin-rehearsal.py
+          gh api -H "Accept: application/vnd.github.raw+json" "$repo/contents/scripts/$script?ref=$GITHUB_SHA" > "scripts/$script"
           gh api "$repo/actions/runs/$SOURCE_RUN" | jq -e \
             --arg sha "$SOURCE_SHA" --arg branch "$SOURCE_BRANCH" \
             '.head_sha == $sha and .head_branch == $branch and .path == ".github/workflows/release.yml" and .event == "workflow_dispatch" and .conclusion == "success"'
@@ -65,5 +64,5 @@ jobs:
               --certificate-github-workflow-sha "$SOURCE_SHA" "$file"
           done
 
-      - name: Exercise the candidate pre-sign consumer against the signed archive
-        run: python3 scripts/macos-release-smoke.py "$RUNNER_TEMP"/atomic-aarch64-apple-darwin/*.tar.gz "$RUNNER_TEMP"/atomic-aarch64-apple-darwin/*.cdx.json
+      - name: Synthetic sign-in status and logout in the disposable account
+        run: python3 scripts/macos-file-signin-rehearsal.py
