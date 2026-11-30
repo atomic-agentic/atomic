@@ -32,9 +32,9 @@ upstream = "https://github.com/openai/codex"
 # The upstream release commit the fork's pin branch starts from (deps/codex.toml's tag).
 upstream_base = "d32063f96c2dff1dc96af839b3952abb6acfeda4"
 branch = "atomic"
-rev = "782a2fb919d709b4620842fe3caf6655e3949d81"
+rev = "b132923e8842c60b6883d6cea25bcad041a9582a"
 licence = "Apache-2.0"
-why = "makes parent-death signalling best effort where prctl is refused, rejects redirects for configured-key model requests, bounds direct proxy dials, and lets the program that hosts the app-server decide its threads' configuration, extensions, instructions and authentication, observe their events, hold their handles, keep its own logging, decide their approvals, refuse a fork or a reload of a thread whose configuration it did not build, and refuse a request that moves a thread's environments; and lets a command look up a writable directory inside an unreadable one on macOS"
+why = "makes parent-death signalling best effort where prctl is refused, rejects redirects for configured-key model requests, bounds direct proxy dials, and lets the program that hosts the app-server decide its threads' configuration, extensions, instructions and authentication, observe their events, hold their handles, keep its own logging, decide their approvals, refuse a fork or a reload of a thread whose configuration it did not build, and refuse a request that moves a thread's environments; lets a command look up a writable directory inside an unreadable one on macOS, and lets the host name the program that starts Seatbelt-confined commands"
 crates = ["codex-app-server", "codex-core-api", "codex-extension-api", "codex-model-provider", "codex-model-provider-info", "codex-network-proxy", "codex-sandboxing", "codex-utils-pty"]
 
 [[fork]]

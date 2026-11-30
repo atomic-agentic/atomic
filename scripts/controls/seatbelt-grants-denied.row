@@ -1,0 +1,1 @@
+seatbelt-grants-denied|crates/atomic-core/src/codex.rs|                    grants.denied.push(path);|                    let _ = path; // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- codex::tests::seatbelt_parameters_name_what_is_denied_written_and_read
