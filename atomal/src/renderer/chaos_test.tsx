@@ -12,7 +12,7 @@ import {
 } from "./chaos.tsx";
 import { Effect } from "./elements.tsx";
 import { openRoot } from "./root.ts";
-import { currentRuntime, ScopePath } from "./runtime.ts";
+import { currentRuntime, EffectConflict, ScopePath } from "./runtime.ts";
 import { FakeHost } from "./testing/fake_host.ts";
 
 const journal = "chaos-bead";
@@ -194,29 +194,25 @@ Deno.test("chaos catches an effect whose input depends on the render count", asy
     assertEquals(baseline.issues, []);
     assertEquals(plain.requests("propose").map(({ input }) => input), [{ render: 1 }]);
     renders = 0;
-    const result = await runChaos({
-      host: chaos,
-      journal,
-      epoch,
-      seed: 1,
-      element: <ImpureEffect />,
-      settleMs: 180,
-    });
-    assertEquals(result.remounts, 1);
+    // The host refuses the changed input with a conflict, and the renderer throws it into the nearest
+    // boundary as an `EffectConflict`. This tree has no boundary, so the chaos run fails with it.
+    let thrown: unknown;
+    try {
+      await runChaos({ host: chaos, journal, epoch, seed: 1, element: <ImpureEffect />, settleMs: 180 });
+    } catch (error) {
+      thrown = error;
+    }
+    assert(thrown instanceof AggregateError, "the chaos run fails");
+    assert(
+      thrown.errors.some((error) =>
+        error instanceof EffectConflict && encodeKey(error.key) === `${journal}/impure`
+      ),
+      "the same effect key changed its input under chaos",
+    );
     assertEquals(proposedKeys(chaos), [`${journal}/impure`]);
     const [firstProposal] = chaos.requests("propose");
     assertEquals(firstProposal.input, { render: 2 }, "StrictMode rendered twice before the first commit");
-    const baselineShape = journalShape(baseline.entries);
-    const chaosShape = journalShape(result.entries);
-    assertEquals(baselineShape.length, 1);
-    assertEquals(chaosShape.length, 1);
-    assert(
-      result.issues.some((issue) =>
-        issue.kind === "conflict" && encodeKey(issue.key) === `${journal}/impure`
-      ) ||
-        chaosShape[0] !== baselineShape[0],
-      "the same effect key changed its input under chaos",
-    );
+    assertEquals(journalShape(baseline.entries).length, 1);
   } finally {
     plain.shutdown();
     chaos.shutdown();
