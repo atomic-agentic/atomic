@@ -3233,7 +3233,7 @@ fn a_gate_recovered_by_serve_keeps_its_first_deadline_and_is_approved_from_anoth
         first.kill().expect("SIGKILL the run");
         first.wait().expect("reap");
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // The operator's credential, enrolled and kept in the file store, as
             // `atomic gates enroll` leaves it.
@@ -3289,9 +3289,9 @@ fn a_gate_recovered_by_serve_keeps_its_first_deadline_and_is_approved_from_anoth
         })
         .await
         .expect("child");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(out.status.success(), "{}", text(&out));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let refusal =
                 atomic_core::credential::CredentialError::Unprotected(std::env::consts::OS);
@@ -3626,6 +3626,11 @@ fn serve_started_after_a_kill_recovers_the_run_and_finishes_it() {
         assert_eq!(out, json!({"line": "P1: Export crashes on accents"}));
         assert_eq!(model.calls(), 2, "rank once, summarize once");
         assert_eq!(count_log(&dir), 1);
+        // Said once serve has looked for parked and stranded runs, which
+        // the recovered run can outrun.
+        wait_until("serve to say what it recovered", || {
+            std::fs::read_to_string(dir.join("serve.log")).is_ok_and(|l| l.contains("recovered"))
+        });
         let log = std::fs::read_to_string(dir.join("serve.log")).expect("log");
         assert!(log.contains("recovered 1 unfinished run(s)"), "{log}");
 
