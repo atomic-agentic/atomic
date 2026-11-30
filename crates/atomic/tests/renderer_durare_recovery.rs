@@ -2,12 +2,17 @@
 //! Drive two fresh native React renderers through the same Durare journal.
 //! The first Durare worker dies after committing a read and before host acknowledgement.
 //! A separate scenario keeps a durable signal receive open while a sibling commits.
+//! A checkpointed Codex anchor also survives a worker loss and a graph reclaim.
 
 #![cfg(unix)]
 
 #[path = "fixtures/renderer/process.rs"]
 mod process;
 
+use atomic_core::{
+    git::{Git, Signature},
+    worktree::{StepCommit, Worktree, Worktrees},
+};
 use atomic_durable::{
     DurableError, DurableRuntime, Durare, RunStatus, StepRecord, WorkflowContext,
 };
@@ -32,6 +37,8 @@ const ADMIT: &str = "renderer-append";
 const CHECKPOINT: &str = "checkpoint:after:renderer-append";
 const RECOVERY_ENTRY: &str = "atomic-renderer:///durare-recovery.mjs";
 const SIGNAL_ENTRY: &str = "atomic-renderer:///durare-signal.mjs";
+const CODEX_ENTRY: &str = "atomic-renderer:///durare-codex.mjs";
+const CODEX_WORKTREE: &str = "pinned-worktree";
 const SIGNAL_RUN: &str = "renderer-release-wait";
 const SUBSCRIBE: &str = "renderer-subscribe";
 const SUBSCRIBED: &str = "renderer-subscribed";
@@ -74,11 +81,11 @@ struct SignalDelivery {
     message: Value,
 }
 
-#[derive(Clone, Copy)]
 enum Scenario {
     Baseline,
     Recover,
     Signal,
+    Codex(Worktrees, PathBuf),
 }
 
 struct Scratch(PathBuf);
@@ -292,16 +299,23 @@ async fn render(
         .expect("captured modules")
         .clone();
     let signal = matches!(scenario, Scenario::Signal);
-    let (entry, source) = if signal {
-        (
+    let recover = matches!(scenario, Scenario::Recover);
+    let (entry, source, codex) = match scenario {
+        Scenario::Signal => (
             SIGNAL_ENTRY,
             include_str!("fixtures/renderer/durare_signal.mjs"),
-        )
-    } else {
-        (
+            None,
+        ),
+        Scenario::Codex(worktrees, old_checkout) => (
+            CODEX_ENTRY,
+            include_str!("fixtures/renderer/durare_codex.mjs"),
+            Some((worktrees, old_checkout)),
+        ),
+        _ => (
             RECOVERY_ENTRY,
             include_str!("fixtures/renderer/durare_recovery.mjs"),
-        )
+            None,
+        ),
     };
     modules.insert(entry.to_owned(), source.into());
     let handle = tokio::runtime::Handle::current();
@@ -309,7 +323,7 @@ async fn render(
         let env = json!({
             "NODE_ENV": "production",
             "EPOCH": lease.epoch.to_string(),
-            "RECOVER": matches!(scenario, Scenario::Recover).to_string(),
+            "RECOVER": recover.to_string(),
         });
         let mut signal_published = false;
         process::run_graph(entry, modules, env, move |call| handle.block_on(async {
@@ -350,6 +364,10 @@ async fn render(
                     }).await;
                     Ok(json!({"recorded": null}))
                 }
+                Some("turn") if codex.is_some() => {
+                    let (worktrees, old_checkout) = codex.as_ref().expect("Codex fixture");
+                    finish_scripted_turn(&runtime, &lease, params, worktrees, old_checkout).await
+                }
                 Some("append") => {
                     assert_eq!(params["journal"], RUN);
                     assert_eq!(params["epoch"], lease.epoch);
@@ -370,13 +388,7 @@ async fn render(
                             .send(RUN, TOPIC, request, &receipt)
                             .await
                             .expect("send read to the worker that will die");
-                        let output = worker.output().await;
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{stderr}");
-                        assert!(
-                            stderr.lines().any(|line| line == format!("failpoint {CHECKPOINT}: killing the process")),
-                            "{stderr}"
-                        );
+                        assert_checkpoint_crash(worker.output().await);
                         return Err(("unavailable", "Durare worker died before acknowledgement"));
                     }
                     let reply = send(&runtime, request).await;
@@ -481,6 +493,13 @@ fn report(run: process::Run) -> Value {
     );
     run.report
         .unwrap_or_else(|| panic!("no renderer report: {:?}\n{}", run.calls, run.stderr))
+}
+
+fn assert_checkpoint_crash(output: Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.signal(), Some(libc::SIGKILL), "{stderr}");
+    let expected = format!("failpoint {CHECKPOINT}: killing the process");
+    assert!(stderr.lines().any(|line| line == expected), "{stderr}");
 }
 
 fn assert_worker_finished(output: Output) {
@@ -663,6 +682,359 @@ async fn renderer_sibling_settles_while_a_durare_signal_receive_waits() {
     let sequence = |entry: &Value| entry["seq"].as_u64().expect("journal sequence");
     assert!(sequence(&fast) < sequence(signal) && sequence(signal) < sequence(slow));
     assert_eq!(signal["payload"]["messages"], json!(["slow released"]));
+}
+
+fn codex_key(name: &str, turn: &str) -> Value {
+    json!([{"name": RUN}, {"name": "coder"}, {"name": name, "id": turn}])
+}
+
+fn checkout_for(epoch: i64) -> String {
+    format!("{CODEX_WORKTREE}-epoch-{epoch}")
+}
+
+fn codex_worktree(scratch: &Path, epoch: i64) -> (Worktrees, PathBuf, StepCommit) {
+    let git = Git::find().expect("git for the checkpoint fixture");
+    let root = scratch.join("repo");
+    fs::create_dir(&root).expect("create private test repository");
+    // Bootstrap an empty parent commit. Atomic makes and restores the actual turn commit.
+    for args in [
+        &["init", "--quiet", "--template="][..],
+        &[
+            "-c",
+            "user.name=Atomic",
+            "-c",
+            "user.email=atomic@localhost",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "--quiet",
+            "-m",
+            "Base",
+        ],
+    ] {
+        let output = Command::new(git.program())
+            .current_dir(&root)
+            .args(args)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("bootstrap the test repository");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let trees =
+        Worktrees::open_at(&root, scratch.join("worktrees")).expect("open Atomic worktrees");
+    let base = trees
+        .pin_base(RUN, "HEAD")
+        .expect("pin the run's starting commit");
+    let tree = trees
+        .prepare(RUN, &checkout_for(epoch), &base)
+        .expect("prepare the first epoch's worktree");
+    fs::write(tree.path.join("tracked.txt"), "completed edit\n").expect("completed turn edit");
+    let checkpoint = trees
+        .commit(&tree, "Finished turn", &Signature::default())
+        .expect("checkpoint the completed turn");
+    fs::write(tree.path.join("tracked.txt"), "unfinished edit\n").expect("partial edit");
+    fs::write(tree.path.join("untracked.txt"), "unfinished\n").expect("partial file");
+    (trees, tree.path, checkpoint)
+}
+
+type HostError = (&'static str, &'static str);
+
+/// This is the precondition of the scripted test host. It reads the ordered Durare
+/// projection; a renderer request cannot substitute a different anchor or policy.
+async fn prepare_scripted_follow_up(
+    runtime: &Durare,
+    lease: &Lease,
+    params: &Value,
+    worktrees: &Worktrees,
+) -> Result<Worktree, HostError> {
+    if lease.item_id != RUN
+        || params["journal"] != RUN
+        || params["epoch"] != lease.epoch
+        || params["key"] != codex_key("$turn", "2")
+    {
+        return Err(("invalid", "invalid scripted turn request"));
+    }
+    let token = lease.clone();
+    match runtime
+        .control_transaction(move |mut tx| {
+            let token = token.clone();
+            Box::pin(async move { transactional_claim::validate(&mut tx, &token).await })
+        })
+        .await
+    {
+        Ok(()) => {}
+        Err(DurableError::Parked { .. }) => {
+            return Err(("stale-epoch", "bead lease has been replaced"));
+        }
+        Err(error) => panic!("verify the scripted host's worktree authorization: {error}"),
+    }
+    let steps = runtime
+        .steps(RUN)
+        .await
+        .expect("read committed turn and policy");
+    let entries: Vec<_> = admissions(&steps)
+        .flat_map(Admission::into_entries)
+        .collect();
+    let thread_key = json!([{"name": RUN}, {"name": "coder"}, {"name": "$thread"}]);
+    let frozen = &entries
+        .iter()
+        .find(|entry| entry["kind"] == "read" && entry["key"] == thread_key)
+        .expect("committed thread policy")["payload"]["value"];
+    let prior_turn_key = codex_key("$turn", "1");
+    let completed = &entries
+        .iter()
+        .find(|entry| entry["kind"] == "turn" && entry["key"] == prior_turn_key)
+        .expect("committed first turn")["payload"];
+    assert_eq!(completed["status"], "completed");
+    let commit = completed["commit"].as_str().expect("committed worktree ID");
+    let after = json!({
+        "threadId": completed["threadId"], "turnId": completed["turnId"], "commit": commit,
+    });
+    if params["after"] != after || &params["agent"] != frozen {
+        return Err((
+            "invalid",
+            "scripted turn does not match the committed anchor and policy",
+        ));
+    }
+
+    // Checkout names come from the graph lease that passed validation. Under
+    // takeover the old writer's checkout remains separate, even if it keeps writing.
+    let restored = worktrees
+        .prepare(RUN, &checkout_for(lease.epoch), commit)
+        .expect("restore worktree in the current epoch");
+    assert_eq!(restored.base, commit);
+    Ok(restored)
+}
+
+async fn finish_scripted_turn(
+    runtime: &Durare,
+    lease: &Lease,
+    params: &Value,
+    worktrees: &Worktrees,
+    old_checkout: &Path,
+) -> Result<Value, HostError> {
+    let restored = prepare_scripted_follow_up(runtime, lease, params, worktrees).await?;
+    assert_ne!(restored.path.as_path(), old_checkout);
+    assert_eq!(
+        fs::read_to_string(old_checkout.join("tracked.txt"))
+            .expect("old checkout still has the partial edit"),
+        "unfinished edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(old_checkout.join("untracked.txt"))
+            .expect("old checkout still has the partial file"),
+        "unfinished\n"
+    );
+    // Simulate a stale writer still holding its own directory after the new checkout exists.
+    fs::write(old_checkout.join("tracked.txt"), "late edit\n").expect("late tracked edit");
+    fs::write(old_checkout.join("untracked.txt"), "late file\n").expect("late untracked write");
+    assert_eq!(
+        fs::read_to_string(restored.path.join("tracked.txt")).expect("restored edit"),
+        "completed edit\n"
+    );
+    assert!(
+        !restored
+            .path
+            .join("untracked.txt")
+            .try_exists()
+            .expect("new checkout excludes the partial file")
+    );
+    let commit = &restored.base;
+    // The fixture scripts the model outcome. It does not implement the production Codex fork.
+    let reply = send(
+        runtime,
+        Request {
+            receipt: "scripted-follow-up".into(),
+            lease: lease.clone(),
+            entries: vec![json!({
+                "kind": "turn",
+                "key": params["key"],
+                "payload": {
+                    "status": "completed", "threadId": "scripted-fork", "turnId": "follow-up",
+                    "baseCommit": commit, "commit": commit, "output": "follow-up done",
+                    "usage": {"inputTokens": 11, "outputTokens": 7},
+                },
+            })],
+        },
+    )
+    .await;
+    if reply.entries.is_none() {
+        return Err(("stale-epoch", "bead lease has been replaced"));
+    }
+    Ok(json!({"status": "started"}))
+}
+
+#[tokio::test]
+async fn renderer_reuses_the_checkpointed_codex_anchor_through_graph_reclaim() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let lease = claim(&graph, "codex-holder").await;
+    let (trees, old_checkout, worktree) = codex_worktree(&scratch.0, lease.epoch);
+    assert_ne!(worktree.base, worktree.commit);
+    let first = Worker::start(&scratch.0, Scenario::Baseline, true);
+    running(&runtime).await;
+    let spec = json!({
+        "model": "pinned-model", "worktree": CODEX_WORKTREE, "sandbox": "read-only",
+        "instructions": "Pinned initial policy.", "allowHosts": [],
+    });
+    let anchor = json!({"threadId": "original-thread", "turnId": "original-turn", "commit": worktree.commit});
+    let thread = json!({
+        "kind": "read",
+        "key": [{"name": RUN}, {"name": "coder"}, {"name": "$thread"}],
+        "payload": {"value": spec},
+    });
+    let input = json!({
+        "kind": "read",
+        "key": codex_key("$input", "1"),
+        "payload": {"value": {"input": "Original task.", "turn": "Original task.", "reserveTokens": 256}},
+    });
+    let turn = json!({
+        "kind": "turn",
+        "key": codex_key("$turn", "1"),
+        "payload": {
+            "status": "completed", "threadId": anchor["threadId"], "turnId": anchor["turnId"],
+            "baseCommit": worktree.base, "commit": worktree.commit, "output": "first turn done",
+            "usage": {"inputTokens": 11, "outputTokens": 7},
+        },
+    });
+    let receipt = "checkpoint-completed-turn";
+    runtime
+        .send(
+            RUN,
+            TOPIC,
+            Request {
+                receipt: receipt.into(),
+                lease: lease.clone(),
+                entries: vec![thread.clone(), input, turn.clone()],
+            },
+            receipt,
+        )
+        .await
+        .expect("submit completed turn to the worker");
+    assert_checkpoint_crash(first.output().await);
+    let checkpoint = runtime.steps(RUN).await.expect("checkpoint at crash");
+    assert_eq!(
+        admissions(&checkpoint)
+            .flat_map(Admission::into_entries)
+            .count(),
+        3
+    );
+
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let new_lease = claim(&graph, "codex-recovery").await;
+    assert!(new_lease.epoch > lease.epoch);
+    let epoch = new_lease.epoch;
+    let old_epoch = lease.epoch;
+    let second = Worker::start(&scratch.0, Scenario::Recover, false);
+    let mut replacement = thread;
+    replacement["payload"]["value"]["sandbox"] = json!("workspace-write");
+    let mut replaced_turn = turn;
+    replaced_turn["payload"]["threadId"] = json!("forged-thread");
+    replaced_turn["payload"]["turnId"] = json!("forged-turn");
+    replaced_turn["payload"]["commit"] = json!(worktree.base);
+    let mut forged_turn = replaced_turn.clone();
+    forged_turn["key"] = codex_key("$turn", "2");
+    let refused = send(
+        &runtime,
+        Request {
+            receipt: "stale-anchor-write".into(),
+            lease: lease.clone(),
+            entries: vec![replacement, replaced_turn, forged_turn],
+        },
+    )
+    .await;
+    assert!(
+        refused.entries.is_none(),
+        "the stale holder cannot alter the policy or forge a later turn"
+    );
+
+    let expected = json!({
+        "journal": RUN,
+        "epoch": epoch,
+        "key": codex_key("$turn", "2"),
+        "agent": spec,
+        "after": anchor,
+        "input": "Turn\nFinish after recovery.",
+        "reserveTokens": 238,
+    });
+    // Under the current lease, each forged value is refused before it can
+    // create or replace a worktree. Use the same admission function as Host.turn.
+    let next_checkout = trees.path(RUN, &checkout_for(epoch));
+    let mut stale_turn = expected.clone();
+    stale_turn["epoch"] = json!(old_epoch);
+    let error = prepare_scripted_follow_up(&runtime, &lease, &stale_turn, &trees)
+        .await
+        .expect_err("reject the old lease before preparing a worktree");
+    assert_eq!(error.0, "stale-epoch");
+    for (object, field, value) in [
+        ("after", "threadId", json!("other-thread")),
+        ("after", "turnId", json!("other-turn")),
+        ("after", "commit", json!(worktree.base)),
+        ("agent", "model", json!("other-model")),
+        ("agent", "worktree", json!("other-worktree")),
+        ("agent", "sandbox", json!("workspace-write")),
+        ("agent", "instructions", json!("Different instructions.")),
+        ("agent", "allowHosts", json!(["other.invalid"])),
+    ] {
+        let mut forged = expected.clone();
+        forged[object][field] = value;
+        let error = prepare_scripted_follow_up(&runtime, &new_lease, &forged, &trees)
+            .await
+            .expect_err("reject forged anchor or policy under the current lease");
+        assert_eq!(
+            error,
+            (
+                "invalid",
+                "scripted turn does not match the committed anchor and policy"
+            ),
+            "{object}.{field}"
+        );
+        assert!(
+            !next_checkout
+                .try_exists()
+                .expect("no checkout from a refused request")
+        );
+    }
+    let run = render(
+        runtime.clone(),
+        new_lease,
+        Scenario::Codex(trees, old_checkout),
+        None,
+    )
+    .await;
+    let turns: Vec<_> = run
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "turn")
+        .collect();
+    assert_eq!(turns.len(), 1, "{:?}", run.calls);
+    assert_eq!(turns[0]["params"], expected);
+    let seen = report(run);
+    assert_worker_finished(second.output().await);
+    assert_eq!(seen["errors"], json!([]), "{seen}");
+    assert_eq!(seen["storeErrors"], json!([]), "{seen}");
+    assert_eq!(
+        seen["settled"],
+        json!({
+            "status": "done",
+            "output": {"status": "done", "output": "follow-up done", "commit": anchor["commit"]},
+            "commit": anchor["commit"],
+        }),
+        "{seen}"
+    );
+    let recovered = runtime.steps(RUN).await.expect("recovered journal");
+    assert_eq!(&recovered[..checkpoint.len()], checkpoint.as_slice());
+    let turn_epochs: Vec<_> = admissions(&recovered)
+        .flat_map(Admission::into_entries)
+        .filter(|entry| entry["kind"] == "turn")
+        .map(|entry| entry["epoch"].as_i64().expect("turn epoch"))
+        .collect();
+    assert_eq!(turn_epochs, [old_epoch, epoch]);
 }
 
 #[tokio::test]
