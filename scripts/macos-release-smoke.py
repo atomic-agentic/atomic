@@ -55,6 +55,7 @@ def exercise(archive, sbom, scratch):
                              json.loads(result.stdout)["user"])
         if [value for _, value in regions] != ["eu-west"]:
             raise ValueError("the rendered prompt did not reuse the first context snapshot")
+    print("Both context renders used the first snapshot's region, eu-west", flush=True)
     run(sys.executable, ROOT / "scripts/release-helper-smoke.py", binary, cwd=scratch)
 
 
