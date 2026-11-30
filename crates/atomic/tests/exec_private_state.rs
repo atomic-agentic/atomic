@@ -9,11 +9,14 @@
 //! can still read the project, write its own scratch directory and open a
 //! network connection.
 //!
-//! Needs bubblewrap and unprivileged user namespaces, so it runs with the
-//! `sandbox-tests` feature; with the feature on, a sandbox that cannot start
-//! fails the test.
+//! On Linux it needs bubblewrap and unprivileged user namespaces, and on
+//! macOS Seatbelt, so it runs with the `sandbox-tests` feature; with the
+//! feature on, a sandbox that cannot start fails the test.
 
-#![cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "sandbox-tests"
+))]
 #![recursion_limit = "512"]
 
 mod support;
@@ -84,7 +87,8 @@ def write_in(d):
 json.dump({name: attempt(f) for name, f in [('read_db', read_db), ('write_gate', write_gate),
     ('read_credential', read_credential), ('read_signin', read_signin), ('read_home_secret', read_home_secret), ('read_other_db', read_other_db), ('read_project', read_project), ('write_home', write_home), ('unix_socket', unix_socket), ('tcp_socket', tcp_socket)]}
     | {'browser_read': browsers(read_in), 'browser_write': browsers(write_in)}
-    | {'env': ' '.join(sorted(n for n in os.environ if n != 'LC_CTYPE'))},
+    | {'env': ' '.join(sorted(n for n in os.environ
+        if n != 'LC_CTYPE' and n not in ('__CF_USER_TEXT_ENCODING', '__PYVENV_LAUNCHER__')))},
     sys.stdout)
 "#;
 
@@ -193,6 +197,7 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
     // links: denied all the same, so that a command running as root, which
     // the mode does not stop, cannot read it either.
     let locked = dir.join("person/snap/brave");
+    let locked_place = locked.clone();
     let lock = move |mode: u32| {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).expect("mode");
@@ -313,11 +318,20 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
                  TARGET_CREDENTIAL TARGET_DB TARGET_PORT TARGET_SIGNIN TARGET_SOCKET TMPDIR",
                 "{what}"
             );
+            // Seatbelt refuses with EPERM where bubblewrap's empty mounts
+            // give EACCES.
             let denied = |path: &Path| {
-                format!(
-                    "PermissionError: [Errno 13] Permission denied: '{}'",
-                    path.display()
-                )
+                if cfg!(target_os = "macos") {
+                    format!(
+                        "PermissionError: [Errno 1] Operation not permitted: '{}'",
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "PermissionError: [Errno 13] Permission denied: '{}'",
+                        path.display()
+                    )
+                }
             };
             assert_eq!(out["read_db"], denied(&db), "{what}");
             assert_eq!(
@@ -334,12 +348,18 @@ fn an_exec_atom_cannot_reach_atomics_private_state() {
             let (read, written) = (tried("browser_read"), tried("browser_write"));
             assert_eq!(read.len(), browsers.len() + 1, "{what}");
             for place in &browsers {
-                assert_eq!(
-                    read[&text(place)],
-                    denied(&place.join("canary")),
-                    "{what}: {}",
-                    place.display()
-                );
+                // On macOS the mode refuses the locked one before Seatbelt
+                // is asked, with EACCES, as bubblewrap's empty mount does on
+                // Linux.
+                let refused = if cfg!(target_os = "macos") && *place == locked_place {
+                    format!(
+                        "PermissionError: [Errno 13] Permission denied: '{}'",
+                        place.join("canary").display()
+                    )
+                } else {
+                    denied(&place.join("canary"))
+                };
+                assert_eq!(read[&text(place)], refused, "{what}: {}", place.display());
                 assert_ne!(written[&text(place)], "ok", "{what}: {}", place.display());
                 // Only a file that is not there is unwritten.
                 match std::fs::symlink_metadata(place.join("written")) {
