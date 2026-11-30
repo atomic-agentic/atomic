@@ -26,7 +26,7 @@ sandbox-tests = ["atomic-core/exec-loopback-tests"]
 postgres-tests = ["atomic-durable/postgres-tests"]
 
 [dependencies]
-tokio = { workspace = true, features = ["rt", "signal", "macros", "time", "net"] }
+tokio = { workspace = true, features = ["rt", "signal", "macros", "time", "net", "sync"] }
 futures-util = "=0.3.34"
 anyhow = { workspace = true }
 getrandom = { workspace = true }
@@ -42,6 +42,9 @@ atomic-exec = { workspace = true }
 atomic-graph = { workspace = true }
 atomic-schema = { workspace = true }
 serde = { workspace = true }
+# The journal host (src/host_spike.rs), on the SQLite the graph and the durable
+# store already use.
+sqlx = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

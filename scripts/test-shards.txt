@@ -78,6 +78,7 @@ test model_graph_tools
 test helper_binary
 test helper_dispatch
 test renderer_child
+test host_spike
 test large_results
 test log_lines
 test retention

@@ -10,6 +10,7 @@
 pub mod criteria;
 pub mod delivery_evidence;
 pub mod graph_claim;
+pub mod host_spike;
 pub mod metering;
 pub mod model_policy;
 pub mod panics;
