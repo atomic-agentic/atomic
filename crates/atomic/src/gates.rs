@@ -255,6 +255,33 @@ pub(crate) async fn decide_as_operator(
     command_id: Option<String>,
 ) -> anyhow::Result<gate::Decision> {
     let credential = operator_credential(state)?;
+    decide_with_credential(
+        rt,
+        state,
+        &credential,
+        found,
+        verdict,
+        comment,
+        answer,
+        proposal,
+        command_id,
+    )
+    .await
+}
+
+/// [`decide_as_operator`], with the operator's `credential` already read.
+#[allow(clippy::too_many_arguments)] // each is one part of the decision
+async fn decide_with_credential(
+    rt: &Durare,
+    state: &ProjectState,
+    credential: &HumanCredential,
+    found: &gate::Gate,
+    verdict: Verdict,
+    comment: Option<String>,
+    answer: Option<serde_json::Value>,
+    proposal: Option<String>,
+    command_id: Option<String>,
+) -> anyhow::Result<gate::Decision> {
     let command = DecisionCommand {
         command_id: command_id_or_new(command_id)?,
         gate: found.id.clone(),
@@ -263,7 +290,7 @@ pub(crate) async fn decide_as_operator(
         proposal: proposal.unwrap_or_else(|| found.proposal.clone()),
         answer,
     };
-    decide_with(rt, state, &credential, found, command).await
+    decide_with(rt, state, credential, found, command).await
 }
 
 /// The longest a decision's gate, command id, proposal or comment may be,
@@ -386,28 +413,35 @@ async fn decide(
         Some(q) => shown::answer(q, &text),
         None => serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
     });
+    // Read once, before anything is sent: a keyring read can ask the person
+    // for it, and the decision is made with it here or by atomic-admin.
+    let (user, principal, secret) = operator_secret(state)?;
+    // One command id whichever process records it, so it acts once.
+    let command_id = Some(command_id_or_new(args.command_id)?);
     let decision = match through_admin(
         state,
+        (&user, &secret),
         &found,
         verdict,
         &args.comment,
         &answer,
         &args.proposal,
-        &args.command_id,
+        &command_id,
     )
     .await?
     {
         Some(decision) => decision,
         None => {
-            decide_as_operator(
+            decide_with_credential(
                 rt,
                 state,
+                &HumanCredential::new(principal, secret),
                 &found,
                 verdict,
                 args.comment,
                 answer,
                 args.proposal,
-                args.command_id,
+                command_id,
             )
             .await?
         }
@@ -433,6 +467,7 @@ async fn decide(
 #[allow(clippy::too_many_arguments)] // each is one part of the decision
 async fn through_admin(
     state: &ProjectState,
+    (user, secret): (&str, &str),
     found: &gate::Gate,
     verdict: Verdict,
     comment: &Option<String>,
@@ -440,7 +475,7 @@ async fn through_admin(
     proposal: &Option<String>,
     command_id: &Option<String>,
 ) -> anyhow::Result<Option<gate::Decision>> {
-    use atomic_core::admin::{AdminClient, Presented, Reply};
+    use atomic_core::admin::{AdminClient, Presented};
     let here = |why: String| {
         atomic_core::redact::Line::new()
             .plain("atomic: ")
@@ -449,10 +484,6 @@ async fn through_admin(
             .log();
         Ok(None)
     };
-    // The credential is read first: reading it can take a while (a
-    // keyring), and a connection open meanwhile may be one its server is
-    // already closing.
-    let (user, _, secret) = operator_secret(state)?;
     // Nothing is sent yet: whatever fails here, the decision is made in
     // this process, on the same path, with the same credential.
     // `scripts/controls/admin-client-falls-back.row` switches this off.
@@ -520,11 +551,34 @@ async fn through_admin(
                 arguments["command_id"].as_str().unwrap_or_default()
             )
         })?;
+    admin_answered(sent)
+}
+
+/// What atomic-admin's answer to a decision means here: the decision it
+/// recorded; `None` when it is stopping and did nothing, so the decision is
+/// made in this process, under the same command id; or the refusal. A
+/// decision it may or may not have recorded before it stopped is a refusal
+/// that says to read the gate before deciding again, never decided here.
+#[cfg(target_os = "linux")]
+fn admin_answered(sent: atomic_core::admin::Reply) -> anyhow::Result<Option<gate::Decision>> {
+    use atomic_core::admin::{Reply, STOPPED, STOPPED_MID_CALL};
     match sent {
         Reply::Done(done) => Ok(Some(
             serde_json::from_value(done["decided"].clone())
                 .context("atomic-admin's answer names no decision")?,
         )),
+        // `scripts/controls/gates-stopped-decides-here.row` switches this off.
+        Reply::Refused { message, .. } if message == STOPPED => {
+            atomic_core::log_line!(
+                "atomic: atomic-admin is stopping and did nothing; deciding in this process \
+                 instead"
+            );
+            Ok(None)
+        }
+        // It says to read the gate before deciding again.
+        Reply::Refused { message, .. } if message == STOPPED_MID_CALL => {
+            Err(anyhow::anyhow!(message))
+        }
         Reply::Refused { message, .. } => Err(anyhow::anyhow!(message)),
     }
 }
@@ -534,6 +588,7 @@ async fn through_admin(
 #[allow(clippy::too_many_arguments)]
 async fn through_admin(
     _state: &ProjectState,
+    _credential: (&str, &str),
     _found: &gate::Gate,
     _verdict: Verdict,
     _comment: &Option<String>,
@@ -547,6 +602,30 @@ async fn through_admin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// atomic-admin's answer to a decision: the decision it recorded is the
+    /// one; when it is stopping and did nothing, the decision is made here
+    /// instead; when it stopped part way through, the person is told to
+    /// read the gate first, and nothing is decided here; any other refusal
+    /// is said as it is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_decision_is_made_here_only_when_atomic_admin_did_nothing() {
+        use atomic_core::admin::{Reply, STOPPED, STOPPED_MID_CALL};
+        assert!(
+            admin_answered(Reply::refused(STOPPED))
+                .expect("decided here")
+                .is_none()
+        );
+        let mid = admin_answered(Reply::refused(STOPPED_MID_CALL)).expect_err("refused");
+        assert_eq!(mid.to_string(), STOPPED_MID_CALL);
+        assert!(mid.to_string().contains("before deciding again"), "{mid}");
+        let other = admin_answered(Reply::refused("the gate is decided")).expect_err("refused");
+        assert_eq!(other.to_string(), "the gate is decided");
+        let none = admin_answered(Reply::Done(serde_json::json!({})))
+            .expect_err("an answer that names no decision");
+        assert!(none.to_string().contains("names no decision"), "{none}");
+    }
     use atomic_core::artifact::{ArtifactStore, Grace, LocalStore, Provenance};
     use atomic_durable::gate::{Deployment, GateSpec, OnTimeout, Question, Tier};
     use atomic_durable::{DurableRuntime, DurareContext};

@@ -64,6 +64,24 @@ pub(crate) fn refused_credential(user: &str) -> String {
 /// The server this process serves, until [`stop`].
 static SERVED: std::sync::Mutex<Option<AdminServer>> = std::sync::Mutex::new(None);
 
+/// [`stop`], unless a signal comes first: then [`stop_now`]. For a command
+/// that ends on its own, where nothing else is listening for one.
+pub(crate) async fn stop_unless_signalled() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        stop_now();
+        return;
+    };
+    tokio::select! {
+        () = stop() => {}
+        _ = interrupt.recv() => stop_now(),
+        _ = terminate.recv() => stop_now(),
+    }
+}
+
 /// Stop the server this process serves at once, removing its socket: a call
 /// in flight goes unanswered. For a process told to stop now.
 pub(crate) fn stop_now() {
