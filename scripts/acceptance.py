@@ -67,7 +67,7 @@ RESULT = re.compile(r"^test (\S+) \.\.\. (ok|FAILED|ignored)(?:,.*)?$")
 CARGO_FAILED = re.compile(r"^error(\[E\d+\])?: ")
 HEADING = re.compile(r"^(#+)\s")
 # An Acceptance block's first line: `**Acceptance:**`, or the same with a
-# title, as `**Acceptance, the managed Deno:**`.
+# title, as `**Acceptance, files and data:**`.
 ACCEPTANCE = re.compile(r"^\*\*Acceptance\b.*:\*\*$")
 # A line that means to be that marker and is not, as one whose colon sits
 # outside the bold. Refused wherever it sits, open block or not: the clauses

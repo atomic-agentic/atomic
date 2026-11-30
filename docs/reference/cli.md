@@ -275,17 +275,16 @@ replay as a live model result.
 | `atomic stale [--as-of <date>]` | List [recorded decisions](manifest.md#recorded-decisions) that need another look: the review date has passed, or the evidence is too old, was produced on a different model or prompt version, or no longer holds | v0.7 |
 | `atomic runtimes install [--from <archive>]` | Put the packages the manifest's lockfile pins in atomic's package cache ahead of time, for CI and image builds; `--from` installs them from an archive of their tarballs on a machine with no network, each checked against the lockfile first. See [lock a project's script packages](#lock-a-projects-script-packages) | v0.3, built (Unix, tested on Linux) |
 | `atomic runtimes lock` | Write the manifest's lockfile (`runtime.deno.lock`) from the npm packages exec atoms' scripts import, and put them in atomic's package cache. See [lock a project's script packages](#lock-a-projects-script-packages) | v0.3 for `exec.script`, built (Unix, tested on Linux); atom code v0.7 |
-| `atomic test` | Run the project's code tests on the managed Deno, with network access limited to the local machine | v0.7 |
-| `atomic deno <args>` | Run the managed Deno directly, for a project's own tests or to update `deno.lock` | v0.7 |
+| `atomic test` | Run the project's code tests on the embedded Deno runtime, with network access limited to the local machine | v0.7 |
 | `atomic import`, `atomic export` | Convert agent and prompt definitions from other tools into atoms; write a lite atom as a Dotprompt or Prompty file | v1.0 |
 
 The [policy lock](../guides/security-and-permissions.md#review-permission-changes-as-a-diff)
 makes a change to permissions visible in review. `atomic stale` takes its date
 as an argument and is meant to run on a schedule; `atomic check` never reads
-the clock. A local run downloads the managed Deno by itself the first time a
-project needs it, so `atomic runtimes install` matters for CI, images and
-offline machines; see
-[you do not install Deno](../guides/atom-code-runtime.md).
+the clock. Scripts run on the Deno runtime built into the atomic binary, so
+there is no Deno to download, install or call; only their npm packages are
+fetched, by `atomic runtimes lock` and `atomic runtimes install`, never by a
+run.
 
 ### Lock a project's script packages
 

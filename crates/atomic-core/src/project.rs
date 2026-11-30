@@ -374,7 +374,7 @@ pub fn load(path: &Path) -> Result<Project, ProjectError> {
 
 /// `runtime.deno` settings of the published format that later versions
 /// read; this one refuses them by name, rather than ignore what they ask.
-const LATER_DENO_SETTINGS: [&str; 3] = ["binary", "install_scripts", "audit_permissions"];
+const LATER_DENO_SETTINGS: [&str; 2] = ["install_scripts", "audit_permissions"];
 
 /// `runtime.deno`, as far as this version reads it: `lock`,
 /// `minimum_dependency_age` and `allow_packages`; any other key is refused.
@@ -452,6 +452,13 @@ fn deno_settings(
                         )
                     })?;
                 settings.allow_packages = Some(packages);
+            }
+            // There is no Deno binary to choose: the runtime is built in.
+            "binary" => {
+                return Err(invalid(
+                    &pointer,
+                    "`runtime.deno.binary` is not a setting: atomic runs scripts on the Deno runtime built into it, and calls no Deno binary".into(),
+                ));
             }
             key if LATER_DENO_SETTINGS.contains(&key) => {
                 return Err(invalid(

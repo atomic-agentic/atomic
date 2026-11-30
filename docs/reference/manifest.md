@@ -33,7 +33,7 @@ This is a proposed schema, not a manifest verified against a released loader.
 | `models` | Named model tiers mapped to ordered provider/model candidates | Full routing v0.7 |
 | `datasources` | Named application database capabilities; separate from Atomic state | v0.7 |
 | `credentials` | Named credentials that atoms refer to, such as an AWS role to assume for each step; see [named credentials](#named-credentials) | v0.7 |
-| `runtime.deno` | Project-wide settings for the code atoms carry: `binary`, `lock`, `minimum_dependency_age`, `install_scripts`, `allow_packages`, `audit_permissions`. Each has a default; see [settings for atom code](#settings-for-atom-code) | v0.7 |
+| `runtime.deno` | Project-wide settings for the code atoms carry: `lock`, `minimum_dependency_age`, `install_scripts`, `allow_packages`, `audit_permissions`. Each has a default; see [settings for atom code](#settings-for-atom-code) | v0.3: `lock`, `minimum_dependency_age` and `allow_packages` built; `install_scripts` and `audit_permissions` planned |
 | `decisions` | Recorded choices, each with the evidence it rests on and a review date; see [recorded decisions](#recorded-decisions) | v0.7 |
 | `package`, `exports` | Shared-library publishing metadata | Later; detailed schema not specified |
 
@@ -126,9 +126,9 @@ does. See [give code short-lived credentials](../guides/scripts-and-cloud-sdks.m
 
 ## Settings for atom code
 
-Atom code and scripts run on Deno with only what each atom declares. Atomic
-downloads and verifies its own pinned Deno, so nothing needs installing. This
-later-stage block, planned for v0.7, tightens the project-wide defaults:
+Atom code and scripts run on the Deno runtime built into the atomic binary,
+with only what each atom declares, so there is no Deno to install. This
+block tightens the project-wide defaults:
 
 ```yaml
 atomic: 1
@@ -141,7 +141,6 @@ runtime:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `binary` | `managed` | Which Deno runs the code: the copy Atomic downloads and verifies, `system` for the `deno` on your `PATH`, or a path. Any choice must be a version Atomic supports |
 | `lock` | `deno.lock` | The lockfile every run must match: a relative path is taken from the manifest's directory, and the lockfile must stay inside the project |
 | `minimum_dependency_age` | `1d` | How old a release must be before it can be locked; hours or days, such as `12h` or `7d` |
 | `install_scripts` | None | Packages allowed to run install scripts, named one by one |
@@ -168,8 +167,9 @@ applies when [`atomic runtimes lock`](cli.md#lock-a-projects-script-packages)
 locks packages: it does not lock a release published less than that long ago,
 nor one the registry gives no publish time for, including one the lockfile
 already pins.
-`binary`, `install_scripts` and `audit_permissions` are refused rather than
-ignored until they are built.
+`install_scripts` and `audit_permissions` are refused rather than ignored
+until they are built. `binary`, which earlier designs used to choose a Deno
+executable, is refused: there is none to choose.
 
 No key here can widen what an atom's code may do beyond its own declaration.
 See [security defaults and settings](../guides/atom-code-runtime.md)

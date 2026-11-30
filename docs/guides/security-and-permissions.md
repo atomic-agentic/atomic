@@ -33,7 +33,7 @@ from permitted capabilities; it cannot grant access that managed policy denies.
 | MCP / imported HTTP tools | Service credentials, allowed operations and destination policy |
 | Slack ingress and decisions | Verified sender, installation identity, deduplication and approver authorization |
 | Telemetry | Approved export destination; content capture separately enabled |
-| Runtime and package downloads | One pinned Deno, verified against a checksum built into Atomic; packages only from the registry, verified against the lockfile; both can be forbidden or mirrored by managed policy |
+| Runtime and package downloads | No runtime download: Deno's runtime is built into Atomic. Packages only from the registry the project's `.npmrc` names, by `atomic runtimes lock`, verified against the lockfile; never by a run |
 
 [Executable script code](scripts-and-cloud-sdks.md), in a separate
 script, runs on Deno in its own process. It reaches only the hosts in its atom's

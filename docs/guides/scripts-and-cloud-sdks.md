@@ -22,6 +22,15 @@ fixtures in the offline catalog checker.
 
 ## Deno SDK scripts
 
+An `exec.script` runs on the Deno runtime built into the atomic binary, in a
+child process of atomic, with Deno's permissions built from the atom's
+declaration and under the exec backend's OS sandbox; there is no Deno to
+install. Its npm packages come from `atomic runtimes lock`, which writes the
+manifest's lockfile and fills atomic's package cache; a run reads them only
+from that cache. See [scripts on the embedded Deno
+runtime](../reference/atom-files.md#scripts-on-the-embedded-deno-runtime) and
+[availability](../reference/availability.md) for what is built.
+
 The [S3 example](../../examples/11-aws-s3/README.md) separates fetching a report,
 summarizing its typed output, human approval, and writing the digest. SDK imports
 are pinned in a lockfile. Scripts declare the hosts, environment names and named

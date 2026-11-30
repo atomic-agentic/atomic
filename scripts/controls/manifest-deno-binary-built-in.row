@@ -1,0 +1,1 @@
+manifest-deno-binary-built-in|crates/atomic-core/src/project.rs|            "binary" => {|            "binary_off" => { // CONTROL_OFF|-p atomic-agentic-core --lib -- project::tests::runtime_deno_settings_this_version_does_not_read_are_refused

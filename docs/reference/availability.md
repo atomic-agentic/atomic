@@ -635,10 +635,13 @@ resolved from the registry the project's `.npmrc` names under the minimum age
 and the allowed packages, and fills the package cache their runs load from.
 [`atomic runtimes install`](cli.md#lock-a-projects-script-packages) is built
 too: it fills the package cache from the lockfile, from the registry or, with
-`--from`, from an archive checked against the lockfile.
-Separate SDK scripts, `.atom.ts` code atoms (and locking their imports), the
-atom's `runtime.deno` and the manifest's other `runtime.deno` settings,
-named credentials and `atomic test` are planned for v0.7. The runtime they run on is
+`--from`, from an archive checked against the lockfile. The manifest's
+`runtime.deno.install_scripts` and `audit_permissions` are refused by name in
+v0.3 and planned for v0.5. Separate SDK scripts, `.atom.ts` code atoms (and
+locking their imports), the atom's `runtime.deno`, named credentials,
+`atomic test` and atoms that mix code with prompts are planned for v0.7. No
+Deno executable is downloaded, installed or called: `runtime.deno.binary` is
+refused. The runtime they run on is
 built for Unix and tested on Linux: Deno's runtime crates, embedded in the
 atomic binary, run a script in a child process of atomic with Deno's
 permissions built from a declaration (the hosts it may reach, the variables

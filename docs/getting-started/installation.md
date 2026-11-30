@@ -49,9 +49,10 @@ Which commands are built and which are a later stage's plan is listed in
   executable itself runs with no container. The Rust toolchain and other build tools are in the
   [development container](../development.md#the-development-container).
 
-Atomic embeds the native Astro compiler and a V8 helper runtime, so `atomic check` and `atomic render` need no Deno, Node or npm. From
-v0.7, atom code and scripts run on a [Deno](../guides/atom-code-runtime.md)
-that Atomic downloads and verifies itself the first time a project needs it.
+Atomic embeds the native Astro compiler, a V8 helper runtime and Deno's
+runtime, so `atomic check` and `atomic render` need no Deno, Node or npm, and
+[scripts](../guides/scripts-and-cloud-sdks.md) run on the runtime built into
+the binary: there is no Deno to install.
 
 Read [subscriptions and authentication](authentication.md) for model access:
 `atomic model login` signs Codex atoms in with ChatGPT, and an endpoint with an API key

@@ -127,17 +127,17 @@ Every step runs at least once, and the code inside must tolerate that.
 
 ## Permissions from the declaration
 
-No one writes runtime permission flags. atomic derives the Deno command line
-from what the atom declares:
+No one writes runtime permission flags. atomic builds Deno's permissions for
+the embedded runtime from what the atom declares:
 
 | Declaration | Becomes |
 | --- | --- |
-| `network.allow` | `--allow-net` for exactly those hosts |
-| `env` | The entire environment the code gets; `--allow-env` for those names plus `HOME`, pointed at scratch; any other variable reads as unset |
+| `network.allow` | Net permission for exactly those hosts, reached through the sandbox's proxy |
+| `env` | The entire environment the code gets; env permission for those names plus `HOME`, pointed at scratch; any other variable reads as unset |
 | `runtime.deno.sys` | The machine facts code may read, the OS release for example |
-| Project and inputs | `--allow-read` |
-| Scratch workspace | `--allow-write` |
-| Always | `--no-prompt`, a frozen lockfile fetched from cache only, no modules loaded from a URL, no subprocesses, no native code |
+| Project, inputs and the package cache | Read permission |
+| Scratch workspace | Write permission |
+| Always | No prompts, a frozen lockfile with packages read from atomic's cache only, no modules loaded from a URL, no subprocesses, no native code |
 
 Code therefore begins with nothing. It reaches no host, sees only its declared
 variables and no machine facts, reads only the project and its inputs, writes
@@ -187,8 +187,9 @@ Nothing that writes runs in a dry run. `atomic eval`, `atomic render` and
 `--effects preview` execute `read-only` code and skip anything that declares a
 write. An eval of an atom that writes is refused and points at `atomic test`; a
 preview notes that the step would have run, together with its input. Code gets
-tested as code: The project's tests run under `atomic test`, on the managed
-Deno, and can open connections to the local machine and nowhere else. See [test
+tested as code: The project's tests are to run under `atomic test` (v0.7), on
+the embedded runtime, and to open connections to the local machine and
+nowhere else. See [test
 code as code](../guides/testing-and-evals.md#test-code-as-code).
 
 ## Named credentials
@@ -215,43 +216,37 @@ only offers static keys, `env` can still carry a `{ secret: <name> }` reference.
 Naming a credential the manifest lacks fails the load. See
 [named credentials](../reference/manifest.md#named-credentials).
 
-## The managed Deno
+## The embedded Deno runtime
 
-Declarative atoms and planned code atoms use different runtimes.
+Declarative atoms, helpers and scripts all run on V8 linked into the atomic
+binary. No Deno executable is downloaded, installed or called.
 
-**Today.** The bundled Astro compiler, which every declarative atom passes
-through, runs on the V8 engine linked into the atomic binary through
-`deno_core`, in a child
-process of atomic itself with no network, environment, filesystem or subprocess
-access; no Deno executable is needed. The same engine runs helper isolates.
-
-**From v0.7.** Code atoms and scripts run on a Deno that atomic downloads and
-manages itself, so that no one installs it and two machines never disagree on
-the version.
-
-- Each atomic release fixes one Deno version and embeds the SHA-256 of the
-  official archive for every platform it supports. The first time a project
-  needs it, atomic downloads that archive, verifies it against the embedded hash
-  rather than any checksum file fetched alongside, and unpacks it under
-  atomic's user-data directory.
-- Projects without atom code or Deno scripts never download it, and once
-  installed it is not fetched again.
-- `atomic runtimes install` installs it in advance for CI and image builds;
-  with `--from <archive>` it installs from a local file on a machine with no
-  network, under the same hash check. Offline bundles and container images ship
-  with it.
-- A server does not download at run time. In team mode `atomic serve` refuses to
-  load and names the install command. Managed requirements may forbid downloads
-  or redirect them to a mirror, which the hash check keeps safe.
-- It has its own package cache and its update check is off, so it neither uses
-  nor disturbs any Deno a developer installed. `runtime.deno.binary` chooses
-  `managed` (the default), `system` or an explicit path, and whichever is chosen
-  must be a version the release supports.
-- `atomic deno <args>` calls the managed binary directly.
-
-Linking the whole Deno runtime into the atomic binary, instead of downloading
-it, is a possible later option. It would first have to fit Codex's native
-dependencies and meet size, upgrade and portability requirements.
+- **Declarative atoms and helpers.** The bundled Astro compiler, which every
+  declarative atom passes through, and helper isolates run on V8 through
+  `deno_core`, in a child process of atomic with no network, environment,
+  filesystem or subprocess access.
+- **Scripts (v0.3).** An exec atom's `exec.script` runs on Deno's runtime
+  crates, embedded in the same binary: atomic starts itself as a child
+  process, with Deno's permissions built from the atom's declaration (see the
+  table above), under the exec backend's OS sandbox. A backend that cannot
+  confine the child, as on a platform atomic has no sandbox for, refuses to
+  run it. There is one Deno version per atomic release, the one built in, so
+  two machines never disagree on it, and nothing a developer installed is
+  used or disturbed.
+- **Packages.** `atomic runtimes lock` resolves the npm packages scripts
+  import, from the registry the project's `.npmrc` names, under
+  `runtime.deno.minimum_dependency_age` and `allow_packages`, writes the
+  manifest's lockfile and fills atomic's package cache. A run reads packages
+  only from that cache, as the frozen lockfile pins them; it downloads
+  nothing.
+- **Ahead of time.** `atomic runtimes install` fills the package cache from
+  the lockfile for CI and image builds, and with `--from <archive>` on a
+  machine with no network, every tarball checked against the lockfile first.
+- **Planned for v0.5.** Install scripts a manifest names
+  (`runtime.deno.install_scripts`; in v0.3 none ever runs) and
+  `audit_permissions`.
+- **Later (v0.7).** Code atoms (`.atom.ts`), named credentials, `atomic test`
+  for a project's own code tests, and atoms that mix code with prompts.
 
 ## TypeScript workflows
 

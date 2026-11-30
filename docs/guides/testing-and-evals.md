@@ -42,7 +42,7 @@ CEL scope and the difference between cases, fixtures and recordings.
 ## Test code as code
 
 An eval judges what a model returns. Code that an atom carries is tested like
-any other code. `atomic test` runs the project's tests on the managed Deno with
+any other code. `atomic test` runs the project's tests on the embedded Deno runtime with
 network access limited to your own machine, so a test cannot reach a real
 service. An atom whose code writes to an outside system has tests and no eval
 cases: Atomic never runs such code in an eval. Planned for v0.7; see

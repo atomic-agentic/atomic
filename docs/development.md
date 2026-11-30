@@ -565,7 +565,7 @@ sub-clause is not a part: a milestone's parts are the `a` and `b` sections under
 it, which are milestones of their own.
 
 A milestone's clauses are those of every Acceptance block under its heading, a
-titled block such as `**Acceptance, the managed Deno:**` included. A split
+titled block such as `**Acceptance, files and data:**` included. A split
 milestone is asked only for the clauses of its own text, which ends where its
 first part's section starts, so none of a part's clauses is counted as its
 parent's. A "b" part finishes its parent's work, so its list states its parent's

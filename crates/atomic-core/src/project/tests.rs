@@ -285,7 +285,10 @@ fn the_lockfile_is_taken_from_the_manifests_directory() {
 #[test]
 fn runtime_deno_settings_this_version_does_not_read_are_refused() {
     for (deno, problem) in [
-        ("binary: system", "`runtime.deno.binary` is not supported"),
+        (
+            "binary: system",
+            "`runtime.deno.binary` is not a setting: atomic runs scripts on the Deno runtime built into it",
+        ),
         (
             "install_scripts: [esbuild]",
             "`runtime.deno.install_scripts` is not supported",

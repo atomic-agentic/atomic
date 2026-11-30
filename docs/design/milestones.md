@@ -52,7 +52,7 @@ when that phase is planned, following these dependencies:
   comes through.
 - M12 depends only on M3, not on the graph or the CLI.
 - The effect ledger arrives in M15; ownership epochs arrive in M19.
-- M17a builds on M11 and on the managed Deno of M52, and M17b comes after M17a.
+- M17a builds on M11 and on the embedded Deno runtime of M52, and M17b comes after M17a.
 
 From M5 on, atomic tracks its own milestones in its own work graph.
 
@@ -467,8 +467,8 @@ with a schema fingerprint; and `atomic curl`.
 
 ## M17: TypeScript atoms and workflows
 
-**Delivers:** TypeScript for atoms and workflows, run by the managed Deno in a
-process of its own: `.atom.ts` code atoms and `.workflow.ts` workflows, a
+**Delivers:** TypeScript for atoms and workflows, run by the embedded Deno
+runtime in a process of its own: `.atom.ts` code atoms and `.workflow.ts` workflows, a
 generated entry module and import map, a `config` export that atomic reads as a
 literal without executing anything, permissions derived from what the atom
 declares, the `atomic:std`, `atomic:schema` and `atomic:workflow` modules,
@@ -493,7 +493,7 @@ from permitted origins.
 
 ### M17a
 
-**v0.7, alongside M52.** Code atoms on the managed Deno, with `prepare` and
+**v0.7, alongside M52.** Code atoms on the embedded Deno runtime, with `prepare` and
 `validate`, `ctx.step` checkpoints inside them, `config` read as a literal,
 generated types and the import map.
 
@@ -1403,8 +1403,10 @@ the artifact store; scratch workspaces; toolchains from a pinned image or a
 lockfile, prepared once by a setup step whose result is cached; a DuckDB tool
 over files; handling for untrusted files; a heartbeat that keeps a long exec
 step's lease alive (exec atoms as such arrive earlier, in M11a); and the
-managed Deno that code atoms and scripts run on, which arrives in v0.7. The binary embeds the native Astro compiler and runs captured helpers
-on V8 through `deno_core`. Managed Deno serves executable atom code.
+embedded Deno runtime that scripts run on (M52a, v0.3) and code atoms after
+them (v0.7). The binary embeds the native Astro compiler, runs captured
+helpers on V8 through `deno_core`, and runs scripts on Deno's runtime crates
+linked into it; no Deno executable is downloaded or called.
 
 **Acceptance, files and data:**
 
@@ -1433,16 +1435,16 @@ on V8 through `deno_core`. Managed Deno serves executable atom code.
   the code used.
 - `--effects preview` skips any step whose code declares a write.
 
-**Acceptance, the managed Deno:**
+**Acceptance, the embedded runtime and its packages:**
 
-- A project with atom code downloads Deno on its first run and on no later run.
-- An archive whose hash does not match the one built into atomic is refused, and
-  nothing is installed.
-- A project without atom code downloads nothing.
-- When downloads are forbidden, the load fails and points to
+- A script runs on the runtime built into the atomic binary; no Deno
+  executable is downloaded, installed or called.
+- With package fetching forbidden, the load fails and names
   `atomic runtimes install --from`.
-- `binary: system` pointing at a version atomic does not support is refused.
-- A server in team mode never downloads while running.
+- An archive whose contents differ from the lockfile's hashes installs
+  nothing.
+- `runtime.deno.binary` is refused: there is no Deno binary to choose.
+- A server in team mode never fetches packages while running.
 
 **Acceptance, named credentials:**
 
