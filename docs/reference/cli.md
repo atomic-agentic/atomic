@@ -528,9 +528,12 @@ made there, and need atomic-admin's human credential.
 `http://127.0.0.1:7357/`, and names that URL once it has started. On a terminal
 it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see
 [opening the console](#opening-the-console)). Its [read API](#the-read-api)
-answers the project's records in the CLI's JSON. In **v0.3** its pages still
-show sample records, marked "Sample data", while the decisions in the browser
-and the screens on the project's own records are built.
+answers the project's records in the CLI's JSON. In **v0.3** its Decisions
+screen (`/decisions/`, `/decisions/history/`) shows the project's own gates,
+questions and parked runs, read from that API in the tab that opened a link:
+for each gate its proposal digest, evidence digests, approvers, tier, deadline
+and resolution, all as text. Its other pages still show sample records, marked
+"Sample data", while their screens on the project's own records are built.
 
 | Flag | Effect |
 | --- | --- |
@@ -577,7 +580,19 @@ atomic serve: open the console with http://127.0.0.1:7357/open/<token> (it opens
 The token is 64 random hex digits, new each time, and opens one browser
 session once, within 10 minutes of being printed: opening the link with `GET`
 sets a session cookie (`HttpOnly`, `SameSite=Strict`, named
-`atomic-console-<port>`) and redirects to the console. Opening the same link
+`atomic-console-<port>`) and redirects to `/#k=<key>`: the session's page key,
+64 random hex digits, in the fragment of the address, which a browser sends to
+no server. The page moves the key into the tab's session storage, which only
+pages of the console's own origin, its port included, can read, and takes it
+out of the address bar (`history.replaceState`). The browser has already
+recorded the address, key and all, in its history, which `replaceState` does
+not change on disk or in a synced history; so the page at once exchanges that
+key for a new one, `POST /api/v0/session/key` (with the session's CSRF token,
+as every write), and the recorded key opens nothing from then on. The page
+sends its key, in `X-Atomic-Key`, with every request to the API, and to no
+other address. So the
+session lasts in that tab, and in a tab duplicated from it, but a new tab
+opened at the console's address has none: open a new link there. Opening the same link
 again, a link older than 10 minutes, or any token atomic did not make, gets
 403, and so does a link followed from another site's page (`Sec-Fetch-Site`
 `cross-site` or `same-site`), which leaves the link unspent. Any other method,
@@ -597,8 +612,12 @@ atomic serve: the console's link is printed on a terminal only; run `atomic` in 
 Running bare `atomic` in the project from a terminal then gives a link to that
 console (see below).
 
-Every request under `/api/v0/` must carry the session cookie, or it gets 401
-with `{"error": {"kind": "console.no_session", …}}`, whatever the path. A
+Every request under `/api/v0/` must carry the session cookie and, in
+`X-Atomic-Key`, exactly once, the session's page key, compared in constant
+time, or it gets 401 with `{"error": {"kind": "console.no_session", …}}`,
+whatever the path: the cookie without the key, as another server on
+`127.0.0.1` would receive it, reads nothing, and neither does the key without
+the cookie. A
 request the browser marks as coming from another site (`Sec-Fetch-Site` other
 than `same-origin` or `none`) gets 403 (`console.cross_origin`). A `POST`, which
 changes something, must also carry `Origin: http://127.0.0.1:<port>` (or
@@ -623,13 +642,16 @@ them; see [availability](availability.md)), so there they can read and write
 the project's private state, where a link file can be left, as they can its
 store. A browser sends a cookie to every port of the host it was set for, so
 the session cookie also reaches another server you open in that browser at
-`127.0.0.1` on another port. And a browser keeps its cookies on disk, in its
+`127.0.0.1` on another port; without the page key, which that server never
+receives, it reads nothing from the API, but such a server can still learn
+that a console session is open. And a browser keeps its cookies on disk, in its
 profile. On Linux atoms' commands cannot read the profiles and caches of the
 browsers listed under [configuration](atom-files.md#configuration), but a
 browser not listed there, or a profile kept elsewhere, they can read, as
 they can on macOS, where their commands are not confined yet: while a
-session is open, a command that reads the cookie there and reaches the port
-can use it.
+session is open, a command that reads the cookie and the page key there (a
+browser can keep session storage on disk to restore a tab) and reaches the
+port can use them.
 
 #### The read API
 
@@ -664,6 +686,57 @@ serve` gets for teams in v0.5, which adds to it.
 
 There is no endpoint yet for a list of runs, the project's atoms and workflows,
 or eval reports: no `--json` command prints them today.
+
+#### Deciding in the console
+
+While it lasts, a console session is as good as the operator's credential:
+whoever holds its cookie and its page key can decide gates and release parks
+as the operator, from this process, until the session lapses or atomic stops.
+That is why the browser's profile and cache, where it can keep both, are
+among the places atoms' commands are denied (see
+[configuration](atom-files.md#configuration)): a browser not listed there, or
+a profile kept elsewhere, is not covered.
+
+On the Decisions screen the operator approves or rejects a gate, with a
+comment, answers a question, and releases a parked run, optionally raising
+its token cap. Each goes through the same code as `atomic gates approve`,
+`reject` and `answer` and `atomic parks release`: the serving process loads
+the operator credential that `atomic gates enroll` kept for the account it
+runs as, and the decision is recorded under that operator (`local:<user>`),
+as the CLI records it, and wakes the run. The page sends:
+
+| Request | Body |
+| --- | --- |
+| `POST /api/v0/gates/<id>/approve`, `…/reject` | `command_id`, `proposal`, and optionally `comment` |
+| `POST /api/v0/gates/<id>/answer` | `command_id`, `proposal`, `answer`, and optionally `comment` |
+| `POST /api/v0/parks/<id>/release` | `command_id`, and optionally `scope`, `tokens`, `minutes`, `cost_usd` and `comment`, as `atomic parks release` takes them |
+
+Each needs the session, its page key, the console's own `Origin` and the
+session's CSRF token, as every write does. `proposal` is the digest the page
+showed: a gate whose proposal has changed refuses the decision with 409. The
+page makes one `command_id` per decision and keeps it while it retries, so a
+request sent twice decides once and answers with the same decision; a
+different decision under a used command id, or one on a gate already
+resolved or a park already released, gets 409. An answer that does not fit
+the question, an answer on an approval, an approval of a question, or a field
+the request does not take gets 400, and so does a release the command refuses
+(an allowance with no cap, a cap below zero, a park that names no allowance
+when a cap is given); a park that is not there, 404. A body larger than
+80 KiB gets 413, read only once the request has passed the session and write
+checks. The screen's panel stays on the item the person opened: one decided
+or expired meanwhile is said to be no longer waiting, with no controls, and
+the panel never moves to another by itself. An answer
+is 200 with `{"decided": <the decision>}`, or for a park
+`{"released": …, "command_id": …, "raised_nothing": …}`; a refusal is the
+command's error document.
+
+`GET /api/v0/session` also says whether this process can decide:
+`{"csrf": …, "decisions": {"available": true}}`, or `available: false` with a
+`reason`, where credentialed decisions are not kept (outside Linux) or no
+operator credential is enrolled here; it is found again at most every 30
+seconds for the page, and afresh for each decision. Then the screen shows its controls
+disabled with that reason, and every decision request gets 403
+(`console.decisions_unavailable`) before anything is read.
 
 Bare `atomic`, with no command, in a project is `atomic serve` with the console,
 on a shared store too, since it is the operator's own command on this machine
