@@ -2,16 +2,17 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { type ReactNode, use, useLayoutEffect } from "react";
-import { DatabaseSync } from "node:sqlite";
+import { tempDb } from "../../spike/harness.ts";
 import { type Host, HostError, type Json } from "../host.ts";
 import { openReferenceHost, type ReferenceHost } from "../refhost/sqlite_host.ts";
+import { withHost } from "../refhost/testing/fixture.ts";
 import { Claim, claimPhase } from "./claim.tsx";
 import { Result } from "./elements.tsx";
 import { step } from "./reads.ts";
 import { type AtomalRoot, createRoot } from "./root.ts";
 import { currentRuntime } from "./runtime.ts";
 import { Scope } from "./scope.tsx";
-import { type ClaimEvent, sqliteWorkSource, useWork, type WorkItem, WorkProvider } from "./work.ts";
+import { type ClaimEvent, hostWorkSource, useWork, type WorkItem, WorkProvider } from "./work.ts";
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -26,7 +27,6 @@ async function until(what: string, check: () => boolean, timeoutMs = 5_000): Pro
 interface Fixture {
   path: string;
   host: ReferenceHost;
-  sql: DatabaseSync;
   events: ClaimEvent[];
   /** Renders `element` in a parent root with no journal of its own, as a pool does. */
   mount(element: ReactNode, host?: Host, worker?: string, strict?: boolean): AtomalRoot;
@@ -36,17 +36,14 @@ interface Fixture {
 }
 
 async function fixture(beads: string[]): Promise<Fixture> {
-  const dir = await Deno.makeTempDir({ prefix: "atomal-claim-" });
-  const path = `${dir}/host.sqlite`;
-  const host = openReferenceHost({ path });
+  const db = await tempDb();
+  const { host, path, sql } = db;
   for (const bead of beads) await host.createBead({ journal: bead, effects: {} });
-  const sql = new DatabaseSync(path);
   const events: ClaimEvent[] = [];
   const roots: AtomalRoot[] = [];
   return {
     path,
     host,
-    sql,
     events,
     mount(element, on = host, worker = "w1", strict = false) {
       const root = createRoot(on, "parent", 0, { strict });
@@ -75,9 +72,7 @@ async function fixture(beads: string[]): Promise<Fixture> {
     async close() {
       for (const root of roots) root.unmount();
       await delay(100); // Let the child roots' last long-polls return.
-      sql.close();
-      host.closeDatabase();
-      await Deno.remove(dir, { recursive: true });
+      await db.close();
     },
   };
 }
@@ -341,12 +336,30 @@ Deno.test("a refused heartbeat stops the child: it renders no more, and its late
   }
 });
 
-Deno.test("useWork lists ready beads and this worker's held beads, and drops beads others hold or that closed", async () => {
-  const f = await fixture(["a", "b", "c", "x-1"]);
-  const source = sqliteWorkSource(f.path);
-  try {
+Deno.test("useWork lists eligible beads through ready and applies type and prefix filters", async () => {
+  let now = 1_000;
+  await withHost(async (host) => {
+    await host.createBead({ journal: "a", type: "review", effects: {} });
+    await host.createBead({ journal: "b", effects: {} });
+    await host.createBead({ journal: "c", type: "review", effects: {} });
+    await host.createBead({ journal: "x-1", type: "review", effects: {} });
+    await host.createBead({ journal: "x-2", effects: {} });
+    assertEquals((await host.claim({ journal: "c", worker: "other", ttlMs: 500 })).status, "held");
+    assertEquals((await host.claim({ journal: "x-1", worker: "other", ttlMs: 100 })).status, "held");
+    now += 200;
+
+    let polls = 0;
+    const source = hostWorkSource({
+      ...host,
+      async ready(req) {
+        const ready = await host.ready(req);
+        if (req.filter?.prefix === undefined && req.filter?.types === undefined) polls++;
+        return ready;
+      },
+    });
     const seen: WorkItem[][] = [];
     const prefixed: WorkItem[][] = [];
+    const typed: WorkItem[][] = [];
     // What each list committed: React may render a component more than once per commit.
     const List = (): ReactNode => {
       const work = useWork();
@@ -358,42 +371,50 @@ Deno.test("useWork lists ready beads and this worker's held beads, and drops bea
       useLayoutEffect(() => void prefixed.push(work));
       return null;
     };
-    const last = () => JSON.stringify(seen.at(-1));
-    assertEquals((await f.host.claim({ journal: "c", worker: "other", ttlMs: 60_000 })).status, "held");
-    const root = createRoot(f.host, "pool", 0);
-    root.render(
-      <WorkProvider value={{ worker: "w1", source, pollMs: 20 }}>
-        <List />
-        <Prefixed />
-      </WorkProvider>,
-    );
-    await until("the first poll", () => seen.length > 1 && prefixed.length > 1);
-    assertEquals(seen.at(-1), [{ id: "a", held: false }, { id: "b", held: false }, {
-      id: "x-1",
-      held: false,
-    }]);
-    assertEquals(prefixed.at(-1), [{ id: "x-1", held: false }]);
+    const Typed = ({ types }: { types: string[] }): ReactNode => {
+      const work = useWork({ types });
+      useLayoutEffect(() => void typed.push(work));
+      return null;
+    };
+    const root = createRoot(host, "pool", 0);
+    const options = { worker: "w1", source, pollMs: 20 };
+    const render = (types: string[]) =>
+      root.render(
+        <WorkProvider value={options}>
+          <List />
+          <Prefixed />
+          <Typed types={types} />
+        </WorkProvider>,
+      );
+    try {
+      render(["review", "missing"]);
+      await until("the first poll", () => seen.length > 1 && prefixed.length > 1 && typed.length > 1);
+      const a = { id: "a", held: false, type: "review" };
+      const b = { id: "b", held: false };
+      const x1 = { id: "x-1", held: false, type: "review" };
+      const x2 = { id: "x-2", held: false };
+      assertEquals(seen.at(-1), [a, b, x1, x2]);
+      assertEquals(prefixed.at(-1), [x1, x2]);
+      assertEquals(typed.at(-1), [a, x1]);
 
-    const held = await f.host.claim({ journal: "a", worker: "w1", ttlMs: 60_000 });
-    assert(held.status === "held");
-    await until(
-      "a held by w1",
-      () =>
-        last() ===
-          JSON.stringify([{ id: "a", held: true }, { id: "b", held: false }, { id: "x-1", held: false }]),
-    );
+      const held = await host.claim({ journal: "a", worker: "w1", ttlMs: 500 });
+      assert(held.status === "held");
+      await until("a held by w1", () => seen.at(-1)?.[0]?.held === true);
+      assertEquals(seen.at(-1), [{ ...a, held: true }, b, x1, x2]);
 
-    await f.host.close({ journal: "a", epoch: held.epoch, status: "done", result: null });
-    await until(
-      "a closed",
-      () => last() === JSON.stringify([{ id: "b", held: false }, { id: "x-1", held: false }]),
-    );
-    const commits = seen.length;
-    await delay(100);
-    assertEquals(seen.length, commits, "an unchanged poll commits nothing");
-    root.unmount();
-  } finally {
-    source.close();
-    await f.close();
-  }
+      await host.close({ journal: "a", epoch: held.epoch, status: "done", result: null });
+      await until("a closed", () => seen.at(-1)?.[0]?.id === "b");
+      assertEquals(seen.at(-1), [b, x1, x2]);
+      const commits = seen.length;
+      const completedPolls = polls;
+      await until("three unchanged polls", () => polls >= completedPolls + 3);
+      await root.idle();
+      assertEquals(seen.length, commits, "an unchanged poll commits nothing");
+
+      render([]);
+      await until("the changed type filter", () => typed.at(-1)?.length === 0);
+    } finally {
+      root.unmount();
+    }
+  }, { now: () => now });
 });

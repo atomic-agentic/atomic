@@ -37,7 +37,7 @@ interface ReconcilerApi {
     onRecoverableError: (error: unknown) => void,
     onDefaultTransitionIndicator: () => void,
   ): unknown;
-  updateContainer(element: ReactNode, root: unknown, parent: null, callback: null): number;
+  updateContainer(element: ReactNode, root: unknown, parent: null, callback: (() => void) | null): number;
   updateContainerSync(element: ReactNode, root: unknown, parent: null, callback: null): number;
   flushSyncWork(): void;
 }
@@ -98,8 +98,8 @@ export interface RootOptions {
 }
 
 export interface AtomalRoot {
-  /** Schedules a render of `element` at default priority. */
-  render(element: ReactNode): void;
+  /** Schedules a render at default priority. The callback runs when the update commits. */
+  render(element: ReactNode, onCommit?: () => void): void;
   /** Removes the whole tree, synchronously, and stops watching. Every issued request in it is held. */
   unmount(): void;
   /** Starts long-polling the host for entries it writes (once; later calls do nothing). */
@@ -151,7 +151,7 @@ export function createRoot(
   const scope: Key = [{ name: journalId }];
   let stopWatch: (() => void) | undefined;
   const atomalRoot: AtomalRoot = {
-    render(element) {
+    render(element, onCommit) {
       const tree = createElement(
         RuntimeContext.Provider,
         { value: runtime },
@@ -161,7 +161,7 @@ export function createRoot(
           createElement(JournalProvider, { store }, element),
         ),
       );
-      reconciler.updateContainer(tree, root, null, null);
+      reconciler.updateContainer(tree, root, null, onCommit ?? null);
     },
     unmount() {
       stopWatch?.();

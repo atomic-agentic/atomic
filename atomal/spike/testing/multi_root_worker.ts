@@ -4,7 +4,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createElement } from "react";
 import type { Host, Json } from "../../src/host.ts";
 import { openReferenceHost } from "../../src/refhost/sqlite_host.ts";
-import { snapshotState } from "../../src/renderer/journal_store.ts";
 import { type AtomalRoot, openRoot } from "../../src/renderer/root.ts";
 import { settleKey } from "../../src/renderer/runtime.ts";
 import { Scope } from "../../src/renderer/scope.tsx";
@@ -151,7 +150,7 @@ async function recoverHistory(host: Host, open: Open, limitMs: number): Promise<
     const upTo = mode === "with snapshot" ? turns[Math.floor(turns.length / 2)].seq : undefined;
     if (upTo !== undefined) {
       // Keep a suffix so the fold must combine both sources.
-      const state = snapshotState(writer.store, upTo) as unknown as Json;
+      const state = await writer.store.snapshotState(upTo) as unknown as Json;
       await host.snapshot({ journal, epoch, upTo, state });
     }
     const reads: number[] = [];

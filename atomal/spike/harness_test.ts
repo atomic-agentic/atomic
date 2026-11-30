@@ -1,7 +1,7 @@
 // The harness itself: a renderer worker on the reference host runs an agent to the end, and a
 // second worker reclaims a journal from a killed one and finishes it from the same journal.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { settledOutput, startWorker, tempDb } from "./harness.ts";
 
 const agent = new URL("./agents/smoke.tsx", import.meta.url).href + "#Smoke";
@@ -108,6 +108,49 @@ Deno.test({
       assertEquals(settledOutput(second), { first: 1, second: 2 });
       assertEquals(rows(db.sql, "smoke").filter((r) => r.startsWith("read")).length, 2, "no read ran twice");
     } finally {
+      await db.close();
+    }
+  },
+});
+
+Deno.test({
+  name: "harness: a recorded settlement waits for the recovering tree to commit before close",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const db = await tempDb();
+    const journal = "delayed-commit";
+    const audit = `${db.dir}/commit`;
+    let worker: ReturnType<typeof startWorker> | undefined;
+    try {
+      await db.host.createBead({ journal, effects: {} });
+      const first = await db.host.claim({ journal, worker: "expired", ttlMs: 1 });
+      assert(first.status === "held");
+      await db.host.append({
+        journal,
+        epoch: first.epoch,
+        entries: [{
+          key: [{ name: journal }, { name: "$settle" }],
+          kind: "settle",
+          payload: { status: "done", output: "recorded" },
+        }],
+      });
+      await Deno.writeTextFile(audit, "");
+      worker = startWorker({
+        db: db.path,
+        journal,
+        worker: "recovery",
+        agent: new URL("./testing/delayed_commit.tsx", import.meta.url).href + "#DelayedCommit",
+        props: { audit },
+        ttlMs: 500,
+      });
+      await worker.next((event) => event.event === "closed");
+      assertEquals((await worker.exit).code, 0, await worker.stderr());
+      assertEquals(await Deno.readTextFile(audit), "committed");
+      assertEquals(settledOutput(worker), "recorded");
+      assertEquals(rows(db.sql, journal), [`settle ${journal}/$settle @1`]);
+    } finally {
+      await worker?.kill();
       await db.close();
     }
   },

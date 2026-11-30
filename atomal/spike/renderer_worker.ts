@@ -186,7 +186,8 @@ async function render(args: WorkerArgs, tools: EffectTool[] | undefined): Promis
     const module = await import(url);
     const Agent = module[name ?? "default"];
     if (typeof Agent !== "function") throw new Error(`${args.agent} exports no component`);
-    root.render(createElement(Agent, args.props ?? {}));
+    const firstCommit = Promise.withResolvers<void>();
+    root.render(createElement(Agent, args.props ?? {}), firstCommit.resolve);
     emit({ event: "rendered" });
 
     // Heartbeat until the root settles; a refused heartbeat means another holder took over.
@@ -206,7 +207,10 @@ async function render(args: WorkerArgs, tools: EffectTool[] | undefined): Promis
     })();
 
     const rootKey: Key = [{ name: args.journal }, { name: "$settle" }];
-    const settled = root.store.waitFor(rootKey, "settle");
+    // Recovery can load an existing settlement before React has committed the tree.
+    const settled = Promise.all([root.store.waitFor(rootKey, "settle"), firstCommit.promise]).then(
+      ([entry]) => entry,
+    );
     for (;;) {
       const done = await Promise.race([settled, sleep(25).then(() => undefined)]);
       if (lost !== undefined) {

@@ -21,16 +21,12 @@ import type {
 } from "../host.ts";
 import { checkKey, encodeKey } from "../keys.ts";
 
-export const SNAPSHOT_FORMAT = "atomal.entries/1";
+const LEGACY_SNAPSHOT_FORMAT = "atomal.entries/1";
+export const SNAPSHOT_FORMAT = "atomal.entries/2";
 
 export interface RendererSnapshot {
   format: typeof SNAPSHOT_FORMAT;
   entries: JournalEntry[];
-}
-
-/** The state to pass to `host.snapshot` for every entry with seq <= upTo that this store holds. */
-export function snapshotState(store: JournalStore, upTo: Seq): RendererSnapshot {
-  return { format: SNAPSHOT_FORMAT, entries: store.all().filter((entry) => entry.seq <= upTo) };
 }
 
 const ENTRY_KINDS = {
@@ -49,13 +45,18 @@ const ENTRY_KINDS = {
   turn: true,
 } satisfies Record<EntryKind, true>;
 
-function snapshotEntries(state: Json, upTo: Seq, journal: JournalId): JournalEntry[] {
+function decodeSnapshot(
+  state: Json,
+  upTo: Seq,
+  journal: JournalId,
+): { entries: JournalEntry[]; format: typeof SNAPSHOT_FORMAT | typeof LEGACY_SNAPSHOT_FORMAT } {
   if (!Number.isSafeInteger(upTo) || upTo < 0) {
     throw new Error(`Invalid renderer snapshot: invalid upTo ${upTo}`);
   }
   if (
     state === null || typeof state !== "object" || Array.isArray(state) ||
-    state.format !== SNAPSHOT_FORMAT || !Array.isArray(state.entries)
+    (state.format !== SNAPSHOT_FORMAT && state.format !== LEGACY_SNAPSHOT_FORMAT) ||
+    !Array.isArray(state.entries)
   ) {
     throw new Error(`Invalid renderer snapshot: expected ${SNAPSHOT_FORMAT} with entries`);
   }
@@ -89,7 +90,7 @@ function snapshotEntries(state: Json, upTo: Seq, journal: JournalId): JournalEnt
       throw new Error(`Invalid renderer snapshot: key at seq ${entry.seq} is outside journal ${journal}`);
     }
   }
-  return entries;
+  return { entries, format: state.format };
 }
 
 type Listener = () => void;
@@ -141,13 +142,32 @@ export class JournalStore {
     const snapshot = folded.snapshot;
     let entries = folded.entries;
     if (snapshot) {
-      const prefix = snapshotEntries(snapshot.state, snapshot.upTo, this.journal);
-      entries = [...prefix, ...entries];
-      this.#cursor = Math.max(this.#cursor, snapshot.upTo);
+      const decoded = decodeSnapshot(snapshot.state, snapshot.upTo, this.journal);
+      if (decoded.format === LEGACY_SNAPSHOT_FORMAT) {
+        // Older snapshots could skip entries that the renderer had yet to fold.
+        entries = (await this.host.fold({ journal: this.journal, after: 0 })).entries;
+      } else {
+        entries = [...decoded.entries, ...entries];
+        this.#cursor = Math.max(this.#cursor, snapshot.upTo);
+      }
     }
     this.#snapshot = snapshot;
-    this.#advance(folded.entries);
+    this.#advance(entries);
     this.apply(entries);
+  }
+
+  /** Captures a complete journal prefix, including host entries not yet seen by the watcher. */
+  async snapshotState(upTo: Seq): Promise<RendererSnapshot> {
+    if (!Number.isSafeInteger(upTo) || upTo < 0) throw new RangeError(`Invalid snapshot cursor: ${upTo}`);
+    if (upTo > this.#cursor) {
+      const folded = await this.host.fold({ journal: this.journal, after: this.#cursor });
+      this.#advance(folded.entries);
+      this.apply(folded.entries);
+      if (upTo > this.#cursor) {
+        throw new RangeError(`Snapshot cursor ${upTo} is beyond the confirmed journal`);
+      }
+    }
+    return { format: SNAPSHOT_FORMAT, entries: this.#entries.filter((entry) => entry.seq <= upTo) };
   }
 
   /** Adds entries the store does not hold yet, then tells subscribers once. */

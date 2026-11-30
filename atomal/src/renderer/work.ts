@@ -1,10 +1,9 @@
 // `useWork(filter)`: the beads this worker can run now, plus the beads it already holds.
 //
-// The work graph lives on the host. The host interface has no call that lists ready beads yet, so
-// the renderer takes a `WorkSource` from `WorkContext`: the one read it needs, answered for one
-// worker. A claimed bead stays in the list (with `held: true`) until it closes, so claiming it does
-// not remove its `<Claim>` from the tree; a bead another worker holds, and a closed bead, leave the
-// list at the next poll.
+// The work graph lives on the host. The renderer takes a `WorkSource` from `WorkContext` that
+// lists beads for one worker through `Host.ready()`. A claimed bead stays in the list (with
+// `held: true`) until it closes, so claiming it keeps its `<Claim>` in the tree. Beads held by
+// another worker and closed beads leave the list at the next poll.
 //
 // The list is a live source on the Idle lane: the hook polls the source from a passive effect and
 // applies a changed list as an idle-priority update, so a new poll never delays a commit that
@@ -16,8 +15,7 @@
 
 import { createContext, createElement, type ReactNode, use, useEffect, useState } from "react";
 import { IdleEventPriority } from "react-reconciler/constants";
-import { DatabaseSync } from "node:sqlite";
-import type { Epoch, JournalId, Json, WorkerId } from "../host.ts";
+import type { Epoch, Host, JournalId, Json, WorkerId } from "../host.ts";
 import { hostConfig } from "./host_config.ts";
 import type { RootOptions } from "./root.ts";
 
@@ -29,12 +27,15 @@ export interface WorkItem {
   id: JournalId;
   /** True while this worker holds the bead's claim and its lease has not run out. */
   held: boolean;
+  type?: string;
 }
 
-/** Which beads a pool wants. Beads carry no type on the host yet, so the filter is on the id. */
+/** Which beads a pool wants. */
 export interface WorkFilter {
   /** Only beads whose id starts with this. */
   prefix?: string;
+  /** Only beads created with one of these types. A bead with no type never matches. */
+  types?: string[];
 }
 
 /**
@@ -105,7 +106,7 @@ export function useWork(filter: WorkFilter = {}): WorkItem[] {
     throw new TypeError("useWork needs a WorkContext with a source and a worker");
   }
   const pollMs = options?.pollMs ?? 250;
-  const filterText = JSON.stringify({ prefix: filter.prefix ?? null });
+  const filterText = JSON.stringify({ prefix: filter.prefix, types: filter.types });
   const [state, setState] = useState<{ text: string; items: WorkItem[]; error?: unknown }>({
     text: "[]",
     items: [],
@@ -115,7 +116,7 @@ export function useWork(filter: WorkFilter = {}): WorkItem[] {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let failures = 0;
-    const query: WorkFilter = filter.prefix === undefined ? {} : { prefix: filter.prefix };
+    const query: WorkFilter = JSON.parse(filterText);
     const poll = async () => {
       try {
         const items = await source.list(worker, query);
@@ -144,46 +145,18 @@ export function useWork(filter: WorkFilter = {}): WorkItem[] {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// A reference source, for tests
+// The host source
 
-export interface SqliteWorkSource extends WorkSource {
-  close(): void;
-}
-
-interface JournalRow {
-  id: string;
-  holder: string | null;
-  lease_until: number | null;
-}
-
-/**
- * Reads the reference host's `journals` table directly, read only. The file must already hold the
- * reference host's tables. `now` must be the host's clock (default `Date.now`).
- */
-export function sqliteWorkSource(path: string, opts: { now?: () => number } = {}): SqliteWorkSource {
-  const now = opts.now ?? Date.now;
-  const db = new DatabaseSync(path, { readOnly: true });
-  db.exec("PRAGMA busy_timeout = 5000");
-  const select = db.prepare(`
-    SELECT id, holder, lease_until FROM journals
-    WHERE status = 'open' AND (holder IS NULL OR lease_until IS NULL OR lease_until <= ? OR holder = ?)
-    ORDER BY id
-  `);
+export function hostWorkSource(host: Host): WorkSource {
   return {
-    list(worker, filter) {
-      const at = now();
-      const rows = select.all(at, worker) as unknown as JournalRow[];
-      return Promise.resolve(
-        rows
-          .filter((row) => filter.prefix === undefined || row.id.startsWith(filter.prefix))
-          .map((row) => ({
-            id: row.id,
-            held: row.holder === worker && row.lease_until !== null && row.lease_until > at,
-          })),
-      );
-    },
-    close() {
-      db.close();
+    async list(worker, filter) {
+      // The hook already sets the polling interval, even when the list is empty.
+      const { beads } = await host.ready({ worker, filter, waitMs: 0 });
+      return beads.map(({ journal, held, type }) => ({
+        id: journal,
+        held,
+        ...(type === undefined ? {} : { type }),
+      }));
     },
   };
 }

@@ -60,6 +60,7 @@ jobs:
       # without a rebuild of the assets embedded in the binary, or when those
       # assets were changed by hand.
       - run: python3 scripts/check-console-assets.py
+      - run: python3 scripts/check-renderer-fixture.py
       - run: scripts/codex-pin.sh check
       # Fails when a fork in deps/forks.toml resolves from another revision.
       - run: scripts/forks-check.sh
