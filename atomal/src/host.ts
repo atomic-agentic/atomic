@@ -83,6 +83,18 @@ export interface EffectCap {
   perScope?: number;
   /** At most `max` intents per subject in a sliding window, across beads. */
   perSubject?: { max: number; windowMs: number };
+  /**
+   * Approval thresholds on a running total of one numeric input field. A total counts every intent of
+   * this tool (in the bead, or for the bead's subject within the window), plus the proposal itself. A
+   * proposal that would take a total above its threshold waits at a gate for a person, whatever policy
+   * says, unless `approvedBy` covers it. A proposal whose field is absent or not a nonnegative safe
+   * integer is refused.
+   */
+  total?: {
+    field: string;
+    approveAbove?: number;
+    perSubject?: { approveAbove: number; windowMs: number };
+  };
 }
 
 /** The effects a bead may request, by tool name. A tool not listed here is refused. */
