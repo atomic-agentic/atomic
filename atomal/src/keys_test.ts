@@ -8,8 +8,8 @@ import {
   decodeKey,
   encodeKey,
   isReservedName,
-  KeyError,
   keyEquals,
+  KeyError,
   scopeOf,
 } from "./keys.ts";
 
@@ -18,12 +18,19 @@ Deno.test("encode: plain segments join with slashes", () => {
 });
 
 Deno.test("encode: id after #, attempt after @, in that order", () => {
-  const key: Key = [{ name: "bead-1" }, { name: "triage", attempt: 2 }, { name: "scan", id: "pkg-a", attempt: 0 }];
+  const key: Key = [{ name: "bead-1" }, { name: "triage", attempt: 2 }, {
+    name: "scan",
+    id: "pkg-a",
+    attempt: 0,
+  }];
   assertEquals(encodeKey(key), "bead-1/triage@2/scan#pkg-a@0");
 });
 
 Deno.test("encode: attempt 0 is not the same key as no attempt", () => {
-  assertNotEquals(encodeKey([{ name: "b" }, { name: "x", attempt: 0 }]), encodeKey([{ name: "b" }, { name: "x" }]));
+  assertNotEquals(
+    encodeKey([{ name: "b" }, { name: "x", attempt: 0 }]),
+    encodeKey([{ name: "b" }, { name: "x" }]),
+  );
 });
 
 Deno.test("encode: reserved characters and control characters are percent-escaped in upper case", () => {
