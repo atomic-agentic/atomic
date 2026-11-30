@@ -63,3 +63,21 @@ rev = "ed1cdab335221515706178d68495bba2aed1924f"
 licence = "MIT"
 why = "the crossterm Codex's patch block pins (0.29.0 plus terminal colour queries, startup input kept, secondary device attribute replies discarded, Escape kept in Windows Terminal input); Codex's terminal client draws with it"
 crates = ["crossterm"]
+
+[[fork]]
+name = "tokio-tungstenite"
+repository = "https://github.com/openai-oss-forks/tokio-tungstenite"
+upstream = "https://github.com/snapview/tokio-tungstenite"
+rev = "7447c427513cfe685f236e1ac0513c4ea3dd9c0b"
+licence = "MIT"
+why = "Codex's patch block pins this Tokio binding for its WebSocket connections"
+crates = ["tokio-tungstenite"]
+
+[[fork]]
+name = "tungstenite"
+repository = "https://github.com/openai-oss-forks/tungstenite-rs"
+upstream = "https://github.com/snapview/tungstenite-rs"
+rev = "bc589d684755a8c02da0fc7e58d0861cbfc306f1"
+licence = "MIT OR Apache-2.0"
+why = "the WebSocket protocol implementation used by Codex's tokio-tungstenite"
+crates = ["tungstenite"]
