@@ -197,7 +197,8 @@ where
         limits.heartbeat_every,
         stopped,
     )));
-    let timed_turn = tokio::time::timeout(limits.turn_timeout, turn(lease));
+    let deadline = tokio::time::sleep(limits.turn_timeout);
+    let timed_turn = finish_before(deadline, turn(lease));
     tokio::pin!(timed_turn);
     let result = tokio::select! {
         biased;
@@ -224,7 +225,27 @@ where
             )));
         }
     }
-    result.map_err(|_| DurableError::Interrupted("claimed turn exceeded its timeout".into()))?
+    result
+}
+
+async fn finish_before<O>(
+    timer: tokio::time::Sleep,
+    turn: impl Future<Output = Result<O>>,
+) -> Result<O> {
+    let deadline = timer.deadline();
+    tokio::select! {
+        biased;
+        () = timer => {}
+        result = turn => {
+            // The turn's final poll can itself cross the deadline.
+            if tokio::time::Instant::now() < deadline {
+                return result;
+            }
+        }
+    }
+    Err(DurableError::Interrupted(
+        "claimed turn exceeded its timeout".into(),
+    ))
 }
 
 async fn renew_until_stopped<C: WorkflowContext>(
@@ -351,5 +372,25 @@ async fn validate_or_park<C: WorkflowContext>(ctx: &C, step: &str, lease: &Lease
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{Instant, sleep_until};
+
+    #[tokio::test]
+    async fn ready_turn_result_obeys_its_deadline_after_a_delayed_poll() {
+        let now = Instant::now();
+        let late = finish_before(sleep_until(now), std::future::ready(Ok("late"))).await;
+        assert!(matches!(late, Err(DurableError::Interrupted(_))));
+
+        let timely = finish_before(
+            sleep_until(now + Duration::from_secs(60)),
+            std::future::ready(Ok("timely")),
+        )
+        .await;
+        assert_eq!(timely.expect("within deadline"), "timely");
     }
 }

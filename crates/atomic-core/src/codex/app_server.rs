@@ -4169,6 +4169,19 @@ mod tests {
         .expect("a hosted app-server")
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_server_advertises_its_socket_in_the_project_state_directory() {
+        crate::testing::on_codex_runtime(async {
+            let dir = tempfile::tempdir().expect("fixture directory");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let server = hosted_denying(dir.path(), &model).await;
+            let state = dir.path().join("state");
+            assert!(server.stop(STOP_PATIENCE).await, "the server stopped");
+            assert_eq!(server.advertised.parent(), Some(state.as_path()));
+        });
+    }
+
     /// A server started knowing no project directory refuses a thread
     /// another client starts there, before it starts.
     #[test]
