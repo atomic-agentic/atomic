@@ -404,14 +404,28 @@ const BRIDGE_CONNECTIONS: u64 = MAX_CONNECTIONS_PER_COMMAND as u64;
 
 /// The file descriptors atomic reserves for a command allowed `limit`
 /// connections at once: one in the relay for each connection its bridge
-/// may have open, which the relay closes at once past the limit; and for
+/// may have open, which the relay closes at once past the limit, and on
+/// macOS the bridge's own two for each ([`BRIDGE_OWN`]); and for
 /// each connection the relay lets through, its own to the proxy, the
 /// proxy's end of that, and up to three dials the proxy makes at once for
 /// it; a margin for secondary dials; and some to spare. The pinned Codex
 /// proxy separately limits all actual direct dials to [`DIRECT_DIALS_RESERVE`].
 pub const fn descriptors_per_command(limit: u32) -> u64 {
-    BRIDGE_CONNECTIONS + (5 + 2 * relay::CONNECTIONS_PER_LINGER as u64) * limit as u64 + 16
+    BRIDGE_CONNECTIONS
+        + BRIDGE_OWN
+        + (5 + 2 * relay::CONNECTIONS_PER_LINGER as u64) * limit as u64
+        + 16
 }
+
+/// On macOS, where atomic runs a command's bridge itself, the two
+/// descriptors the bridge holds for each connection it may have open: the
+/// command's end and its own to the relay. Elsewhere the bridge is the
+/// sandbox helper's, in the command's sandbox.
+const BRIDGE_OWN: u64 = if cfg!(target_os = "macos") {
+    2 * bridge::MAX_CONNECTIONS as u64
+} else {
+    0
+};
 
 /// [`descriptors_per_command`] for [`DEFAULT_CONNECTIONS_PER_COMMAND`].
 pub const DESCRIPTORS_PER_COMMAND: u64 = descriptors_per_command(DEFAULT_CONNECTIONS_PER_COMMAND);
