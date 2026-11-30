@@ -353,6 +353,11 @@ pub struct ServeArgs {
     /// serve the console alone instead of refusing.
     #[arg(skip)]
     pub bare: bool,
+    /// Started as bare `atomic` on a terminal in a directory with no
+    /// manifest: that directory, whose state it serves as a project's,
+    /// keyed by the directory, so its client's session works there.
+    #[arg(skip)]
+    pub directory: Option<PathBuf>,
 }
 
 impl ServeArgs {
@@ -367,6 +372,17 @@ impl ServeArgs {
             no_console: false,
             console_addr: None,
             bare: true,
+            directory: None,
+        }
+    }
+
+    /// What bare `atomic` on a terminal in `directory`, which has no
+    /// manifest, serves with: as [`ServeArgs::bare`], for that directory's
+    /// state.
+    pub fn bare_in(directory: PathBuf) -> Self {
+        Self {
+            directory: Some(directory),
+            ..Self::bare()
         }
     }
 }
@@ -1172,9 +1188,20 @@ async fn stop(signals: &mut Signals, who: &str, exit: Exit) -> ! {
     }
     // Once more, for what started since, such as a model turn's command.
     atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("{who}: {what}"));
-    // Its socket goes with it: exiting drops nothing.
+    // Its socket goes with it: exiting drops nothing. Calls sent to it are
+    // answered first, unless another signal says to stop now.
     #[cfg(target_os = "linux")]
-    crate::admin::stop();
+    if forced.is_some() {
+        crate::admin::stop_now();
+    } else {
+        tokio::select! {
+            () = crate::admin::stop() => {}
+            again = signals.next() => {
+                atomic_core::log_line!("{who}: {again}: stopping now, without answering atomic-admin");
+                crate::admin::stop_now();
+            }
+        }
+    }
     // Exit here, not by returning: the runtime would wait for the blocked
     // threads of the stopped commands, which never return.
     std::process::exit(match exit {
@@ -1198,7 +1225,11 @@ pub async fn serve(
     // A step that has waited its limit for room is set aside, and keeps
     // trying, rather than stopping serve or waiting for a restart.
     atomic_core::runtime::keep_trying_past_the_limit();
-    let state = state(project)?;
+    let state = match &args.directory {
+        // Refused before this when too broad to work in (see `too_broad`).
+        Some(directory) => ProjectState::resolve(directory)?,
+        None => state(project)?,
+    };
     let default = console::default_addr()?;
     // Bare `atomic` on a terminal opens Codex's terminal client.
     let terminal = args.bare && crate::client::wanted();

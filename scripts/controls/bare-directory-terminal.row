@@ -1,0 +1,1 @@
+bare-directory-terminal|crates/atomic/src/main.rs|        Ok(None) if client::wanted() => {|        Ok(None) if true => { // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test codex_client -- bare_atomic_in_a_directory_with_no_manifest_edits_and_tests_there

@@ -1,0 +1,1 @@
+admin-stop-refuses-late|crates/atomic-core/src/admin.rs|        self.shared.settle(STOP_CLOSE).await;|        // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- admin::tests::a_call_sent_once_the_grace_is_over_is_refused_and_does_nothing
