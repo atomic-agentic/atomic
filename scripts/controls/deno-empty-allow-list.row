@@ -1,0 +1,1 @@
+deno-empty-allow-list|crates/atomic-core/src/deno/child.rs|        if items.is_empty() { None } else { Some(items) }|        Some(items) // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::no_declared_fact_reads_no_fact

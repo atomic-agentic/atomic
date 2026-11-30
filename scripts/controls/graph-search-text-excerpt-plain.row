@@ -1,0 +1,1 @@
+graph-search-text-excerpt-plain|crates/atomic-graph/src/sqlite/search.rs|snippet(atomic_graph_search_fts,-1,'','',' … ',24)|snippet(atomic_graph_search_fts,-1,'<b>','</b>',' … ',24) /* CONTROL_OFF */|-p atomic-agentic --test console_cli -- the_console_finds_a_closed_item_by_id_or_description_only_in_its_state

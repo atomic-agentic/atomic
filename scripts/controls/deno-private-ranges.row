@@ -1,0 +1,1 @@
+deno-private-ranges|crates/atomic-core/src/deno/child.rs|        deny_net: list(super::denied_ranges(&checked.network)),|        deny_net: None, // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_declared_name_cannot_resolve_into_loopback

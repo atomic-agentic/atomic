@@ -5105,6 +5105,9 @@ fn touched_control_rows(
     let test_tree_change = changed.iter().any(|path| is_control_test_tree_path(path));
     let mut include_change = false;
     let mut source_bytes = 0usize;
+    // The two trees share most of their blobs, and a blob's references are
+    // the same in either: each is read, and counted against the bound, once.
+    let mut read = std::collections::HashSet::new();
     for tree in [&step_entries, &candidate] {
         for entry in tree.iter().filter(|entry| entry.path.ends_with(".rs")) {
             if entry.kind != "blob" || !matches!(entry.mode.as_str(), "100644" | "100755") {
@@ -5112,6 +5115,9 @@ fn touched_control_rows(
                     "step {step_id}: cannot inspect Rust source references in `{}`",
                     entry.path
                 )));
+            }
+            if !read.insert(entry.id.as_str()) {
+                continue;
             }
             let bytes = repo.blob_by_id(&entry.id).map_err(|e| {
                 failed(format!(

@@ -14,8 +14,10 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 | `atomic run <name-or-file> --input <file.json>` | Run an atom or workflow with typed input, by its name or by the path to its file | v0.1 |
 | `atomic curl <name> -d '<json>'` | Send JSON to an atom or workflow on a running runtime and print the typed result | v0.5 |
 | `atomic check` | Validate project definitions and references | v0.1 |
+| `atomic definitions` | List the project's atoms and workflows as `atomic check` loads them: each atom's kind, description, file, schemas and permissions (environment variable names, not values), each workflow's file and its steps in order, all redacted as atomic redacts what it prints. Writes nothing; `--json` for the document | v0.3, built |
 | `atomic eval [<atom>…]` | Evaluate atoms against their cases, from cassettes unless `--live` or `--no-cassettes`; exits non-zero below an atom's threshold. `--case`, `--sample`/`--seed`, `--junit`, `--report`, `--revision`, `--allow-unscored`. See [eval cases](eval-cases.md#cases-golden-fixtures-and-recordings) | v0.1 |
-| `atomic config --explain` | Inspect resolved values, sources and detected defaults | v0.1, built |
+| `atomic evals list` | List the eval reports `atomic eval` kept, the newest first: each atom's, with its revision, pass rate and where its answers came from; `--atom <name>`, `--limit N` (1 to 1000, 100 by default). See [eval cases](eval-cases.md#cases-golden-fixtures-and-recordings) | v0.3, built |
+| `atomic config --explain` | Inspect resolved values, sources and detected defaults; `--json` also names the selected profile and the project's profiles (each `atomic.<name>.yaml` beside its manifest) | v0.1, built |
 | `atomic runs show <run-id>` | Inspect saved results, metadata and run state | v0.1 |
 | `atomic runs list` | List the project's runs, the newest first, `--limit N` of them (1 to 1000, 100 by default) | v0.3, built |
 | `atomic runs resume <run-id>` | Continue the same unfinished local run in the foreground | v0.1 |
@@ -243,10 +245,15 @@ once, still answers every decision sent to it on a connection it holds: it
 takes no new connection, serves the open ones while decisions keep coming,
 for at most three seconds, then answers one still being carried out that
 whether it was recorded is not known (read the gate before deciding again),
-and one sent after that, for up to two seconds more, that nothing was done.
-With no connection open it stops at once; a second signal stops it at once
-too, answering nothing more. `atomic gates` reads your credential before it
-connects, so a decision is sent as soon as it has a connection.
+and every one sent after that that nothing was done, until half a second
+passes with none, two seconds at most. With no connection open it stops at
+once. A stop signal while it stops (SIGINT, SIGTERM, SIGHUP or SIGQUIT,
+unless the process inherited it as ignored, as under `nohup`; for `atomic
+serve`, a second one) stops it at once, answering nothing more. `atomic gates` reads your credential once,
+before it connects, so a decision is sent as soon as it has a connection;
+told that nothing was done, it makes the decision in its own process, under
+the same command id; told that whether it was recorded is not known, it says
+so, names the command id to send it again with, and decides nothing.
 
 From Codex's terminal client, in the session opened in the project, type
 `!atomic gates approve <gate-id>`: a `!` command runs as you, outside the
@@ -573,12 +580,20 @@ its matching excerpt as text and opening at `/graph/?item=<id>`; and one item at
 policy and structured criteria), blockers, edges, handoffs and notes, and who
 holds its lease) and its Goals (`/goals/`, one goal
 at `/goals/?goal=<name>` with its limits left this period, its measure and
-last sample, its wakes, its work items and its feedback)
+last sample, its wakes, its work items and its feedback), its Atoms and
+workflows (`/atoms/`: each workflow's steps in order, at `/atoms/?workflow=<name>`,
+and each atom's kind, file, schemas and permissions, the variables it sets by
+name only, at `/atoms/?atom=<name>`), its Evals (`/evals/`: each atom's newest
+kept report, failing atoms first, and at `/evals/?atom=<name>` its pass rate
+against its threshold, where its answers came from and each case's failed
+assertions and output) and its Configuration (`/config/`: every resolved
+setting with its source, values masked as `atomic config` masks them; picking
+another of the project's profiles, `/config/?profile=<name>`, shows its
+settings and changes nothing that runs)
 show the project's own records; the Decisions screen its gates,
 questions and parked runs, read from that API in the tab that opened a link:
 for each gate its proposal digest, evidence digests, approvers, tier, deadline
-and resolution, all as text. Its other pages still show sample records, marked
-"Sample data", while their screens on the project's own records are built.
+and resolution, all as text.
 
 | Flag | Effect |
 | --- | --- |
@@ -719,12 +734,14 @@ in the JSON the matching `--json` command prints, made by the same code:
 | `/api/v0/graph/search?q=<phrase>`, `&status=<status>`, `&limit=<n>` | `atomic graph search <phrase> --json`, `--status`, `--limit` |
 | `/api/v0/goals` | `atomic goals list --json` |
 | `/api/v0/goals/<name>` | `atomic goals show <name> --json` |
-| `/api/v0/config` | `atomic config --json`, with the flags `atomic serve` was started with (bare `atomic` takes none): secrets masked and redacted |
+| `/api/v0/definitions` | `atomic definitions --json` |
+| `/api/v0/evals`, `?atom=<name>`, `&limit=<n>` | `atomic evals list --json`, `--atom <name>`, `--limit <n>` |
+| `/api/v0/config`, `?profile=<name>` | `atomic config --json`, with the flags `atomic serve` was started with (bare `atomic` takes none), `--profile <name>` in place of its own: secrets masked and redacted. Showing another profile changes nothing the process runs; one the project does not have is 400 |
 | `/api/v0/session` | `{"csrf": "<token>"}`, the session's CSRF token |
 
 An error the command would report is answered with the document its `--json`
 prints, `{"error": {"kind", "description", "action"}}`: status 404 for a run or
-a graph item that is not there, 400 for a `limit`, search phrase or status the
+a graph item that is not there (its criteria and policy included), 400 for a `limit`, search phrase or status the
 command refuses, and 500 for any other. A parameter the endpoint does not take
 (`/api/v0/session` takes none), one given twice, a value it cannot read, or a
 path segment or parameter that is not percent-encoded UTF-8 gets 400
@@ -734,9 +751,6 @@ and a request whose `If-None-Match` names it gets 304 with no body, so a page
 can poll. The API reads the store as `atomic runs show` does: it takes no lock
 and runs nothing. `/api/v0` is the first version of the HTTP API that `atomic
 serve` gets for teams in v0.5, which adds to it.
-
-There is no endpoint yet for the project's atoms and workflows, or eval
-reports: no `--json` command prints them today.
 
 #### Deciding in the console
 
