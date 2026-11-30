@@ -384,9 +384,11 @@ impl Api {
                     engine.profile = other.clone();
                 }
                 let answered = tokio::task::spawn_blocking(move || {
+                    // Only a profile the project's files do not have; a
+                    // listing that fails is the process's error, not the request's.
                     let refused = other.as_ref().is_some_and(|name| {
-                        !crate::settings::profile_names(&crate::settings::config_dir(&root))
-                            .is_ok_and(|names| names.contains(name))
+                        crate::settings::profile_names(&crate::settings::config_dir(&root))
+                            .is_ok_and(|names| !names.contains(name))
                     });
                     (
                         crate::settings::config_document(&engine, Some(&root)),
