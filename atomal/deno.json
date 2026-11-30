@@ -20,7 +20,7 @@
   "lock": { "path": "./deno.lock", "frozen": true },
   "fmt": { "lineWidth": 110 },
   "tasks": {
-    "test": "deno test --cached-only --allow-env=NODE_ENV --allow-read --allow-write --allow-run src/",
-    "check": "deno check --cached-only src/"
+    "test": "deno test --cached-only --allow-env=NODE_ENV --allow-read --allow-write --allow-run src/ spike/",
+    "check": "deno check --cached-only src/ spike/"
   }
 }
