@@ -238,6 +238,15 @@ and that process records it and wakes the run. The credential goes only to
 the process holding the project's execution lock; with no such process, or
 if the connection fails before the decision is sent, they decide in their
 own. Either way it is the same decision, under the same `--command-id`.
+A process that stops, because its last run finished or it was signalled
+once, still answers every decision sent to it on a connection it holds: it
+takes no new connection, serves the open ones while decisions keep coming,
+for at most three seconds, then answers one still being carried out that
+whether it was recorded is not known (read the gate before deciding again),
+and one sent after that, for up to two seconds more, that nothing was done.
+With no connection open it stops at once; a second signal stops it at once
+too, answering nothing more. `atomic gates` reads your credential before it
+connects, so a decision is sent as soon as it has a connection.
 
 From Codex's terminal client, in the session opened in the project, type
 `!atomic gates approve <gate-id>`: a `!` command runs as you, outside the
@@ -549,7 +558,13 @@ steps with what each step's calls used, its gates and its recorded turns) and
 its Timeline (`/timeline/?run=<id>`: the run's span, each step's and each
 turn's from its recorded start to its finish, each execution's start, and the
 steps a recovered execution reused from checkpoints, each drawn once, where
-the execution that ran it ran it; no link to a trace backend yet)
+the execution that ran it ran it; no link to a trace backend yet), its Work
+graph (`/graph/`: the items ready to claim, a search, and one item at
+`/graph/?item=<id>` with its body, acceptance criteria, its checks (its close
+policy and structured criteria), blockers, edges, handoffs and notes, and who
+holds its lease) and its Goals (`/goals/`, one goal
+at `/goals/?goal=<name>` with its limits left this period, its measure and
+last sample, its wakes, its work items and its feedback)
 show the project's own records; the Decisions screen its gates,
 questions and parked runs, read from that API in the tab that opened a link:
 for each gate its proposal digest, evidence digests, approvers, tier, deadline
@@ -690,6 +705,8 @@ in the JSON the matching `--json` command prints, made by the same code:
 | `/api/v0/parks` | `atomic parks list --json` |
 | `/api/v0/graph/ready`, `?limit=<n>` | `atomic graph ready --json`, `--limit <n>` |
 | `/api/v0/graph/items/<id>` | `atomic graph show <id> --json` |
+| `/api/v0/graph/items/<id>/criteria` | `atomic graph criteria show <id> --json` |
+| `/api/v0/graph/items/<id>/policy` | `atomic graph policy show <id> --json` |
 | `/api/v0/graph/search?q=<phrase>`, `&status=<status>`, `&limit=<n>` | `atomic graph search <phrase> --json`, `--status`, `--limit` |
 | `/api/v0/goals` | `atomic goals list --json` |
 | `/api/v0/goals/<name>` | `atomic goals show <name> --json` |

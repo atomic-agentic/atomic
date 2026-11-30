@@ -544,7 +544,7 @@ fn serve_serves_the_console_with_its_security_headers() {
     // The Overview shows the project's own records; a page not yet moved
     // onto them says it shows samples.
     assert!(!html.contains("Sample data"), "{html}");
-    let sample = get(addr, "/graph/");
+    let sample = get(addr, "/atoms/");
     assert!(String::from_utf8_lossy(&sample.body).contains("Sample data"));
     assert!(!html.contains("href=\"/fleet/\""), "{html}");
 
@@ -818,7 +818,7 @@ fn bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere() {
     // So do the Overview, the Runs screen and the step timeline, which
     // takes the place of the sample Traces screen.
     assert_eq!(get(addr, "/traces/").status, 404);
-    for path in ["/", "/runs/", "/timeline/"] {
+    for path in ["/", "/runs/", "/timeline/", "/graph/", "/goals/"] {
         let page = get(addr, path);
         assert_eq!(page.status, 200, "{path}");
         let html = String::from_utf8_lossy(&page.body);
@@ -2406,6 +2406,14 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
             vec!["graph", "search", "Held item"],
         ),
         (
+            "/api/v0/graph/items/bd-blocked/criteria".into(),
+            vec!["graph", "criteria", "show", "bd-blocked"],
+        ),
+        (
+            "/api/v0/graph/items/bd-blocked/policy".into(),
+            vec!["graph", "policy", "show", "bd-blocked"],
+        ),
+        (
             "/api/v0/graph/search?q=item&status=open&limit=1".into(),
             vec![
                 "graph", "search", "item", "--status", "open", "--limit", "1",
@@ -2475,6 +2483,51 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     );
     let (_, _, goals) = api_get(&browser, "/api/v0/goals");
     assert_eq!(goals[0]["id"], "goal-review", "{goals}");
+    // The Work graph and Goals screens' tests read records of these shapes
+    // (console/tests/fixtures/graph.json and goals.json): each has every
+    // field a real one has, and no other.
+    let keys = |v: &serde_json::Value| -> Vec<String> {
+        let mut keys: Vec<String> = v
+            .as_object()
+            .unwrap_or_else(|| panic!("not an object: {v}"))
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+    let graph: serde_json::Value =
+        serde_json::from_str(include_str!("../../../console/tests/fixtures/graph.json"))
+            .expect("the console's graph records");
+    let goal_records: serde_json::Value =
+        serde_json::from_str(include_str!("../../../console/tests/fixtures/goals.json"))
+            .expect("the console's goal records");
+    let (_, _, item) = api_get(&browser, "/api/v0/graph/items/bd-blocked");
+    let (_, _, found) = api_get(&browser, "/api/v0/graph/search?q=Held+item");
+    let (_, _, brief) = api_get(&browser, "/api/v0/goals/review");
+    let (_, _, criteria) = api_get(&browser, "/api/v0/graph/items/bd-blocked/criteria");
+    let (_, _, policy) = api_get(&browser, "/api/v0/graph/items/bd-blocked/policy");
+    for (what, real, theirs) in [
+        ("criteria", &criteria, &graph["criteria"]),
+        ("policy", &policy, &graph["policy"]),
+        ("item", &item, &graph["item"]),
+        ("edge", &item["edges"][0], &graph["item"]["edges"][0]),
+        ("hit", &found["results"][0], &graph["search"]["results"][0]),
+        ("goal", &goals[0], &goal_records["goals"][0]),
+        ("brief", &brief, &goal_records["brief"]),
+        (
+            "definition",
+            &brief["definition"],
+            &goal_records["brief"]["definition"],
+        ),
+        (
+            "budget",
+            &brief["definition"]["budget"],
+            &goal_records["brief"]["definition"]["budget"],
+        ),
+    ] {
+        assert_eq!(keys(real), keys(theirs), "{what}: {real}");
+    }
 
     // An error is the one its command prints, with a status of its own.
     let long_phrase = "x".repeat(257);
