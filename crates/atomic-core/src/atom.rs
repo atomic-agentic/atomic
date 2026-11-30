@@ -272,7 +272,12 @@ fn check_tools(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (S
                     ));
                 }
             };
+            // atomic-admin is built on Linux only; elsewhere its names are
+            // not atomic's tools at all and are refused just below.
+            #[cfg(target_os = "linux")]
             let human_only = crate::admin::TOOLS.iter().any(|t| t.name == name);
+            #[cfg(not(target_os = "linux"))]
+            let human_only = false;
             // `scripts/controls/atom-tools-admin.row` switches this off.
             if human_only {
                 return Err((

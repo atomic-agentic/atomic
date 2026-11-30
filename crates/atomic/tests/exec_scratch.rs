@@ -377,3 +377,71 @@ fn executable_criteria_isolate_other_projects_scratch_on_both_runners() {
         Err(atomic_exec::ExecError::Unconfinable { message }) if message == "backend provides no confinement check"));
     std::fs::remove_dir_all(dir).expect("remove fixtures");
 }
+
+/// On macOS an HTTP criterion is refused before curl starts, on both
+/// runners: its command declares the criterion's host, and atomic cannot
+/// yet give a Seatbelt-confined command a network proxy of its own. The
+/// refusal is a known failure, which a graph item repairs, never a pass and
+/// never an unknown outcome. The URL is a closed loopback port, so the test
+/// needs no network even with the refusal switched off.
+#[cfg(target_os = "macos")]
+#[test]
+fn http_criteria_are_refused_before_they_run_on_macos() {
+    use atomic_app::criteria::{CriterionError, evaluate};
+    use atomic_core::workflow::Criterion;
+    support::require_sandbox();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("criteria-http-macos-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+    let dir = dir.canonicalize().expect("canonical directory");
+    let state = dir.join("state");
+    let scratch_home = dir.join("scratch");
+    let candidate = dir.join("candidate");
+    for root in [&state, &candidate] {
+        std::fs::create_dir_all(root).expect("fixture directory");
+    }
+    let paths = CodexPaths::with_helpers(
+        env!("CARGO_BIN_EXE_atomic").into(),
+        dir.join("bin/codex-linux-sandbox"),
+    );
+    let local = LocalBackend::in_dir(scratch_home.join("project/run"))
+        .denying([scratch_home])
+        .confined(Arc::new(
+            ExecSandbox::new(
+                &paths,
+                StateGuard::deny_state_dir(&state).expect("guard"),
+                state.join("codex"),
+            )
+            .expect("sandbox"),
+        ));
+    let process = atomic_exec::runner::ProcessRunner {
+        workspaces: local.clone(),
+        ..atomic_exec::runner::ProcessRunner::atomic(env!("CARGO_BIN_EXE_atomic").into())
+    };
+    let check = Criterion::Http {
+        method: "GET".into(),
+        url: "http://127.0.0.1:9/ready".into(),
+        allowed_host: "127.0.0.1".into(),
+        status: 200,
+        timeout_ms: 5000,
+    };
+    for (name, backend) in [
+        ("local", &local as &dyn ExecutionBackend),
+        ("runner", &process),
+    ] {
+        match evaluate(&check, backend, &candidate, &[]) {
+            Err(error @ CriterionError::Runner(atomic_exec::ExecError::Start { .. })) => {
+                assert!(!error.outcome_unknown(), "{name}: {error}");
+                assert!(
+                    error.to_string().contains(
+                        "it declares hosts (127.0.0.1), and on macOS atomic cannot yet give a \
+                         confined command a network proxy of its own"
+                    ),
+                    "{name}: {error}"
+                );
+            }
+            other => panic!("{name}: an HTTP criterion was not refused on macOS: {other:?}"),
+        }
+    }
+    std::fs::remove_dir_all(dir).expect("remove fixtures");
+}
