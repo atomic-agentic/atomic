@@ -10,7 +10,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import type { ErrorPayload, JournalEntry, Json, Key, ToolRef } from "../host.ts";
 import { Effect } from "./elements.tsx";
 import { ErrorBoundary } from "./error_boundary.tsx";
-import type { EffectInstance } from "./host_config.ts";
+import type { RequestInstance } from "./host_config.ts";
 import { type AtomalRoot, createRoot, openRoot, type RootOptions } from "./root.ts";
 import { currentRuntime, currentScope, type Deliver, settleKey } from "./runtime.ts";
 import { Parallel, Sequence } from "./containers.tsx";
@@ -42,11 +42,11 @@ function keysOf(host: FakeHost, kind: string): string[] {
 }
 
 /** Every effect instance in the committed tree, in order. */
-function committedEffects(root: AtomalRoot): EffectInstance[] {
-  const out: EffectInstance[] = [];
+function committedEffects(root: AtomalRoot): RequestInstance[] {
+  const out: RequestInstance[] = [];
   const walk = (children: readonly unknown[]) => {
     for (const child of children as { kind: string; children?: unknown[] }[]) {
-      if (child.kind === "effect") out.push(child as EffectInstance);
+      if (child.kind === "request") out.push(child as RequestInstance);
       else if (child.children) walk(child.children);
     }
   };

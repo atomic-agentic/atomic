@@ -7,7 +7,7 @@ import { assert, assertEquals } from "@std/assert";
 import { type ReactNode, use, useState } from "react";
 import type { Json, ToolRef } from "../host.ts";
 import { Effect } from "./elements.tsx";
-import type { EffectInstance } from "./host_config.ts";
+import type { RequestInstance } from "./host_config.ts";
 import { type AtomalRoot, createRoot } from "./root.ts";
 import { settleKey } from "./runtime.ts";
 import { Scope } from "./scope.tsx";
@@ -23,11 +23,11 @@ async function settle(roots: AtomalRoot[], ms = 60): Promise<void> {
   await tick(10);
 }
 
-function committedEffects(root: AtomalRoot): EffectInstance[] {
-  const out: EffectInstance[] = [];
+function committedEffects(root: AtomalRoot): RequestInstance[] {
+  const out: RequestInstance[] = [];
   const walk = (children: readonly unknown[]) => {
     for (const child of children as { kind: string; children?: unknown[] }[]) {
-      if (child.kind === "effect") out.push(child as EffectInstance);
+      if (child.kind === "request") out.push(child as RequestInstance);
       else if (child.children) walk(child.children);
     }
   };
@@ -117,15 +117,15 @@ Deno.test("a scope that suspends again after it committed is hidden, not removed
   );
   await settle([root]);
   assertEquals(host.keys("propose").sort(), ["other/send", "tests/mark", "tests/nested/inner"]);
-  const mark = committedEffects(root).find((e) => e.props.name === "mark")!;
-  const inner = committedEffects(root).find((e) => e.props.name === "inner")!;
+  const mark = committedEffects(root).find((e) => e.current.key.at(-1)!.name === "mark")!;
+  const inner = committedEffects(root).find((e) => e.current.key.at(-1)!.name === "inner")!;
 
   wait(true);
   await settle([root], 100);
   assertEquals(mark.hidden, true, "the scope's committed content is hidden");
   assert(committedEffects(root).includes(inner), "and stays in the committed tree");
   assertEquals(host.holds(), [], "hiding holds nothing");
-  assertEquals(host.stage(mark.key), "proposed");
+  assertEquals(host.stage(mark.current.key), "proposed");
 
   later.resolve("passed");
   await settle([root], 400);
