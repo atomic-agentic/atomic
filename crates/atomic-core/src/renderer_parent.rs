@@ -11,7 +11,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -36,7 +36,7 @@ pub struct RendererExit {
     pub status: ExitStatus,
     /// The event that ended the session.
     pub termination: Termination,
-    /// The retained prefix of the child's stderr, decoded lossily as UTF-8.
+    /// The retained prefix of the child's stderr, redacted and made terminal-safe.
     pub stderr: String,
     /// Whether the stderr cap or drain deadline may have omitted diagnostics.
     pub stderr_truncated: bool,
@@ -193,7 +193,7 @@ fn session_stopped() -> io::Error {
 
 async fn supervise(
     mut child: Child,
-    stderr: ChildStderr,
+    stderr: impl AsyncRead + Send + Unpin + 'static,
     stop: CancellationToken,
     deadline: Instant,
 ) -> io::Result<RendererExit> {
@@ -216,10 +216,11 @@ async fn supervise(
         drain.abort();
     }
     let retained = retained.lock().expect("renderer diagnostics");
+    let stderr = String::from_utf8_lossy(&retained.bytes);
     Ok(RendererExit {
         status: status?,
         termination,
-        stderr: String::from_utf8_lossy(&retained.bytes).into_owned(),
+        stderr: crate::terminal::block(&crate::redact::text(&stderr)),
         stderr_truncated: retained.truncated || !matches!(drained, Ok(Ok(()))),
     })
 }
@@ -382,6 +383,27 @@ mod tests {
         let retained = retained.lock().expect("read retained stderr diagnostics");
         assert_eq!(retained.bytes.len(), STDERR_LIMIT);
         assert!(retained.truncated);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn redacts_captured_diagnostics_from_the_prepared_command() {
+        let secret = "renderer-fixture-credential";
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "read -r bootstrap && printf 'DB_PASSWORD=%s\nreported diagnostic\n' \"$1\" >&2",
+            "renderer-fixture",
+            secret,
+        ]);
+        let transport = spawn_prepared(command, &Value::Null, Duration::from_secs(3))
+            .await
+            .expect("start diagnostic fixture");
+        let exit = transport.process.wait().await.expect("reap fixture child");
+        assert!(exit.status.success());
+        assert!(!exit.stderr.contains(secret));
+        assert!(exit.stderr.contains("reported diagnostic"));
+        assert!(!exit.stderr_truncated);
     }
 
     #[cfg(unix)]
