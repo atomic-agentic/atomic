@@ -336,7 +336,7 @@ impl TurnAuthority {
                 match serde_json::from_str::<DispatchMarker>(&before) {
                     Ok(DispatchMarker::ClosedBeforeSend { attempt: closed }) => return Ok(closed == attempt),
                     Ok(DispatchMarker::Reserved { .. }) => (),
-                    _ => return Ok(false),
+                    _ => return Ok(false), // A possible send needs transcript reconciliation.
                 }
                 if !Ledger::lock_releasable_reservation(&mut tx, &authority.run, &request, attempt).await? {
                     return Ok(false);
