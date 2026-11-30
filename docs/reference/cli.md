@@ -460,7 +460,11 @@ such as `atomic eval`, keeps its server under its own name,
 
 The server reports the project's root as a trusted folder, and, when bare
 `atomic` opens its client below the root, that directory too, so Codex's
-client does not ask whether to trust them; nothing is written for it. Start
+client does not ask whether to trust them; nothing is written for it. The
+trust enables nothing: the server never loads the project's own Codex
+configuration (`.codex/`, with its MCP servers, hooks and command rules), so
+none of it runs, in a session or an atom's thread, even after a client writes
+configuration or reloads MCP servers. Start
 a stock `codex --remote` client at the project's root: in any other directory
 it asks whether to trust that folder, and cannot save the answer, since atomic
 refuses every write of the server's configuration: it shows "Failed to set

@@ -1536,7 +1536,7 @@ impl Hosted {
         let mut server = tokio::spawn(codex_app_server::run_main_with_transport_options(
             plan.paths.0.clone(),
             server_overrides(&host.config, trusted_project(&host.sessions)),
-            codex_config::LoaderOverrides::default(),
+            server_loader_overrides(),
             /*strict_config*/ false,
             /*default_analytics_enabled*/ false,
             transport,
@@ -1905,6 +1905,25 @@ fn server_overrides(
         ));
     }
     codex_utils_cli::CliConfigOverrides { raw_overrides }
+}
+
+/// How the server loads its own configuration: never with a project's
+/// layers. A directory's `.codex/` configuration names MCP servers, hooks and
+/// command rules the server would run outside atomic's sandbox, and the
+/// server enables it for a directory it reports trusted, as it reports a
+/// session's project ([`trust_overrides`]). It loads configuration again for
+/// a client's `config/read`, and for each loaded thread, an atom's as well as
+/// a session's, when a client writes configuration with `reloadUserConfig`
+/// or asks it to reload MCP servers (`config/mcpServer/reload`), so each of
+/// those would otherwise add the project's MCP servers and hooks to the
+/// thread. The trust it reports stays, so that Codex's terminal client asks
+/// no one to trust the folder; it enables nothing.
+fn server_loader_overrides() -> codex_config::LoaderOverrides {
+    codex_config::LoaderOverrides {
+        // `scripts/controls/server-no-project-config.row` switches this off.
+        ignore_project_config: true,
+        ..codex_config::LoaderOverrides::default()
+    }
 }
 
 /// The project whose root the server reports as trusted: a session's, on a

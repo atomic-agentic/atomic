@@ -331,7 +331,9 @@ add, remove or upgrade, another agent's configuration imported, and a reload
 of the threads' MCP servers), and a sign-in or sign-out, which would reload
 every thread's MCP servers, reloads none of atomic's, since a reload would
 otherwise put a client's MCP servers into running threads and drop an atom's
-own. Unlike an atom's thread,
+own. The trust enables nothing: the server never loads a project's own Codex
+configuration (`.codex/`, with its MCP servers, hooks and command rules), for
+a thread or for `config/read`. Unlike an atom's thread,
 such a session reads the repository's own instruction files as Codex does,
 within the project: in each directory from the project root down to its
 working directory, the first of `AGENTS.override.md` and `AGENTS.md` it holds, and
