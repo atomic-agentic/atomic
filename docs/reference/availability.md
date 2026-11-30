@@ -202,7 +202,7 @@ the operator starts a new run; completed review turns remain checkpointed.
 For v0.3, `atomic serve`, and bare `atomic` in a project, serve the local web
 console from the binary on loopback (`atomic serve` not on a shared store unless
 `--console-addr` is given; bare `atomic` on any store), its Overview, Runs,
-Timeline and Decisions screens on the project's own runs, gates, questions and parks and its
+Timeline, Decisions, Work graph and Goals screens on the project's own runs, gates, questions and parks and its
 other pages on sample records for now
 ([CLI reference](cli.md#the-local-console)). A link printed on atomic's own
 terminal opens a browser session once, within 10 minutes, and the session
@@ -216,7 +216,7 @@ endpoint yet for definitions or eval reports; `atomic runs list` and
 the operator's credential enrolled, its Decisions screen approves, rejects,
 answers and releases through the same path as `atomic gates` and `atomic parks
 release`; elsewhere its controls are shown disabled with the reason. Its
-screens other than Overview, Runs, Timeline and Decisions on the project's own
+Atoms and workflows, Evals and Configuration screens on the project's own
 records are not built yet; the timeline links to no trace backend yet.
 For v0.3, `atomic exec` is built on Linux and macOS: Codex's non-interactive
 mode, linked unmodified, on one prompt in the working directory under session
@@ -309,7 +309,10 @@ attached, where closing the client leaves the holder running. The client opens
 a new session in the directory atomic was started in; while it is open, the
 process's standard error goes, redacted, to a private log, and atomic keeps
 its redacting panic hook in place of the one Codex's client installs. Off a
-terminal and on Windows, bare `atomic` opens no client. Attaching to a remote
+terminal and on Windows, bare `atomic` opens no client. On a terminal in a
+directory with no manifest it does the same for that directory, whose state is
+kept under the atomic home as a project's is, so the session edits and runs
+the directory's code there; anywhere else it prints help there. Attaching to a remote
 control plane is not built yet. A thread a client starts on that server
 without atomic's key, the person's own session among them, is configured by
 atomic as an atom's thread is, each time one starts: workspace-write in the
