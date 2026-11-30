@@ -336,5 +336,5 @@ spike(10, "Example 2 under chaos with unsuppressed lint", async () => {
 });
 
 spike(10, "Example 1 under chaos with unsuppressed lint", async () => {}, {
-  blocked: "Example 1 is not on this branch yet",
+  blocked: "not written yet: Example 1 is on the branch (examples/fix_ci) and has its own chaos test",
 });

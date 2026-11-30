@@ -132,5 +132,5 @@ for (const { title, key, kind, name } of cases) {
 }
 
 spike(4, "onResult takes effect once across crashes and re-renders", async () => {}, {
-  blocked: "the renderer worker needs a way to register an effect tool in ReferenceHostOptions.tools",
+  blocked: "not written yet: the renderer worker can now register effect tools (WorkerArgs.tools)",
 });

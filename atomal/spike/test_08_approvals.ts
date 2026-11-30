@@ -5,8 +5,7 @@ import { encodeKey } from "../src/keys.ts";
 import { openReferenceHost, type ReferenceHost } from "../src/refhost/sqlite_host.ts";
 import { spike, tempDb, type TestDb } from "./harness.ts";
 
-const totalBlocked =
-  "the host interface has count caps only and does not yet include the running-total policy (EffectCap.total)";
+const totalBlocked = "not written yet: the reference host serves running totals (EffectCap.total)";
 const tool: ToolRef = { name: "sink", binding: { channel: "approved" } };
 const otherTool: ToolRef = { ...tool, name: "other-sink" };
 const input = { amount: 6 };

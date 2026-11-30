@@ -289,8 +289,8 @@ spike(
     return Promise.reject(new Error("not written yet"));
   },
   {
-    blocked: "<CodexAgent> does not exist on this host yet (the reference host serves no turn) " +
-      "and no build with Codex inside exists",
+    blocked: "the reference host serves no turn and no build with Codex inside exists " +
+      "(<CodexAgent> runs on scripted turns only)",
   },
 );
 
