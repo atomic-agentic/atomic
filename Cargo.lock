@@ -772,11 +772,14 @@ dependencies = [
  "codex-config",
  "codex-core",
  "codex-core-api",
+ "codex-exec",
  "codex-exec-server",
  "codex-extension-api",
+ "codex-features",
  "codex-http-client",
  "codex-keyring-store",
  "codex-login",
+ "codex-model-provider-info",
  "codex-network-proxy",
  "codex-process-hardening",
  "codex-protocol",
@@ -3595,6 +3598,46 @@ version = "0.169.0"
 source = "git+https://github.com/atomic-agentic/codex?rev=2b815824d907fa8530485fc6df656ec5c3023c1d#2b815824d907fa8530485fc6df656ec5c3023c1d"
 dependencies = [
  "codex-utils-critical-path",
+]
+
+[[package]]
+name = "codex-exec"
+version = "0.169.0"
+source = "git+https://github.com/atomic-agentic/codex?rev=2b815824d907fa8530485fc6df656ec5c3023c1d#2b815824d907fa8530485fc6df656ec5c3023c1d"
+dependencies = [
+ "anyhow",
+ "clap",
+ "codex-app-server-client",
+ "codex-app-server-protocol",
+ "codex-arg0",
+ "codex-cloud-config",
+ "codex-config",
+ "codex-core",
+ "codex-exec-server",
+ "codex-features",
+ "codex-feedback",
+ "codex-git-utils",
+ "codex-history",
+ "codex-login",
+ "codex-model-provider-info",
+ "codex-otel",
+ "codex-protocol",
+ "codex-rollout",
+ "codex-utils-absolute-path",
+ "codex-utils-cli",
+ "codex-utils-oss",
+ "codex-utils-path-uri",
+ "codex-utils-sandbox-summary",
+ "codex-worktree",
+ "owo-colors",
+ "serde",
+ "serde_json",
+ "supports-color 3.0.2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ts-rs",
+ "uuid",
 ]
 
 [[package]]

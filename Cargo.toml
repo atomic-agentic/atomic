@@ -132,6 +132,12 @@ codex-network-proxy = { git = "https://github.com/atomic-agentic/codex", rev = "
 # takes (atomic_core::codex_client).
 codex-tui = { git = "https://github.com/atomic-agentic/codex", rev = "2b815824d907fa8530485fc6df656ec5c3023c1d" }
 codex-utils-cli = { git = "https://github.com/atomic-agentic/codex", rev = "2b815824d907fa8530485fc6df656ec5c3023c1d" }
+# Codex's non-interactive mode, unforked (atomic_core::codex_client::exec), the
+# configuration it is checked against, the provider type that names atomic's
+# endpoint there, and the stages of Codex's features.
+codex-exec = { git = "https://github.com/atomic-agentic/codex", rev = "2b815824d907fa8530485fc6df656ec5c3023c1d" }
+codex-model-provider-info = { git = "https://github.com/atomic-agentic/codex", rev = "2b815824d907fa8530485fc6df656ec5c3023c1d" }
+codex-features = { git = "https://github.com/atomic-agentic/codex", rev = "2b815824d907fa8530485fc6df656ec5c3023c1d" }
 # Hosting the app-server atoms run on, and atomic's own client of it.
 codex-app-server-protocol = { git = "https://github.com/atomic-agentic/codex", rev = "2b815824d907fa8530485fc6df656ec5c3023c1d" }
 codex-uds = { git = "https://github.com/atomic-agentic/codex", rev = "2b815824d907fa8530485fc6df656ec5c3023c1d" }
