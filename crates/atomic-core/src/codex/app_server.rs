@@ -1122,9 +1122,19 @@ impl AppServerHost for AtomHost {
         Box::pin(std::future::ready(answer))
     }
 
-    fn thread_reload_refused(&self, _thread_id: Option<ThreadId>) -> Option<String> {
+    fn thread_reload_refused(&self, thread_id: Option<ThreadId>) -> Option<String> {
         // A fork, or a reload of a thread that is not running, would run on
-        // a configuration atomic did not build.
+        // a configuration atomic did not build. Only a test lets a thread
+        // through, to fork it at a recorded turn (see `tests::fork_at`).
+        #[cfg(test)]
+        {
+            let mut forkable = self.forkable.lock().expect("forkable threads");
+            if thread_id.is_some_and(|id| forkable.remove(&id)) {
+                return None;
+            }
+        }
+        #[cfg(not(test))]
+        let _ = thread_id;
         // `scripts/controls/thread-reload-refused.row` switches this off.
         Some(RELOAD_REFUSED.to_owned())
     }
@@ -5532,9 +5542,16 @@ mod tests {
         (id, answer)
     }
 
-    /// Fork `source` on `server`, through `client`, with its history through
-    /// the turn `last_turn_id` (`thread/fork` with `lastTurnId`), letting
-    /// this one thread be forked: the fork's id, or why it was refused.
+    fn fork_params(source: &str, last_turn_id: &str, cwd: Option<&Path>) -> Value {
+        let mut params =
+            json!({ "threadId": source, "lastTurnId": last_turn_id, "model": "synthetic" });
+        if let Some(cwd) = cwd {
+            params["cwd"] = json!(cwd);
+        }
+        params
+    }
+
+    /// Fork through `last_turn_id` using the fixture's single-use exception.
     async fn fork_at(
         server: &Arc<Hosted>,
         client: &Client,
@@ -5549,12 +5566,17 @@ mod tests {
             .lock()
             .expect("forkable threads")
             .insert(source_id);
-        let mut params =
-            json!({ "threadId": source, "lastTurnId": last_turn_id, "model": "synthetic" });
-        if let Some(cwd) = cwd {
-            params["cwd"] = json!(cwd);
-        }
-        let forked = client.request("thread/fork", params).await?;
+        let forked = client
+            .request("thread/fork", fork_params(source, last_turn_id, cwd))
+            .await;
+        // A malformed request or lost connection can fail before the host sees it.
+        server
+            .host
+            .forkable
+            .lock()
+            .expect("forkable threads")
+            .remove(&source_id);
+        let forked = forked?;
         if let Some(cwd) = cwd {
             assert_eq!(
                 forked["cwd"],
@@ -6034,9 +6056,38 @@ mod tests {
             let client = Client::connect(&server.socket, Answers::Refuse)
                 .await
                 .expect("a client");
+            let guest = Client::connect(&server.socket, Answers::Refuse)
+                .await
+                .expect("a separate public client");
+            let fork_request = fork_params(&source, &turn, Some(&tree.path));
+            for (method, params) in [
+                ("thread/fork", fork_request.clone()),
+                (
+                    "thread/resume",
+                    json!({ "threadId": &source, "cwd": &tree.path }),
+                ),
+            ] {
+                let refused = guest
+                    .request(method, params)
+                    .await
+                    .expect_err("a public client cannot restore persisted history");
+                assert!(
+                    format!("{refused:#}").contains(RELOAD_REFUSED),
+                    "{refused:#}"
+                );
+            }
+
             let fork = fork_at(&server, &client, &source, &turn, Some(&tree.path))
                 .await
                 .expect("fork through the durable turn");
+            let refused = guest
+                .request("thread/fork", fork_request)
+                .await
+                .expect_err("the fixture exception was consumed by its fork");
+            assert!(
+                format!("{refused:#}").contains(RELOAD_REFUSED),
+                "{refused:#}"
+            );
             let (retry, answer) = run_turn_on(&server, &client, &fork, "retry-one").await;
             assert_eq!(answer, Some(answer_of("retry-one")));
             assert_eq!(model.calls(), 3, "the checkpointed call was not repeated");
