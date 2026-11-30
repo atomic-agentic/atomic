@@ -149,6 +149,7 @@ fn the_renderer_child_refuses_a_static_import_outside_its_graph() {
 /// The renderer package (`atomal/src`) and test agents, transpiled by
 /// `fixtures/renderer/bundle.ts`.
 const RENDERER_GRAPH: &str = include_str!("fixtures/renderer/renderer-graph.json");
+const CODEX_FIXTURE_JOURNAL: &str = "renderer-codex";
 const CODEX_FIXTURE_REPLY: &str = "```json\n{\"okay\":true,\"files\":2,\"ignored\":true}\n```";
 
 /// A scripted host, as the renderer's own fake host answers: an empty journal
@@ -341,7 +342,7 @@ fn the_renderer_package_runs_an_agent_in_the_child_against_a_scripted_host() {
 #[test]
 fn the_native_renderer_serializes_and_settles_a_scripted_codex_turn() {
     let mut host = ScriptedHost::default();
-    assert_completed_codex_fixture(run_codex_fixture(move |call| host.answer(call)));
+    assert_completed_codex_fixture(&run_codex_fixture(move |call| host.answer(call)));
 }
 
 fn run_codex_fixture(
@@ -355,11 +356,13 @@ fn run_codex_fixture(
     run_graph(entry, modules, answer)
 }
 
-fn assert_completed_codex_fixture(run: Run) {
+fn assert_completed_codex_fixture(run: &Run) {
+    use sha2::{Digest, Sha256};
+
     let shown = format!("{:#?}\n{:?}\n{}", run.calls, run.report, run.stderr);
     assert!(run.status.success(), "{}: {shown}", run.status);
 
-    let journal = "renderer-codex";
+    let journal = CODEX_FIXTURE_JOURNAL;
     let calls: Vec<_> = run
         .calls
         .iter()
@@ -398,6 +401,13 @@ fn assert_completed_codex_fixture(run: Run) {
         "<<<untrusted 43c096e15b0faf08\ncafé — 日本語 🧪\n>>>untrusted 43c096e15b0faf08\n\n",
         "Turn\nReport the result.",
     );
+    let context = serde_json::to_vec(&json!([
+        "atomal-renderer-context/1",
+        ["developer", spec["instructions"]],
+        ["user", input],
+    ]))
+    .expect("canonical renderer messages");
+    let context_hash = format!("sha256:{:x}", Sha256::digest(context));
     assert_eq!(
         calls[1]["params"]["entries"],
         json!([
@@ -409,7 +419,12 @@ fn assert_completed_codex_fixture(run: Run) {
             {
                 "key": [{"name": journal}, {"name": "coder"}, {"name": "$input", "id": "1"}],
                 "kind": "read",
-                "payload": {"value": {"input": input, "turn": "Report the result.", "reserveTokens": 256}},
+                "payload": {"value": {
+                    "input": input,
+                    "turn": "Report the result.",
+                    "reserveTokens": 256,
+                    "contextHash": context_hash,
+                }},
             },
         ]),
         "{shown}"
@@ -468,8 +483,105 @@ fn assert_completed_codex_fixture(run: Run) {
     );
 }
 
+/// Store the finished fixture journal in Durare, close its writer, and
+/// reconstruct it from the reopened database's committed checkpoints.
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+async fn checkpoint_finished_codex_fixture(
+    database: &std::path::Path,
+    entries: Vec<Value>,
+) -> atomic_durable::renderer_journal::Projection {
+    use atomic_durable::{
+        DurableRuntime, Durare, WorkflowContext,
+        renderer_journal::{Projection, SNAPSHOT_OPERATION},
+    };
+
+    const APPEND: &str = "renderer-append";
+    let mut writer = Durare::sqlite(database)
+        .await
+        .expect("open the Durare journal");
+    writer.register(
+        CODEX_FIXTURE_JOURNAL,
+        |ctx, entries: Vec<Value>| async move {
+            let up_to = entries.last().expect("finished journal")["seq"]
+                .as_u64()
+                .expect("settled head sequence");
+            ctx.step(APPEND, |_| async move {
+                let entries: Vec<_> = entries
+                    .into_iter()
+                    .map(|entry| json!({"entry": entry, "existing": false}))
+                    .collect();
+                Ok(json!({"entries": entries}))
+            })
+            .await?;
+            ctx.step(SNAPSHOT_OPERATION, |_| async move {
+                Ok(json!({"snapshot_up_to": up_to}))
+            })
+            .await?;
+            Ok(())
+        },
+    );
+    writer.launch().await.expect("launch the journal writer");
+    writer
+        .start(
+            CODEX_FIXTURE_JOURNAL,
+            CODEX_FIXTURE_JOURNAL,
+            entries.clone(),
+        )
+        .await
+        .expect("start the checkpoint workflow");
+    writer
+        .result::<()>(CODEX_FIXTURE_JOURNAL)
+        .await
+        .expect("checkpoint the finished journal");
+    writer
+        .shutdown(Duration::from_secs(3))
+        .await
+        .expect("shut down the checkpoint writer");
+    drop(writer);
+
+    let reader = Durare::sqlite(database)
+        .await
+        .expect("reopen the Durare journal");
+    let steps = reader
+        .steps(CODEX_FIXTURE_JOURNAL)
+        .await
+        .expect("read committed journal checkpoints");
+    let projection = Projection::from_steps(CODEX_FIXTURE_JOURNAL, &steps, APPEND)
+        .expect("project the reopened journal");
+    assert_eq!(projection.entries(), entries.as_slice());
+    assert_eq!(projection.snapshot_up_to(), Some(projection.head()));
+    projection
+}
+
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+fn replay_finished_codex_fixture(projection: atomic_durable::renderer_journal::Projection) -> Run {
+    use atomic_core::renderer_child::CHANNEL_MESSAGE_LIMIT;
+    use atomic_durable::renderer_journal::FoldPage;
+
+    run_codex_fixture(move |call| {
+        let params = &call["params"];
+        match call["method"].as_str() {
+            Some("hello") => Ok(json!({"protocol": 1, "host": "durare-replay-test"})),
+            Some("fold") => {
+                assert_eq!(params["journal"], projection.journal());
+                if let Some(wait_ms) = params["waitMs"].as_u64() {
+                    std::thread::sleep(Duration::from_millis(wait_ms.min(5)));
+                }
+                let after = params["after"].as_u64();
+                let page = serde_json::from_value::<FoldPage>(params["page"].clone())
+                    .map_err(|_| "replay requires a paged fold")?;
+                projection
+                    .fold(1, after, Some(page), CHANNEL_MESSAGE_LIMIT)
+                    .map_err(|(_, reason)| reason)
+            }
+            _ => Err("the replay host can only read the committed journal"),
+        }
+    })
+}
+
 /// Drive the renderer's first turn through Atomic's existing hosted Codex
-/// path and inspect the actual request to the scripted Responses server.
+/// path and inspect the actual request to the scripted Responses server. A
+/// second renderer reopens its finished journal from Durare with read-only host authority.
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[test]
 fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
@@ -480,6 +592,7 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
     use atomic_core::usage::Metering;
     use atomic_exec::{Backend, LocalBackend};
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
 
     struct Scratch(PathBuf);
     impl Drop for Scratch {
@@ -525,9 +638,11 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
             caches: None,
         };
         let handle = tokio::runtime::Handle::current();
+        let host = Arc::new(Mutex::new(ScriptedHost::default()));
+        let recorder = host.clone();
         let run = tokio::task::spawn_blocking(move || {
-            let mut host = ScriptedHost::default();
             run_codex_fixture(move |call| {
+                let mut host = recorder.lock().expect("lock the fixture journal");
                 if call["method"] != "turn" {
                     return host.answer(call);
                 }
@@ -563,7 +678,32 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
         })
         .await
         .expect("join renderer host");
-        assert_completed_codex_fixture(run);
+        assert_completed_codex_fixture(&run);
+
+        let entries = std::mem::take(&mut host.lock().expect("lock the finished journal").entries);
+        let projection =
+            checkpoint_finished_codex_fixture(&root.join("journal.sqlite"), entries).await;
+        let replay = tokio::task::spawn_blocking(move || replay_finished_codex_fixture(projection))
+            .await
+            .expect("join the replay renderer");
+        let shown = format!(
+            "{:#?}\n{:?}\n{}",
+            replay.calls, replay.report, replay.stderr
+        );
+        assert!(replay.status.success(), "{}: {shown}", replay.status);
+        let [hello, first_fold, later_calls @ ..] = replay.calls.as_slice() else {
+            panic!("replay must open the journal: {shown}");
+        };
+        assert_eq!(hello["method"], "hello", "{shown}");
+        assert_eq!(first_fold["method"], "fold", "{shown}");
+        assert_eq!(first_fold["params"]["page"], json!({}), "{shown}");
+        assert!(
+            later_calls.iter().all(|call| call["method"] == "fold"),
+            "{shown}"
+        );
+        let mut expected = run.report.expect("first renderer report");
+        expected["callbacks"] = json!(0);
+        assert_eq!(replay.report, Some(expected), "{shown}");
 
         let requests = model.requests();
         let [request] = requests.as_slice() else {

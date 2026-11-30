@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertFalse, assertNotEquals } from "@std/assert";
 import type { CodexAgentSpec, JournalEntry, Json, TurnPayload } from "../host.ts";
-import { type AgentPlanState, type Plan, planNext, specHash } from "./codex_turns.ts";
+import { type AgentPlanState, type Plan, planNext, rendererContextHash, specHash } from "./codex_turns.ts";
 import { JournalStore } from "./journal_store.ts";
 import { settleKey, turnKey } from "./runtime.ts";
 import { ScriptedTurns } from "./testing/scripted_turns.ts";
@@ -53,6 +53,13 @@ function plannedTurn(state: AgentPlanState): Extract<Plan, { kind: "turn" }> {
   assert(plan.kind === "turn", `Expected a turn, got ${plan.kind}`);
   return plan;
 }
+
+Deno.test("renderer message fingerprint is stable across UTF-8 and escaped JSON", () => {
+  assertEquals(
+    rendererContextHash("Use café.\n", '工具\t"quoted"'),
+    "sha256:8513f62280c81fca53f8303b7e142a5fd1284993e96e99ed97825a55fa26ae7c",
+  );
+});
 
 Deno.test("the first turn has both input sections and no checkpoint", () => {
   const plan = plannedTurn(initial);
