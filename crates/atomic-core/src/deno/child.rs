@@ -106,7 +106,7 @@ fn start(keep: Option<std::os::fd::RawFd>) -> Result<i32, Stop> {
         .map_err(|_| failed("atomic: the script's request is not UTF-8".to_owned()))?;
     let request: Request = serde_json::from_str(&request)
         .map_err(|e| failed(format!("atomic: the script's request is malformed: {e}")))?;
-    let checked = request.declaration.check().map_err(failed)?;
+    let checked = check_request(&request).map_err(failed)?;
     limit_self(
         super::memory_limit(super::HEAP_LIMIT.max(request.heap)),
         request.cpu_seconds,
@@ -134,6 +134,25 @@ fn start(keep: Option<std::os::fd::RawFd>) -> Result<i32, Stop> {
         .build()
         .map_err(|e| failed(format!("atomic: cannot start the script's runtime: {e}")))?;
     tokio.block_on(run(&checked, request.heap, proxy))
+}
+
+fn check_request(request: &Request) -> Result<Checked, String> {
+    let declaration = &request.declaration;
+    let state = &declaration.state;
+    // For a confined macOS launch the parent supplies the same canonical path
+    // to Seatbelt and the worker. The marker records the launcher's intent;
+    // require the OS to actually refuse resolution. Keep checking every grant
+    // and its overlap with the denied directory inside the worker.
+    if cfg!(target_os = "macos")
+        && request.state_masked
+        && state.is_absolute()
+        && normalize(state).as_os_str() == state.as_os_str()
+        && std::fs::canonicalize(state)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        return declaration.check_with_state(Some(state));
+    }
+    declaration.check()
 }
 
 /// Closes every descriptor this process holds past the standard three but

@@ -257,6 +257,18 @@ fn command_passes_only_home_and_the_declared_variables_that_are_set() {
 }
 
 #[test]
+fn the_worker_and_the_sandbox_receive_the_same_canonical_state_directory() {
+    let fixture = Fixture::new("canonical-state");
+    let mut declaration = fixture.declaration.clone();
+    declaration.state = fixture.root.join("project/../state");
+    let command = confined(&declaration, &[], &[], LIMIT, &[]).expect("confined command");
+    let request: Request = serde_json::from_str(&command.args[1]).expect("script request");
+    assert_eq!(request.declaration.state, fixture.path("state"));
+    assert_eq!(command.denied, [request.declaration.state]);
+    assert_eq!(request.state_masked, cfg!(target_os = "macos"));
+}
+
+#[test]
 fn reads_outside_the_project_and_writes_outside_scratch_are_refused_by_name() {
     let fixture = Fixture::new("files");
     let outside = fixture.path("outside/other.txt");
