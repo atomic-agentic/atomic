@@ -53,6 +53,7 @@ test exec_private_state
 test late_links
 test macos_turn_home
 test macos_turn_late_links
+test macos_launcher_env
 test second_mounts
 test stale_roots
 test exec_caches

@@ -594,7 +594,7 @@ impl Session {
         // The places its list was built with, which the Linux sandbox helper,
         // or on macOS atomic's Seatbelt launcher, walks again as each command
         // starts, and takes off before the command runs, as for an atom's.
-        if cfg!(any(target_os = "linux", target_os = "macos"))
+        if crate::codex::walks_places_again()
             && let Some(places) = crate::codex::places_text(guard)?
         {
             set.insert(crate::codex::PLACES.to_owned(), places);

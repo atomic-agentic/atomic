@@ -3658,6 +3658,23 @@ pub(crate) const RELISTED: &str = "ATOMIC_SANDBOX_RELISTED";
 /// atom cannot declare it.
 pub(crate) const PLACES: &str = "ATOMIC_SANDBOX_PLACES";
 
+/// Whether something walks a turn's denied places again as each of its
+/// commands starts, and takes [`PLACES`] off before the command runs: the
+/// Linux sandbox helper, or on macOS atomic's Seatbelt launcher, once this
+/// process has named it ([`use_seatbelt_launcher`]). Elsewhere, or before it
+/// is named, nothing would, so the places are not given, as a command would
+/// see them.
+pub(crate) fn walks_places_again() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        codex_sandboxing::seatbelt_launcher().is_some()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        cfg!(target_os = "linux")
+    }
+}
+
 /// The places of `guard`'s list, as [`PLACES`] carries them; `None` when it
 /// denies nothing, and an error when a place is not UTF-8.
 pub(crate) fn places_text(guard: &StateGuard) -> anyhow::Result<Option<String>> {
@@ -4597,9 +4614,9 @@ impl ExecSandbox {
     /// given, which denies network and every socket, started through
     /// atomic's launcher at `atomic`, which denies more first when links
     /// have been made in the denied places since ([`run_seatbelt_launcher`]).
-    /// Its environment is the command's own and [`PLACES`], which the
-    /// launcher takes off before `sandbox-exec` starts, since the backend
-    /// starts it with no other, and `sandbox-exec` adds none.
+    /// The launcher is given only [`PLACES`], which it takes off, and none
+    /// of the command's environment, which `/usr/bin/env -i` gives the
+    /// command inside the sandbox ([`seatbelt_launch`]).
     ///
     /// A command that declares hosts is refused. On Linux the helper's
     /// bridge marks each of its connections with a token so the relay can
@@ -4709,12 +4726,8 @@ impl ExecSandbox {
             .to_str()
             .ok_or_else(|| fail(format!("{} is not UTF-8", atomic.display())))?
             .to_owned();
-        args.insert(0, SEATBELT_LAUNCHER_ARG.to_owned());
-        let mut env = command.env.clone();
-        env.retain(|(k, _)| k != PLACES);
-        if let Some(places) = places_text(&self.guard).map_err(|e| fail(format!("{e:#}")))? {
-            env.push((PLACES.to_owned(), places));
-        }
+        let places = places_text(&self.guard).map_err(|e| fail(format!("{e:#}")))?;
+        let (args, env) = seatbelt_launch(args, &command.env, places).map_err(fail)?;
         Ok(atomic_exec::Command {
             program,
             args,
@@ -4726,6 +4739,56 @@ impl ExecSandbox {
             ..command.clone()
         })
     }
+}
+
+/// The launcher's arguments, and its whole environment.
+type LauncherCommand = (Vec<String>, Vec<(String, String)>);
+
+/// The launcher's arguments and environment for `sandbox-exec`'s arguments
+/// `args` (`-p <policy>`, its `-D` parameters, `--` and the command) and the
+/// command's environment `env`.
+///
+/// The launcher runs outside the sandbox, as atomic's own executable, which
+/// macOS's loader lets variables such as `DYLD_INSERT_LIBRARIES` load code
+/// into before it starts. So it is given none of the command's
+/// environment: only [`PLACES`], which it takes off. Inside the sandbox
+/// `/usr/bin/env -i` gives the command exactly its own environment, named
+/// in its arguments after `--`, as the Linux helper does. Refused when the
+/// arguments have no `--` before the command, or the command's program has a
+/// `=`, which `env` would read as one more variable.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn seatbelt_launch(
+    mut args: Vec<String>,
+    env: &[(String, String)],
+    places: Option<String>,
+) -> Result<LauncherCommand, String> {
+    let at = args
+        .iter()
+        .position(|a| a == "--")
+        .ok_or("Codex wrote its Seatbelt command with no `--` before the command")?;
+    let program = args
+        .get(at + 1)
+        .ok_or("Codex wrote its Seatbelt command with no command")?;
+    if program.contains('=') {
+        return Err(format!(
+            "{program} has a `=`, which `env` would take for a variable"
+        ));
+    }
+    let given = std::iter::once("/usr/bin/env".to_owned())
+        .chain(std::iter::once("-i".to_owned()))
+        .chain(
+            env.iter()
+                .filter(|(k, _)| k != PLACES)
+                .map(|(k, v)| format!("{k}={v}")),
+        );
+    args.splice(at + 1..at + 1, given.collect::<Vec<_>>());
+    args.insert(0, SEATBELT_LAUNCHER_ARG.to_owned());
+    // The launcher's whole environment.
+    let launcher_env: Vec<(String, String)> = places
+        .map(|places| (PLACES.to_owned(), places))
+        .into_iter()
+        .collect();
+    Ok((args, launcher_env))
 }
 
 /// The directories inside a denied one that lie above a directory `command`
@@ -5737,7 +5800,7 @@ where
     // or on macOS atomic's Seatbelt launcher, walks again as each command
     // starts, and takes off before the command runs. Elsewhere nothing
     // would take it off, and the command would see the list.
-    if cfg!(any(target_os = "linux", target_os = "macos"))
+    if walks_places_again()
         && let Some(places) = places_text(guard)?
     {
         env.insert(PLACES.to_owned(), places);
@@ -8015,6 +8078,53 @@ mod tests {
             );
         }
         assert!(denied.contains(&home.join(".ssh")), "{denied:?}");
+    }
+
+    /// The Seatbelt launcher gets none of the command's environment, only
+    /// the places; `/usr/bin/env -i` gives the command its own inside the
+    /// sandbox, a loader variable among them. Refused with no `--`, or a
+    /// program `env` would take for a variable.
+    #[test]
+    fn the_seatbelt_launcher_gets_none_of_the_commands_environment() {
+        let args = ["-p", "(version 1)", "-DA=/b", "--", "/bin/sh", "-c", "x"]
+            .map(str::to_owned)
+            .to_vec();
+        let env = [
+            ("DYLD_INSERT_LIBRARIES", "hook.dylib"),
+            ("REGION", "eu"),
+            (PLACES, "[\"/planted\"]"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let (launched, launcher_env) =
+            seatbelt_launch(args.clone(), &env, Some("[\"/p\"]".into())).expect("launched");
+        assert_eq!(
+            launched,
+            [
+                SEATBELT_LAUNCHER_ARG,
+                "-p",
+                "(version 1)",
+                "-DA=/b",
+                "--",
+                "/usr/bin/env",
+                "-i",
+                "DYLD_INSERT_LIBRARIES=hook.dylib",
+                "REGION=eu",
+                "/bin/sh",
+                "-c",
+                "x",
+            ]
+        );
+        assert_eq!(launcher_env, [(PLACES.to_owned(), "[\"/p\"]".to_owned())]);
+        let (_, launcher_env) = seatbelt_launch(args.clone(), &env, None).expect("launched");
+        assert!(launcher_env.is_empty(), "{launcher_env:?}");
+        assert!(seatbelt_launch(args[..3].to_vec(), &env, None).is_err());
+        let mut odd = args.clone();
+        odd[4] = "/bin/a=b".into();
+        let refused = seatbelt_launch(odd, &env, None).expect_err("refused");
+        assert!(
+            refused.contains("which `env` would take for a variable"),
+            "{refused}"
+        );
     }
 
     /// Codex's Seatbelt parameters say what a command is denied, may write
@@ -10993,8 +11103,9 @@ mod tests {
     /// On macOS an exec command, confined, is atomic's Seatbelt launcher
     /// given `sandbox-exec`'s arguments: the command under a Seatbelt
     /// policy that denies atomic's private state and lets it write its own
-    /// directories. The command's environment is its own, with the places
-    /// its list was built with added, which the launcher takes off.
+    /// directories. The launcher's environment is only the places its list
+    /// was built with, which it takes off; the command's own is given inside
+    /// the sandbox by `/usr/bin/env -i`.
     #[cfg(target_os = "macos")]
     #[test]
     fn an_exec_command_is_confined_under_seatbelt_on_macos() {
@@ -11029,12 +11140,13 @@ mod tests {
             )
             .expect("confined");
         assert_eq!(confined.program, "/opt/atomic");
-        let mut expected = env.clone();
-        expected.push((
-            PLACES.to_owned(),
-            serde_json::to_string(&[state.join("keys")]).expect("json"),
-        ));
-        assert_eq!(confined.env, expected);
+        assert_eq!(
+            confined.env,
+            [(
+                PLACES.to_owned(),
+                serde_json::to_string(&[state.join("keys")]).expect("json"),
+            )]
+        );
         assert!(confined.writable.is_empty() && confined.denied.is_empty());
         assert_eq!(
             confined.args[0], SEATBELT_LAUNCHER_ARG,
@@ -11048,8 +11160,14 @@ mod tests {
             .position(|a| a == "--")
             .unwrap_or_else(|| panic!("-- in {:?}", confined.args));
         let rest = &confined.args[split + 1..];
-        assert!(rest[0].ends_with("/sh"), "resolved: {rest:?}");
-        assert_eq!(&rest[1..], ["-c", "true"]);
+        assert_eq!(rest[..2], ["/usr/bin/env", "-i"], "{rest:?}");
+        assert_eq!(
+            rest[2],
+            format!("HOME={}", scratch_dir.display()),
+            "{rest:?}"
+        );
+        assert!(rest[3].ends_with("/sh"), "resolved: {rest:?}");
+        assert_eq!(&rest[4..], ["-c", "true"]);
         // The policy and its parameters name what it denies and what it may
         // write, as the kernel sees them.
         let policy = confined.args[..split].join("\n");
