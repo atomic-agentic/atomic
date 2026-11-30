@@ -6,11 +6,14 @@
 //!
 //! | Request | The same as |
 //! | --- | --- |
-//! | `GET /api/v0/runs/<run-id>` | `atomic runs show <run-id> --json`, its steps' times included |
+//! | `GET /api/v0/runs[?limit=N]` | `atomic runs list --json [--limit N]` |
+//! | `GET /api/v0/runs/<run-id>` | `atomic runs show <run-id> --json`, its steps' times and usage included |
 //! | `GET /api/v0/gates[?all=true]` | `atomic gates list --json [--all]` |
 //! | `GET /api/v0/parks` | `atomic parks list --json` |
 //! | `GET /api/v0/graph/ready[?limit=N]` | `atomic graph ready --json [--limit N]` |
 //! | `GET /api/v0/graph/items/<id>` | `atomic graph show <id> --json` |
+//! | `GET /api/v0/graph/items/<id>/criteria` | `atomic graph criteria show <id> --json` |
+//! | `GET /api/v0/graph/items/<id>/policy` | `atomic graph policy show <id> --json` |
 //! | `GET /api/v0/graph/search?q=<phrase>[&status=S][&limit=N]` | `atomic graph search <phrase> --json [--status S] [--limit N]` |
 //! | `GET /api/v0/goals` | `atomic goals list --json` |
 //! | `GET /api/v0/goals/<name>` | `atomic goals show <name> --json` |
@@ -30,9 +33,10 @@ use crate::engine::EngineArgs;
 use crate::failure::{self, Failure};
 use atomic_core::state::ProjectState;
 use atomic_durable::Durare;
+use atomic_durable::gate::Verdict;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -41,6 +45,10 @@ use std::sync::{Arc, Mutex};
 pub struct Api {
     state: ProjectState,
     engine: EngineArgs,
+    /// Whether this process could decide, and when that was last found:
+    /// what the session's page polls, without reading the operator's
+    /// credential each time.
+    lately: Mutex<Option<(std::time::Instant, Result<(), String>)>>,
     /// The store, opened at the first request that needs it; one that cannot
     /// be opened is tried again at the next.
     store: Mutex<Option<Arc<Durare>>>,
@@ -180,8 +188,26 @@ impl Api {
         Self {
             state,
             engine,
+            lately: Mutex::new(None),
             store: Mutex::new(None),
         }
+    }
+
+    /// [`decisions`], as found within the last [`DECISIONS_LATELY`]: the
+    /// session's page polls it, and a keyring is not read on every poll. A
+    /// decision itself always finds it afresh.
+    pub fn decisions_lately(&self) -> Result<(), String> {
+        let Ok(mut lately) = self.lately.lock() else {
+            return decisions(&self.state);
+        };
+        if let Some((at, found)) = lately.as_ref()
+            && at.elapsed() < DECISIONS_LATELY
+        {
+            return found.clone();
+        }
+        let found = decisions(&self.state);
+        *lately = Some((std::time::Instant::now(), found.clone()));
+        found
     }
 
     /// The project's store, as `atomic runs show` opens it.
@@ -211,6 +237,14 @@ impl Api {
         // Parameters are refused where an endpoint takes none.
         let none = |query| parameters(query, &[]).map(|_| ());
         match segments.as_slice() {
+            ["runs"] => {
+                let given = parameters(query, &["limit"])?;
+                let limit = number(&given, "limit", crate::show::LIST_LIMIT)?;
+                crate::show::check_list_limit(limit)
+                    .map_err(|e| Refused::Command(StatusCode::BAD_REQUEST, e))?;
+                let rt = self.store().await?;
+                Ok(crate::show::listed(&rt, limit).await?)
+            }
             ["runs", id] if !id.is_empty() => {
                 none(query)?;
                 let rt = self.store().await?;
@@ -264,6 +298,23 @@ impl Api {
                     )),
                 }
             }
+            ["graph", "items", id, "criteria"] if !id.is_empty() => {
+                none(query)?;
+                use atomic_graph::store::GraphStore;
+                let store = crate::graph::inspection_store(&self.state).await?;
+                let record = store.item_criteria(id).await.map_err(anyhow::Error::from)?;
+                Ok(crate::graph::criteria_json(id, record.as_ref()))
+            }
+            ["graph", "items", id, "policy"] if !id.is_empty() => {
+                none(query)?;
+                use atomic_graph::store::GraphStore;
+                let store = crate::graph::inspection_store(&self.state).await?;
+                let policy = store
+                    .item_close_policy(id)
+                    .await
+                    .map_err(anyhow::Error::from)?;
+                Ok(crate::graph::policy_json(id, policy.as_ref()))
+            }
             ["graph", "search"] => {
                 let given = parameters(query, &["q", "status", "limit"])?;
                 let Some(phrase) = given.get("q") else {
@@ -305,6 +356,264 @@ impl Api {
             }
             _ => Err(Refused::no_endpoint()),
         }
+    }
+}
+
+/// A gate decision the console's page sends: the command id it made for
+/// this decision, the proposal digest it showed, and a comment or answer.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)] // a decision's own fields only
+struct Deciding {
+    command_id: String,
+    proposal: String,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    answer: Option<Value>,
+}
+
+/// A park release the console's page sends.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)] // a release's own fields only
+struct ReleasingPark {
+    command_id: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    tokens: Option<i64>,
+    #[serde(default)]
+    minutes: Option<f64>,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    comment: Option<String>,
+}
+
+/// What a decision acts on: a gate or a park, by its id.
+#[derive(Debug)]
+pub struct Target {
+    id: String,
+    action: Action,
+}
+
+/// What a decision does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Approve,
+    Reject,
+    Answer,
+    Release,
+}
+
+/// The decision `POST path` asks for: `/api/v0/gates/<id>/approve`,
+/// `…/reject` or `…/answer`, or `/api/v0/parks/<id>/release`; `None` for
+/// any other path, which takes no `POST`.
+pub fn decision_target(path: &str) -> Result<Option<Target>, Refused> {
+    let Some(rest) = path.strip_prefix("/api/v0/") else {
+        return Ok(None);
+    };
+    let segments: Vec<String> = rest
+        .split('/')
+        .map(|s| {
+            decoded(s).ok_or_else(|| Refused::bad("a path segment is not percent-encoded UTF-8"))
+        })
+        .collect::<Result<_, _>>()?;
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let (id, action) = match segments.as_slice() {
+        ["gates", id, "approve"] => (*id, Action::Approve),
+        ["gates", id, "reject"] => (*id, Action::Reject),
+        ["gates", id, "answer"] => (*id, Action::Answer),
+        ["parks", id, "release"] => (*id, Action::Release),
+        _ => return Ok(None),
+    };
+    if id.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Target {
+        id: id.to_owned(),
+        action,
+    }))
+}
+
+/// How long what [`decisions`] found is said again before it is found
+/// afresh, for the session's page.
+const DECISIONS_LATELY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most a decision's body may take: an answer's bound, and room for the
+/// rest.
+pub const MAX_BODY: usize = crate::gates::MAX_ANSWER_BYTES + 16 * 1024;
+
+/// Whether this process can decide as the local operator, and if not, why:
+/// only where atomic has verified that atoms' commands cannot reach the
+/// operator's credential, and with that credential enrolled here.
+pub fn decisions(state: &ProjectState) -> Result<(), String> {
+    atomic_core::credential::protected_platform().map_err(|e| e.to_string())?;
+    crate::gates::operator_credential(state)
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+}
+
+impl Refused {
+    fn unavailable(why: String) -> Self {
+        Self::Request(
+            StatusCode::FORBIDDEN,
+            Failure::new(
+                "console.decisions_unavailable",
+                format!("the console cannot decide here: {why}"),
+                "decide from a terminal with atomic gates or atomic parks where that works, or \
+                 enroll with atomic gates enroll",
+            ),
+        )
+    }
+
+    /// A refusal the decision or release path gave, with the status it
+    /// warrants.
+    fn decided(e: anyhow::Error) -> Self {
+        use atomic_durable::gate::DecideError;
+        use atomic_durable::release::ReleaseError;
+        if let Some(refused) = e.downcast_ref::<crate::parks::Refused>() {
+            let status = match refused {
+                crate::parks::Refused::NoSuchPark(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return Self::Command(status, e);
+        }
+        let status = match (
+            e.downcast_ref::<DecideError>(),
+            e.downcast_ref::<ReleaseError>(),
+        ) {
+            (Some(DecideError::NoSuchGate(_)), _) | (_, Some(ReleaseError::NoSuchPark(_))) => {
+                StatusCode::NOT_FOUND
+            }
+            (
+                Some(
+                    DecideError::NotEnrolled(_)
+                    | DecideError::BadCredential(_)
+                    | DecideError::NotAnApprover { .. },
+                ),
+                _,
+            )
+            | (_, Some(ReleaseError::NotEnrolled(_) | ReleaseError::BadCredential(_))) => {
+                StatusCode::FORBIDDEN
+            }
+            (
+                Some(
+                    DecideError::Conflict { .. }
+                    | DecideError::ProposalChanged { .. }
+                    | DecideError::CommandReused(_),
+                ),
+                _,
+            )
+            | (
+                _,
+                Some(
+                    ReleaseError::AlreadyReleased { .. }
+                    | ReleaseError::RunFinished { .. }
+                    | ReleaseError::CommandReused(_),
+                ),
+            ) => StatusCode::CONFLICT,
+            (Some(DecideError::BadAnswer { .. }), _)
+            | (
+                _,
+                Some(ReleaseError::NoSuchAllowance(_) | ReleaseError::NotTheRunsAllowance { .. }),
+            ) => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::Command(status, e)
+    }
+}
+
+impl Api {
+    /// What `POST path` with `body` does: decide a gate, answer a question
+    /// or release a park, as the local operator, through the one path
+    /// `atomic gates` and `atomic parks release` take; or why not.
+    pub async fn decide(&self, target: Target, body: &[u8]) -> Result<Value, Refused> {
+        let Target { id, action } = target;
+        let verdict = match action {
+            Action::Approve | Action::Answer => Some(Verdict::Approve),
+            Action::Reject => Some(Verdict::Reject),
+            Action::Release => None,
+        };
+        // Before anything is read: where no decision can be made, none is
+        // tried.
+        decisions(&self.state).map_err(Refused::unavailable)?;
+        let rt = self.store().await?;
+        let Some(verdict) = verdict else {
+            let asked: ReleasingPark = serde_json::from_slice(body)
+                .map_err(|e| Refused::bad(format!("the release cannot be read: {e}")))?;
+            let (release, command_id) = crate::parks::release_as_operator(
+                &rt,
+                &self.state,
+                crate::parks::Releasing {
+                    park: id.clone(),
+                    scope: asked.scope,
+                    tokens: asked.tokens,
+                    minutes: asked.minutes,
+                    cost_usd: asked.cost_usd,
+                    comment: asked.comment,
+                    command_id: Some(asked.command_id),
+                },
+            )
+            .await
+            .map_err(Refused::decided)?;
+            atomic_core::redact::Line::new()
+                .plain("atomic: the console's operator released park ")
+                .shown(&release.released.park.id)
+                .plain(" by ")
+                .shown(release.released.by.as_str())
+                .plain(" (")
+                .shown(&command_id)
+                .plain(")")
+                .log();
+            return Ok(json!({
+                "released": release.released,
+                "command_id": command_id,
+                "raised_nothing": release.raised_nothing,
+            }));
+        };
+        let asked: Deciding = serde_json::from_slice(body)
+            .map_err(|e| Refused::bad(format!("the decision cannot be read: {e}")))?;
+        // An answer comes with an answer, and only then.
+        let answering = action == Action::Answer;
+        if answering != asked.answer.is_some() {
+            return Err(Refused::bad(if answering {
+                "an answer needs `answer`"
+            } else {
+                "only an answer takes `answer`"
+            }));
+        }
+        let Some(found) = atomic_durable::gate::find(&*rt, &id)
+            .await
+            .map_err(anyhow::Error::from)?
+        else {
+            return Err(Refused::decided(
+                atomic_durable::gate::DecideError::NoSuchGate(id).into(),
+            ));
+        };
+        let decision = crate::gates::decide_as_operator(
+            &rt,
+            &self.state,
+            &found,
+            verdict,
+            asked.comment,
+            asked.answer,
+            Some(asked.proposal),
+            Some(asked.command_id),
+        )
+        .await
+        .map_err(Refused::decided)?;
+        atomic_core::redact::Line::new()
+            .plain("atomic: the console's operator decided gate ")
+            .shown(&found.id)
+            .plain(": ")
+            .shown(&format!("{:?}", decision.verdict).to_lowercase())
+            .plain(" by ")
+            .shown(decision.by.as_str())
+            .plain(" (")
+            .shown(&decision.command)
+            .plain(")")
+            .log();
+        Ok(json!({ "decided": decision }))
     }
 }
 

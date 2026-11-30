@@ -1,0 +1,1 @@
+workflow-start-recheck-listed|crates/atomic/src/pipeline.rs|        if !listed.contains(&start.workflow) {|        if false { // CONTROL_OFF|-p atomic-agentic --test pipeline -- a_start_rewritten_in_its_checkpoint_is_refused

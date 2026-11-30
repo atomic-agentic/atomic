@@ -1,0 +1,1 @@
+codex-client-no-resume-hint|crates/atomic-core/src/codex_client.rs|        (exit.resume_hint, exit.disconnect_info) = (None, None);|        let _ = &mut exit; // CONTROL_OFF: the client's hint to resume with codex is printed|-p atomic-agentic --test codex_client -- terminal_client_runs_on_its_in_process_app_server

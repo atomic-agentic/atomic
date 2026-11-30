@@ -40,6 +40,7 @@ test change_request
 test change_request_example
 test change_review_helpers
 test codex_client
+test codex_exec
 test catalog_checker
 test coding_tasks
 test command_environment
@@ -50,7 +51,9 @@ test epic_run
 test entry_point
 test examples
 test exec_private_state
+test keychain_reach
 test late_links
+test macos_turn_home
 test second_mounts
 test stale_roots
 test exec_caches
@@ -106,6 +109,7 @@ test test_database
 test model_auth
 test model_auth_sandbox
 test stop_all
+test stop_all_macos
 test secret_socket
 test stop_bomb
 

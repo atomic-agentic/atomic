@@ -9,6 +9,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 | Command | Purpose | Planned stage |
 | --- | --- | --- |
 | `atomic` | In a project, `atomic serve` with the local console; elsewhere, print help. Later, open the interactive coding client with the console beside it | v0.3 console, built; v0.5 interactive CLI |
+| `atomic exec "<prompt>"` | Run Codex's non-interactive mode on one prompt in the working directory, under session permissions, with Codex's own flags, output (`--json` for its event stream) and exit codes. See [one prompt with Codex](#one-prompt-with-codex) | v0.3, built (Linux and macOS) |
 | `atomic init` | Create a manifest and starter definitions | v0.1, built |
 | `atomic run <name-or-file> --input <file.json>` | Run an atom or workflow with typed input, by its name or by the path to its file | v0.1 |
 | `atomic curl <name> -d '<json>'` | Send JSON to an atom or workflow on a running runtime and print the typed result | v0.5 |
@@ -16,6 +17,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 | `atomic eval [<atom>…]` | Evaluate atoms against their cases, from cassettes unless `--live` or `--no-cassettes`; exits non-zero below an atom's threshold. `--case`, `--sample`/`--seed`, `--junit`, `--report`, `--revision`, `--allow-unscored`. See [eval cases](eval-cases.md#cases-golden-fixtures-and-recordings) | v0.1 |
 | `atomic config --explain` | Inspect resolved values, sources and detected defaults | v0.1, built |
 | `atomic runs show <run-id>` | Inspect saved results, metadata and run state | v0.1 |
+| `atomic runs list` | List the project's runs, the newest first, `--limit N` of them (1 to 1000, 100 by default) | v0.3, built |
 | `atomic runs resume <run-id>` | Continue the same unfinished local run in the foreground | v0.1 |
 | `atomic serve` | Run the local runtime, recover eligible unfinished runs and serve the local console on loopback (`--no-console`, `--console-addr`) | v0.1 local; console v0.3, built; team service v0.5 |
 
@@ -40,9 +42,12 @@ for gate deadlines, budgets and recovery limits.
 workflow, status, input and output; each attempt, which is each time the run
 executed, from its start or from its checkpoints; each recorded step with the
 attempt that ran it, so after a kill and a resume it shows which steps the
-resume found checkpointed and which it ran again; its model calls and tokens,
-counting what a Codex turn still running, or stopped before it settled, last
-recorded having reported; its gates; and what each published turn recorded,
+resume found checkpointed and which it ran again, and the model calls, tokens
+and dollars of that step's own calls, from the usage ledger, in every
+execution, so a step reused from its checkpoint made no call and adds nothing;
+the run's model calls and tokens, the sum of its steps', counting what a
+Codex turn still running, or stopped before it settled, last recorded having
+reported; its gates; and what each published turn recorded,
 the step's accepted candidate, whether its author or a repair round made it,
 and each of its reviewer's verdicts: the Codex thread that holds a Codex atom's
 transcript, or the provider's id for a lite atom's last response, since a lite
@@ -52,6 +57,13 @@ recorded turn. `--json` gives the same as one document, with each step's output
 and each recorded turn's atom kind. It reads the store alone, and runs
 nothing: it needs no model, does not take the project's execution lock, and
 answers while a run holds it.
+
+`atomic runs list` lists the project's own runs, the newest first, each with
+the fields `atomic runs show` starts its document with (`run`, `workflow`,
+`status`, `error`, `layout`, `executor`) and `started_at`, when its first
+execution started (`null` before it has one). On a store several projects
+share, another project's runs are not listed. It reads the store alone, as
+`atomic runs show` does.
 
 ## Choose what to run and what to send
 
@@ -216,8 +228,8 @@ machine with no OS keyring, such as a headless server or a container, atomic
 refuses with an error rather than store the secret elsewhere; to keep it in a
 directory readable by you only (`$ATOMIC_HOME/credentials`, or
 `~/.config/atomic/credentials`), opt in with `ATOMIC_CREDENTIAL_STORE=file`.
-Credentialed decisions are available on Linux only for now (see
-[availability](availability.md)).
+Credentialed decisions are available on Linux and macOS (see
+[availability](availability.md)); on macOS the keyring is the login keychain.
 
 While a process runs the project's work, `atomic gates approve`, `reject` and
 `answer` send the decision, with your credential, to the `atomic-admin`
@@ -226,6 +238,15 @@ and that process records it and wakes the run. The credential goes only to
 the process holding the project's execution lock; with no such process, or
 if the connection fails before the decision is sent, they decide in their
 own. Either way it is the same decision, under the same `--command-id`.
+A process that stops, because its last run finished or it was signalled
+once, still answers every decision sent to it on a connection it holds: it
+takes no new connection, serves the open ones while decisions keep coming,
+for at most three seconds, then answers one still being carried out that
+whether it was recorded is not known (read the gate before deciding again),
+and one sent after that, for up to two seconds more, that nothing was done.
+With no connection open it stops at once; a second signal stops it at once
+too, answering nothing more. `atomic gates` reads your credential before it
+connects, so a decision is sent as soon as it has a connection.
 
 From Codex's terminal client, in the session opened in the project, type
 `!atomic gates approve <gate-id>`: a `!` command runs as you, outside the
@@ -310,6 +331,92 @@ compares a diagram committed in a doc with its source. Until the exporters
 arrive, keeping a committed diagram current is yours to check. See
 [diagrams with Mermaid](../guides/diagrams.md) for examples of each output.
 
+## One prompt with Codex
+
+```sh
+atomic exec "Add a test for the parser"
+atomic exec --json "Summarise the change" > events.jsonl
+atomic exec --sandbox read-only "Explain the build"
+```
+
+`atomic exec` is Codex's own non-interactive mode (`codex exec`), linked into
+atomic unmodified: everything after `exec` is Codex's command line, so
+`--json` there is Codex's JSONL event stream, not atomic's `--json`. Give
+`exec` first; with one of atomic's own flags before it, atomic refuses
+(`exec.after_flags`). Its output and exit codes are Codex's; a flag or
+setting atomic refuses exits 2 with the reason on stderr. At Codex's pinned
+revision it runs Codex's app-server inside the command, not attached to a
+running atomic's. Windows is refused.
+
+It works in the directory it is run in, or `--cd`, with or without a project
+manifest; its state is the project's, or the directory's outside one. It runs
+under **session permissions**:
+
+- **Writes** go only to the working directory and a temporary directory of the
+  session's own, which its commands' `TMPDIR` names and which is removed when
+  the session ends (one left by a session Codex stopped early is swept by a
+  later atomic command in the project). Inside the working directory `.git`,
+  `.codex`, `.agents` and `.aws` are read-only.
+  `--sandbox read-only` writes nothing.
+- **Reads** reach everything else except what every atom's commands are
+  denied: atomic's private state, its credential store and checkpoint keys,
+  your own atomic configuration, another atomic home's state, and the places
+  in your home directory that hold credentials, shell startup files and
+  history, and browser profiles. Codex's home is readable and never writable.
+- **No network** for commands, local sockets included, and **no approvals**:
+  a command the sandbox refuses fails, and nothing escalates it.
+- **Environment**: `PATH`, `SHELL`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+  `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP` and `TMP` from yours, the last three
+  replaced in a writable session by its temporary directory; `TZ` and glibc's
+  other locale categories (`LC_COLLATE`, `LC_MESSAGES`, `LC_MONETARY`,
+  `LC_NUMERIC`, `LC_TIME`, `LC_ADDRESS`, `LC_IDENTIFICATION`,
+  `LC_MEASUREMENT`, `LC_NAME`, `LC_PAPER`, `LC_TELEPHONE`) and no other
+  `LC_*`; and Codex's own (`TERM=dumb`, `NO_COLOR`, its pagers and its
+  `CODEX_*` session variables). Never one whose name holds `KEY`, `SECRET` or
+  `TOKEN`, or matches `ATOMIC_*`, `OPENAI_*`, `CODEX_*` (Codex's own aside),
+  `AWS_*`, `*_API_KEY`, `PG*` or `DATABASE_URL`. A session whose endpoint key
+  is kept in one of the variables commands get (`ATOMIC_MODEL_API_KEY_ENV`)
+  is refused.
+
+The model is atomic's configured endpoint and model (`ATOMIC_MODEL_BASE_URL`,
+`ATOMIC_MODEL`, `ATOMIC_MODEL_API_KEY_ENV`, or what atomic detects), never a
+provider or sign-in of `~/.codex`; a ChatGPT sign-in is refused for now.
+Nothing of the session is saved, so there is nothing to resume or fork. Codex
+keeps its state databases and logs in the project's private records. Codex's
+update check, plugins, hooks, apps and connectors, browser and computer use,
+image generation, web search, memories, analytics, feedback and metrics export
+are off. Codex reads
+the working directory's own instructions (`AGENTS.md`) as it would in
+`codex exec`.
+
+Codex's flags taken as they are: the prompt (or `-` for stdin), `review`,
+`--json`, `-m`/`--model`, `-C`/`--cd`, `-i`/`--image`, `--output-schema`,
+`-o`/`--output-last-message`, `--color`, `--skip-git-repo-check`,
+`--ephemeral`, `--ignore-user-config`, `--ignore-rules`, `--strict-config`,
+`--thread-source`, `-s`/`--sandbox` `read-only` or `workspace-write`, and `-c`
+for `model`, `model_reasoning_effort`, `model_reasoning_summary`,
+`model_verbosity`, `hide_agent_reasoning` and `show_raw_agent_reasoning`.
+Refused, before anything starts: `--dangerously-bypass-approvals-and-sandbox`
+(`--yolo`), `--sandbox danger-full-access`, `--approve-for-me`, `--add-dir`,
+`--dangerously-bypass-hook-trust`, `--trust`, `--oss`, `--local-provider`,
+`-p`/`--profile`, `--worktree`, `--cyber-access-program`, `resume`, `fork`,
+and any other `-c` setting. Before the session starts, atomic also checks the
+configuration Codex resolves from every layer it reads, the machine's managed
+configuration included, and refuses one whose file access, network,
+approvals, command environment, model provider or proxy rules differ from the
+above, that turns on a feature Codex does not have on by default or one
+atomic turns off (hooks among them), that names an MCP server, a `notify`
+program or a telemetry exporter (each runs outside the sandbox), or that keeps
+Codex's databases or logs outside the private records. It refuses, too, when
+Codex would run the commands on another machine (`CODEX_EXEC_SERVER_URL`, or
+an `environments.toml` in Codex's home), when Codex's home holds a sign-in of
+its own (`auth.json`), when `--cd` names a directory outside the project (or,
+outside a project, outside the directory atomic exec was run in), and when
+`PATH` holds a relative entry or one inside the working directory or the
+session's temporary directory, as written or as its longest existing part
+resolves, since Codex runs `git` from `PATH` outside the
+sandbox.
+
 ## Serve and attach
 
 ```sh
@@ -339,7 +446,10 @@ A stock Codex terminal client, or `codex exec --remote`, attached there lists
 the atoms' threads under `<step> · <run id>`, reads and follows their
 transcripts, and answers their approvals. Whoever takes the execution lock
 removes the link the previous holder left, and the link names that holder's
-server only while it runs. Another process that runs atoms without the lock,
+server only while it runs. A holder that stops on a signal, or as bare
+`atomic`'s client closes, removes the link, its server's socket and that
+server's own link as it stops, as described for the stop signals below; one that is killed
+leaves them, and the next holder removes the link. Another process that runs atoms without the lock,
 such as `atomic eval`, keeps its server under its own name,
 `app-server-<pid>-<n>.sock`, beside it.
 
@@ -350,6 +460,52 @@ protected access list that grants that user alone, as Codex's app-server
 requires, and refuses to start a server when a directory already there is
 any other way. The whole path to the socket must fit in 107 bytes, so a long
 `ATOMIC_HOME` is refused with that reason.
+
+A thread a client starts there itself, without atomic's key, such as the
+session bare `atomic` opens in Codex's terminal client or one a stock `codex
+--remote` starts, is configured by atomic as it configures an atom's thread,
+afresh each time one starts, from the same inputs; atomic decides its policy,
+whatever sandbox or approvals the request asks for:
+
+- it works in the directory the request names when that resolves to a
+  directory inside the project, and otherwise in the project's root;
+- its commands run sandboxed with workspace-write on that directory and on a
+  temporary directory of its own, with no network (no socket opens), and
+  cannot read what atoms' commands cannot: every project's private state under
+  the atomic home (the store, the console's links and records, Codex's records
+  of threads), atomic's credentials and keys, the credential places in the
+  home directory atoms are denied (`~/.ssh`, `~/.aws`, `~/.netrc`, the
+  browsers' profiles and the rest), the project's scratch directories, and the
+  files in the project's Codex home but its `tmp/`; a working directory a
+  denial could be moved out of, or a link a command could point, refuses the
+  thread, as for an atom;
+- it asks the person for approvals (`on-request`), and atomic decides them
+  first as it does an attended atom's: a person answers a command that asks
+  for nothing past the sandbox, which then runs in the sandbox; a command
+  that asks to run outside the sandbox or for more, a network approval and
+  every file change are refused before anyone is asked. Only what the person
+  runs themselves with `!` in the client runs outside the sandbox;
+- a later request cannot change what atomic gave it: `turn/start`,
+  `thread/settings/update` and `turn/settings/update` asking for another
+  approval policy, another reviewer of its approvals (Codex's automatic
+  reviewer, `approvalsReviewer: "auto_review"`), full access, the network,
+  another writable root or another working directory or workspace root are
+  refused, for an atom's thread too;
+- its commands get atomic's command environment: `HOME` at a path that does
+  not exist, no login shell and no shell snapshot;
+- from the request atomic takes the model (the project's when it names
+  none), its reasoning effort, service tier and personality, its base and
+  developer instructions, and whether it is ephemeral; a request naming a
+  model provider other than the project's endpoint is refused.
+
+Such threads are refused on Windows, and on a server an atom's turn started,
+which knows no project directory. `thread/fork` of any thread, and
+`thread/resume` of a thread that is not running, are refused on atomic's
+server: both would build the thread's configuration from Codex's own files
+rather than atomic's. Following a running thread with `thread/resume` works as
+before. A server an atom's turn started (as under `atomic run`) knows no
+project directory, and refuses sessions: a client attached to it can follow
+the atoms' threads but not start one of its own.
 
 A Codex atom's turn asks for approvals only when the atom declares
 `approvals: attended` (see [atom files](atom-files.md#configuration)), on
@@ -395,9 +551,25 @@ made there, and need atomic-admin's human credential.
 `http://127.0.0.1:7357/`, and names that URL once it has started. On a terminal
 it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see
 [opening the console](#opening-the-console)). Its [read API](#the-read-api)
-answers the project's records in the CLI's JSON. In **v0.3** its pages still
-show sample records, marked "Sample data", while the decisions in the browser
-and the screens on the project's own records are built.
+answers the project's records in the CLI's JSON. In **v0.3** its Decisions
+screen (`/decisions/`, `/decisions/history/`), its Overview (`/`) and its Runs
+screen (`/runs/`, and one run at `/runs/?run=<id>`, with its executions, its
+steps with what each step's calls used, its gates and its recorded turns) and
+its Timeline (`/timeline/?run=<id>`: the run's span, each step's and each
+turn's from its recorded start to its finish, each execution's start, and the
+steps a recovered execution reused from checkpoints, each drawn once, where
+the execution that ran it ran it; no link to a trace backend yet), its Work
+graph (`/graph/`: the items ready to claim, a search, and one item at
+`/graph/?item=<id>` with its body, acceptance criteria, its checks (its close
+policy and structured criteria), blockers, edges, handoffs and notes, and who
+holds its lease) and its Goals (`/goals/`, one goal
+at `/goals/?goal=<name>` with its limits left this period, its measure and
+last sample, its wakes, its work items and its feedback)
+show the project's own records; the Decisions screen its gates,
+questions and parked runs, read from that API in the tab that opened a link:
+for each gate its proposal digest, evidence digests, approvers, tier, deadline
+and resolution, all as text. Its other pages still show sample records, marked
+"Sample data", while their screens on the project's own records are built.
 
 | Flag | Effect |
 | --- | --- |
@@ -444,7 +616,22 @@ atomic serve: open the console with http://127.0.0.1:7357/open/<token> (it opens
 The token is 64 random hex digits, new each time, and opens one browser
 session once, within 10 minutes of being printed: opening the link with `GET`
 sets a session cookie (`HttpOnly`, `SameSite=Strict`, named
-`atomic-console-<port>`) and redirects to the console. Opening the same link
+`atomic-console-<port>`) and redirects to `/#k=<key>`: the session's page key,
+64 random hex digits, in the fragment of the address, which a browser sends to
+no server. The page moves the key into the tab's session storage, which only
+pages of the console's own origin, its port included, can read, and takes it
+out of the address bar (`history.replaceState`). The browser has already
+recorded the address, key and all, in its history, which `replaceState` does
+not change on disk or in a synced history; so the page at once exchanges that
+key for a new one, `POST /api/v0/session/key` (with the session's CSRF token,
+as every write), and the recorded key opens nothing from then on. Until that
+exchange, the key the address carried reads `GET /api/v0/session` and makes
+the exchange, and every other request with it gets 401; the page tries the
+exchange again before its next request if it failed. The page
+sends its key, in `X-Atomic-Key`, with every request to the API, and to no
+other address. So the
+session lasts in that tab, and in a tab duplicated from it, but a new tab
+opened at the console's address has none: open a new link there. Opening the same link
 again, a link older than 10 minutes, or any token atomic did not make, gets
 403, and so does a link followed from another site's page (`Sec-Fetch-Site`
 `cross-site` or `same-site`), which leaves the link unspent. Any other method,
@@ -464,8 +651,12 @@ atomic serve: the console's link is printed on a terminal only; run `atomic` in 
 Running bare `atomic` in the project from a terminal then gives a link to that
 console (see below).
 
-Every request under `/api/v0/` must carry the session cookie, or it gets 401
-with `{"error": {"kind": "console.no_session", …}}`, whatever the path. A
+Every request under `/api/v0/` must carry the session cookie and, in
+`X-Atomic-Key`, exactly once, the session's page key, compared in constant
+time, or it gets 401 with `{"error": {"kind": "console.no_session", …}}`,
+whatever the path: the cookie without the key, as another server on
+`127.0.0.1` would receive it, reads nothing, and neither does the key without
+the cookie. A
 request the browser marks as coming from another site (`Sec-Fetch-Site` other
 than `same-origin` or `none`) gets 403 (`console.cross_origin`). A `POST`, which
 changes something, must also carry `Origin: http://127.0.0.1:<port>` (or
@@ -490,13 +681,16 @@ them; see [availability](availability.md)), so there they can read and write
 the project's private state, where a link file can be left, as they can its
 store. A browser sends a cookie to every port of the host it was set for, so
 the session cookie also reaches another server you open in that browser at
-`127.0.0.1` on another port. And a browser keeps its cookies on disk, in its
+`127.0.0.1` on another port; without the page key, which that server never
+receives, it reads nothing from the API, but such a server can still learn
+that a console session is open. And a browser keeps its cookies on disk, in its
 profile. On Linux atoms' commands cannot read the profiles and caches of the
 browsers listed under [configuration](atom-files.md#configuration), but a
 browser not listed there, or a profile kept elsewhere, they can read, as
 they can on macOS, where their commands are not confined yet: while a
-session is open, a command that reads the cookie there and reaches the port
-can use it.
+session is open, a command that reads the cookie and the page key there (a
+browser can keep session storage on disk to restore a tab) and reaches the
+port can use them.
 
 #### The read API
 
@@ -505,11 +699,14 @@ in the JSON the matching `--json` command prints, made by the same code:
 
 | Request | The same as |
 | --- | --- |
-| `/api/v0/runs/<run-id>` | `atomic runs show <run-id> --json`, each step's `started_at` and `completed_at` included |
+| `/api/v0/runs`, `?limit=<n>` | `atomic runs list --json`, `--limit <n>` |
+| `/api/v0/runs/<run-id>` | `atomic runs show <run-id> --json`, each step's `started_at`, `completed_at` and `usage` included |
 | `/api/v0/gates`, `?all=true` | `atomic gates list --json`, `--all` |
 | `/api/v0/parks` | `atomic parks list --json` |
 | `/api/v0/graph/ready`, `?limit=<n>` | `atomic graph ready --json`, `--limit <n>` |
 | `/api/v0/graph/items/<id>` | `atomic graph show <id> --json` |
+| `/api/v0/graph/items/<id>/criteria` | `atomic graph criteria show <id> --json` |
+| `/api/v0/graph/items/<id>/policy` | `atomic graph policy show <id> --json` |
 | `/api/v0/graph/search?q=<phrase>`, `&status=<status>`, `&limit=<n>` | `atomic graph search <phrase> --json`, `--status`, `--limit` |
 | `/api/v0/goals` | `atomic goals list --json` |
 | `/api/v0/goals/<name>` | `atomic goals show <name> --json` |
@@ -529,8 +726,59 @@ can poll. The API reads the store as `atomic runs show` does: it takes no lock
 and runs nothing. `/api/v0` is the first version of the HTTP API that `atomic
 serve` gets for teams in v0.5, which adds to it.
 
-There is no endpoint yet for a list of runs, the project's atoms and workflows,
-or eval reports: no `--json` command prints them today.
+There is no endpoint yet for the project's atoms and workflows, or eval
+reports: no `--json` command prints them today.
+
+#### Deciding in the console
+
+While it lasts, a console session is as good as the operator's credential:
+whoever holds its cookie and its page key can decide gates and release parks
+as the operator, from this process, until the session lapses or atomic stops.
+That is why the browser's profile and cache, where it can keep both, are
+among the places atoms' commands are denied (see
+[configuration](atom-files.md#configuration)): a browser not listed there, or
+a profile kept elsewhere, is not covered.
+
+On the Decisions screen the operator approves or rejects a gate, with a
+comment, answers a question, and releases a parked run, optionally raising
+its token cap. Each goes through the same code as `atomic gates approve`,
+`reject` and `answer` and `atomic parks release`: the serving process loads
+the operator credential that `atomic gates enroll` kept for the account it
+runs as, and the decision is recorded under that operator (`local:<user>`),
+as the CLI records it, and wakes the run. The page sends:
+
+| Request | Body |
+| --- | --- |
+| `POST /api/v0/gates/<id>/approve`, `…/reject` | `command_id`, `proposal`, and optionally `comment` |
+| `POST /api/v0/gates/<id>/answer` | `command_id`, `proposal`, `answer`, and optionally `comment` |
+| `POST /api/v0/parks/<id>/release` | `command_id`, and optionally `scope`, `tokens`, `minutes`, `cost_usd` and `comment`, as `atomic parks release` takes them |
+
+Each needs the session, its page key, the console's own `Origin` and the
+session's CSRF token, as every write does. `proposal` is the digest the page
+showed: a gate whose proposal has changed refuses the decision with 409. The
+page makes one `command_id` per decision and keeps it while it retries, so a
+request sent twice decides once and answers with the same decision; a
+different decision under a used command id, or one on a gate already
+resolved or a park already released, gets 409. An answer that does not fit
+the question, an answer on an approval, an approval of a question, or a field
+the request does not take gets 400, and so does a release the command refuses
+(an allowance with no cap, a cap below zero, a park that names no allowance
+when a cap is given); a park that is not there, 404. A body larger than
+80 KiB gets 413, read only once the request has passed the session and write
+checks. The screen's panel stays on the item the person opened: one decided
+or expired meanwhile is said to be no longer waiting, with no controls, and
+the panel never moves to another by itself. An answer
+is 200 with `{"decided": <the decision>}`, or for a park
+`{"released": …, "command_id": …, "raised_nothing": …}`; a refusal is the
+command's error document.
+
+`GET /api/v0/session` also says whether this process can decide:
+`{"csrf": …, "decisions": {"available": true}}`, or `available: false` with a
+`reason`, where credentialed decisions are not kept (outside Linux) or no
+operator credential is enrolled here; it is found again at most every 30
+seconds for the page, and afresh for each decision. Then the screen shows its controls
+disabled with that reason, and every decision request gets 403
+(`console.decisions_unavailable`) before anything is read.
 
 Bare `atomic`, with no command, in a project is `atomic serve` with the console,
 on a shared store too, since it is the operator's own command on this machine
@@ -557,6 +805,87 @@ prints a link that opens that console once, and exits; otherwise it serves the
 console alone, at the default address or a free port, saying so and naming the
 process, with a link of its own. `atomic serve` itself is refused then, as
 below. Outside a project, bare `atomic` prints help.
+
+On Linux and macOS, when its standard input and standard output are both a
+terminal, bare `atomic` also opens Codex's terminal client, linked into atomic
+from Codex unforked, attached to the app-server at the project's link as
+`codex --remote unix://<state>/app-server.sock` would be. Anywhere else (piped,
+under a supervisor, on Windows) it serves as above, with no client; on a
+Windows console it first says `atomic: Codex's terminal client does not open
+on Windows yet; serving this project with no client`.
+
+- **All-in-one.** Holding the lock, it opens the client once the runtime runs,
+  on its own server, and says `atomic: opening Codex's terminal client on
+  this project's app-server; closing it stops this project's runtime`.
+  Closing the client stops the runtime as a signal does: no step starts,
+  running steps get up to 10 seconds to reach a checkpoint, the console's
+  record is removed, and the process exits, which releases the execution
+  lock; nothing hands the work to a background process, and unfinished runs
+  continue with the next `atomic serve` or `atomic runs resume`. A signal
+  stops it the same way, closing the client first. It exits 0 when the
+  person quit the client and the steps reached their checkpoints, and 1 when
+  the client stopped on an error or could not open (when the app-server did
+  not start, it warns and serves with no client). The client and the runtime
+  are one process, so suspending the client (Ctrl-Z) suspends the runtime
+  too, until it is resumed.
+- **Attached.** Refused the lock, it opens the client on the holder's server,
+  but only when that server answered at the link, after naming the holder's
+  console (or serving the console alone, which closing the client stops).
+  Closing the client then ends only this process: the holder, such as a
+  supervised `atomic serve`, goes on running its workflows.
+
+The client opens a new session in the directory atomic was started in, or the
+project's root when that is outside the project, as `codex` does in a
+directory, on the project's model; Codex asks once whether to trust the
+folder. The session is configured by atomic, not by the client (see [attach a
+Codex client](#attach-a-codex-client)): what it can read and write, and what it
+cannot, is what that section lists. The atoms' threads are in the client's
+session list (`/resume`), but none is opened for you, and the client does not
+steer one: it sends its own working directory, approval policy and sandbox
+with every turn, and atomic refuses a turn whose settings are not the ones it
+gave the thread, so a turn typed into an atom's thread is refused unless the
+client's settings happen to be that atom's own. One that has finished is not
+loaded again.
+
+The same holds for the session itself, whose approval policy atomic sets to
+`on-request`. Answering "no" when Codex asks whether to trust the folder, or
+picking another policy with `/approvals`, makes the client ask for another
+policy with every turn, and every turn is then refused with
+
+```text
+invalid thread settings override: invalid value for `approval_policy`: `UnlessTrusted` is not in the allowed set [OnRequest], which atomic gives this thread (set by <unspecified>)
+```
+
+(naming the policy asked for) until you choose the default preset in
+`/approvals`, which asks for `on-request`. A trusted project whose
+`.codex/config.toml` sets `approvals_reviewer = "auto_review"` has every turn
+refused the same way, naming `approvals_reviewer` and `AutoReview`.
+When the client closes it prints the session's token usage, and no hint to
+`codex resume`, which does not reach atomic's server.
+
+What the client records, its state databases, is in the project's private
+state, `codex-client/`; it writes no log of its own, its tracing being set to
+go nowhere, and its prompt history stays in the project's Codex home, as any
+Codex client's there would. While the client is open, whatever the process
+writes to standard error, atomic's own lines included, goes to
+`terminal-client-<pid>.log` in the project's private state, each line
+redacted, instead of drawing over the client: a line longer than 64 KiB is
+left out whole, and lines the file cannot take in time are left out and
+counted. When the client closes, or the process exits while it is open, the
+count of those lines and the last 20 of them are printed. A panic is written
+through atomic's redaction while the client is open too: Codex's client
+installs a panic hook of its own as it starts, and atomic puts its own back
+within 50 ms, and every 50 ms after, in one swap, whatever hook has taken its place.
+Before the runtime recovers any run, atomic checks what the client starts
+with (its arguments and the configuration it loads), so that an error there
+is said before anything runs rather than ending the process once it does.
+
+Codex's client makes two calls of its own. As it starts it fetches an
+announcement from `raw.githubusercontent.com`, through the machine's proxy
+settings, which no setting turns off; with no network it waits at most two
+seconds and opens without one. Each new session also asks the model for a
+title, a second model call on the project's endpoint that atomic does not yet
+count in its usage records.
 
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,
@@ -600,7 +929,11 @@ included, though not when atomic itself panics. A process that left atomic's
 descendants, as one that daemonizes outside its sandbox's process namespace
 does, is not found. Elsewhere than Linux, atomic kills each command's process
 group and exits without waiting, so a process that left the group may outlive
-it and its lock. Then it exits: `atomic serve` with status 1, `atomic run` and
+it and its lock. Before it exits, it stops the Codex app-servers it hosts (see
+[attach a Codex client](#attach-a-codex-client)), each with every task it
+started, giving each five seconds, and removes their sockets and the links to
+them, the project's `app-server.sock` among them; a client attached to one is
+disconnected, and a second signal exits without waiting for them. Then it exits: `atomic serve` with status 1, `atomic run` and
 `atomic runs resume` with status 130, leaving the run for `atomic runs resume`. Unfinished work stays recorded for the
 next `serve` or `runs resume`, and an interrupted command runs again only if it
 declares `effects.external` as `read-only` or `idempotent`; any other is parked

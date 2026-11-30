@@ -1,0 +1,1 @@
+atom-tools-applied|crates/atomic-core/src/runtime.rs|        native_tools: crate::codex::declared_tools(&atom.name, atom.atomic_tools(), native_tools)|        native_tools: Ok::<_, String>(native_tools) // CONTROL_OFF|-p atomic-agentic --test graph_work_loop -- an_atoms_tools_atomic_declaration_chooses_its_graph_tools

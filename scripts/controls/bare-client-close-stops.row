@@ -1,0 +1,1 @@
+bare-client-close-stops|crates/atomic/src/runs.rs|                    () = close.notified() => break None,|                    () = std::future::pending::<()>() => break None, // CONTROL_OFF: the runtime outlives its client|-p atomic-agentic --test codex_client -- bare_atomic_on_a_terminal_opens_codexs_client_on_its_own_app_server
