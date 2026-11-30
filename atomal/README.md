@@ -24,9 +24,15 @@ The dependencies are pinned exactly in `deno.json` and locked in `deno.lock`: `r
 `@std/assert`.
 
 ```sh
-deno task test      # every test under src/
-deno task check     # type-check src/
+deno task test      # the unit and reference-host tests under src/, spike/ and lint/
+deno task spike     # the ten spike tests, spike/test_NN_*.ts, with real worker processes (slow)
+deno task check     # type-check src/, spike/ and lint/
 ```
+
+The spike tests are named `test_NN_*.ts`, which Deno's default test pattern does not match, so
+`deno task test` never runs them and they run only through `deno task spike` (or by naming a file). A part
+that cannot run yet is registered as blocked: it is ignored and its reason is printed in its name.
+`ATOMAL_KILLS` and `ATOMAL_KILL_SEED` change the number of kills and the seed of spike test 1.
 
 Both run with `--cached-only`, so the packages must already be in the Deno cache (`deno install` once, with
 the network, fills it).
