@@ -449,6 +449,10 @@ async fn through_admin(
             .log();
         Ok(None)
     };
+    // The credential is read first: reading it can take a while (a
+    // keyring), and a connection open meanwhile may be one its server is
+    // already closing.
+    let (user, _, secret) = operator_secret(state)?;
     // Nothing is sent yet: whatever fails here, the decision is made in
     // this process, on the same path, with the same credential.
     // `scripts/controls/admin-client-falls-back.row` switches this off.
@@ -491,7 +495,6 @@ async fn through_admin(
             holder.map_or_else(|| "none".into(), |p| format!("pid {p}"))
         ));
     }
-    let (user, _, secret) = operator_secret(state)?;
     let mut arguments = serde_json::json!({
         "gate": found.id,
         "command_id": command_id_or_new(command_id.clone())?,

@@ -1,0 +1,1 @@
+admin-stop-accepting|crates/atomic-core/src/admin.rs|            () = shared.accepting.cancelled() => return,|            () = std::future::pending::<()>() => return, // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- admin::tests::a_stopping_server_takes_no_new_connection

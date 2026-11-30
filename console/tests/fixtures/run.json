@@ -1,0 +1,29 @@
+{
+  "run": "shown-1",
+  "workflow": "triage",
+  "status": "succeeded",
+  "error": null,
+  "layout": "atomic.pipeline.10",
+  "executor": "executor-1",
+  "input": {"text": "Export crashes on <b>accents</b>"},
+  "output": {"line": "P1: Export crashes on accents"},
+  "attempts": [
+    {"attempt": 1, "started_at": 1795046400000, "ran": 3, "replayed": 0},
+    {"attempt": 2, "started_at": 1795046460000, "ran": 2, "replayed": 3}
+  ],
+  "steps": [
+    {"position": 0, "name": "pin", "attempt": 1, "started_at": 1795046400100, "completed_at": 1795046400200, "output": null, "error": null,
+     "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "micro_usd": 0}},
+    {"position": 1, "name": "rank.turn", "attempt": 1, "started_at": 1795046401000, "completed_at": 1795046406000, "output": {"rank": 1}, "error": null,
+     "usage": {"calls": 1, "input_tokens": 120, "output_tokens": 30, "micro_usd": 150}},
+    {"position": 2, "name": "rank.publish", "attempt": 1, "started_at": 1795046406000, "completed_at": 1795046406100, "output": null, "error": null,
+     "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "micro_usd": 0}},
+    {"position": 3, "name": "summarize.turn", "attempt": 2, "started_at": 1795046461000, "completed_at": 1795046470000, "output": null, "error": "a <script> error",
+     "usage": {"calls": 1, "input_tokens": 80, "output_tokens": 20, "micro_usd": 100}},
+    {"position": 4, "name": "summarize.publish", "attempt": null, "started_at": null, "completed_at": null, "output": null, "error": null,
+     "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "micro_usd": 0}}
+  ],
+  "usage": {"calls": 2, "input_tokens": 200, "output_tokens": 50, "micro_usd": 250},
+  "gates": [],
+  "threads": [{"step": "rank.publish", "thread": "chatcmpl-1", "kind": "lite"}]
+}

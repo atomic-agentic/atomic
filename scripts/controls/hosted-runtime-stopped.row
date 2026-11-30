@@ -1,0 +1,1 @@
+hosted-runtime-stopped|crates/atomic-core/src/codex/app_server.rs|        let stop = self.stop.lock().expect("server stop").take();|        let stop = None::<oneshot::Sender<()>>; // CONTROL_OFF: the runtime is never asked to stop|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_stopped_server_leaves_no_task_or_socket_behind
