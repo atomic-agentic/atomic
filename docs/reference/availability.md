@@ -514,8 +514,11 @@ Codex's Linux sandbox helper, which the `atomic` binary provides, can deny
 them, so a process without it refuses the turn instead of running it. On macOS
 a turn's commands run under Seatbelt, and its tests show they read none of the
 places in your home where credentials are kept, through a link or not, nor any
-descriptor atomic was started with; that they cannot reach another turn's
-scratch is not yet tested there. A `workspace-write` turn writes a home of its
+descriptor atomic was started with. Native macOS tests cover both `read-only`
+and `workspace-write` turns. Commands in each can read the project file, but
+Seatbelt refuses reads of the project's private database, the credential file
+store and a file in another project's scratch. These turns run with network
+access restricted. A `workspace-write` turn writes a home of its
 own there too, and a tool that walks a full path down from `/`, such as
 `mkdir -p "$HOME/.cache"`, works. Two limits remain on macOS. A command a model
 runs can read the arguments and environment of your other processes; atomic
