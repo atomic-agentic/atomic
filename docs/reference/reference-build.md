@@ -1,17 +1,16 @@
 # Reference build
 
-The base commit for this release line is
-`7724ba06c0e183067aa82992b61e5a9adcf782e6`,
-`Merge pull request #344 from atomic-agentic/feat/macos-trial-controls`.
-The commit and subject come from the repository's Git history
-(`git show -s --format='%H%n%s' 7724ba06`).
+The v0.4 integration branch starts from the v0.3 release source at
+`2b5d375c`, which keeps the existing durable runtime and pins Codex at
+`b9760f85`. Earlier native renderer and fork runs used the older spike pin
+`782a2fb9`. Recheck the integrated tests on the release baseline.
 
 ## Toolchain and forks
 
 | Pin | Reference build | Source |
 | --- | --- | --- |
 | Rust | `1.95.0` with `clippy`, `rustfmt`, and `rust-src` | [rust-toolchain.toml](../../rust-toolchain.toml), [deps/codex.toml](../../deps/codex.toml) |
-| Codex | `https://github.com/atomic-agentic/codex`, branch `atomic`, rev `782a2fb919d709b4620842fe3caf6655e3949d81`, based on upstream tag `rust-v0.169.0` at `d32063f96c2dff1dc96af839b3952abb6acfeda4` | [deps/codex.toml](../../deps/codex.toml), [deps/forks.toml](../../deps/forks.toml), [Cargo.toml](../../Cargo.toml) |
+| Codex | `https://github.com/atomic-agentic/codex`, branch `atomic`, rev `b9760f85a446ba7bb08c43e1ba1cb8acc3135a1b`, based on upstream tag `rust-v0.169.0` at `d32063f96c2dff1dc96af839b3952abb6acfeda4` | [deps/codex.toml](../../deps/codex.toml), [deps/forks.toml](../../deps/forks.toml), [Cargo.toml](../../Cargo.toml) |
 | durare | `https://github.com/atomic-agentic/durare`, branch `atomic`, rev `51e19b5068f1ececcc9599d8bfc2a04157ff7f10`, based on upstream rev `0994da0d6425c575ad4192353399c0eb8085b68a` | [deps/forks.toml](../../deps/forks.toml), [Cargo.toml](../../Cargo.toml), [Cargo.lock](../../Cargo.lock) |
 
 | Other fork | Repository | Revision | Source |

@@ -1065,6 +1065,10 @@ pub(super) struct AtomHost {
     /// How a thread another client starts, without atomic's key, is
     /// configured.
     sessions: Sessions,
+    /// The threads a test lets be forked, which atomic otherwise refuses
+    /// (see `thread_reload_refused`).
+    #[cfg(test)]
+    forkable: Mutex<std::collections::HashSet<ThreadId>>,
 }
 
 impl AppServerHost for AtomHost {
@@ -1477,6 +1481,19 @@ impl Hosted {
         // echoes back stays off the disk, as it did before atoms ran here.
         // `scripts/controls/hosted-thread-store.row` switches this off.
         config.experimental_thread_store = in_memory_store(n);
+        // A test may keep a server's threads in Codex's local store instead,
+        // on disk in the server's home, to fork them after the server is gone.
+        #[cfg(test)]
+        {
+            let on_disk = ON_DISK
+                .lock()
+                .expect("homes kept on disk")
+                .iter()
+                .any(|kept| kept.as_path() == home);
+            if on_disk {
+                config.experimental_thread_store = ThreadStoreConfig::Local;
+            }
+        }
         let auth = server_auth(plan.endpoint, &config).await?;
         let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
             config.codex_self_exe.clone(),
@@ -1498,6 +1515,8 @@ impl Hosted {
             atoms: Mutex::new(std::collections::HashSet::new()),
             placed: Mutex::new(HashMap::new()),
             sessions,
+            #[cfg(test)]
+            forkable: Mutex::new(std::collections::HashSet::new()),
         });
         let options = AppServerRuntimeOptions {
             plugin_startup_tasks: PluginStartupTasks::Skip,
@@ -1864,6 +1883,11 @@ fn in_memory_store(n: u64) -> ThreadStoreConfig {
         id: format!("atomic-{}-{n}", std::process::id()),
     }
 }
+
+/// The homes whose servers a test has asked to keep their threads in Codex's
+/// local store, on disk, rather than in memory.
+#[cfg(test)]
+static ON_DISK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Remove the links, in `dir`, of servers that are gone: a link
 /// `app-server-<pid>-<n>.sock` of another process whose socket no longer

@@ -101,8 +101,8 @@ behind it. Honor blockers and, if a dependency is wrong, fix it and say why.
   private reads, credentials and I/O on the host. Use short transactions.
 - **Treat the spike as a reference.** Nothing in `atomal/` is promoted into
   the binary as it stands. Use its tests to verify the production contract.
-  In the new model the renderer recovers from its journal, not from durare;
-  durare is for the host's own fixed-order jobs.
+  The renderer restores its journal view through the host. Use the existing durable runtime
+  for workflow checkpoints and restart, and the existing graph store for claim authority.
 
 ### Existing runtime (Rust crates)
 
