@@ -42,6 +42,7 @@
   - [Eval case files](reference/eval-cases.md)
   - [Glossary](reference/glossary.md)
   - [Troubleshooting](reference/troubleshooting.md)
+  - [Reference build](reference/reference-build.md)
   - [Availability and delivery stages](reference/availability.md)
 - For contributors
   - [Developing atomic](development.md)
