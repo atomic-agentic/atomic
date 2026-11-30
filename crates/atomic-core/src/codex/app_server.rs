@@ -2800,18 +2800,16 @@ mod tests {
 
     /// A hosted server for a fresh Codex home, on `model`.
     async fn hosted(home: &Path, model: &FakeModel) -> Arc<Hosted> {
-        let endpoint = ModelEndpoint {
-            base_url: model.base_url(),
-            model: "synthetic".into(),
-            api_key_env: None,
-            sign_in: None,
-        };
+        hosted_at(home, &endpoint_of(model)).await
+    }
+
+    async fn hosted_at(home: &Path, endpoint: &ModelEndpoint) -> Arc<Hosted> {
         let paths = CodexPaths::without_helpers();
         Hosted::for_plan(ServerPlan {
             paths: &paths,
             codex_home: home,
             records: None,
-            endpoint: &endpoint,
+            endpoint,
             instructions: Arc::new(NoHostInstructions),
             socket_dir: home,
             guard: &StateGuard::NoProjectState,
@@ -5392,5 +5390,684 @@ mod tests {
                 .await
                 .expect("the server answers by the project's link");
         });
+    }
+
+    /// Where the fork tests keep a server's threads.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Store {
+        /// In memory, as the hosted server keeps them.
+        Memory,
+        /// In Codex's local store, on disk in the server's home.
+        Disk,
+    }
+
+    /// The developer instructions of the thread the fork tests fork.
+    const DEVELOPER_MARK: &str = "fork-probe developer instructions.";
+
+    /// How long a fork test waits for a turn, or for its model call.
+    const TURN_PATIENCE: Duration = Duration::from_secs(60);
+
+    /// The turns of the fork tests, by name.
+    const FORK_TURNS: &[&str] = &["one", "two", "stalled", "retry-one", "retry-two"];
+
+    fn prompt_of(turn: &str) -> String {
+        format!("fork-probe prompt {turn}.")
+    }
+
+    fn answer_of(turn: &str) -> String {
+        format!("fork-probe answer {turn}.")
+    }
+
+    /// What the fork tests' model answers a call: the answer of the turn
+    /// whose prompt comes last in it, and, for the stalled turn, nothing
+    /// until `gate` exists, which no test makes.
+    fn fork_model_reply(request: &Value, gate: &Path) -> Reply {
+        let sent = request.to_string();
+        let last = FORK_TURNS
+            .iter()
+            .filter_map(|turn| sent.rfind(&prompt_of(turn)).map(|at| (at, *turn)))
+            .max();
+        match last {
+            Some((_, "stalled")) => Reply::Gated {
+                file: gate.to_owned(),
+                reply: Box::new(Reply::Text(answer_of("stalled"))),
+            },
+            Some((_, turn)) => Reply::Text(answer_of(turn)),
+            None => Reply::Text("fork-probe answer to no prompt.".into()),
+        }
+    }
+
+    /// Run `turn` on an atom's thread to its end, as atomic runs a turn, and
+    /// return its id as `turn/start` answered it.
+    async fn run_source_turn(thread: &mut HostedThread, turn: &str) -> String {
+        thread
+            .await_idle(TURN_PATIENCE)
+            .await
+            .expect("the thread is idle");
+        let id = thread
+            .start_turn(&TurnSpec {
+                prompt: prompt_of(turn),
+                ..TurnSpec::default()
+            })
+            .await
+            .expect("turn/start");
+        let mut errors = Vec::new();
+        loop {
+            let event = tokio::time::timeout(TURN_PATIENCE, thread.next_event())
+                .await
+                .unwrap_or_else(|_| panic!("turn {turn} did not end: {errors:?}"))
+                .expect("the thread's next event");
+            match event.msg {
+                EventMsg::TurnComplete(done) => {
+                    assert_eq!(done.turn_id, id, "turn {turn}'s id where it ends");
+                    assert_eq!(
+                        done.last_agent_message,
+                        Some(answer_of(turn)),
+                        "turn {turn}'s answer: {errors:?}"
+                    );
+                    return id;
+                }
+                EventMsg::TurnAborted(_) => panic!("turn {turn} was aborted: {errors:?}"),
+                EventMsg::Error(error) => errors.push(error.message),
+                _ => {}
+            }
+        }
+    }
+
+    /// Run `turn` on `thread`, a thread atomic did not start (a fork), on
+    /// `server` through `client`, to its end: its id and its answer.
+    async fn run_turn_on(
+        server: &Arc<Hosted>,
+        client: &Client,
+        thread: &str,
+        turn: &str,
+    ) -> (String, Option<String>) {
+        let thread_id = ThreadId::from_string(thread).expect("the thread's id");
+        let (events, mut received) = mpsc::unbounded_channel();
+        server.host.threads.lock().expect("hosted threads").insert(
+            thread_id,
+            ThreadHooks {
+                events: Some(events),
+                attended: false,
+                calls: HashMap::new(),
+                roots: Vec::new(),
+            },
+        );
+        let started = client
+            .request(
+                "turn/start",
+                json!({
+                    "threadId": thread,
+                    "input": [{ "type": "text", "text": prompt_of(turn) }],
+                }),
+            )
+            .await
+            .expect("turn/start on the fork");
+        let id = started["turn"]["id"]
+            .as_str()
+            .expect("the turn's id")
+            .to_owned();
+        let mut errors = Vec::new();
+        let answer = loop {
+            let event: Event = tokio::time::timeout(TURN_PATIENCE, received.recv())
+                .await
+                .unwrap_or_else(|_| panic!("turn {turn} did not end: {errors:?}"))
+                .expect("the fork's events");
+            match event.msg {
+                EventMsg::TurnComplete(done) => {
+                    assert_eq!(done.turn_id, id, "turn {turn}'s id where it ends");
+                    break done.last_agent_message;
+                }
+                EventMsg::TurnAborted(_) => panic!("turn {turn} was aborted: {errors:?}"),
+                EventMsg::Error(error) => errors.push(error.message),
+                _ => {}
+            }
+        };
+        server
+            .host
+            .threads
+            .lock()
+            .expect("hosted threads")
+            .remove(&thread_id);
+        (id, answer)
+    }
+
+    /// Fork `source` on `server`, through `client`, with its history through
+    /// the turn `last_turn_id` (`thread/fork` with `lastTurnId`), letting
+    /// this one thread be forked: the fork's id, or why it was refused.
+    async fn fork_at(
+        server: &Arc<Hosted>,
+        client: &Client,
+        source: &str,
+        last_turn_id: &str,
+        cwd: Option<&Path>,
+    ) -> anyhow::Result<String> {
+        let source_id = ThreadId::from_string(source).context("the source's id")?;
+        server
+            .host
+            .forkable
+            .lock()
+            .expect("forkable threads")
+            .insert(source_id);
+        let mut params =
+            json!({ "threadId": source, "lastTurnId": last_turn_id, "model": "synthetic" });
+        if let Some(cwd) = cwd {
+            params["cwd"] = json!(cwd);
+        }
+        let forked = client.request("thread/fork", params).await?;
+        if let Some(cwd) = cwd {
+            assert_eq!(
+                forked["cwd"],
+                json!(cwd),
+                "the fork uses the restored worktree"
+            );
+        }
+        let id = forked["thread"]["id"]
+            .as_str()
+            .context("thread/fork answered with no thread id")?;
+        let fork_id = ThreadId::from_string(id).context("the fork's id")?;
+        assert_ne!(fork_id, source_id, "a fork receives its own thread id");
+        assert_eq!(
+            forked["thread"]["forkedFromId"].as_str(),
+            Some(source),
+            "a fork records its source thread"
+        );
+        Ok(id.to_owned())
+    }
+
+    /// The ids of the turns `thread/read` gives for `thread`, and its whole
+    /// reply as text.
+    async fn turns_of(client: &Client, thread: &str) -> (Vec<String>, String) {
+        let read = client
+            .request(
+                "thread/read",
+                json!({ "threadId": thread, "includeTurns": true }),
+            )
+            .await
+            .expect("thread/read");
+        let ids = read["thread"]["turns"]
+            .as_array()
+            .expect("thread/read returned turns")
+            .iter()
+            .map(|turn| turn["id"].as_str().expect("a turn's id").to_owned())
+            .collect();
+        (ids, read.to_string())
+    }
+
+    /// The first model call, from call `from` on, that carries `turn`'s
+    /// prompt.
+    fn call_of(model: &FakeModel, from: usize, turn: &str) -> Option<Value> {
+        model
+            .requests()
+            .into_iter()
+            .skip(from)
+            .find(|call| call.to_string().contains(&prompt_of(turn)))
+    }
+
+    /// Check the fixture transcript carried by the model call. The public fork's
+    /// policy remains server-built, and these assertions cover its history.
+    fn assert_fork_transcript(call: &Value, completed: &[&str], retry: &str) {
+        assert!(call["input"].is_array(), "model call input");
+        let transcript = call["input"].to_string();
+        let expected: Vec<_> = completed
+            .iter()
+            .flat_map(|turn| [prompt_of(turn), answer_of(turn)])
+            .chain(std::iter::once(prompt_of(retry)))
+            .collect();
+        for turn in FORK_TURNS {
+            for marker in [prompt_of(turn), answer_of(turn)] {
+                assert_eq!(
+                    transcript.matches(&marker).count(),
+                    usize::from(expected.contains(&marker)),
+                    "occurrences of {marker:?} in model input"
+                );
+            }
+        }
+        let positions: Vec<_> = expected
+            .iter()
+            .map(|marker| transcript.find(marker).expect("the recorded turn marker"))
+            .collect();
+        assert!(
+            positions.windows(2).all(|items| items[0] < items[1]),
+            "model sees the recorded history in order"
+        );
+        assert_eq!(
+            transcript.matches(DEVELOPER_MARK).count(),
+            1,
+            "recorded developer instructions are inherited once"
+        );
+        assert!(!transcript.contains("turn_aborted"));
+    }
+
+    /// Stop the hosted runtime with the turn still in flight.
+    async fn lose(server: &Hosted) {
+        assert!(server.stop(TURN_PATIENCE).await, "the server stopped");
+    }
+
+    /// Two turns of an atom's thread run, each id kept; the thread is forked
+    /// at the first, as a turn to be run again would be, and a turn on the
+    /// fork runs; then a turn is left midway and the thread is forked at the
+    /// last turn that completed. Each fork, and the model call of its turn,
+    /// carries the turns before the fork and nothing after.
+    async fn fork_at_a_recorded_turn(store: Store) {
+        let home = scratch(match store {
+            Store::Memory => "fork-memory",
+            Store::Disk => "fork-disk",
+        });
+        if store == Store::Disk {
+            ON_DISK
+                .lock()
+                .expect("homes kept on disk")
+                .push(home.clone());
+        }
+        let gate = home.join("never");
+        let reply = move |request: &Value| fork_model_reply(request, &gate);
+        let model = FakeModel::respond(reply).await.expect("fake model");
+        let server = hosted(&home, &model).await;
+        let endpoint = endpoint_of(&model);
+        let mut config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+            .await
+            .expect("a thread's configuration");
+        // As `converse_async` keeps an atom's thread.
+        config.developer_instructions = Some(DEVELOPER_MARK.to_owned());
+        config.ephemeral = false;
+        config.thread_unload_delay = Duration::ZERO;
+        let mut source = server
+            .start_thread(config, None, None, false, &[])
+            .await
+            .expect("an atom's thread");
+        let source_id = source.id.clone();
+        // Two turns, each id kept as `turn/start` answers it.
+        let one = run_source_turn(&mut source, "one").await;
+        let two = run_source_turn(&mut source, "two").await;
+        eprintln!("fork-probe: {store:?}: thread {source_id}, turn one {one}, turn two {two}");
+        assert_ne!(one, two, "each turn has an id of its own");
+        assert_eq!(model.calls(), 2, "one model call per completed turn");
+
+        // A fork at turn one, and a turn on it.
+        let client = Client::connect(&server.socket, Answers::Refuse)
+            .await
+            .expect("a client");
+        let calls = model.calls();
+        let fork = fork_at(&server, &client, &source_id, &one, None)
+            .await
+            .expect("a fork at turn one");
+        let (retry, answer) = run_turn_on(&server, &client, &fork, "retry-one").await;
+        assert_eq!(answer, Some(answer_of("retry-one")));
+        assert_eq!(model.calls() - calls, 1, "one model call on the fork");
+        let call = call_of(&model, calls, "retry-one").expect("model call on the first fork");
+        assert_fork_transcript(&call, &["one"], "retry-one");
+        let (turns, read) = turns_of(&client, &fork).await;
+        assert_eq!(
+            turns,
+            [one.clone(), retry],
+            "the first fork retains only turn one and its retry"
+        );
+        assert!(read.contains(&prompt_of("one")) && read.contains(&answer_of("one")));
+        assert!(!read.contains(&prompt_of("two")) && !read.contains(&answer_of("two")));
+
+        // A turn left midway: its model call never answers.
+        let calls = model.calls();
+        source
+            .await_idle(TURN_PATIENCE)
+            .await
+            .expect("the thread is idle");
+        let stalled = source
+            .start_turn(&TurnSpec {
+                prompt: prompt_of("stalled"),
+                ..TurnSpec::default()
+            })
+            .await
+            .expect("turn/start");
+        let until = std::time::Instant::now() + TURN_PATIENCE;
+        while call_of(&model, calls, "stalled").is_none() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the stalled turn calls the model"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        eprintln!("fork-probe: {store:?}: turn {stalled} waits on the model");
+        let resumed = match store {
+            // Interrupted, its server still running.
+            Store::Memory => {
+                source.interrupt().await.expect("interrupt the turn");
+                loop {
+                    let event = tokio::time::timeout(TURN_PATIENCE, source.next_event())
+                        .await
+                        .expect("the stalled turn stops")
+                        .expect("the thread's next event");
+                    match event.msg {
+                        EventMsg::TurnAborted(aborted) => {
+                            eprintln!("fork-probe: {store:?}: {:?} aborted", aborted.turn_id);
+                            break;
+                        }
+                        EventMsg::TurnComplete(_) => panic!("the stalled turn completed"),
+                        _ => {}
+                    }
+                }
+                Arc::clone(&server)
+            }
+            // Its server lost with the model call in flight, and a server
+            // started afresh on the same home.
+            Store::Disk => {
+                source
+                    .thread
+                    .flush_rollout()
+                    .await
+                    .expect("persist the in-progress fork boundary");
+                lose(&server).await;
+                hosted(&home, &model).await
+            }
+        };
+        let client = Client::connect(&resumed.socket, Answers::Refuse)
+            .await
+            .expect("a client");
+        if store == Store::Disk {
+            let refused = fork_at(&resumed, &client, &source_id, &stalled, None)
+                .await
+                .expect_err("an in-progress turn cannot be a fork boundary");
+            let expected = format!("lastTurnId '{stalled}' identifies an in-progress turn");
+            assert!(format!("{refused:#}").contains(&expected), "{refused:#}");
+        }
+        let calls = model.calls();
+        let fork = fork_at(&resumed, &client, &source_id, &two, None)
+            .await
+            .expect("a fork at turn two");
+        let (retry, answer) = run_turn_on(&resumed, &client, &fork, "retry-two").await;
+        assert_eq!(answer, Some(answer_of("retry-two")));
+        assert_eq!(
+            model.calls() - calls,
+            1,
+            "one model call on the second fork"
+        );
+        let call = call_of(&model, calls, "retry-two").expect("model call on the second fork");
+        assert_fork_transcript(&call, &["one", "two"], "retry-two");
+        let (turns, read) = turns_of(&client, &fork).await;
+        assert_eq!(
+            turns,
+            [one, two.clone(), retry],
+            "the second fork retains both completed turns"
+        );
+        assert!(read.contains(&prompt_of("two")) && read.contains(&answer_of("two")));
+        assert!(!read.contains(&prompt_of("stalled")) && !read.contains(&answer_of("stalled")));
+
+        // Kept in memory, a thread is gone with its server: a server started
+        // afresh has nothing to fork.
+        if store == Store::Memory {
+            lose(&resumed).await;
+            let fresh = hosted(&home, &model).await;
+            let client = Client::connect(&fresh.socket, Answers::Refuse)
+                .await
+                .expect("a client");
+            let lost = fork_at(&fresh, &client, &source_id, &two, None)
+                .await
+                .expect_err("an in-memory thread is gone with its server");
+            let expected = format!("no rollout found for thread id {source_id}");
+            assert!(format!("{lost:#}").contains(&expected), "{lost:#}");
+        }
+    }
+
+    #[cfg(unix)]
+    struct ForkHolder(std::process::Child);
+
+    #[cfg(unix)]
+    impl Drop for ForkHolder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    fn fork_worktrees(root: &Path) -> crate::worktree::Worktrees {
+        let repo = crate::git::Git::find()
+            .expect("git")
+            .repo(root.join("source.git"));
+        crate::worktree::Worktrees::new(repo, root.join("worktrees"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "started by the process-loss fork test"]
+    fn recorded_turn_fork_holder() {
+        crate::testing::on_codex_runtime(async {
+            let root =
+                PathBuf::from(std::env::var_os("ATOMIC_TEST_FORK_ROOT").expect("fixture root"));
+            let base = std::env::var("ATOMIC_TEST_FORK_BASE").expect("fixture base");
+            let endpoint = ModelEndpoint {
+                base_url: std::env::var("ATOMIC_TEST_FORK_MODEL").expect("local model endpoint"),
+                model: "synthetic".into(),
+                api_key_env: None,
+                sign_in: None,
+            };
+            let home = root.join("codex");
+            ON_DISK
+                .lock()
+                .expect("homes kept on disk")
+                .push(home.clone());
+            let worktrees = fork_worktrees(&root);
+            let tree = worktrees
+                .prepare("fork", "turn", &base)
+                .expect("initial worktree");
+
+            let server = hosted_at(&home, &endpoint).await;
+            let mut config = new_config(
+                &endpoint,
+                &home,
+                &tree.path,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("a thread's configuration");
+            config.developer_instructions = Some(DEVELOPER_MARK.to_owned());
+            config.ephemeral = false;
+            config.thread_unload_delay = Duration::ZERO;
+            let mut source = server
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("an atom's thread");
+            let turn = run_source_turn(&mut source, "one").await;
+            source
+                .thread
+                .flush_rollout()
+                .await
+                .expect("flush completed turn");
+            std::fs::write(tree.path.join("tracked.txt"), "completed edit\n")
+                .expect("write the completed edit");
+            let commit = worktrees
+                .commit(&tree, "Recorded turn", &crate::git::Signature::default())
+                .expect("completed turn commit");
+            let checkpoint = serde_json::to_vec(&(&source.id, &turn, &commit.commit))
+                .expect("encode the completed turn checkpoint");
+            std::fs::write(root.join("checkpoint.json"), checkpoint).expect("record checkpoint");
+
+            source
+                .await_idle(TURN_PATIENCE)
+                .await
+                .expect("thread is idle");
+            source
+                .start_turn(&TurnSpec {
+                    prompt: prompt_of("stalled"),
+                    ..TurnSpec::default()
+                })
+                .await
+                .expect("stalled turn starts");
+            std::fs::write(tree.path.join("tracked.txt"), "partial edit\n")
+                .expect("write the incomplete edit");
+            std::fs::write(tree.path.join("untracked.txt"), "unfinished\n")
+                .expect("write the incomplete file");
+            std::fs::write(root.join("stalled"), []).expect("mark the partial worktree");
+            std::future::pending::<()>().await;
+        });
+    }
+
+    /// A process kill leaves behind the completed turn and worktree checkpoint.
+    /// The test-only public fork validates stored history and working directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_thread_is_forked_at_a_recorded_turn_after_a_process_kill() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+
+        crate::testing::on_codex_runtime(async {
+            let scratch = tempfile::tempdir().expect("isolated fixture directory");
+            let root = std::fs::canonicalize(scratch.path()).expect("resolved fixture directory");
+            let repo = crate::git::Git::find()
+                .expect("git")
+                .init_bare(&root.join("source.git"))
+                .expect("test repository");
+            let output = repo.run(&["mktree"], Some(Vec::new())).expect("base tree");
+            let tree = std::str::from_utf8(&output)
+                .expect("base tree id")
+                .trim_end();
+            let output = repo
+                .run(
+                    &[
+                        "-c",
+                        "user.name=Atomic",
+                        "-c",
+                        "user.email=atomic@localhost",
+                        "commit-tree",
+                        "--no-gpg-sign",
+                        "-m",
+                        "Base",
+                        tree,
+                    ],
+                    None,
+                )
+                .expect("base commit");
+            let base = std::str::from_utf8(&output)
+                .expect("base commit id")
+                .trim_end();
+            repo.create_ref("refs/heads/main", base).expect("base ref");
+
+            let gate = root.join("never");
+            let model = FakeModel::respond(move |request| fork_model_reply(request, &gate))
+                .await
+                .expect("fake model");
+            let mut holder = ForkHolder(
+                Command::new(std::env::current_exe().expect("test binary"))
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "codex::app_server::tests::recorded_turn_fork_holder",
+                        "--nocapture",
+                    ])
+                    .env("ATOMIC_TEST_FORK_ROOT", &root)
+                    .env("ATOMIC_TEST_FORK_BASE", base)
+                    .env("ATOMIC_TEST_FORK_MODEL", model.base_url())
+                    .env_remove("ATOMIC_FAILPOINT")
+                    .env_remove("ATOMIC_FAILPOINT_LOG")
+                    .env_remove("ATOMIC_FAILPOINT_PANIC")
+                    .stdin(Stdio::null())
+                    .spawn()
+                    .expect("launch the holder"),
+            );
+
+            tokio::time::timeout(TURN_PATIENCE, async {
+                loop {
+                    assert!(
+                        holder.0.try_wait().expect("holder status").is_none(),
+                        "the holder exited before reaching the incomplete turn"
+                    );
+                    let dirty = root
+                        .join("stalled")
+                        .try_exists()
+                        .expect("inspect crash marker");
+                    if dirty && call_of(&model, 1, "stalled").is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("holder stalled in the model");
+            assert_eq!(model.calls(), 2, "completed call and in-flight call");
+
+            holder.0.kill().expect("kill the holder");
+            let killed = holder.0.wait().expect("reap the holder");
+            assert_eq!(killed.signal(), Some(libc::SIGKILL));
+
+            let bytes = std::fs::read(root.join("checkpoint.json")).expect("completed checkpoint");
+            let (source, turn, commit): (String, String, String) =
+                serde_json::from_slice(&bytes).expect("decode completed checkpoint");
+            let worktrees = fork_worktrees(&root);
+            let path = worktrees.path("fork", "turn");
+            assert_eq!(
+                std::fs::read_to_string(path.join("tracked.txt")).expect("dirty edit"),
+                "partial edit\n"
+            );
+            assert!(
+                path.join("untracked.txt")
+                    .try_exists()
+                    .expect("inspect dirty file")
+            );
+            let tree = worktrees
+                .prepare("fork", "turn", &commit)
+                .expect("restore checkpoint worktree");
+            let worktree = crate::git::Git::find()
+                .expect("git")
+                .discover(&tree.path)
+                .expect("restored repository");
+            assert_eq!(
+                worktree.resolve_commit("HEAD").expect("restored commit"),
+                commit
+            );
+            assert_eq!(
+                std::fs::read_to_string(tree.path.join("tracked.txt")).expect("restored file"),
+                "completed edit\n"
+            );
+            assert!(
+                worktree
+                    .run(&["status", "--porcelain=v1", "--untracked-files=all"], None)
+                    .expect("restored worktree status")
+                    .is_empty()
+            );
+
+            let home = root.join("codex");
+            ON_DISK
+                .lock()
+                .expect("homes kept on disk")
+                .push(home.clone());
+            let server = hosted(&home, &model).await;
+            let client = Client::connect(&server.socket, Answers::Refuse)
+                .await
+                .expect("a client");
+            let fork = fork_at(&server, &client, &source, &turn, Some(&tree.path))
+                .await
+                .expect("fork through the durable turn");
+            let (retry, answer) = run_turn_on(&server, &client, &fork, "retry-one").await;
+            assert_eq!(answer, Some(answer_of("retry-one")));
+            assert_eq!(model.calls(), 3, "the checkpointed call was not repeated");
+            let call = call_of(&model, 2, "retry-one").expect("recovered model call");
+            assert_fork_transcript(&call, &["one"], "retry-one");
+            let (turns, read) = turns_of(&client, &fork).await;
+            assert_eq!(
+                turns,
+                [turn, retry],
+                "only the completed turn and the retry survived"
+            );
+            assert!(!read.contains(&prompt_of("stalled")) && !read.contains(&answer_of("stalled")));
+            lose(&server).await;
+        });
+    }
+
+    /// An atom's thread on the hosted server, its threads kept in memory, is
+    /// forked at a recorded turn: the fork holds that turn and those before
+    /// it and nothing after, and so does the model call of a turn on it; a
+    /// fork at the last completed turn holds nothing of a turn interrupted
+    /// midway. Once the server is gone, nothing is left to fork.
+    #[test]
+    fn a_thread_forked_at_a_recorded_turn_holds_only_what_came_before() {
+        crate::testing::on_codex_runtime(fork_at_a_recorded_turn(Store::Memory));
+    }
+
+    /// The same with the threads written to Codex's local store: its server
+    /// stops with the model call in flight, and a server started afresh on
+    /// the same home forks the thread at the last completed turn.
+    #[test]
+    fn a_thread_written_down_is_forked_at_a_recorded_turn_by_a_new_server() {
+        crate::testing::on_codex_runtime(fork_at_a_recorded_turn(Store::Disk));
     }
 }
