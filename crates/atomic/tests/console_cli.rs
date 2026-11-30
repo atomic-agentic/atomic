@@ -3253,3 +3253,327 @@ fn a_console_without_an_enrolled_operator_decides_nothing() {
     }
     serve.stop();
 }
+
+/// The variables that tell [`resumed_run_child`] where the store is and
+/// what to do there.
+const CHILD_STORE: &str = "ATOMIC_TEST_CONSOLE_CHILD_STORE";
+
+/// The run a process is killed in, and its first step's model call, as
+/// atomic's meter names a call: `<run>:<step position>:<call>`.
+const RESUMED: &str = "console-resumed";
+
+/// A workflow of two steps, each execution of it recorded as atomic's own
+/// workflows record theirs; the first step makes one metered model call,
+/// which a replay of its checkpoint does not make again.
+fn resumed_workflow(rt: &mut atomic_durable::Durare) {
+    use atomic_durable::usage::{Caps, Charge, Request, Scope, Settlement};
+    use atomic_durable::{DurableRuntime, DurareContext, WorkflowContext};
+    let ledger = rt.ledger();
+    rt.register("resumed", move |ctx: DurareContext, (): ()| {
+        let ledger = ledger.clone();
+        async move {
+            // As atomic's own workflows do, each execution says it began.
+            atomic_durable::history::begin(&ctx).await?;
+            let one: i64 = ctx
+                .step("one", move |_| async move {
+                    let bound = Charge {
+                        tokens: 100,
+                        millis: 1000,
+                        micro_usd: 0,
+                    };
+                    let admitted = ledger
+                        .admit(Request {
+                            id: format!("{RESUMED}:0:0"),
+                            run: RESUMED.into(),
+                            model: "fixture-model".into(),
+                            chain: vec![Scope::run(
+                                RESUMED,
+                                Caps {
+                                    tokens: 1000,
+                                    millis: 600_000,
+                                    micro_usd: None,
+                                },
+                            )],
+                            reserve: bound,
+                            maximum: bound,
+                            turn: false,
+                            longest: None,
+                        })
+                        .await
+                        .map_err(|e| atomic_durable::DurableError::Failed(e.to_string()))?;
+                    let atomic_durable::usage::Admission::Admitted {
+                        request, attempt, ..
+                    } = admitted
+                    else {
+                        panic!("the call was refused: {admitted:?}");
+                    };
+                    ledger
+                        .settle(
+                            &request,
+                            attempt,
+                            Settlement::Reported {
+                                input_tokens: 12,
+                                output_tokens: 5,
+                                millis: 3,
+                                micro_usd: 0,
+                            },
+                        )
+                        .await
+                        .map_err(|e| atomic_durable::DurableError::Failed(e.to_string()))?;
+                    Ok(1)
+                })
+                .await?;
+            let two: i64 = ctx.step("two", |_| async { Ok(2) }).await?;
+            Ok(serde_json::json!([one, two]))
+        }
+    });
+}
+
+/// Not a test on its own: a process [`a_killed_and_resumed_run_shows_in_the_console_as_runs_show_prints_it`]
+/// starts the run in and kills at a failpoint.
+#[test]
+#[ignore = "run by a console test in a child process"]
+fn resumed_run_child() {
+    let Ok(store) = std::env::var(CHILD_STORE) else {
+        return;
+    };
+    atomic_core::testing::on_codex_runtime(async move {
+        use atomic_durable::{DurableRuntime, Durare};
+        let mut rt = Durare::sqlite(Path::new(&store)).await.expect("the store");
+        resumed_workflow(&mut rt);
+        rt.launch().await.expect("launched");
+        rt.start("resumed", RESUMED, ()).await.expect("started");
+        let _: serde_json::Value = rt.result(RESUMED).await.expect("its result");
+        panic!("the failpoint did not kill this process");
+    });
+}
+
+// The console is opened from a terminal, which only Unix gives here.
+#[cfg(unix)]
+#[test]
+fn a_killed_and_resumed_run_shows_in_the_console_as_runs_show_prints_it() {
+    let dir = scratch("resumed");
+    let project = dir.join("project");
+    let private = private_dir(&dir, &project);
+    std::fs::create_dir_all(&private).expect("the private state");
+    let database = private.join("atomic.db");
+    // A process that runs the first step, checkpoints it and is killed.
+    let killed = Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["--exact", "resumed_run_child", "--ignored", "--nocapture"])
+        .env(CHILD_STORE, &database)
+        .env("ATOMIC_FAILPOINT", "checkpoint:after:one")
+        .stdin(Stdio::null())
+        .output()
+        .expect("the child");
+    assert!(
+        !killed.status.success(),
+        "the child was not killed: {}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
+    // Another process recovers it: the first step from its checkpoint, the
+    // second run anew.
+    let state_id = private
+        .file_name()
+        .expect("a project id")
+        .to_string_lossy()
+        .into_owned();
+    let store = database.clone();
+    atomic_core::testing::on_codex_runtime(async move {
+        use atomic_durable::{DurableRuntime, Durare};
+        let database = store;
+        let mut rt = Durare::sqlite(&database).await.expect("the store");
+        resumed_workflow(&mut rt);
+        rt.launch().await.expect("launched");
+        rt.recover().await.expect("recovered");
+        let done: serde_json::Value = rt.result(RESUMED).await.expect("its result");
+        assert_eq!(done, serde_json::json!([1, 2]));
+        rt.shutdown(Duration::from_secs(5)).await.expect("stopped");
+        // This project's store takes in the runs recorded for no project,
+        // as atomic's own first open does.
+        Durare::open(
+            &atomic_durable::Database::Sqlite(database.clone()),
+            None,
+            atomic_app::pipeline::LAYOUT_VERSION,
+            &format!("notes/{state_id}"),
+        )
+        .await
+        .expect("this project's store");
+    });
+    let printed = finished(command(
+        &dir,
+        &project,
+        &["--json", "runs", "show", RESUMED],
+    ));
+    assert!(printed.status.success(), "{}", text(&printed));
+    let printed: serde_json::Value = serde_json::from_slice(&printed.stdout).expect("JSON");
+
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(private.join("runtime.lock"))
+        .expect("the lock file");
+    lock.try_lock().expect("the execution lock");
+    let mut bare = Running::on_a_terminal(command(&dir, &project, &[]));
+    let addr = bare.console("serving the console only, without executing runs, at http://");
+    let (_, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &link);
+    let (status, _, shown) = api_get(&browser, &format!("/api/v0/runs/{RESUMED}"));
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown, printed, "the console and atomic runs show --json");
+    bare.stop();
+    drop(lock);
+
+    // What they both show: two executions, the first step from the killed
+    // one's checkpoint and the second from the resume, and the first step's
+    // call, made once.
+    let attempts = shown["attempts"].as_array().expect("executions");
+    assert_eq!(attempts.len(), 2, "{shown}");
+    assert_eq!(attempts[0]["ran"], 1, "{shown}");
+    assert_eq!(attempts[1]["replayed"], 1, "{shown}");
+    assert_eq!(attempts[1]["ran"], 1, "{shown}");
+    let steps: Vec<(&str, i64)> = shown["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().expect("a name"),
+                s["attempt"].as_i64().expect("an execution"),
+            )
+        })
+        .collect();
+    assert_eq!(steps, [("one", 1), ("two", 2)], "{shown}");
+    assert_eq!(
+        shown["steps"][0]["usage"],
+        serde_json::json!({"calls": 1, "input_tokens": 12, "output_tokens": 5, "micro_usd": 0}),
+        "{shown}"
+    );
+    assert_eq!(shown["usage"], shown["steps"][0]["usage"], "{shown}");
+    assert_eq!(shown["steps"][1]["usage"]["calls"], 0, "{shown}");
+}
+
+/// Each path the built file `at` names for a browser to load, as an
+/// absolute path from the console's root: a page's `src`, `href` and
+/// island `…-url` attributes, a stylesheet's `url(…)`, and a script's import
+/// of a sibling chunk (`"./x.js"`). A fragment or query is no part of it.
+fn named_paths(text: &str, at: &str) -> Vec<String> {
+    let dir = &at[..at.rfind('/').map_or(0, |i| i + 1)];
+    let opens: &[&str] = if at.ends_with(".css") {
+        &["url("]
+    } else if at.ends_with(".js") {
+        &["\"./"]
+    } else {
+        &["src=\"", "href=\"", "-url=\""]
+    };
+    let mut found = Vec::new();
+    for open in opens {
+        let mut rest = text;
+        while let Some(i) = rest.find(open) {
+            let after = &rest[i + open.len()..];
+            let end = after
+                .find(|c: char| c == '"' || c == ')' || c == '\'')
+                .unwrap_or(after.len());
+            let named = &after[..end];
+            rest = &after[end..];
+            if *open == "\"./" {
+                if named.ends_with(".js") {
+                    found.push(format!("{dir}{named}"));
+                }
+                continue;
+            }
+            let named = named.split(['#', '?']).next().unwrap_or("");
+            if !named.is_empty() && !named.starts_with("data:") {
+                found.push(named.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// Every page and file of the console, as the binary serves it: each built
+/// file atomic embeds is answered from atomic alone, under the policy that
+/// lets a page load from nowhere else, and everything a page or a file names
+/// is one of them.
+#[test]
+fn every_console_page_and_what_it_loads_comes_from_the_binary() {
+    // What the reading below finds, on text of each kind.
+    assert_eq!(
+        named_paths(
+            r##"<a href="/runs/?run=1">x</a><script src="https://cdn.example/a.js"></script><astro-island component-url="/_astro/W.js" href="#top">"##,
+            "/runs/"
+        ),
+        ["https://cdn.example/a.js", "/runs/", "/_astro/W.js"]
+    );
+    assert_eq!(
+        named_paths("src:url(/_astro/f.woff2)format(\"woff2\")", "/_astro/c.css"),
+        ["/_astro/f.woff2"]
+    );
+    assert_eq!(
+        named_paths(
+            r#"import{a}from"./react.js";const t="./not-a-chunk";"#,
+            "/_astro/x.js"
+        ),
+        ["/_astro/react.js"]
+    );
+    let dir = scratch("pages");
+    let mut serve = Running::start(command(
+        &dir,
+        &dir.join("project"),
+        &["serve", "--console-addr", "127.0.0.1:0"],
+    ));
+    let addr = serve.console("atomic serve: console at http://");
+    serve.wait_for("serving until stopped");
+
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/console-manifest.json"))
+            .expect("the console's manifest");
+    let built: Vec<&str> = manifest["assets"]
+        .as_object()
+        .expect("the built files")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    // A page is served at its directory, every other file at its path.
+    let served_at = |file: &str| -> String {
+        match file.strip_suffix("index.html") {
+            Some(dir) => format!("/{dir}"),
+            None => format!("/{file}"),
+        }
+    };
+    let served: std::collections::BTreeSet<String> = built.iter().map(|f| served_at(f)).collect();
+    let pages = built.iter().filter(|f| f.ends_with(".html")).count();
+    assert!(pages >= 8, "{built:?}");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/console");
+    // How many paths each kind of file named, so a reading that finds none
+    // fails rather than passes.
+    let mut named_by: std::collections::BTreeMap<&str, usize> = Default::default();
+    for file in &built {
+        let path = served_at(file);
+        let response = get(addr, &path);
+        assert_eq!(response.status, 200, "{path}");
+        assert_secure(&response, &path);
+        let on_disk = std::fs::read(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(response.body == on_disk, "{path} is not the built {file}");
+        let text = String::from_utf8_lossy(&response.body);
+        if file.ends_with(".html") || file.ends_with(".css") || file.ends_with(".js") {
+            let kind = file.rsplit('.').next().unwrap_or("");
+            let names = named_paths(&text, &path);
+            *named_by.entry(kind).or_default() += names.len();
+            for named in names {
+                assert!(
+                    named.starts_with('/') && !named.starts_with("//"),
+                    "{path} names {named}, outside the console"
+                );
+                assert!(
+                    served.contains(&named),
+                    "{path} names {named}, which atomic does not serve"
+                );
+            }
+        }
+    }
+    for kind in ["html", "css", "js"] {
+        assert!(named_by.get(kind).is_some_and(|n| *n > 0), "{named_by:?}");
+    }
+    serve.stop();
+}
