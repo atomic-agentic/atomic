@@ -1582,7 +1582,18 @@ fn a_command_in_the_persons_session_cannot_reach_the_app_server_sockets() {
     for path in &probed[1..] {
         let unseen = format!("unseen {} {}", path.display(), libc::EACCES);
         assert!(outcome.contains(&unseen), "{unseen}: {outcome}");
+        let refused = format!("refused {} {}", path.display(), libc::EACCES);
+        assert!(outcome.contains(&refused), "{refused}: {outcome}");
     }
+    // The link is looked up into that same directory, and refused the same
+    // way. Connecting through it is refused before the path is even walked:
+    // a session's restricted network denies `connect` itself (Codex's
+    // seccomp filter), so this pins that layer too.
+    let link = &probed[0];
+    let unseen = format!("unseen {} {}", link.display(), libc::EACCES);
+    assert!(outcome.contains(&unseen), "{unseen}: {outcome}");
+    let refused = format!("refused {} {}", link.display(), libc::EPERM);
+    assert!(outcome.contains(&refused), "{refused}: {outcome}");
     assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
 }
 

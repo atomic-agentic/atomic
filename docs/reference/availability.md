@@ -246,14 +246,16 @@ its own and none of the skills bundled with Codex. It creates its state
 databases in the private records, `state_5`, `logs_2`, `goals_1`, `memories_1`
 and `queue_1` (each a `.sqlite` file), and none holds anything a turn sent.
 Any client of the same user that reaches the socket can read, resume and start
-turns on atom threads. No command atomic runs can: a Codex atom's turn's, a
-person's session's on atomic's app-server (in Codex's terminal client or a
-stock client), `atomic exec`'s, and an exec atom's, on the local backend or in
-a runner process, with declared hosts or none, all run under Codex's sandbox,
-which hides `/tmp/codex-daemon-<uid>/` from them, so the socket can be neither
-looked up nor connected to, through its link or by its own path. The sandbox
-suites check this on Linux, and on macOS, where Seatbelt hides the directory,
-for exec atoms.
+turns on atom threads. No command atomic runs in a sandbox can: a Codex atom's
+turn's, one the model runs in a person's session in Codex's terminal client on
+atomic's app-server, `atomic exec`'s, and an exec atom's, on the local backend
+or in a runner process, with declared hosts or none, all run under Codex's
+sandbox, which hides `/tmp/codex-daemon-<uid>/` from them, so the socket can be
+looked up neither through its link nor by its own path. Connecting through the
+link is refused as well, by the session's restricted network. A `!` command a
+person types in a session is not among them: it runs as the person, outside the
+sandbox (see below). The sandbox suites check this on Linux, and on macOS,
+where Seatbelt hides the directory, for exec atoms.
 A Codex atom given atomic's graph tools (a step that claims a graph item and
 runs in a worktree, narrowed to the ones its file's `tools.atomic` names when
 it names any; see [atomic tools](atom-files.md#atomic-tools)) reaches them through atomic's `atomic` MCP server, not as
