@@ -541,11 +541,25 @@ fn serve_serves_the_console_with_its_security_headers() {
     assert_secure(&page, "/");
     let html = String::from_utf8_lossy(&page.body);
     assert!(html.contains("<title>Overview · Atomic</title>"), "{html}");
-    // The Overview shows the project's own records; a page not yet moved
-    // onto them says it shows samples.
-    assert!(!html.contains("Sample data"), "{html}");
-    let sample = get(addr, "/atoms/");
-    assert!(String::from_utf8_lossy(&sample.body).contains("Sample data"));
+    // Every screen shows the project's own records: none says it shows
+    // samples.
+    for path in [
+        "/",
+        "/runs/",
+        "/decisions/",
+        "/decisions/history/",
+        "/graph/",
+        "/goals/",
+        "/atoms/",
+        "/evals/",
+        "/config/",
+        "/timeline/",
+    ] {
+        let shown = get(addr, path);
+        assert_eq!(shown.status, 200, "{path}");
+        let body = String::from_utf8_lossy(&shown.body);
+        assert!(!body.contains("Sample data"), "{path}: {body}");
+    }
     assert!(!html.contains("href=\"/fleet/\""), "{html}");
 
     let script = a_script_of(&page);
@@ -2189,6 +2203,15 @@ fn cli_json(dir: &Path, project: &Path, args: &[&str]) -> (bool, serde_json::Val
 /// The project's store, with what the API tests read: a run waiting at a
 /// gate, a run parked, graph items, a goal, and the operator enrolled.
 fn api_fixture(dir: &Path, project: &Path) {
+    write_definitions(project);
+    // A profile the configuration screen can show instead.
+    std::fs::write(
+        project.join("atomic.ci.yaml"),
+        "exec:\n  connections_per_command: 3\n",
+    )
+    .expect("a profile");
+    // A checkout's own file, which no profile names.
+    std::fs::write(project.join("atomic.local.yaml"), "{}\n").expect("a local file");
     std::fs::create_dir_all(project.join("goals")).expect("goals");
     std::fs::write(
         project.join("goals/review.goal.yaml"),
@@ -2197,6 +2220,24 @@ fn api_fixture(dir: &Path, project: &Path) {
     )
     .expect("a goal");
     let private = private_dir(dir, project);
+    // Two evals' reports of one atom, as `atomic eval` keeps them.
+    std::fs::create_dir_all(private.join("evals")).expect("evals");
+    for (at, revision) in [(1_000_u64, "r1"), (2_000, "r2")] {
+        let id = format!("{at}-1-0-0");
+        let report = serde_json::json!({
+            "atom": "classify-note", "revision": revision,
+            "cases": [{"id": "evals/classify-note/cases.jsonl:1", "passed": true, "failures": [], "output": {"category": "bug"}}],
+            "pass_rate": 1.0, "threshold": 1.0, "scorers": [], "not_scored": [],
+            "passed": true, "failures": [],
+        });
+        let record = serde_json::json!({
+            "id": id, "eval": format!("{at}-1-0"), "at": at, "atom": "classify-note",
+            "revision": revision, "source": "recorded", "passed": true,
+            "pass_rate": 1.0, "threshold": 1.0, "report": report,
+        });
+        std::fs::write(private.join(format!("evals/{id}.json")), record.to_string())
+            .expect("a kept report");
+    }
     let state_id = private
         .file_name()
         .expect("a project id")
@@ -2311,6 +2352,7 @@ fn api_fixture(dir: &Path, project: &Path) {
             r#"{"_type":"issue","id":"bd-epic","title":"One epic","description":"Parent","status":"open","priority":1,"issue_type":"epic","created_at":"2026-01-01T00:00:00Z","labels":["v0.2"]}"#,
             r#"{"id":"bd-open","title":"Clear blocker","description":"First body","status":"open","priority":1,"issue_type":"task","created_at":"2026-01-01T00:00:00Z"}"#,
             r#"{"id":"bd-blocked","title":"Held item","description":"Implementation body","acceptance_criteria":"Acceptance text","status":"open","priority":2,"issue_type":"task","created_at":"2026-01-01T00:00:00Z","dependencies":[{"issue_id":"bd-blocked","depends_on_id":"bd-open","type":"blocks"}]}"#,
+            r#"{"id":"bd-done","title":"Finished <b>work</b>","description":"Closed body","status":"closed","priority":3,"issue_type":"task","created_at":"2026-01-01T00:00:00Z","closed_at":"2026-01-02T00:00:00Z"}"#,
         ]
         .join("\n")
             + "\n",
@@ -2323,7 +2365,37 @@ fn api_fixture(dir: &Path, project: &Path) {
         let (ok, doc) = cli_json(dir, project, &args);
         assert!(ok, "{args:?}: {doc}");
     }
+    // The closed item's committed handoff, as a release records it, whose
+    // phrase is in no item's title or description.
+    let database = private_dir(dir, project).join("atomic.db");
+    atomic_core::testing::on_codex_runtime(async move {
+        use sqlx::Connection;
+        let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", database.display()))
+            .await
+            .expect("the store");
+        let record = serde_json::json!({
+            "attempted": HANDOFF_ATTEMPTED,
+            "failed": HANDOFF_FAILED,
+            "learned": HANDOFF_LEARNED,
+            "files": [],
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO atomic_graph_handoffs (item_id,release_epoch,record_json) VALUES ('bd-done',1,?)",
+        )
+        .bind(record)
+        .execute(&mut conn)
+        .await
+        .expect("the closed item's handoff");
+        conn.close().await.expect("closed");
+    });
 }
+
+/// What the closed item `bd-done`'s handoff says: a phrase nothing else in
+/// the fixture says, and markup a page must show as text.
+const HANDOFF_ATTEMPTED: &str = "Traced the quartz lantern regression";
+const HANDOFF_FAILED: &str = "<img src=x onerror=alert(1)> broke the <b>preview</b>";
+const HANDOFF_LEARNED: &str = "Escape & keep";
 
 /// `GET path` with `browser`'s session, as its page asks: its status, its
 /// `ETag` and its JSON.
@@ -2425,6 +2497,16 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
             vec!["goals", "show", "review"],
         ),
         ("/api/v0/config".into(), vec!["config"]),
+        (
+            "/api/v0/config?profile=ci".into(),
+            vec!["config", "--profile", "ci"],
+        ),
+        ("/api/v0/definitions".into(), vec!["definitions"]),
+        ("/api/v0/evals".into(), vec!["evals", "list"]),
+        (
+            "/api/v0/evals?atom=classify-note&limit=1".into(),
+            vec!["evals", "list", "--atom", "classify-note", "--limit", "1"],
+        ),
     ];
     for (path, args) in &pairs {
         let (ok, printed) = cli_json(&dir, &project, args);
@@ -2442,6 +2524,25 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     }
     // The documents hold what the fixture made, so the comparison above is
     // of something.
+    let (_, _, config) = api_get(&browser, "/api/v0/config");
+    assert_eq!(config["profiles"], serde_json::json!(["ci"]), "{config}");
+    assert_eq!(config["profile"], serde_json::Value::Null, "{config}");
+    let (_, _, ci) = api_get(&browser, "/api/v0/config?profile=ci");
+    assert_eq!(ci["profile"], "ci", "{ci}");
+    let connections = ci["settings"]
+        .as_array()
+        .expect("settings")
+        .iter()
+        .find(|s| s["setting"] == "exec.connections_per_command")
+        .unwrap_or_else(|| panic!("no exec.connections_per_command: {ci}"));
+    assert_eq!(connections["value"], 3, "{ci}");
+    let (_, _, evals) = api_get(&browser, "/api/v0/evals?atom=classify-note&limit=1");
+    assert_eq!(evals["reports"][0]["revision"], "r2", "the newest: {evals}");
+    assert_eq!(
+        evals["reports"].as_array().map(Vec::len),
+        Some(1),
+        "{evals}"
+    );
     let (_, _, run) = api_get(&browser, &format!("/api/v0/runs/{gate}"));
     assert_eq!(run["status"], "unfinished", "{run}");
     assert!(!run["steps"].as_array().expect("steps").is_empty(), "{run}");
@@ -2528,6 +2629,70 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     ] {
         assert_eq!(keys(real), keys(theirs), "{what}: {real}");
     }
+    // And the Atoms and workflows and Configuration screens' records
+    // (definitions.json and config.json), as the API answers them.
+    let definition_records: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../console/tests/fixtures/definitions.json"
+    ))
+    .expect("the console's definition records");
+    let config_records: serde_json::Value =
+        serde_json::from_str(include_str!("../../../console/tests/fixtures/config.json"))
+            .expect("the console's configuration records");
+    let (_, _, definitions) = api_get(&browser, "/api/v0/definitions");
+    // What an author wrote is answered redacted, as the CLI prints it.
+    for secret in [COMMAND_TOKEN, STEP_PASSWORD] {
+        assert!(
+            !definitions.to_string().contains(secret),
+            "/api/v0/definitions answers {secret}: {definitions}"
+        );
+    }
+    assert!(
+        definitions.to_string().contains("notes.example.test"),
+        "{definitions}"
+    );
+    let (_, _, configured) = api_get(&browser, "/api/v0/config?profile=ci");
+    let exec_atom = |doc: &serde_json::Value| {
+        doc["atoms"]
+            .as_array()
+            .expect("atoms")
+            .iter()
+            .find(|a| a["kind"] == "exec")
+            .cloned()
+            .unwrap_or_else(|| panic!("no exec atom: {doc}"))
+    };
+    let (real_exec, their_exec) = (exec_atom(&definitions), exec_atom(&definition_records));
+    for (what, real, theirs) in [
+        ("definitions", &definitions, &definition_records),
+        (
+            "atom",
+            &definitions["atoms"][0],
+            &definition_records["atoms"][0],
+        ),
+        ("exec atom", &real_exec, &their_exec),
+        (
+            "permissions",
+            &real_exec["permissions"],
+            &their_exec["permissions"],
+        ),
+        (
+            "workflow",
+            &definitions["workflows"][0],
+            &definition_records["workflows"][0],
+        ),
+        (
+            "step",
+            &definitions["workflows"][0]["steps"][0],
+            &definition_records["workflows"][0]["steps"][0],
+        ),
+        ("config", &configured, &config_records),
+        (
+            "setting",
+            &configured["settings"][0],
+            &config_records["settings"][0],
+        ),
+    ] {
+        assert_eq!(keys(real), keys(theirs), "{what}: {real}");
+    }
 
     // An error is the one its command prints, with a status of its own.
     let long_phrase = "x".repeat(257);
@@ -2537,6 +2702,16 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         (
             "/api/v0/graph/items/bd-nothing",
             vec!["graph", "show", "bd-nothing"],
+            404,
+        ),
+        (
+            "/api/v0/graph/items/bd-nothing/criteria",
+            vec!["graph", "criteria", "show", "bd-nothing"],
+            404,
+        ),
+        (
+            "/api/v0/graph/items/bd-nothing/policy",
+            vec!["graph", "policy", "show", "bd-nothing"],
             404,
         ),
         (
@@ -2552,6 +2727,21 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         (
             "/api/v0/runs?limit=0",
             vec!["runs", "list", "--limit", "0"],
+            400,
+        ),
+        (
+            "/api/v0/evals?limit=0",
+            vec!["evals", "list", "--limit", "0"],
+            400,
+        ),
+        (
+            "/api/v0/config?profile=nothing",
+            vec!["config", "--profile", "nothing"],
+            400,
+        ),
+        (
+            "/api/v0/config?profile=Not+A+Name",
+            vec!["config", "--profile", "Not A Name"],
             400,
         ),
         (
@@ -2601,7 +2791,6 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         ("/api/v0/", 404, "console.no_endpoint"),
         ("/api/v0", 404, "console.no_endpoint"),
         ("/api/v0/runs/", 404, "console.no_endpoint"),
-        ("/api/v0/definitions", 404, "console.no_endpoint"),
     ] {
         let (got, _, answered) = api_get(&browser, path);
         assert_eq!(got, status, "{path}: {answered}");
@@ -2619,16 +2808,16 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     );
     assert_eq!(refused.status, 405);
 
-    // No credential the configuration names is in its answer.
-    let config = browser.get("/api/v0/config", &[]);
-    let body = String::from_utf8_lossy(&config.body);
-    for secret in [API_KEY, URL_PASSWORD] {
-        assert!(
-            !body.contains(secret),
-            "the configuration shows {secret}: {body}"
-        );
+    // No credential the configuration names is in its answer, whichever
+    // profile it shows.
+    for path in ["/api/v0/config", "/api/v0/config?profile=ci"] {
+        let config = browser.get(path, &[]);
+        let body = String::from_utf8_lossy(&config.body);
+        for secret in [API_KEY, URL_PASSWORD] {
+            assert!(!body.contains(secret), "{path} shows {secret}: {body}");
+        }
+        assert!(body.contains("CONSOLE_API_TEST_KEY"), "{path}: {body}");
     }
-    assert!(body.contains("CONSOLE_API_TEST_KEY"), "{body}");
 
     // Without the session, every endpoint answers only the refusal.
     let host = addr.to_string();
@@ -2636,6 +2825,179 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         let response = request_with(addr, "GET", path, &[("Host", &host)]);
         assert_eq!(response.status, 401, "{path}");
         assert_eq!(error_kind(&response), "console.no_session", "{path}");
+    }
+
+    // A store that cannot say whether an item is there is the process's
+    // error, not a missing item: its criteria and policy answer 500.
+    let database = private_dir(&dir, &project).join("atomic.db");
+    tokio::runtime::Runtime::new()
+        .expect("a runtime")
+        .block_on(async {
+            let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
+                .await
+                .expect("the store");
+            sqlx::query("ALTER TABLE atomic_graph_notes RENAME TO atomic_graph_notes_gone")
+                .execute(&db)
+                .await
+                .expect("a table taken away");
+            db.close().await;
+        });
+    for path in [
+        "/api/v0/graph/items/bd-blocked/criteria",
+        "/api/v0/graph/items/bd-blocked/policy",
+    ] {
+        let (status, _, answered) = api_get(&browser, path);
+        assert_eq!(status, 500, "{path}: {answered}");
+    }
+    bare.stop();
+    drop(lock);
+}
+
+// Its fixture enrolls an operator, whose credential store only Linux opens.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_console_finds_a_closed_item_by_its_handoff_and_its_state_filter_hides_it() {
+    let dir = scratch("api-search");
+    let project = dir.join("project");
+    api_fixture(&dir, &project);
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(private_dir(&dir, &project).join("runtime.lock"))
+        .expect("the lock file");
+    lock.try_lock().expect("the execution lock");
+    let mut bare = Running::on_a_terminal(as_operator(command(&dir, &project, &[])));
+    let addr = bare.console("serving the console only, without executing runs, at http://");
+    let (_, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &link);
+
+    // The list the Work graph screen loads first does not hold the item.
+    let (status, _, ready) = api_get(&browser, "/api/v0/graph/ready");
+    assert_eq!(status, 200, "{ready}");
+    let listed: Vec<&str> = ready
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|r| r["id"].as_str().expect("an id"))
+        .collect();
+    assert!(!listed.is_empty(), "{ready}");
+    assert!(!listed.contains(&"bd-done"), "{ready}");
+
+    // A phrase only its handoff says finds it, with an excerpt that is the
+    // handoff's own text: the markup in it as characters, none added. The
+    // console's tests read this record (console/tests/fixtures/graph.json).
+    let excerpt = format!("{HANDOFF_ATTEMPTED} {HANDOFF_FAILED} {HANDOFF_LEARNED}");
+    let hit = serde_json::json!({
+        "id": "bd-done",
+        "title": "Finished <b>work</b>",
+        "status": "closed",
+        "excerpt": excerpt,
+    });
+    let graph: serde_json::Value =
+        serde_json::from_str(include_str!("../../../console/tests/fixtures/graph.json"))
+            .expect("the console's graph records");
+    assert_eq!(graph["search"]["results"][1], hit, "the console's record");
+    for path in [
+        "/api/v0/graph/search?q=quartz+lantern",
+        "/api/v0/graph/search?q=quartz+lantern&status=closed",
+    ] {
+        let (status, _, found) = api_get(&browser, path);
+        assert_eq!(status, 200, "{path}: {found}");
+        assert_eq!(found, serde_json::json!({"results": [hit]}), "{path}");
+    }
+    // As the CLI finds it, on the same store.
+    let (ok, printed) = cli_json(&dir, &project, &["graph", "search", "quartz lantern"]);
+    assert!(ok, "{printed}");
+    assert_eq!(printed, serde_json::json!({"results": [hit]}));
+    // Its body is that JSON, as JSON a browser does not sniff as a page.
+    let raw = browser.get(
+        "/api/v0/graph/search?q=quartz+lantern",
+        &[("Sec-Fetch-Site", "same-origin")],
+    );
+    assert_eq!(raw.header("content-type"), "application/json");
+    assert_eq!(raw.header("x-content-type-options"), "nosniff");
+    let body = String::from_utf8(raw.body).expect("UTF-8");
+    assert!(
+        body.contains(r#"<img src=x onerror=alert(1)> broke the <b>preview</b>"#),
+        "{body}"
+    );
+
+    // The result opens that item.
+    let (status, _, item) = api_get(&browser, "/api/v0/graph/items/bd-done");
+    assert_eq!(status, 200, "{item}");
+    assert_eq!(item["id"], "bd-done", "{item}");
+    assert_eq!(item["status"], "closed", "{item}");
+
+    // Open only, it is not found, as the CLI does not find it.
+    let (status, _, open) = api_get(
+        &browser,
+        "/api/v0/graph/search?q=quartz+lantern&status=open",
+    );
+    assert_eq!(status, 200, "{open}");
+    assert_eq!(open, serde_json::json!({"results": []}));
+    let (ok, printed) = cli_json(
+        &dir,
+        &project,
+        &["graph", "search", "quartz lantern", "--status", "open"],
+    );
+    assert!(ok, "{printed}");
+    assert_eq!(printed, open);
+    bare.stop();
+    drop(lock);
+}
+
+// Its fixture enrolls an operator, whose credential store only Linux opens.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_console_finds_a_closed_item_by_id_or_description_only_in_its_state() {
+    let dir = scratch("api-search-state");
+    let project = dir.join("project");
+    api_fixture(&dir, &project);
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(private_dir(&dir, &project).join("runtime.lock"))
+        .expect("the lock file");
+    lock.try_lock().expect("the execution lock");
+    let mut bare = Running::on_a_terminal(as_operator(command(&dir, &project, &[])));
+    let addr = bare.console("serving the console only, without executing runs, at http://");
+    let (_, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &link);
+
+    // The closed item by its exact id, whose excerpt is its description, and
+    // by a phrase only its description says, whose excerpt is the matching
+    // text with nothing added.
+    let hit = serde_json::json!({
+        "id": "bd-done",
+        "title": "Finished <b>work</b>",
+        "status": "closed",
+        "excerpt": "Closed body",
+    });
+    for (asked, args) in [
+        ("q=bd-done", vec!["graph", "search", "bd-done"]),
+        ("q=Closed+body", vec!["graph", "search", "Closed body"]),
+    ] {
+        for state in ["", "&status=closed"] {
+            let path = format!("/api/v0/graph/search?{asked}{state}");
+            let (status, _, found) = api_get(&browser, &path);
+            assert_eq!(status, 200, "{path}: {found}");
+            assert_eq!(found, serde_json::json!({"results": [hit]}), "{path}");
+        }
+        let (ok, printed) = cli_json(&dir, &project, &args);
+        assert!(ok, "{printed}");
+        assert_eq!(printed, serde_json::json!({"results": [hit]}), "{args:?}");
+        // Open only, neither finds it, in the console or the CLI.
+        let path = format!("/api/v0/graph/search?{asked}&status=open");
+        let (status, _, open) = api_get(&browser, &path);
+        assert_eq!(status, 200, "{path}: {open}");
+        assert_eq!(open, serde_json::json!({"results": []}), "{path}");
+        let mut args = args.clone();
+        args.extend(["--status", "open"]);
+        let (ok, printed) = cli_json(&dir, &project, &args);
+        assert!(ok, "{printed}");
+        assert_eq!(printed, open, "{args:?}");
     }
     bare.stop();
     drop(lock);
@@ -3300,6 +3662,477 @@ fn a_console_without_an_enrolled_operator_decides_nothing() {
             "console.decisions_unavailable",
             "{path}"
         );
+    }
+    serve.stop();
+}
+
+/// One lite atom, the catalog's classify-note, and a one-step workflow over
+/// it, in `project`.
+fn write_definitions(project: &Path) {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/01-classify/atoms");
+    std::fs::create_dir_all(project.join("atoms")).expect("atoms");
+    std::fs::create_dir_all(project.join("workflows")).expect("workflows");
+    for name in [
+        "classify-note.atom.astro",
+        "classify-note.input.schema.yaml",
+        "classify-note.output.schema.yaml",
+    ] {
+        std::fs::copy(example.join(name), project.join("atoms").join(name))
+            .expect("an example file");
+    }
+    // An exec atom that sets a variable: the listing names it, never its value.
+    for role in ["input", "output"] {
+        std::fs::copy(
+            example.join(format!("classify-note.{role}.schema.yaml")),
+            project.join(format!("atoms/send-note.{role}.schema.yaml")),
+        )
+        .expect("a schema");
+    }
+    std::fs::write(
+        project.join("atoms/send-note.atom.astro"),
+        format!(
+            "---\nexport const config = {{ description: 'Send the note.', kind: 'exec', exec: \
+             {{ command: ['python3', 'tools/send.py', '--token', '{COMMAND_TOKEN}'] }}, env: \
+             {{ NOTE_TOKEN: '{DEFINED_VALUE}' }} }};\n---\n"
+        ),
+    )
+    .expect("an exec atom");
+    // A step that passes a URL with a password in it, as written.
+    std::fs::write(
+        project.join("workflows/triage.workflow.yaml"),
+        format!(
+            "atomic: 1\ninput:\n  $ref: ../atoms/classify-note.input.schema.yaml\noutput:\n  $ref: \
+             ../atoms/classify-note.output.schema.yaml\nsteps:\n  classify:\n    atom: classify-note\n    \
+             with:\n      text: \"input.text + ' https://bot:{STEP_PASSWORD}@notes.example.test/'\"\n\
+             returns: steps.classify.output\n"
+        ),
+    )
+    .expect("a workflow");
+}
+
+/// The value `send-note` sets `NOTE_TOKEN` to, which no listing shows.
+const DEFINED_VALUE: &str = "value-set-in-the-atom-file";
+
+/// A token `send-note`'s command passes as an argument, which every listing
+/// redacts.
+const COMMAND_TOKEN: &str = concat!("ghp_", "definitionscommandtoken0123456789ab");
+
+/// The password in a URL the `triage` workflow's step passes, which every
+/// listing redacts.
+const STEP_PASSWORD: &str = "definitionssteppassword";
+
+/// Every file under `dir`, with what it holds.
+fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(at) = todo.pop() {
+        for entry in std::fs::read_dir(&at).expect("a directory").flatten() {
+            let path = entry.path();
+            if entry.file_type().expect("a kind").is_dir() {
+                todo.push(path);
+            } else {
+                out.insert(path.clone(), std::fs::read(&path).expect("a file"));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn definitions_lists_the_projects_atoms_and_workflows_and_writes_nothing() {
+    let dir = scratch("definitions");
+    let project = dir.join("project");
+    write_definitions(&project);
+    let before = tree(&project);
+    let out = finished(command(&dir, &project, &["--json", "definitions"]));
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        tree(&project),
+        before,
+        "atomic definitions wrote to the project"
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let atom = &doc["atoms"][0];
+    assert_eq!(atom["name"], "classify-note", "{doc}");
+    assert_eq!(atom["file"], "atoms/classify-note.atom.astro", "{doc}");
+    assert_eq!(
+        atom["description"],
+        "Classify one team-curated engineering note."
+    );
+    assert!(
+        atom["input"].as_str().is_some_and(|id| !id.is_empty()),
+        "{doc}"
+    );
+    assert_eq!(atom["permissions"]["env"], serde_json::json!([]), "{doc}");
+    let exec = &doc["atoms"][1];
+    assert_eq!(exec["name"], "send-note", "{doc}");
+    assert_eq!(exec["kind"], "exec", "{doc}");
+    let argv = exec["permissions"]["command"]
+        .as_array()
+        .expect("a command");
+    assert_eq!(argv.len(), 4, "{doc}");
+    assert_eq!(
+        argv[..3],
+        [
+            serde_json::json!("python3"),
+            serde_json::json!("tools/send.py"),
+            serde_json::json!("--token")
+        ],
+        "{doc}"
+    );
+    assert_eq!(
+        exec["permissions"]["env"],
+        serde_json::json!(["NOTE_TOKEN"]),
+        "{doc}"
+    );
+    let plain = finished(command(&dir, &project, &["definitions"]));
+    assert!(plain.status.success(), "{}", text(&plain));
+    for (what, shown) in [
+        ("--json", String::from_utf8_lossy(&out.stdout)),
+        ("plain", String::from_utf8_lossy(&plain.stdout)),
+    ] {
+        assert!(
+            !shown.contains(DEFINED_VALUE),
+            "{what}: a variable's value was listed: {shown}"
+        );
+        for secret in [COMMAND_TOKEN, STEP_PASSWORD] {
+            assert!(
+                !shown.contains(secret),
+                "{what}: {secret} was listed: {shown}"
+            );
+        }
+    }
+    let workflow = &doc["workflows"][0];
+    assert_eq!(workflow["name"], "triage", "{doc}");
+    assert_eq!(workflow["file"], "workflows/triage.workflow.yaml", "{doc}");
+    assert_eq!(workflow["steps"][0]["id"], "classify", "{doc}");
+    assert_eq!(
+        workflow["steps"][0]["definition"]["atom"], "classify-note",
+        "{doc}"
+    );
+    // `atomic check` on the same project writes its editor declarations;
+    // `definitions` did not.
+    assert!(!project.join(".atomic/types").exists());
+}
+
+/// The variables that tell [`resumed_run_child`] where the store is and
+/// what to do there.
+const CHILD_STORE: &str = "ATOMIC_TEST_CONSOLE_CHILD_STORE";
+
+/// The run a process is killed in, and its first step's model call, as
+/// atomic's meter names a call: `<run>:<step position>:<call>`.
+const RESUMED: &str = "console-resumed";
+
+/// A workflow of two steps, each execution of it recorded as atomic's own
+/// workflows record theirs; the first step makes one metered model call,
+/// which a replay of its checkpoint does not make again.
+fn resumed_workflow(rt: &mut atomic_durable::Durare) {
+    use atomic_durable::usage::{Caps, Charge, Request, Scope, Settlement};
+    use atomic_durable::{DurableRuntime, DurareContext, WorkflowContext};
+    let ledger = rt.ledger();
+    rt.register("resumed", move |ctx: DurareContext, (): ()| {
+        let ledger = ledger.clone();
+        async move {
+            // As atomic's own workflows do, each execution says it began.
+            atomic_durable::history::begin(&ctx).await?;
+            let one: i64 = ctx
+                .step("one", move |_| async move {
+                    let bound = Charge {
+                        tokens: 100,
+                        millis: 1000,
+                        micro_usd: 0,
+                    };
+                    let admitted = ledger
+                        .admit(Request {
+                            id: format!("{RESUMED}:0:0"),
+                            run: RESUMED.into(),
+                            model: "fixture-model".into(),
+                            chain: vec![Scope::run(
+                                RESUMED,
+                                Caps {
+                                    tokens: 1000,
+                                    millis: 600_000,
+                                    micro_usd: None,
+                                },
+                            )],
+                            reserve: bound,
+                            maximum: bound,
+                            turn: false,
+                            longest: None,
+                        })
+                        .await
+                        .map_err(|e| atomic_durable::DurableError::Failed(e.to_string()))?;
+                    let atomic_durable::usage::Admission::Admitted {
+                        request, attempt, ..
+                    } = admitted
+                    else {
+                        panic!("the call was refused: {admitted:?}");
+                    };
+                    ledger
+                        .settle(
+                            &request,
+                            attempt,
+                            Settlement::Reported {
+                                input_tokens: 12,
+                                output_tokens: 5,
+                                millis: 3,
+                                micro_usd: 0,
+                            },
+                        )
+                        .await
+                        .map_err(|e| atomic_durable::DurableError::Failed(e.to_string()))?;
+                    Ok(1)
+                })
+                .await?;
+            let two: i64 = ctx.step("two", |_| async { Ok(2) }).await?;
+            Ok(serde_json::json!([one, two]))
+        }
+    });
+}
+
+/// Not a test on its own: a process [`a_killed_and_resumed_run_shows_in_the_console_as_runs_show_prints_it`]
+/// starts the run in and kills at a failpoint.
+#[test]
+#[ignore = "run by a console test in a child process"]
+fn resumed_run_child() {
+    let Ok(store) = std::env::var(CHILD_STORE) else {
+        return;
+    };
+    atomic_core::testing::on_codex_runtime(async move {
+        use atomic_durable::{DurableRuntime, Durare};
+        let mut rt = Durare::sqlite(Path::new(&store)).await.expect("the store");
+        resumed_workflow(&mut rt);
+        rt.launch().await.expect("launched");
+        rt.start("resumed", RESUMED, ()).await.expect("started");
+        let _: serde_json::Value = rt.result(RESUMED).await.expect("its result");
+        panic!("the failpoint did not kill this process");
+    });
+}
+
+// The console is opened from a terminal, which only Unix gives here.
+#[cfg(unix)]
+#[test]
+fn a_killed_and_resumed_run_shows_in_the_console_as_runs_show_prints_it() {
+    let dir = scratch("resumed");
+    let project = dir.join("project");
+    let private = private_dir(&dir, &project);
+    std::fs::create_dir_all(&private).expect("the private state");
+    let database = private.join("atomic.db");
+    // A process that runs the first step, checkpoints it and is killed.
+    let killed = Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["--exact", "resumed_run_child", "--ignored", "--nocapture"])
+        .env(CHILD_STORE, &database)
+        .env("ATOMIC_FAILPOINT", "checkpoint:after:one")
+        .stdin(Stdio::null())
+        .output()
+        .expect("the child");
+    assert!(
+        !killed.status.success(),
+        "the child was not killed: {}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
+    // Another process recovers it: the first step from its checkpoint, the
+    // second run anew.
+    let state_id = private
+        .file_name()
+        .expect("a project id")
+        .to_string_lossy()
+        .into_owned();
+    let store = database.clone();
+    atomic_core::testing::on_codex_runtime(async move {
+        use atomic_durable::{DurableRuntime, Durare};
+        let database = store;
+        let mut rt = Durare::sqlite(&database).await.expect("the store");
+        resumed_workflow(&mut rt);
+        rt.launch().await.expect("launched");
+        rt.recover().await.expect("recovered");
+        let done: serde_json::Value = rt.result(RESUMED).await.expect("its result");
+        assert_eq!(done, serde_json::json!([1, 2]));
+        rt.shutdown(Duration::from_secs(5)).await.expect("stopped");
+        // This project's store takes in the runs recorded for no project,
+        // as atomic's own first open does.
+        Durare::open(
+            &atomic_durable::Database::Sqlite(database.clone()),
+            None,
+            atomic_app::pipeline::LAYOUT_VERSION,
+            &format!("notes/{state_id}"),
+        )
+        .await
+        .expect("this project's store");
+    });
+    let printed = finished(command(
+        &dir,
+        &project,
+        &["--json", "runs", "show", RESUMED],
+    ));
+    assert!(printed.status.success(), "{}", text(&printed));
+    let printed: serde_json::Value = serde_json::from_slice(&printed.stdout).expect("JSON");
+
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(private.join("runtime.lock"))
+        .expect("the lock file");
+    lock.try_lock().expect("the execution lock");
+    let mut bare = Running::on_a_terminal(command(&dir, &project, &[]));
+    let addr = bare.console("serving the console only, without executing runs, at http://");
+    let (_, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &link);
+    let (status, _, shown) = api_get(&browser, &format!("/api/v0/runs/{RESUMED}"));
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown, printed, "the console and atomic runs show --json");
+    bare.stop();
+    drop(lock);
+
+    // What they both show: two executions, the first step from the killed
+    // one's checkpoint and the second from the resume, and the first step's
+    // call, made once.
+    let attempts = shown["attempts"].as_array().expect("executions");
+    assert_eq!(attempts.len(), 2, "{shown}");
+    assert_eq!(attempts[0]["ran"], 1, "{shown}");
+    assert_eq!(attempts[1]["replayed"], 1, "{shown}");
+    assert_eq!(attempts[1]["ran"], 1, "{shown}");
+    let steps: Vec<(&str, i64)> = shown["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().expect("a name"),
+                s["attempt"].as_i64().expect("an execution"),
+            )
+        })
+        .collect();
+    assert_eq!(steps, [("one", 1), ("two", 2)], "{shown}");
+    assert_eq!(
+        shown["steps"][0]["usage"],
+        serde_json::json!({"calls": 1, "input_tokens": 12, "output_tokens": 5, "micro_usd": 0}),
+        "{shown}"
+    );
+    assert_eq!(shown["usage"], shown["steps"][0]["usage"], "{shown}");
+    assert_eq!(shown["steps"][1]["usage"]["calls"], 0, "{shown}");
+}
+
+/// Each path the built file `at` names for a browser to load, as an
+/// absolute path from the console's root: a page's `src`, `href` and
+/// island `…-url` attributes, a stylesheet's `url(…)`, and a script's import
+/// of a sibling chunk (`"./x.js"`). A fragment or query is no part of it.
+fn named_paths(text: &str, at: &str) -> Vec<String> {
+    let dir = &at[..at.rfind('/').map_or(0, |i| i + 1)];
+    let opens: &[&str] = if at.ends_with(".css") {
+        &["url("]
+    } else if at.ends_with(".js") {
+        &["\"./"]
+    } else {
+        &["src=\"", "href=\"", "-url=\""]
+    };
+    let mut found = Vec::new();
+    for open in opens {
+        let mut rest = text;
+        while let Some(i) = rest.find(open) {
+            let after = &rest[i + open.len()..];
+            let end = after.find(['"', ')', '\'']).unwrap_or(after.len());
+            let named = &after[..end];
+            rest = &after[end..];
+            if *open == "\"./" {
+                if named.ends_with(".js") {
+                    found.push(format!("{dir}{named}"));
+                }
+                continue;
+            }
+            let named = named.split(['#', '?']).next().unwrap_or("");
+            if !named.is_empty() && !named.starts_with("data:") {
+                found.push(named.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// Every page and file of the console, as the binary serves it: each built
+/// file atomic embeds is answered from atomic alone, under the policy that
+/// lets a page load from nowhere else, and everything a page or a file names
+/// is one of them.
+#[test]
+fn every_console_page_and_what_it_loads_comes_from_the_binary() {
+    // What the reading below finds, on text of each kind.
+    assert_eq!(
+        named_paths(
+            r##"<a href="/runs/?run=1">x</a><script src="https://cdn.example/a.js"></script><astro-island component-url="/_astro/W.js" href="#top">"##,
+            "/runs/"
+        ),
+        ["https://cdn.example/a.js", "/runs/", "/_astro/W.js"]
+    );
+    assert_eq!(
+        named_paths("src:url(/_astro/f.woff2)format(\"woff2\")", "/_astro/c.css"),
+        ["/_astro/f.woff2"]
+    );
+    assert_eq!(
+        named_paths(
+            r#"import{a}from"./react.js";const t="./not-a-chunk";"#,
+            "/_astro/x.js"
+        ),
+        ["/_astro/react.js"]
+    );
+    let dir = scratch("pages");
+    let mut serve = Running::start(command(
+        &dir,
+        &dir.join("project"),
+        &["serve", "--console-addr", "127.0.0.1:0"],
+    ));
+    let addr = serve.console("atomic serve: console at http://");
+    serve.wait_for("serving until stopped");
+
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../assets/console-manifest.json"))
+            .expect("the console's manifest");
+    let built: Vec<&str> = manifest["assets"]
+        .as_object()
+        .expect("the built files")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    // A page is served at its directory, every other file at its path.
+    let served_at = |file: &str| -> String {
+        match file.strip_suffix("index.html") {
+            Some(dir) => format!("/{dir}"),
+            None => format!("/{file}"),
+        }
+    };
+    let served: std::collections::BTreeSet<String> = built.iter().map(|f| served_at(f)).collect();
+    let pages = built.iter().filter(|f| f.ends_with(".html")).count();
+    assert!(pages >= 8, "{built:?}");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/console");
+    // How many paths each kind of file named, so a reading that finds none
+    // fails rather than passes.
+    let mut named_by: std::collections::BTreeMap<&str, usize> = Default::default();
+    for file in &built {
+        let path = served_at(file);
+        let response = get(addr, &path);
+        assert_eq!(response.status, 200, "{path}");
+        assert_secure(&response, &path);
+        let on_disk = std::fs::read(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(response.body == on_disk, "{path} is not the built {file}");
+        let text = String::from_utf8_lossy(&response.body);
+        if file.ends_with(".html") || file.ends_with(".css") || file.ends_with(".js") {
+            let kind = file.rsplit('.').next().unwrap_or("");
+            let names = named_paths(&text, &path);
+            *named_by.entry(kind).or_default() += names.len();
+            for named in names {
+                assert!(
+                    named.starts_with('/') && !named.starts_with("//"),
+                    "{path} names {named}, outside the console"
+                );
+                assert!(
+                    served.contains(&named),
+                    "{path} names {named}, which atomic does not serve"
+                );
+            }
+        }
+    }
+    for kind in ["html", "css", "js"] {
+        assert!(named_by.get(kind).is_some_and(|n| *n > 0), "{named_by:?}");
     }
     serve.stop();
 }
