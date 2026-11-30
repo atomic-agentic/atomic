@@ -253,18 +253,65 @@ pub(super) mod attribution {
     /// connected from loopback port `peer` to 127.0.0.1 port `bridge`. A
     /// process that is gone by the time it is read holds nothing; any
     /// other failure to read one is an error.
+    ///
+    /// A process id is read before and after its sockets, and it counts
+    /// only if it was the same process, by its start time, in `group` both
+    /// times: an id the system gave to another process between the two
+    /// readings, which cannot be in the group since the group is in a
+    /// session of its own, holds nothing.
     pub(in super::super) fn held(group: u32, peer: u16, bridge: u16) -> std::io::Result<bool> {
         for pid in members(group)? {
+            let Some(before) = identity(pid)? else {
+                continue;
+            };
+            if before.0 != group {
+                continue;
+            }
             let Some(fds) = sockets(pid)? else { continue };
             for fd in fds {
                 if let Some(info) = socket(pid, fd)?
                     && connects(&info, peer, bridge)
                 {
-                    return Ok(true);
+                    return Ok(identity(pid)? == Some(before));
                 }
             }
         }
         Ok(false)
+    }
+
+    /// Process `pid`'s process group and start time, or `None` if it is
+    /// gone.
+    fn identity(pid: libc::pid_t) -> std::io::Result<Option<(u32, u64, u64)>> {
+        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
+            .map_err(std::io::Error::other)?;
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        // SAFETY: the buffer is a whole proc_bsdinfo, `size` bytes long, which
+        // is what PROC_PIDTBSDINFO writes; it returns how many it wrote.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if written <= 0 {
+            return gone().map(|()| None);
+        }
+        if written != size {
+            return Err(std::io::Error::other(format!(
+                "process {pid}'s information came in {written} bytes, not {size}"
+            )));
+        }
+        // SAFETY: zeroed, then wholly written by the kernel; every field is
+        // a plain integer.
+        let info = unsafe { info.assume_init() };
+        Ok(Some((
+            info.pbi_pgid,
+            info.pbi_start_tvsec,
+            info.pbi_start_tvusec,
+        )))
     }
 
     fn i32_at(info: &[u8], at: usize) -> i32 {
