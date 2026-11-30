@@ -160,6 +160,10 @@ impl Default for Declaration {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub(crate) declaration: Declaration,
+    /// The parent has resolved this declaration's state directory and put that
+    /// exact path on the OS deny list. Seatbelt blocks even its metadata.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    state_masked: bool,
     /// The V8 heap limit, in bytes.
     pub(crate) heap: usize,
     /// The CPU seconds the child may use, over all of its threads.
@@ -224,9 +228,16 @@ impl Declaration {
     /// the entry and the lockfile must be inside the project, and each
     /// name must be one Deno takes literally (no wildcard, no empty name).
     pub(crate) fn check(&self) -> Result<Checked, String> {
+        self.check_with_state(None)
+    }
+
+    fn check_with_state(&self, masked_state: Option<&Path>) -> Result<Checked, String> {
         let project = directory("project", &self.project)?;
         let scratch = directory("scratch directory", &self.scratch)?;
-        let state = directory("state directory", &self.state)?;
+        let state = match masked_state {
+            Some(path) => path.to_owned(),
+            None => directory("state directory", &self.state)?,
+        };
         let packages = directory("package cache", &self.packages)?;
         let inputs = self
             .inputs
@@ -705,27 +716,38 @@ pub struct ScriptCommand {
 /// left out, so the script reads it as unset; one whose value is not UTF-8
 /// refuses.
 pub fn command(declaration: &Declaration, time_limit: Duration) -> Result<ScriptCommand, String> {
-    command_with(declaration, time_limit, &|name| match std::env::var(name) {
-        Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
-            "the environment variable {name} the script declares is not UTF-8"
-        )),
-    })
+    command_with(
+        declaration,
+        &declaration.check()?,
+        false,
+        time_limit,
+        &|name| match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+                "the environment variable {name} the script declares is not UTF-8"
+            )),
+        },
+    )
 }
 
 /// [`command`], with each declared variable's value from `value`: `None`
 /// for one that is not set.
 fn command_with(
     declaration: &Declaration,
+    checked: &Checked,
+    state_masked: bool,
     time_limit: Duration,
     value: &dyn Fn(&str) -> Result<Option<String>, String>,
 ) -> Result<ScriptCommand, String> {
-    let checked = declaration.check()?;
     let program = std::env::current_exe()
         .map_err(|e| format!("cannot find the atomic binary to run the script: {e}"))?;
     let request = Request {
-        declaration: declaration.clone(),
+        declaration: Declaration {
+            state: checked.state.clone(),
+            ..declaration.clone()
+        },
+        state_masked,
         heap: HEAP_LIMIT,
         cpu_seconds: cpu_seconds(time_limit),
     };
@@ -991,12 +1013,18 @@ pub fn confined(
     // The sandbox's proxy takes names (and, for tests, loopback addresses)
     // without ports; Deno's permissions hold each to its declared port.
     let network = checked.network.iter().map(|host| host_of(host)).collect();
-    let script = command_with(declaration, time_limit, &|name| {
-        Ok(env
-            .iter()
-            .find(|(declared, _)| declared == name)
-            .map(|(_, value)| value.clone()))
-    })?;
+    let script = command_with(
+        declaration,
+        &checked,
+        cfg!(target_os = "macos"),
+        time_limit,
+        &|name| {
+            Ok(env
+                .iter()
+                .find(|(declared, _)| declared == name)
+                .map(|(_, value)| value.clone()))
+        },
+    )?;
     let mut denied = denied.to_vec();
     denied.push(checked.state.clone());
     Ok(atomic_exec::Command {
