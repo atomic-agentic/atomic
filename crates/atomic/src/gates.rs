@@ -551,16 +551,20 @@ async fn through_admin(
                 arguments["command_id"].as_str().unwrap_or_default()
             )
         })?;
-    admin_answered(sent)
+    admin_answered(sent, arguments["command_id"].as_str().unwrap_or_default())
 }
 
-/// What atomic-admin's answer to a decision means here: the decision it
-/// recorded; `None` when it is stopping and did nothing, so the decision is
-/// made in this process, under the same command id; or the refusal. A
-/// decision it may or may not have recorded before it stopped is a refusal
-/// that says to read the gate before deciding again, never decided here.
+/// What atomic-admin's answer to the decision sent as `command_id` means
+/// here: the decision it recorded; `None` when it is stopping and did
+/// nothing, so the decision is made in this process, under the same command
+/// id; or the refusal. A decision it may or may not have recorded before it
+/// stopped is a refusal that says to read the gate before deciding again,
+/// and names the command id to send it again with, never decided here.
 #[cfg(target_os = "linux")]
-fn admin_answered(sent: atomic_core::admin::Reply) -> anyhow::Result<Option<gate::Decision>> {
+fn admin_answered(
+    sent: atomic_core::admin::Reply,
+    command_id: &str,
+) -> anyhow::Result<Option<gate::Decision>> {
     use atomic_core::admin::{Reply, STOPPED, STOPPED_MID_CALL};
     match sent {
         Reply::Done(done) => Ok(Some(
@@ -576,9 +580,11 @@ fn admin_answered(sent: atomic_core::admin::Reply) -> anyhow::Result<Option<gate
             Ok(None)
         }
         // It says to read the gate before deciding again.
-        Reply::Refused { message, .. } if message == STOPPED_MID_CALL => {
-            Err(anyhow::anyhow!(message))
-        }
+        // `scripts/controls/gates-mid-call-names-command.row` switches this off.
+        Reply::Refused { message, .. } if message == STOPPED_MID_CALL => Err(anyhow::anyhow!(
+            "{message} (command {command_id}; sending it again with --command-id \
+             {command_id} acts once)"
+        )),
         Reply::Refused { message, .. } => Err(anyhow::anyhow!(message)),
     }
 }
@@ -612,17 +618,24 @@ mod tests {
     #[test]
     fn a_decision_is_made_here_only_when_atomic_admin_did_nothing() {
         use atomic_core::admin::{Reply, STOPPED, STOPPED_MID_CALL};
+        let id = "cli-7";
         assert!(
-            admin_answered(Reply::refused(STOPPED))
+            admin_answered(Reply::refused(STOPPED), id)
                 .expect("decided here")
                 .is_none()
         );
-        let mid = admin_answered(Reply::refused(STOPPED_MID_CALL)).expect_err("refused");
-        assert_eq!(mid.to_string(), STOPPED_MID_CALL);
+        let mid = admin_answered(Reply::refused(STOPPED_MID_CALL), id).expect_err("refused");
+        assert_eq!(
+            mid.to_string(),
+            format!(
+                "{STOPPED_MID_CALL} (command cli-7; sending it again with --command-id cli-7 \
+                 acts once)"
+            )
+        );
         assert!(mid.to_string().contains("before deciding again"), "{mid}");
-        let other = admin_answered(Reply::refused("the gate is decided")).expect_err("refused");
+        let other = admin_answered(Reply::refused("the gate is decided"), id).expect_err("refused");
         assert_eq!(other.to_string(), "the gate is decided");
-        let none = admin_answered(Reply::Done(serde_json::json!({})))
+        let none = admin_answered(Reply::Done(serde_json::json!({})), id)
             .expect_err("an answer that names no decision");
         assert!(none.to_string().contains("names no decision"), "{none}");
     }

@@ -1021,7 +1021,7 @@ pub async fn resume(
 
 /// The signals that stop a foreground server, listened for from the start
 /// so that none is missed between the first and the second.
-struct Signals {
+pub(crate) struct Signals {
     #[cfg(unix)]
     streams: Vec<(&'static str, tokio::signal::unix::Signal)>,
 }
@@ -1030,7 +1030,7 @@ impl Signals {
     /// Each stop signal this process does not ignore. One it inherited as
     /// ignored, as under `nohup` or for a shell's background job, stays
     /// ignored: registering a handler would replace that.
-    fn new() -> anyhow::Result<Self> {
+    pub(crate) fn new() -> anyhow::Result<Self> {
         #[cfg(unix)]
         {
             use atomic_exec::process::{StopSignal, ignored};
@@ -1053,7 +1053,7 @@ impl Signals {
     }
 
     /// The next one.
-    async fn next(&mut self) -> &'static str {
+    pub(crate) async fn next(&mut self) -> &'static str {
         #[cfg(unix)]
         {
             if self.streams.is_empty() {

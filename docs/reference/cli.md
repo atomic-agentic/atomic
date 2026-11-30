@@ -245,12 +245,13 @@ for at most three seconds, then answers one still being carried out that
 whether it was recorded is not known (read the gate before deciding again),
 and every one sent after that that nothing was done, until half a second
 passes with none, two seconds at most. With no connection open it stops at
-once, and a signal while it stops (a second one, for `atomic serve`) stops it
-at once, answering nothing more. `atomic gates` reads your credential once,
+once. A stop signal while it stops (SIGINT, SIGTERM, SIGHUP or SIGQUIT,
+unless the process inherited it as ignored, as under `nohup`; for `atomic
+serve`, a second one) stops it at once, answering nothing more. `atomic gates` reads your credential once,
 before it connects, so a decision is sent as soon as it has a connection;
 told that nothing was done, it makes the decision in its own process, under
 the same command id; told that whether it was recorded is not known, it says
-so and decides nothing.
+so, names the command id to send it again with, and decides nothing.
 
 From Codex's terminal client, in the session opened in the project, type
 `!atomic gates approve <gate-id>`: a `!` command runs as you, outside the
