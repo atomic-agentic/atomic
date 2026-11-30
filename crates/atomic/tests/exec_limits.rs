@@ -132,6 +132,83 @@ fn writable_data_limit_is_held_from_outside_on_both_backends_on_macos() {
     }
 }
 
+/// A process the command starts is held to the limit too, on both
+/// backends: one in the command's group, or the runner's, and one that left
+/// it for a session of its own. Each writes its pid to a file, then more
+/// than the limit, and is killed; the command's own process, which waits on
+/// it, is stopped with it, and none is left running.
+#[cfg(target_os = "macos")]
+#[test]
+fn writable_data_limit_holds_what_the_command_starts_on_both_backends_on_macos() {
+    let dir = std::env::temp_dir().join(format!("atomic-exec-limits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let backends = backends();
+    for (name, backend) in [("local", &backends[0]), ("runner", &backends[1])] {
+        for leave in [false, true] {
+            let what = format!("{name}, leaving its group: {leave}");
+            let pid_file = dir.join(format!("{name}-{leave}.pid"));
+            let child = format!(
+                "import os, time\n\
+                 {setsid}\
+                 open({pid_file:?}, 'w').write(str(os.getpid()))\n\
+                 data = b'x' * (256 * 1024 * 1024)\n\
+                 time.sleep(3)\n\
+                 print('kept', len(data) >= 1, flush=True)\n",
+                setsid = if leave { "os.setsid()\n" } else { "" },
+                pid_file = pid_file.display().to_string(),
+            );
+            let script = format!(
+                "import subprocess, sys\n\
+                 p = subprocess.run([sys.executable, '-c', {child:?}])\n\
+                 print('parent saw', p.returncode, flush=True)\n"
+            );
+            let mut command = python(&script);
+            command.time_limit = Duration::from_secs(20);
+            command.data_bytes = Some(160 * 1024 * 1024);
+            let done = backend
+                .run(&command)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let stderr = String::from_utf8_lossy(&done.stderr);
+            let started: libc::pid_t = std::fs::read_to_string(&pid_file)
+                .unwrap_or_else(|e| panic!("{what}: the child wrote no pid: {e}: {stderr}"))
+                .parse()
+                .expect("a pid");
+            assert_eq!(done.code, None, "{what}: {stderr}");
+            assert!(
+                stderr.contains(&format!("atomic stopped it: process {started} held "))
+                    && stderr.contains("more than its memory limit of 167772160"),
+                "{what}: {stderr}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&done.stdout).contains("kept"),
+                "{what}: {done:?}"
+            );
+            // Not left running: gone within a second of the run's end.
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                // SAFETY: signal 0 only asks whether the process exists.
+                #[allow(unsafe_code)]
+                let alive = unsafe { libc::kill(started, 0) } == 0;
+                if !alive {
+                    assert_eq!(
+                        std::io::Error::last_os_error().raw_os_error(),
+                        Some(libc::ESRCH),
+                        "{what}"
+                    );
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{what}: process {started} is still running"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_limit_that_means_unlimited_is_refused_on_both_backends() {
     let backends = backends();
