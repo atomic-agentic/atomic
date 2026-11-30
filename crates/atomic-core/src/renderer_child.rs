@@ -243,7 +243,7 @@ async fn op_renderer_recv(
 }
 
 /// Writes one line to the host and flushes it.
-#[op2]
+#[op2(fast)]
 fn op_renderer_send(#[string] line: &str) -> Result<(), ModuleLoaderError> {
     if line.len() > MESSAGE_LIMIT {
         return Err(ModuleLoaderError::generic(
