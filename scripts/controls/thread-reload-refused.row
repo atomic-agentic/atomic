@@ -1,0 +1,1 @@
+thread-reload-refused|crates/atomic-core/src/codex/app_server.rs|        Some(RELOAD_REFUSED.to_owned())|        None // CONTROL_OFF: forks and reloads build their own configuration|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_fork_or_a_reload_is_refused

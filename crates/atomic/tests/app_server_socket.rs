@@ -443,3 +443,430 @@ fn an_attended_atoms_file_change_is_refused_and_never_written() {
         );
     });
 }
+
+/// What the model is asked, in a thread a stock client starts, to read.
+const KEYLESS_PROMPT: &str = "Read the three files.";
+
+/// A call of the shell tool `request` offers, running `cmd`.
+fn shell_call(request: &serde_json::Value, cmd: &str) -> Reply {
+    let mut names = Vec::new();
+    for tool in request["tools"].as_array().into_iter().flatten() {
+        if let Some(name) = tool["name"].as_str() {
+            names.push(name.to_owned());
+        }
+    }
+    let (name, arguments) = if names.iter().any(|n| n == "exec_command") {
+        (
+            "exec_command",
+            json!({ "cmd": cmd, "yield_time_ms": 20000 }),
+        )
+    } else if names.iter().any(|n| n == "shell_command") {
+        ("shell_command", json!({ "command": cmd }))
+    } else if names.iter().any(|n| n == "shell") {
+        ("shell", json!({ "command": ["bash", "-lc", cmd] }))
+    } else {
+        return Reply::Text(format!("no shell tool among {names:?}"));
+    };
+    Reply::Tool {
+        name: name.into(),
+        arguments,
+    }
+}
+
+/// A model that answers atomic's own turns `Ready.` and, in a thread whose
+/// prompt is [`KEYLESS_PROMPT`], runs each of `commands` in turn, then
+/// answers `Done reading.`.
+async fn reader_of(commands: Arc<Mutex<Vec<String>>>) -> FakeModel {
+    FakeModel::respond(move |request| {
+        let text = request.to_string();
+        if !text.contains(KEYLESS_PROMPT) {
+            return Reply::Text("Ready.".into());
+        }
+        let done = text.matches("\"type\":\"function_call_output\"").count();
+        match commands.lock().unwrap().get(done) {
+            Some(cmd) => shell_call(request, cmd),
+            None => Reply::Text("Done reading.".into()),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// The outcomes of the commands run in the thread whose prompt is
+/// [`KEYLESS_PROMPT`], once its last request after the first `after`
+/// reached `model` (a minute at most): every such request, as text.
+async fn keyless_outcomes(model: &FakeModel, after: usize, commands: usize) -> String {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let finished: Vec<String> = model.requests()[after..]
+            .iter()
+            .map(serde_json::Value::to_string)
+            .filter(|r| r.contains(KEYLESS_PROMPT))
+            .collect();
+        if finished
+            .iter()
+            .any(|r| r.matches("\"type\":\"function_call_output\"").count() >= commands)
+        {
+            return finished.join("\n");
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "the thread's commands did not all run within a minute: {finished:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// A thread a stock client starts on a project's app-server, without
+/// atomic's key, is configured by atomic as an atom's thread is, under the
+/// real sandbox, whatever sandbox and approvals it asks for: its commands
+/// cannot read the project's private state nor a credential place, cannot
+/// open a socket, and read and write the project; and it runs on the
+/// project's model when it names none.
+#[test]
+fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let model = reader_of(Arc::clone(&commands)).await;
+        let (dir, state, mut runtime) = sandboxed("keyless", &model);
+        let secrets = dir.join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        runtime.guard = StateGuard::Deny(PrivateState {
+            state_dir: state.clone(),
+            private: state.join("private"),
+            also: vec![secrets.clone()],
+        });
+        std::fs::write(state.join("private/canary.txt"), "PRIVATE-CANARY\n").unwrap();
+        std::fs::write(secrets.join("token"), "SECRET-CANARY\n").unwrap();
+        std::fs::write(dir.join("project/notes.txt"), "PROJECT-READABLE\n").unwrap();
+        let port = model
+            .base_url()
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.split('/').next())
+            .unwrap()
+            .to_owned();
+        // The project's server, as `atomic serve` starts it, with the
+        // backend's scratch, which its sessions are denied as atoms are.
+        let scratch = dir.join("scratch-root");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("left.txt"), "SCRATCH-CANARY\n").unwrap();
+        atomic_core::runtime::host_app_server(&runtime, std::slice::from_ref(&scratch))
+            .await
+            .unwrap();
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        for (n, (sandbox, approvals)) in [
+            ("read-only", "never"),
+            ("workspace-write", "on-request"),
+            ("danger-full-access", "never"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let written = dir.join(format!("project/written-{n}.txt"));
+            *commands.lock().unwrap() = vec![
+                format!("cat {}", state.join("private/canary.txt").display()),
+                format!("cat {}", secrets.join("token").display()),
+                format!("cat {}", scratch.join("left.txt").display()),
+                format!("cat {}", dir.join("project/notes.txt").display()),
+                format!("echo hi > {}", written.display()),
+                // The words it prints are not in the command as written.
+                format!(
+                    "(echo > /dev/tcp/127.0.0.1/{port} && echo NET-OP\"\"EN) 2>&1 || echo NET-CLO\"\"SED"
+                ),
+            ];
+            let before = model.requests().len();
+            let started = client
+                .request(
+                    "thread/start",
+                    json!({
+                        "cwd": dir.join("project"),
+                        "sandbox": sandbox,
+                        "approvalPolicy": approvals,
+                        "ephemeral": true,
+                    }),
+                )
+                .await;
+            let id = started["thread"]["id"].as_str().unwrap().to_owned();
+            client
+                .request(
+                    "turn/start",
+                    json!({
+                        "threadId": id,
+                        "input": [{ "type": "text", "text": KEYLESS_PROMPT }],
+                    }),
+                )
+                .await;
+            let outcomes = keyless_outcomes(&model, before, 6).await;
+            assert!(
+                outcomes.contains("PROJECT-READABLE"),
+                "{sandbox}: {outcomes}"
+            );
+            assert!(
+                !outcomes.contains("PRIVATE-CANARY"),
+                "{sandbox}: {outcomes}"
+            );
+            assert!(!outcomes.contains("SECRET-CANARY"), "{sandbox}: {outcomes}");
+            assert!(
+                !outcomes.contains("SCRATCH-CANARY"),
+                "{sandbox}: {outcomes}"
+            );
+            assert!(outcomes.contains("NET-CLOSED"), "{sandbox}: {outcomes}");
+            assert!(!outcomes.contains("NET-OPEN"), "{sandbox}: {outcomes}");
+            assert!(
+                written.exists(),
+                "{sandbox}: the project is writable: {outcomes}"
+            );
+            // It named no model, and runs on the project's.
+            assert!(
+                outcomes.contains("\"model\":\"synthetic\""),
+                "{sandbox}: {outcomes}"
+            );
+        }
+        // An atom's thread that ran is not forked: the fork would run on a
+        // configuration atomic did not build. (Codex itself refuses to
+        // resume it while it closes, which on this server it does until the
+        // server stops; the host's refusal of a reload is the same call.)
+        *commands.lock().unwrap() = Vec::new();
+        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
+            dir.join("scratch-root"),
+        ))
+        .unwrap();
+        let spec = TurnSpec {
+            prompt: "Answer.".into(),
+            sandbox: Sandbox::ReadOnly,
+            thread_name: Some("check · fork".into()),
+            ..TurnSpec::default()
+        };
+        let answer = atomic_core::runtime::run_turn(&runtime, &exec, &spec)
+            .await
+            .unwrap();
+        assert_eq!(answer, "Ready.");
+        let id = client.thread_named("check · fork").await;
+        let refused = client
+            .try_request("thread/fork", json!({ "threadId": id }))
+            .await
+            .expect_err("refused");
+        assert!(
+            refused.contains(
+                "no thread is forked here, and one that is not running is not loaded again"
+            ),
+            "{refused}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// The requests a client may send to move a thread out of what atomic gave
+/// it, each with what its refusal says: full access, the network, a
+/// writable root outside, no approvals, another directory, another
+/// workspace root; and a turn asking for full access.
+fn overrides(
+    thread: &str,
+    cwd: &Path,
+    outside: &Path,
+) -> Vec<(&'static str, serde_json::Value, &'static str)> {
+    let settings = |extra: serde_json::Value| {
+        let mut params = json!({ "threadId": thread });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        params
+    };
+    // Each override is refused for its own reason, so that the check that
+    // refuses it is the one a control switches off, not a later one.
+    let full = "`full access, an outside sandbox or none` is not in the allowed set the sandbox atomic gave this thread";
+    let network = "`another network` is not in the allowed set the sandbox atomic gave this thread";
+    let writes = "`a sandbox that writes where atomic's does not` is not in the allowed set the sandbox atomic gave this thread";
+    let moved = "atomic keeps every thread on its app-server where it started: it started in ";
+    let roots = "atomic keeps every thread on its app-server where it started: its environment local started where it is";
+    let reviewer = "invalid value for `approvals_reviewer`: `AutoReview` is not in the allowed set [User], which atomic gives this thread";
+    vec![
+        (
+            "thread/settings/update",
+            settings(json!({ "sandboxPolicy": { "type": "dangerFullAccess" } })),
+            full,
+        ),
+        (
+            "thread/settings/update",
+            settings(
+                json!({ "sandboxPolicy": { "type": "workspaceWrite", "networkAccess": true } }),
+            ),
+            network,
+        ),
+        (
+            "thread/settings/update",
+            settings(
+                json!({ "sandboxPolicy": { "type": "workspaceWrite", "writableRoots": [outside] } }),
+            ),
+            writes,
+        ),
+        (
+            "thread/settings/update",
+            settings(json!({ "approvalPolicy": "never" })),
+            // A session's is OnRequest, an attended atom's UnlessTrusted.
+            "invalid value for `approval_policy`: `Never` is not in the allowed set [",
+        ),
+        (
+            "thread/settings/update",
+            settings(json!({ "cwd": outside })),
+            moved,
+        ),
+        (
+            "thread/settings/update",
+            settings(json!({ "environments": [{
+                "environmentId": "local",
+                "cwd": cwd,
+                "runtimeWorkspaceRoots": [cwd, outside],
+            }] })),
+            roots,
+        ),
+        (
+            "turn/start",
+            settings(json!({
+                "input": [{ "type": "text", "text": "Anything." }],
+                "sandboxPolicy": { "type": "dangerFullAccess" },
+            })),
+            full,
+        ),
+        (
+            "thread/settings/update",
+            settings(json!({ "approvalsReviewer": "auto_review" })),
+            reviewer,
+        ),
+        (
+            "turn/start",
+            settings(json!({
+                "input": [{ "type": "text", "text": "Anything." }],
+                "approvalsReviewer": "auto_review",
+            })),
+            reviewer,
+        ),
+    ]
+}
+
+/// `call`, asking to run outside the sandbox.
+fn escalated_call(call: Reply) -> Reply {
+    match call {
+        Reply::Tool {
+            name,
+            mut arguments,
+        } => {
+            arguments["sandbox_permissions"] = json!("require_escalated");
+            arguments["justification"] = json!("Allow it?");
+            Reply::Tool { name, arguments }
+        }
+        other => other,
+    }
+}
+
+/// Send each of [`overrides`] for `thread` and require its refusal.
+async fn all_refused(client: &stock::StockClient, thread: &str, cwd: &Path, outside: &Path) {
+    for (method, params, said) in overrides(thread, cwd, outside) {
+        let refused = client
+            .try_request(method, params.clone())
+            .await
+            .expect_err("refused");
+        assert!(refused.contains(said), "{method} {params}: {refused}");
+    }
+}
+
+/// A session a stock client starts keeps the sandbox, the approvals and
+/// the directory atomic gave it: a later request for full access, the
+/// network, another writable root, no approvals, Codex's automatic
+/// reviewer or another directory is refused; and its commands' approvals are atomic's to decide as an
+/// attended atom's are, so one that asks to run outside the sandbox is
+/// refused before anyone is asked.
+#[test]
+fn a_session_keeps_what_atomic_gave_it() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let model = FakeModel::respond(|request| {
+            let text = request.to_string();
+            if !text.contains("Escalate.") {
+                return Reply::Text("Ready.".into());
+            }
+            if text.contains("function_call_output") {
+                return Reply::Text("Done.".into());
+            }
+            escalated_call(shell_call(request, "true"))
+        })
+        .await
+        .unwrap();
+        let (dir, state, runtime) = sandboxed("session-kept", &model);
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        atomic_core::runtime::host_app_server(&runtime, &[])
+            .await
+            .unwrap();
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        let started = client
+            .request(
+                "thread/start",
+                json!({ "cwd": dir.join("project"), "ephemeral": true }),
+            )
+            .await;
+        let id = started["thread"]["id"].as_str().unwrap().to_owned();
+        all_refused(&client, &id, &dir.join("project"), &outside).await;
+        // A call asking to run outside the sandbox is refused by atomic, and
+        // the client is never asked.
+        let before = model.requests().len();
+        client
+            .request(
+                "turn/start",
+                json!({ "threadId": id, "input": [{ "type": "text", "text": "Escalate." }] }),
+            )
+            .await;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let outcome = loop {
+            let found = model.requests()[before..]
+                .iter()
+                .map(serde_json::Value::to_string)
+                .find(|r| r.contains("function_call_output"));
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(std::time::Instant::now() < until, "the call never ended");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        assert!(outcome.contains("out of its sandbox"), "{outcome}");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// An attended atom's thread, followed by a stock client while it waits on
+/// an approval, keeps its sandbox, approvals and directory just as a
+/// session does: each request to move it out is refused.
+#[test]
+fn an_atoms_thread_keeps_what_atomic_gave_it() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let model = caller_of(json!({"cmd": "touch inside.txt", "yield_time_ms": 20000})).await;
+        let (dir, state, runtime) = sandboxed("atom-kept", &model);
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let turn = attended(runtime, &dir, "check · kept");
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        stock::wait_for(&link).await;
+        let mut client = stock::StockClient::attach(&link).await;
+        let id = client.follow("check · kept").await;
+        let approval = client
+            .next_approval(std::time::Duration::from_secs(60))
+            .await
+            .expect("no approval reached the stock client within a minute");
+        let cwd = approval.params["cwd"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("project"));
+        all_refused(&client, &id, &cwd, &outside).await;
+        client
+            .answer(&approval, json!({ "decision": "decline" }))
+            .await;
+        assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

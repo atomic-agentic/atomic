@@ -1,0 +1,1 @@
+definitions-redacted|crates/atomic/src/definitions.rs|    atomic_core::redact::value(&mut doc);|    let _ = &mut doc; // CONTROL_OFF|-p atomic-agentic --test console_cli -- definitions_lists_the_projects_atoms_and_workflows_and_writes_nothing

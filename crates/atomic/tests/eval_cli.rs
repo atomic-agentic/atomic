@@ -780,8 +780,17 @@ fn live_eval_redacts_output_and_failure_text_in_both_report_formats() {
             json[0]["cases"][0]["output"]["ticket"],
             "password=[REDACTED]"
         );
+        // The report atomic kept is the same redacted one.
+        let kept = atomic(&dir, &project, &["--json", "evals", "list"]);
+        assert!(kept.status.success(), "{}", text(&kept));
+        let kept: Value = serde_json::from_slice(&kept.stdout).expect("JSON list");
+        assert_eq!(
+            kept["reports"][0]["report"]["cases"][0]["output"]["ticket"], "password=[REDACTED]",
+            "{kept}"
+        );
         for public in [
             json.to_string(),
+            kept.to_string(),
             std::fs::read_to_string(junit).expect("JUnit report"),
             text(&result),
         ] {
@@ -2064,6 +2073,229 @@ fn the_skill_worked_example_replays_its_two_cases_through_the_cli_with_no_furthe
                 "a request that is no model call reached it: {seen:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// The one directory under the test's atomic home where the project's eval
+/// reports are kept.
+fn kept_reports(dir: &Path) -> PathBuf {
+    let private = dir.join("atomic-home/private");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&private)
+        .expect("the private directory")
+        .map(|e| e.expect("an entry").path().join("evals"))
+        .filter(|p| p.is_dir())
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.remove(0)
+}
+
+#[test]
+fn each_evals_reports_are_kept_privately_and_listed_newest_first() {
+    on_codex_runtime(async {
+        let dir = scratch("kept");
+        let project = project(&dir, None);
+        let model = FakeModel::respond(answer).await.expect("fake model");
+        let url = model.base_url();
+        for revision in ["r1", "r2"] {
+            let out = eval_async(
+                &dir,
+                &project,
+                &url,
+                &["note", "--no-cassettes", "--revision", revision],
+            )
+            .await;
+            assert!(out.status.success(), "{}", text(&out));
+        }
+        let listed = |args: &[&str]| -> Value {
+            let mut argv = vec!["--json", "evals", "list"];
+            argv.extend(args);
+            let out = atomic(&dir, &project, &argv);
+            assert!(out.status.success(), "{}", text(&out));
+            serde_json::from_slice(&out.stdout).expect("JSON list")
+        };
+        let all = listed(&[]);
+        let reports = all["reports"].as_array().expect("reports");
+        assert_eq!(reports.len(), 2, "{all}");
+        let revisions: Vec<&str> = reports
+            .iter()
+            .map(|r| r["revision"].as_str().expect("a revision"))
+            .collect();
+        assert_eq!(revisions, ["r2", "r1"], "the newest first: {all}");
+        let newest = &reports[0];
+        assert_eq!(newest["atom"], "note", "{all}");
+        assert_eq!(newest["source"], "live", "{all}");
+        assert_eq!(newest["passed"], true, "{all}");
+        assert_eq!(newest["report"]["revision"], "r2", "{all}");
+        assert_eq!(
+            newest["report"]["cases"].as_array().map(Vec::len),
+            Some(2),
+            "{all}"
+        );
+        assert_eq!(all["unreadable"], json!([]), "{all}");
+        // The console's Evals screen reads records of this shape
+        // (console/tests/fixtures/evals.json): each has every field a real
+        // one has, and no other.
+        let console: Value =
+            serde_json::from_str(include_str!("../../../console/tests/fixtures/evals.json"))
+                .expect("the console's eval records");
+        let keys = |v: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = v
+                .as_object()
+                .unwrap_or_else(|| panic!("not an object: {v}"))
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        };
+        let theirs = &console["reports"][0];
+        for (what, real, theirs) in [
+            ("list", &all, &console),
+            ("record", newest, theirs),
+            ("report", &newest["report"], &theirs["report"]),
+            (
+                "case",
+                &newest["report"]["cases"][0],
+                &theirs["report"]["cases"][0],
+            ),
+        ] {
+            assert_eq!(keys(real), keys(theirs), "{what}: {real}");
+        }
+        assert_eq!(listed(&["--limit", "1"])["reports"][0], *newest);
+        assert_eq!(listed(&["--atom", "graded"])["reports"], json!([]));
+        assert_eq!(listed(&["--atom", "note"])["reports"], all["reports"]);
+        let refused = atomic(&dir, &project, &["evals", "list", "--limit", "0"]);
+        assert!(!refused.status.success());
+        assert!(
+            text(&refused).contains("--limit must be between 1 and 1000"),
+            "{}",
+            text(&refused)
+        );
+        let plain = atomic(&dir, &project, &["evals", "list"]);
+        assert!(
+            String::from_utf8_lossy(&plain.stdout).contains("PASS note  2 of 2 cases"),
+            "{}",
+            text(&plain)
+        );
+
+        // Kept in the project's private state, each readable by its owner only.
+        let kept = kept_reports(&dir);
+        let files: Vec<PathBuf> = std::fs::read_dir(&kept)
+            .expect("kept")
+            .map(|e| e.expect("an entry").path())
+            .collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+        #[cfg(unix)]
+        for file in &files {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(file)
+                .expect("a record")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&kept).expect("kept").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", kept.display());
+        }
+
+        // What is not a record is named, and never listed as a report: a
+        // file that is not one, and a link, even to a record.
+        std::fs::write(kept.join("junk.json"), "{\"not\": \"a record\"}").expect("junk");
+        std::fs::create_dir(kept.join("dir.json")).expect("a directory");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&files[0], kept.join("linked.json")).expect("a link");
+            // A FIFO nothing writes to, which a plain open would wait on.
+            let made = std::process::Command::new("mkfifo")
+                .arg(kept.join("waiting.json"))
+                .status()
+                .expect("mkfifo");
+            assert!(made.success(), "mkfifo: {made}");
+        }
+        let odd = listed(&[]);
+        assert_eq!(odd["reports"], all["reports"], "{odd}");
+        #[cfg(unix)]
+        assert_eq!(
+            odd["unreadable"],
+            json!(["dir.json", "junk.json", "linked.json", "waiting.json"]),
+            "{odd}"
+        );
+
+        // A directory it cannot read refuses the list rather than showing none.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+            let out = atomic(&dir, &project, &["evals", "list"]);
+            std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod back");
+            assert!(!out.status.success(), "{}", text(&out));
+            assert!(text(&out).contains("Permission denied"), "{}", text(&out));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn an_eval_whose_report_cannot_be_kept_fails() {
+    on_codex_runtime(async {
+        let dir = scratch("unkept");
+        let project = project(&dir, None);
+        let model = FakeModel::respond(answer).await.expect("fake model");
+        let url = model.base_url();
+        let out = eval_async(&dir, &project, &url, &["note", "--no-cassettes"]).await;
+        assert!(out.status.success(), "{}", text(&out));
+        // Where the reports go is now a file: nothing can be kept there.
+        let kept = kept_reports(&dir);
+        std::fs::remove_dir_all(&kept).expect("remove");
+        std::fs::write(&kept, "").expect("a file in its place");
+        let out = eval_async(&dir, &project, &url, &["note", "--no-cassettes"]).await;
+        assert!(!out.status.success(), "{}", text(&out));
+        assert!(text(&out).contains("create "), "{}", text(&out));
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("PASS note"),
+            "a report was shown that was not kept: {}",
+            text(&out)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_eval_tightens_its_directory_and_sweeps_what_a_dead_eval_left() {
+    use std::os::unix::fs::PermissionsExt;
+    on_codex_runtime(async {
+        let dir = scratch("sweep");
+        let project = project(&dir, None);
+        let model = FakeModel::respond(answer).await.expect("fake model");
+        let url = model.base_url();
+        let out = eval_async(&dir, &project, &url, &["note", "--no-cassettes"]).await;
+        assert!(out.status.success(), "{}", text(&out));
+        let kept = kept_reports(&dir);
+        // A directory others can read, and two records being written: one
+        // an eval that died left an hour and more ago, one still fresh.
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let (stale, fresh) = (kept.join(".1-1-0-0.tmp"), kept.join(".2-2-0-0.tmp"));
+        for partial in [&stale, &fresh] {
+            std::fs::write(partial, "{").expect("a partial record");
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .expect("the stale one")
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+            .expect("aged");
+        let out = eval_async(&dir, &project, &url, &["note", "--no-cassettes"]).await;
+        assert!(out.status.success(), "{}", text(&out));
+        let mode = std::fs::metadata(&kept).expect("kept").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{}", kept.display());
+        assert!(!stale.exists(), "a dead eval's partial record was left");
+        assert!(fresh.exists(), "a fresh partial record was removed");
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

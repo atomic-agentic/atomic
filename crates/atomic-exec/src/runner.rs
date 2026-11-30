@@ -438,7 +438,14 @@ impl ProcessRunner {
     }
 
     /// Start one runner on `request` and classify how it ended.
-    fn attempt(&self, command: &Command, request: &[u8]) -> Result<(Exit, Completed), ExecError> {
+    /// `held` is told the runner's process group, which its command runs
+    /// in.
+    fn attempt(
+        &self,
+        command: &Command,
+        request: &[u8],
+        held: Option<&crate::Held>,
+    ) -> Result<(Exit, Completed), ExecError> {
         // The runner's group holds its command too: whatever is left in it
         // when the runner ends goes with it.
         // The command's secret variables go on a socket of their own, which
@@ -451,7 +458,7 @@ impl ProcessRunner {
                 .0
                 .push((REQUEST_DIGEST.to_owned(), request_digest(request)));
         }
-        let done = process::run_in_with_secret(
+        let done = process::run_in_reporting(
             process::Group::Own,
             &self.program,
             &self.args,
@@ -470,6 +477,15 @@ impl ProcessRunner {
                 stderr: process::STDERR_LIMIT,
                 cpu_seconds: None,
                 data_bytes: None,
+            },
+            &|group, started| {
+                if let Some(held) = held {
+                    if started {
+                        held.started(group);
+                    } else {
+                        held.ended(group);
+                    }
+                }
             },
         )?;
         Ok((Exit::classify(done.code), done))
@@ -533,7 +549,7 @@ impl ExecutionBackend for ProcessRunner {
     /// The command is confined here, before it crosses, as its workspaces'
     /// backend confines it: the runner runs what it is sent.
     fn run(&self, command: &Command) -> Result<Completed, ExecError> {
-        let (command, _held) = self.workspaces.prepare(command)?;
+        let (command, held) = self.workspaces.prepare(command)?;
         let command = &command;
         let request = serde_json::to_vec(&Request::new(command)).map_err(|e| ExecError::Io {
             program: command.program.clone(),
@@ -541,7 +557,7 @@ impl ExecutionBackend for ProcessRunner {
         })?;
         let mut tries = 0;
         loop {
-            let (exit, runner) = match self.attempt(command, &request) {
+            let (exit, runner) = match self.attempt(command, &request, held.as_ref()) {
                 Ok(ended) => ended,
                 // A runner that never started ran nothing.
                 Err(e @ ExecError::Start { .. }) => return Err(e),

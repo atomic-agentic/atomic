@@ -114,6 +114,10 @@ const PARKING: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a stopping process gives running work to reach a checkpoint.
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
+/// How long each of Codex's app-servers this process hosts has to stop, its
+/// steps already done, before the process exits without waiting for it.
+const APP_SERVER_STOP: Duration = Duration::from_secs(5);
+
 /// How long bare `atomic` waits for the project's app-server to answer.
 const ATTACH_PATIENCE: Duration = Duration::from_secs(5);
 
@@ -349,6 +353,11 @@ pub struct ServeArgs {
     /// serve the console alone instead of refusing.
     #[arg(skip)]
     pub bare: bool,
+    /// Started as bare `atomic` on a terminal in a directory with no
+    /// manifest: that directory, whose state it serves as a project's,
+    /// keyed by the directory, so its client's session works there.
+    #[arg(skip)]
+    pub directory: Option<PathBuf>,
 }
 
 impl ServeArgs {
@@ -363,6 +372,17 @@ impl ServeArgs {
             no_console: false,
             console_addr: None,
             bare: true,
+            directory: None,
+        }
+    }
+
+    /// What bare `atomic` on a terminal in `directory`, which has no
+    /// manifest, serves with: as [`ServeArgs::bare`], for that directory's
+    /// state.
+    pub fn bare_in(directory: PathBuf) -> Self {
+        Self {
+            directory: Some(directory),
+            ..Self::bare()
         }
     }
 }
@@ -1017,7 +1037,7 @@ pub async fn resume(
 
 /// The signals that stop a foreground server, listened for from the start
 /// so that none is missed between the first and the second.
-struct Signals {
+pub(crate) struct Signals {
     #[cfg(unix)]
     streams: Vec<(&'static str, tokio::signal::unix::Signal)>,
 }
@@ -1026,7 +1046,7 @@ impl Signals {
     /// Each stop signal this process does not ignore. One it inherited as
     /// ignored, as under `nohup` or for a shell's background job, stays
     /// ignored: registering a handler would replace that.
-    fn new() -> anyhow::Result<Self> {
+    pub(crate) fn new() -> anyhow::Result<Self> {
         #[cfg(unix)]
         {
             use atomic_exec::process::{StopSignal, ignored};
@@ -1049,7 +1069,7 @@ impl Signals {
     }
 
     /// The next one.
-    async fn next(&mut self) -> &'static str {
+    pub(crate) async fn next(&mut self) -> &'static str {
         #[cfg(unix)]
         {
             if self.streams.is_empty() {
@@ -1080,6 +1100,8 @@ enum Exit {
     Served,
     /// A command stopped short of its result: 130, as for an interrupt.
     Signalled,
+    /// Bare `atomic` whose terminal client stopped on an error: 1.
+    Failed,
 }
 
 /// Stop this process after a signal: running steps have [`SHUTDOWN`] to
@@ -1136,6 +1158,24 @@ async fn stop(signals: &mut Signals, who: &str, exit: Exit) -> ! {
             "{who}: settled {interrupted} model call(s) or command(s) that had not finished"
         );
     }
+    // The app-servers this process hosts stop now, their steps done, with
+    // every task they started, and their sockets and links go with them: a
+    // client attached to one is told it closed, and none is left to find a
+    // socket nothing answers at.
+    // `scripts/controls/serve-stops-app-server.row` switches this off.
+    let late = tokio::select! {
+        late = atomic_core::codex::stop_app_servers(APP_SERVER_STOP) => late,
+        again = signals.next() => {
+            atomic_core::log_line!("{who}: {again}: stopping now, without stopping Codex's app-server");
+            0
+        }
+    };
+    if late > 0 {
+        atomic_core::log_line!(
+            "{who}: {late} Codex app-server(s) did not stop within {} seconds",
+            APP_SERVER_STOP.as_secs()
+        );
+    }
     // Spans still open end and are sent; a collector that does not answer
     // holds this up until another signal or the flush's deadline, whichever
     // is first.
@@ -1148,14 +1188,25 @@ async fn stop(signals: &mut Signals, who: &str, exit: Exit) -> ! {
     }
     // Once more, for what started since, such as a model turn's command.
     atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("{who}: {what}"));
-    // Its socket goes with it: exiting drops nothing.
+    // Its socket goes with it: exiting drops nothing. Calls sent to it are
+    // answered first, unless another signal says to stop now.
     #[cfg(target_os = "linux")]
-    crate::admin::stop();
+    if forced.is_some() {
+        crate::admin::stop_now();
+    } else {
+        tokio::select! {
+            () = crate::admin::stop() => {}
+            again = signals.next() => {
+                atomic_core::log_line!("{who}: {again}: stopping now, without answering atomic-admin");
+                crate::admin::stop_now();
+            }
+        }
+    }
     // Exit here, not by returning: the runtime would wait for the blocked
     // threads of the stopped commands, which never return.
     std::process::exit(match exit {
         Exit::Served if forced.is_none() && stopped == 0 => 0,
-        Exit::Served => 1,
+        Exit::Served | Exit::Failed => 1,
         Exit::Signalled => 130,
     })
 }
@@ -1174,8 +1225,19 @@ pub async fn serve(
     // A step that has waited its limit for room is set aside, and keeps
     // trying, rather than stopping serve or waiting for a restart.
     atomic_core::runtime::keep_trying_past_the_limit();
-    let state = state(project)?;
+    let state = match &args.directory {
+        // Refused before this when too broad to work in (see `too_broad`).
+        Some(directory) => ProjectState::resolve(directory)?,
+        None => state(project)?,
+    };
     let default = console::default_addr()?;
+    // Bare `atomic` on a terminal opens Codex's terminal client.
+    let terminal = args.bare && crate::client::wanted();
+    if args.bare
+        && let Some(why) = crate::client::not_offered()
+    {
+        atomic_core::log_line!("{why}");
+    }
     // Bare `atomic` looks for the running control plane first, by the
     // app-server that answers at the project's link. Only the execution
     // lock decides whether one runs: a link that answers while the lock is
@@ -1236,7 +1298,19 @@ pub async fn serve(
             if let Some(link) = &answering {
                 say_attached(link);
             }
-            return console_only(&state, default, &e, &mut signals).await;
+            // On a terminal it opens Codex's terminal client there too, on
+            // the holder's app-server, but only on one that answered.
+            // `scripts/controls/bare-client-attaches.row` switches this off, and
+            // `scripts/controls/bare-client-needs-answer.row` its second half.
+            let client = if terminal && answering.is_some() {
+                let model = crate::client::project_model(&state);
+                let client = crate::client::for_project(&state, model.as_deref())?;
+                client.preflight().await?;
+                Some(client)
+            } else {
+                None
+            };
+            return console_only(&state, default, &e, &mut signals, client, paths).await;
         }
         Err(e) => return Err(e),
     };
@@ -1300,18 +1374,46 @@ pub async fn serve(
     // client or a bare `atomic` finds it at the project's link before any
     // atom runs. One that cannot start is said: an atom's turn tries again.
     // `scripts/controls/serve-hosts-app-server.row` switches this off.
-    match engine.host_app_server().await {
-        Ok(()) if cfg!(unix) => atomic_core::redact::Line::new()
-            .plain("atomic serve: Codex clients attach with `codex --remote unix://")
-            .shown(&state.app_server_link().display().to_string())
-            .plain("`")
-            .log(),
-        Ok(()) => {}
-        Err(e) => atomic_core::log_line!(
-            "atomic serve: warning: Codex's app-server did not start: {e:#}; no Codex client \
-             can attach until an atom's turn starts it"
-        ),
-    }
+    let hosted = match engine.host_app_server().await {
+        Ok(()) => {
+            if cfg!(unix) {
+                atomic_core::redact::Line::new()
+                    .plain("atomic serve: Codex clients attach with `codex --remote unix://")
+                    .shown(&state.app_server_link().display().to_string())
+                    .plain("`")
+                    .log();
+            }
+            true
+        }
+        Err(e) => {
+            atomic_core::log_line!(
+                "atomic serve: warning: Codex's app-server did not start: {e:#}; no Codex client \
+                 can attach until an atom's turn starts it"
+            );
+            false
+        }
+    };
+    // Bare `atomic` on a terminal opens Codex's terminal client on that
+    // server, at the project's link, once the runtime runs; closing it stops
+    // the runtime. Without the server there is nothing to open it on.
+    // `scripts/controls/bare-client-all-in-one.row` switches this off.
+    let client = match (terminal, hosted) {
+        (false, _) => None,
+        (true, true) => {
+            let client = crate::client::for_project(&state, Some(engine.model()))?;
+            // Before any run is recovered: Codex's client ends the process on
+            // some errors at its start, which are found and said here instead.
+            client.preflight().await?;
+            Some(client)
+        }
+        (true, false) => {
+            atomic_core::log_line!(
+                "atomic: warning: without Codex's app-server, Codex's terminal client does not \
+                 open; this process serves the project until stopped (Ctrl-C stops it)"
+            );
+            None
+        }
+    };
     // Recovery queues unfinished runs before the engine dispatches them. A
     // recorded parallel run from an earlier binary must not bypass the new
     // CLI admission guard through this batch recovery path.
@@ -1328,11 +1430,14 @@ pub async fn serve(
     // Bare `atomic` was asked for nothing but the console: say that it is
     // also the project's runtime, before it resumes anything.
     if args.bare {
+        let until = if client.is_some() {
+            "until Codex's terminal client closes"
+        } else {
+            "until stopped (Ctrl-C stops it)"
+        };
         atomic_core::log_line!(
-            "atomic: this project has {} unfinished run(s); atomic resumes those it can now, as \
-             `atomic serve` does, and keeps executing the project's runs until stopped \
-             (Ctrl-C stops it)",
-            unfinished_count
+            "atomic: this project has {unfinished_count} unfinished run(s); atomic resumes those \
+             it can now, as `atomic serve` does, and keeps executing the project's runs {until}"
         );
     }
     atomic_core::log_line!(
@@ -1418,20 +1523,53 @@ pub async fn serve(
     } else {
         None
     };
-    // A decider that stopped before waking its run is caught up within a
-    // few seconds, not only at the next start.
-    let signal = loop {
-        tokio::select! {
-            signal = signals.next() => break signal,
-            _ = tokio::time::sleep(REDELIVERY) => {
-                if let Err(e) = atomic_durable::gate::redeliver(&engine.rt).await {
-                    atomic_core::log_line!("atomic serve: waking runs whose gates were decided: {e}");
-                }
-                if let Err(e) = atomic_durable::release::redeliver(&engine.rt).await {
-                    atomic_core::log_line!("atomic serve: waking runs whose parks were released: {e}");
+    if client.is_some() {
+        atomic_core::log_line!(
+            "atomic: opening Codex's terminal client on this project's app-server; closing it \
+             stops this project's runtime"
+        );
+    }
+    let (signal, closed) = {
+        // The client runs beside serving, on this task: told when it
+        // closes, serving stops between two of its rounds, never in one.
+        let close = tokio::sync::Notify::new();
+        let mut client = std::pin::pin!(async {
+            let Some(client) = client else {
+                return std::future::pending().await;
+            };
+            let code = client.run(paths).await;
+            close.notify_one();
+            code
+        });
+        // A decider that stopped before waking its run is caught up within a
+        // few seconds, not only at the next start.
+        let mut serving = std::pin::pin!(async {
+            loop {
+                tokio::select! {
+                    signal = signals.next() => break Some(signal),
+                    // `scripts/controls/bare-client-close-stops.row` switches this off.
+                    () = close.notified() => break None,
+                    _ = tokio::time::sleep(REDELIVERY) => {
+                        if let Err(e) = atomic_durable::gate::redeliver(&engine.rt).await {
+                            atomic_core::log_line!("atomic serve: waking runs whose gates were decided: {e}");
+                        }
+                        if let Err(e) = atomic_durable::release::redeliver(&engine.rt).await {
+                            atomic_core::log_line!("atomic serve: waking runs whose parks were released: {e}");
+                        }
+                    }
                 }
             }
-        }
+        });
+        let mut closed = None;
+        let signal = loop {
+            tokio::select! {
+                signal = &mut serving => break signal,
+                code = &mut client, if closed.is_none() => closed = Some(code),
+            }
+        };
+        // A client still open when a signal came is dropped here, which
+        // gives the terminal back, before anything else is said.
+        (signal, closed)
     };
     if let Some(queue_poller) = queue_poller {
         queue_poller.abort();
@@ -1441,8 +1579,37 @@ pub async fn serve(
         console.abort();
     }
     record_guard.remove();
-    atomic_core::log_line!("atomic serve: {signal}");
-    stop(&mut signals, "atomic serve", Exit::Served).await
+    let exit = match (signal, closed) {
+        (Some(signal), _) => {
+            atomic_core::log_line!("atomic serve: {signal}");
+            Exit::Served
+        }
+        // In all-in-one mode the client's end is the runtime's: nothing
+        // hands its work to a process of its own.
+        (None, Some(code)) => client_closed(code),
+        (None, None) => unreachable!("serving stops only for a signal or a closed client"),
+    };
+    stop(&mut signals, "atomic serve", exit).await
+}
+
+/// Say how Codex's terminal client closed, and how this process exits for
+/// it: as served when the person quit it, and as failed when it stopped on
+/// an error or could not start.
+fn client_closed(code: anyhow::Result<i32>) -> Exit {
+    match code {
+        Ok(0) => {
+            atomic_core::log_line!("atomic: Codex's terminal client closed");
+            Exit::Served
+        }
+        Ok(_) => {
+            atomic_core::log_line!("atomic: Codex's terminal client stopped on an error");
+            Exit::Failed
+        }
+        Err(e) => {
+            atomic_core::log_line!("atomic: Codex's terminal client did not open: {e:#}");
+            Exit::Failed
+        }
+    }
 }
 
 /// Whether `e` is the refusal of a project's execution lock that another
@@ -1562,6 +1729,8 @@ async fn console_only(
     default: std::net::SocketAddr,
     held: &anyhow::Error,
     signals: &mut Signals,
+    client: Option<atomic_core::codex_client::TerminalClient>,
+    paths: &CodexPaths,
 ) -> anyhow::Result<()> {
     // The holder as it wrote beside the lock, only if it is the process the
     // lock was refused by: a refusal that names no holder may be a dead
@@ -1596,7 +1765,23 @@ async fn console_only(
                 ),
             }
         }
-        return Ok(());
+        let Some(client) = client else {
+            return Ok(());
+        };
+        // Nothing of this process's runs beside the client: its end is this
+        // process's, and the holder goes on.
+        atomic_core::log_line!(
+            "atomic: opening Codex's terminal client on that process's app-server; closing it \
+             leaves that process running"
+        );
+        // Nothing of this process's ran: it exits as the client did.
+        return match until_closed(client, paths, signals).await {
+            Ok(code) => attached_exit(client_closed(code)),
+            Err(signal) => {
+                atomic_core::log_line!("atomic: {signal}");
+                Ok(())
+            }
+        };
     }
     let console = bind_or_free(default)?;
     atomic_core::redact::Line::new()
@@ -1609,10 +1794,57 @@ async fn console_only(
     // Bare `atomic` takes no flags: the settings' defaults.
     let api = console::Api::new(state.clone(), crate::engine::EngineArgs::default());
     let task = console.spawn(api, None);
-    let signal = signals.next().await;
+    let exit = match client {
+        None => {
+            let signal = signals.next().await;
+            atomic_core::log_line!("atomic: {signal}");
+            Exit::Served
+        }
+        Some(client) => {
+            atomic_core::log_line!(
+                "atomic: opening Codex's terminal client on that process's app-server; closing \
+                 it stops this console and leaves that process running"
+            );
+            let ended = until_closed(client, paths, signals).await;
+            task.abort();
+            // Nothing of this process's ran but the console: it exits as
+            // the client did.
+            return match ended {
+                Ok(code) => attached_exit(client_closed(code)),
+                Err(signal) => {
+                    atomic_core::log_line!("atomic: {signal}");
+                    Ok(())
+                }
+            };
+        }
+    };
     task.abort();
-    atomic_core::log_line!("atomic: {signal}");
-    stop(signals, "atomic", Exit::Served).await
+    stop(signals, "atomic", exit).await
+}
+
+/// How an attached `atomic`, which ran nothing of its own, ends for how its
+/// client closed.
+fn attached_exit(exit: Exit) -> anyhow::Result<()> {
+    match exit {
+        Exit::Served => Ok(()),
+        Exit::Failed | Exit::Signalled => {
+            anyhow::bail!("Codex's terminal client did not close cleanly")
+        }
+    }
+}
+
+/// Run `client` until it closes, giving how it ended, or until a signal,
+/// giving the signal; a client still open then is dropped, which gives the
+/// terminal back.
+async fn until_closed(
+    client: atomic_core::codex_client::TerminalClient,
+    paths: &CodexPaths,
+    signals: &mut Signals,
+) -> Result<anyhow::Result<i32>, &'static str> {
+    tokio::select! {
+        code = client.run(paths) => Ok(code),
+        signal = signals.next() => Err(signal),
+    }
 }
 
 #[cfg(test)]

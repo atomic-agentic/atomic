@@ -285,6 +285,10 @@ fn the_lockfile_is_taken_from_the_manifests_directory() {
 #[test]
 fn runtime_deno_settings_this_version_does_not_read_are_refused() {
     for (deno, problem) in [
+        (
+            "minimum_dependency_age: 12日",
+            "`runtime.deno.minimum_dependency_age` is hours or days",
+        ),
         ("binary: system", "`runtime.deno.binary` is not supported"),
         (
             "install_scripts: [esbuild]",

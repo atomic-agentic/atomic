@@ -1,0 +1,1 @@
+admin-stop-mid-call|crates/atomic-core/src/admin.rs|            () = self.shared.closing.cancelled() => Reply::refused(STOPPED_MID_CALL),|            () = std::future::pending::<()>() => Reply::refused(STOPPED_MID_CALL), // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- admin::tests::a_call_outlasting_the_stop_is_answered_that_its_outcome_is_unknown

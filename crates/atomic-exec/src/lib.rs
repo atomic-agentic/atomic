@@ -138,8 +138,10 @@ pub struct Command {
     /// Optional per-process CPU seconds, inherited by children. This is not
     /// an aggregate process-tree quota.
     pub cpu_seconds: Option<u64>,
-    /// Optional per-process writable data bytes (Unix `RLIMIT_DATA`), inherited
-    /// by children. This is not an aggregate process-tree quota.
+    /// Optional per-process writable data bytes (`RLIMIT_DATA` on Linux; on
+    /// macOS, which refuses such a limit, held by the waiting process from
+    /// the footprint of each process of the command it finds), inherited by
+    /// children. This is not an aggregate process-tree quota.
     pub data_bytes: Option<u64>,
     /// The directories it may write, such as its workspace's scratch
     /// directory, when its backend confines it (see [`Confine`]). A backend
@@ -290,7 +292,22 @@ pub trait Confine: Send + Sync {
 
 /// What a confined command needs while it runs (see
 /// [`Confine::confine_held`]): kept until it has ended, then dropped.
-pub type Held = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+pub type Held = std::sync::Arc<dyn Holds>;
+
+/// What a [`Held`] is: kept while its command runs, and told the process
+/// group the command started in, so that what serves the command can tell
+/// its processes from others. A backend that starts the command in a group
+/// of its own, or in that of a runner that runs it, says so once the group
+/// exists, and again for each runner it starts in place of one that ended.
+pub trait Holds: std::any::Any + Send + Sync {
+    /// The command, or the runner that runs it, started as the leader of
+    /// process group `group`.
+    fn started(&self, _group: u32) {}
+
+    /// The process that led group `group`, the command or its runner, has
+    /// ended.
+    fn ended(&self, _group: u32) {}
+}
 
 /// How a command ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -846,8 +863,8 @@ impl ExecutionBackend for LocalBackend {
     /// Runs `command` under this backend's confinement, if it has one, in a
     /// process group of its own.
     fn run(&self, command: &Command) -> Result<Completed, ExecError> {
-        let (command, _held) = self.prepare(command)?;
-        Self::run_in(process::Group::Own, &command)
+        let (command, held) = self.prepare(command)?;
+        Self::run_held(process::Group::Own, &command, held.as_ref())
     }
 
     /// As [`run`](ExecutionBackend::run), once its confinement has been
@@ -862,11 +879,21 @@ impl LocalBackend {
     /// Run `command` as it is, unconfined, in `group`: what
     /// [`ExecutionBackend::run`] does once the command is confined.
     pub fn run_in(group: process::Group, command: &Command) -> Result<Completed, ExecError> {
+        Self::run_held(group, command, None)
+    }
+
+    /// [`run_in`](Self::run_in), telling `held` the process group the
+    /// command starts in when it has one of its own.
+    fn run_held(
+        group: process::Group,
+        command: &Command,
+        held: Option<&Held>,
+    ) -> Result<Completed, ExecError> {
         let program = process::resolve(&command.program).map_err(|message| ExecError::Start {
             program: command.program.clone(),
             message,
         })?;
-        process::run_in_with_secret(
+        process::run_in_reporting(
             group,
             &program,
             &command.args,
@@ -880,6 +907,15 @@ impl LocalBackend {
                 stderr: process::STDERR_LIMIT,
                 cpu_seconds: command.cpu_seconds,
                 data_bytes: command.data_bytes,
+            },
+            &|group, started| {
+                if let Some(held) = held {
+                    if started {
+                        held.started(group);
+                    } else {
+                        held.ended(group);
+                    }
+                }
             },
         )
     }

@@ -3233,7 +3233,7 @@ fn a_gate_recovered_by_serve_keeps_its_first_deadline_and_is_approved_from_anoth
         first.kill().expect("SIGKILL the run");
         first.wait().expect("reap");
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // The operator's credential, enrolled and kept in the file store, as
             // `atomic gates enroll` leaves it.
@@ -3289,9 +3289,9 @@ fn a_gate_recovered_by_serve_keeps_its_first_deadline_and_is_approved_from_anoth
         })
         .await
         .expect("child");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(out.status.success(), "{}", text(&out));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let refusal =
                 atomic_core::credential::CredentialError::Unprotected(std::env::consts::OS);
@@ -3626,6 +3626,11 @@ fn serve_started_after_a_kill_recovers_the_run_and_finishes_it() {
         assert_eq!(out, json!({"line": "P1: Export crashes on accents"}));
         assert_eq!(model.calls(), 2, "rank once, summarize once");
         assert_eq!(count_log(&dir), 1);
+        // Said once serve has looked for parked and stranded runs, which
+        // the recovered run can outrun.
+        wait_until("serve to say what it recovered", || {
+            std::fs::read_to_string(dir.join("serve.log")).is_ok_and(|l| l.contains("recovered"))
+        });
         let log = std::fs::read_to_string(dir.join("serve.log")).expect("log");
         assert!(log.contains("recovered 1 unfinished run(s)"), "{log}");
 
@@ -7622,6 +7627,67 @@ fn runs_show_says_which_steps_came_from_checkpoints_and_which_attempt_ran_them()
         assert_eq!(attempts[1]["replayed"], attempts[0]["ran"]);
         assert!(attempts[1]["ran"].as_u64().is_some_and(|n| n > 0), "{doc}");
         assert_eq!(doc["usage"]["calls"], 2, "rank and summarize: {doc}");
+        // Each step's own usage, from the ledger: the call rank made before
+        // the kill is its step's, in the first execution, and the replay of
+        // that step added nothing; summarize's is the resume's. The steps'
+        // usage adds up to the run's.
+        let spent: Vec<(&str, i64, &Value)> = steps
+            .iter()
+            .filter(|s| s["usage"]["calls"].as_u64().is_some_and(|c| c > 0))
+            .map(|s| {
+                (
+                    s["name"].as_str().expect("a name"),
+                    s["attempt"].as_i64().expect("attempt"),
+                    &s["usage"],
+                )
+            })
+            .collect();
+        assert_eq!(spent.len(), 2, "{doc}");
+        assert!(
+            spent[0].0.starts_with("rank.") && spent[0].1 == 1,
+            "{spent:?}"
+        );
+        assert!(
+            spent[1].0.starts_with("summarize.") && spent[1].1 == 2,
+            "{spent:?}"
+        );
+        for (_, _, usage) in &spent {
+            assert_eq!(usage["calls"], 1, "{usage}");
+        }
+        for total in ["calls", "input_tokens", "output_tokens", "micro_usd"] {
+            let sum: i64 = steps
+                .iter()
+                .map(|s| s["usage"][total].as_i64().expect("a number"))
+                .sum();
+            assert_eq!(json!(sum), doc["usage"][total], "{total}: {doc}");
+        }
+
+        // The console's Runs screen reads documents of this shape; its
+        // tests' record (console/tests/fixtures/run.json) has every field a
+        // real one has, and no other.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../console/tests/fixtures/run.json"))
+                .expect("the console's run record");
+        let keys = |v: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = v
+                .as_object()
+                .unwrap_or_else(|| panic!("not an object: {v}"))
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        };
+        for (real, theirs) in [
+            (&doc, &fixture),
+            (&doc["attempts"][0], &fixture["attempts"][0]),
+            (&doc["steps"][0], &fixture["steps"][0]),
+            (&doc["steps"][0]["usage"], &fixture["steps"][0]["usage"]),
+            (&doc["usage"], &fixture["usage"]),
+            (&doc["threads"][0], &fixture["threads"][0]),
+        ] {
+            assert_eq!(keys(real), keys(theirs), "{real}");
+        }
 
         // The same for a person.
         let out = atomic(&dir, &project, &["runs", "show", "shown-1"], &[], "");
@@ -7639,6 +7705,11 @@ fn runs_show_says_which_steps_came_from_checkpoints_and_which_attempt_ran_them()
             .find(|l| l.contains("rank.publish"))
             .unwrap_or_else(|| panic!("{said}"));
         assert!(rank.contains("attempt 1"), "{rank}");
+        let spent_line = said
+            .lines()
+            .find(|l| l.contains(spent[0].0))
+            .unwrap_or_else(|| panic!("{said}"));
+        assert!(spent_line.contains("  1 call, "), "{spent_line}");
 
         // An id the store does not know.
         let out = atomic(
@@ -9023,7 +9094,7 @@ fn a_release_names_what_is_wrong_with_its_park_or_its_cap() {
     let t = text(&out);
     assert!(!out.status.success(), "{t}");
     assert!(
-        t.contains("--tokens must be a whole number, zero or more"),
+        t.contains("tokens (--tokens) must be a whole number, zero or more"),
         "{t}"
     );
     let out = atomic(
