@@ -8,7 +8,9 @@ import { assert, assertEquals } from "@std/assert";
 import { Component, type ReactNode, StrictMode, Suspense, use, useState } from "react";
 import type { ToolRef } from "../host.ts";
 import type { EffectInstance } from "./host_config.ts";
-import { type AtomalRoot, createRoot, Effect, Prompt, Scope } from "./root.ts";
+import { Effect, Prompt } from "./elements.tsx";
+import { type AtomalRoot, createRoot } from "./root.ts";
+import { ScopePath } from "./runtime.ts";
 import { FakeHost } from "./testing/fake_host.ts";
 
 const sink: ToolRef = { name: "sink", binding: { channel: "test" } };
@@ -291,10 +293,10 @@ Deno.test("an error boundary that replaces a committed subtree holds the effects
   root.render(
     <>
       <Boundary fallback={<Effect name="report" tool={sink} input="failed" />}>
-        <Scope name="triage">
+        <ScopePath segment={{ name: "triage" }}>
           <Effect name="mitigate" tool={sink} input={1} />
           <Bomb />
-        </Scope>
+        </ScopePath>
       </Boundary>
       <Effect name="outside" tool={sink} input={2} />
     </>,
@@ -329,15 +331,15 @@ Deno.test("a boundary suspended on a read that never resolves does not block its
   root.render(
     <>
       <Suspense fallback={null}>
-        <Scope name="A">
+        <ScopePath segment={{ name: "A" }}>
           <Effect name="left" tool={sink} input={0} />
           <NeverReady />
-        </Scope>
+        </ScopePath>
       </Suspense>
       <Suspense fallback={null}>
-        <Scope name="B">
+        <ScopePath segment={{ name: "B" }}>
           <Right />
-        </Scope>
+        </ScopePath>
       </Suspense>
     </>,
   );

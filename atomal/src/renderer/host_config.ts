@@ -34,6 +34,7 @@ import type {
   Segment,
   ToolRef,
 } from "../host.ts";
+import type { Runtime } from "./runtime.ts";
 
 /** A proposed write. Serializes to nothing in the prompt. */
 export const EFFECT = "atomal-effect";
@@ -81,6 +82,8 @@ export class Container {
   readonly issues: Issue[] = [];
   readonly #queues = new Map<string, Promise<void>>();
   readonly #pending = new Set<Promise<void>>();
+  /** The runtime of the root this container belongs to. Set by `createRoot` before the first render. */
+  runtime?: Runtime;
 
   constructor(
     readonly host: Host,

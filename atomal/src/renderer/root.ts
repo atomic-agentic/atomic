@@ -1,14 +1,25 @@
 // One concurrent React root per journal, rendering through the atomal host config.
 //
-// The scope path that keys are built from travels down through a React context: the root provides
-// the journal as the first segment, each `<Scope>` adds one, and `<Effect>` passes the path to its
-// host element. This is the simplest form of the path; the full scope and key rules come later.
+// A root carries one `Runtime` (the host, the journal and epoch, the folded journal store, the host
+// config's container, the delivery function and the chaos hooks) in `RuntimeContext`, the journal as
+// the first segment of the scope path in `ScopeContext`, and the store's version in
+// `JournalVersionContext`, so reads re-render when new entries arrive. Store changes are applied as
+// ordinary default-priority updates, never in a transition.
 
-import { createContext, createElement, type ReactNode, useContext } from "react";
+import { createElement, type ReactNode, useEffect, useState } from "react";
 import Reconciler from "react-reconciler";
 import { ConcurrentRoot } from "react-reconciler/constants";
-import type { Epoch, Host, JournalId, Json, Key, Segment, ToolRef } from "../host.ts";
-import { Container, EFFECT, type EffectProps, hostConfig, type Issue, PROMPT } from "./host_config.ts";
+import type { Epoch, Host, JournalEntry, JournalId, Key, Seq } from "../host.ts";
+import { Container, hostConfig, type Issue } from "./host_config.ts";
+import { JournalStore } from "./journal_store.ts";
+import {
+  type ChaosHooks,
+  type Deliver,
+  JournalVersionContext,
+  type Runtime,
+  RuntimeContext,
+  ScopeContext,
+} from "./runtime.ts";
 
 /** The part of react-reconciler 0.33.0 this module uses. The package ships no types. */
 interface ReconcilerApi {
@@ -31,53 +42,29 @@ interface ReconcilerApi {
 
 const reconciler = (Reconciler as (config: unknown) => ReconcilerApi)(hostConfig);
 
-// ---------------------------------------------------------------------------------------------------
-// Scope
-
-/** The scope path above the current component: the journal, then each enclosing scope. */
-export const ScopeContext = createContext<Key | null>(null);
-
-export interface ScopeProps extends Segment {
-  children?: ReactNode;
+/**
+ * The delivery function a root uses until the delivery module provides the real one: it runs each
+ * callback once per process and records nothing, so it is not exactly once across recovery.
+ */
+export function deliverOncePerProcess(): Deliver {
+  const delivered = new Set<Seq>();
+  return (entry: JournalEntry, callback: () => void) => {
+    if (delivered.has(entry.seq)) return;
+    delivered.add(entry.seq);
+    callback();
+  };
 }
 
-/** Adds one segment to the scope path of everything inside it. */
-export function Scope({ name, id, attempt, children }: ScopeProps): ReactNode {
-  const parent = useScope();
-  const segment: Segment = { name };
-  if (id !== undefined) segment.id = id;
-  if (attempt !== undefined) segment.attempt = attempt;
-  return createElement(ScopeContext.Provider, { value: [...parent, segment] }, children);
-}
-
-/** The scope path of the calling component. Throws outside an atomal root. */
-export function useScope(): Key {
-  const scope = useContext(ScopeContext);
-  if (scope === null) throw new Error("rendered outside an atomal root");
-  return scope;
-}
-
-// ---------------------------------------------------------------------------------------------------
-// Elements
-
-export interface EffectElementProps {
-  name: string;
-  tool: ToolRef;
-  input: Json;
-  id?: string | number;
-  attempt?: number;
-}
-
-/** A proposed write, issued once its tree commits. Keyed by its scope, name, id and attempt. */
-export function Effect(props: EffectElementProps): ReactNode {
-  const scope = useScope();
-  const hostProps: EffectProps = { ...props, scope };
-  return createElement(EFFECT, hostProps);
-}
-
-/** Prompt text. */
-export function Prompt({ children }: { children?: ReactNode }): ReactNode {
-  return createElement(PROMPT, null, children);
+/** Re-renders its subtree's readers when the store applies new entries. */
+function JournalProvider({ store, children }: { store: JournalStore; children?: ReactNode }): ReactNode {
+  const [version, setVersion] = useState(store.version);
+  useEffect(() => {
+    const update = () => setVersion(store.version);
+    const unsubscribe = store.subscribe(update);
+    update(); // Entries applied between render and subscribe.
+    return unsubscribe;
+  }, [store]);
+  return createElement(JournalVersionContext.Provider, { value: version }, children);
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -92,33 +79,59 @@ export interface RootOptions {
   onCaughtError?: (error: unknown) => void;
   /** An error React recovered from by rendering again. Default: ignored. */
   onRecoverableError?: (error: unknown) => void;
+  /** Builds the root's delivery function. Default: `deliverOncePerProcess()`. */
+  deliver?: (store: JournalStore) => Deliver;
+  /** Default: none. */
+  chaos?: ChaosHooks;
+  /** Creates the React root in strict mode (double renders and double effects). Default false. */
+  strict?: boolean;
+  /** Long-poll the host for entries it writes, waiting up to this long per call. Default: no polling. */
+  watchMs?: number;
 }
 
 export interface AtomalRoot {
   /** Schedules a render of `element` at default priority. */
   render(element: ReactNode): void;
-  /** Removes the whole tree, synchronously. Every issued request in it is held. */
+  /** Removes the whole tree, synchronously, and stops watching. Every issued request in it is held. */
   unmount(): void;
+  /** Starts long-polling the host for entries it writes (once; later calls do nothing). */
+  watch(waitMs: number): void;
   /** Resolves once every host call issued so far has settled. */
   idle(): Promise<void>;
   /** Refused proposals and failed host calls, in the order they happened. */
   readonly issues: readonly Issue[];
   readonly container: Container;
+  readonly runtime: Runtime;
+  readonly store: JournalStore;
 }
 
-/** Creates the root for one journal, under the claim epoch the caller holds. */
+/**
+ * Creates the root for one journal, under the claim epoch the caller holds, with an empty store.
+ * For recovery, use `openRoot`, which folds the journal before the first render.
+ */
 export function createRoot(
   host: Host,
   journalId: JournalId,
   epoch: Epoch,
   options: RootOptions = {},
 ): AtomalRoot {
+  const store = new JournalStore(host, journalId, epoch);
   const container = new Container(host, journalId, epoch, options.onIssue);
+  const runtime: Runtime = {
+    host,
+    journal: journalId,
+    epoch,
+    store,
+    container,
+    deliver: (options.deliver ?? (() => deliverOncePerProcess()))(store),
+    chaos: options.chaos ?? {},
+  };
+  container.runtime = runtime;
   const root = reconciler.createContainer(
     container,
     ConcurrentRoot,
     null,
-    false,
+    options.strict ?? false,
     null,
     "",
     options.onUncaughtError ?? ((error) => console.error(error)),
@@ -127,23 +140,49 @@ export function createRoot(
     () => {},
   );
   const scope: Key = [{ name: journalId }];
-  return {
+  let stopWatch: (() => void) | undefined;
+  const atomalRoot: AtomalRoot = {
     render(element) {
-      reconciler.updateContainer(
-        createElement(ScopeContext.Provider, { value: scope }, element),
-        root,
-        null,
-        null,
+      const tree = createElement(
+        RuntimeContext.Provider,
+        { value: runtime },
+        createElement(
+          ScopeContext.Provider,
+          { value: scope },
+          createElement(JournalProvider, { store }, element),
+        ),
       );
+      reconciler.updateContainer(tree, root, null, null);
     },
     unmount() {
+      stopWatch?.();
       reconciler.updateContainerSync(null, root, null, null);
       reconciler.flushSyncWork();
+    },
+    watch(waitMs) {
+      stopWatch ??= store.watch(waitMs);
     },
     idle: () => container.idle(),
     get issues() {
       return container.issues;
     },
     container,
+    runtime,
+    store,
   };
+  if (options.watchMs !== undefined) atomalRoot.watch(options.watchMs);
+  return atomalRoot;
+}
+
+/** Recovery: folds the journal into a new root's store, so the first render finds every recorded result. */
+export async function openRoot(
+  host: Host,
+  journalId: JournalId,
+  epoch: Epoch,
+  options: RootOptions = {},
+): Promise<AtomalRoot> {
+  const root = createRoot(host, journalId, epoch, { ...options, watchMs: undefined });
+  await root.store.load();
+  if (options.watchMs !== undefined) root.watch(options.watchMs);
+  return root;
 }
