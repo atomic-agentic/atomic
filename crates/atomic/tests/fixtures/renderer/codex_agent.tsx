@@ -10,6 +10,7 @@ import { z } from "zod";
 import { connectHostObjects, type HostObjectChannel } from "../../../../../atomal/src/channel/host_client.ts";
 import type { HostCall, Json } from "../../../../../atomal/src/host.ts";
 import { type AgentOutput, CodexAgent } from "../../../../../atomal/src/renderer/codex_agent.tsx";
+import { createDeliverer } from "../../../../../atomal/src/renderer/delivery.ts";
 import { Result } from "../../../../../atomal/src/renderer/elements.tsx";
 import { Output, Session, Stable, Turn, Untrusted } from "../../../../../atomal/src/renderer/prompt.tsx";
 import { openRoot } from "../../../../../atomal/src/renderer/root.ts";
@@ -59,9 +60,17 @@ const uncaught: string[] = [];
 const text = (error: unknown) => String((error as Error)?.stack ?? error);
 await host.hello({ protocol: 1, worker: "renderer-codex" });
 const failed = Promise.withResolvers<undefined>();
+const deliveryChecked = Promise.withResolvers<void>();
 const root = await openRoot(host, journal, 1, {
   retry: false,
   watchMs: 20,
+  deliver(store) {
+    const deliver = createDeliverer(store);
+    return async (entry, callback) => {
+      await deliver(entry, callback);
+      deliveryChecked.resolve();
+    };
+  },
   onUncaughtError(error) {
     uncaught.push(text(error));
     failed.resolve(undefined);
@@ -70,7 +79,12 @@ const root = await openRoot(host, journal, 1, {
 root.render(<Agent />);
 let timer: ReturnType<typeof setTimeout> | undefined;
 const settled = await Promise.race([
-  root.store.waitFor(settleKey([{ name: journal }]), "settle"),
+  // The recovered settlement is already in the store when render is queued.
+  // Wait until the mounted scope has checked delivery before accepting it.
+  Promise.all([
+    root.store.waitFor(settleKey([{ name: journal }]), "settle"),
+    deliveryChecked.promise,
+  ]).then(([entry]) => entry),
   failed.promise,
   // Allow time for the existing hosted Codex server to start on the first turn.
   new Promise<undefined>((resolve) => timer = setTimeout(() => resolve(undefined), 30_000)),

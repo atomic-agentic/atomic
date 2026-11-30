@@ -57,6 +57,12 @@ export function specHash(spec: CodexAgentSpec): string {
   return sha256Text(JSON.stringify(fields));
 }
 
+/** Fingerprint the role-tagged message text the renderer supplies for one turn. */
+export function rendererContextHash(instructions: string, input: string): string {
+  const messages = ["atomal-renderer-context/1", ["developer", instructions], ["user", input]];
+  return `sha256:${sha256Text(JSON.stringify(messages))}`;
+}
+
 export function planNext(state: AgentPlanState): Plan {
   const { turns, inFlight } = state;
   if (inFlight && !turns.some((entry) => keyEquals(entry.key, inFlight))) return { kind: "wait" };

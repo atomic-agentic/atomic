@@ -18,6 +18,7 @@ import {
 } from "../host.ts";
 import { encodeKey } from "../keys.ts";
 import { type AgentOutput, CodexAgent, inputKey, threadKey, untilScope, useBudget } from "./codex_agent.tsx";
+import { rendererContextHash } from "./codex_turns.ts";
 import { Result } from "./elements.tsx";
 import { Output, Section, Session, Stable, Turn, Untrusted } from "./prompt.tsx";
 import { shell, step } from "./reads.ts";
@@ -81,7 +82,7 @@ function BudgetNote(): ReactNode {
 
 /** The agent under a harness that keeps its `onDone` output in agent state and settles the root with it. */
 function Harness(
-  { counts, maxTurns, maxTokens, schema, until = passes, budget = false }: {
+  { counts, maxTurns, maxTokens, schema, until = passes, budget = false, turnNote }: {
     counts: Counts;
     maxTurns: number;
     maxTokens?: number;
@@ -89,6 +90,7 @@ function Harness(
     budget?: boolean;
     schema?: z.ZodType;
     until?: () => Json;
+    turnNote?: string;
   },
 ): ReactNode {
   counts.harness++;
@@ -113,6 +115,7 @@ function Harness(
         <Turn>
           <Probe counts={counts} />
           {budget && <BudgetNote />}
+          {turnNote}
         </Turn>
         {schema !== undefined && <Output schema={schema} />}
       </CodexAgent>
@@ -181,6 +184,46 @@ async function assertRecovers(host: ScriptedTurns, element: (counts: Counts) => 
   assertEquals(counts.prompt, 0, "a settled agent's prompt does not render again");
 }
 
+async function recomposeBeforeTurn(
+  entries: readonly JournalEntry[],
+  target: JournalEntry,
+  turnNote?: string,
+): Promise<string> {
+  const host = new CoderHost([]);
+  for (const entry of entries) {
+    if (entry.seq >= target.seq) break;
+    host.hostAppend(journal, {
+      key: entry.key,
+      kind: entry.kind,
+      payload: entry.payload,
+      epoch: entry.epoch,
+      ...(entry.answers === undefined ? {} : { answers: entry.answers }),
+    });
+  }
+  const original = host.journalEntries(journal).length;
+  let proposed: string | undefined;
+  host.append = (request) => {
+    assertEquals(request.entries.map((entry) => entry.key), [target.key]);
+    const payload = request.entries[0].payload as { value: { contextHash: string } };
+    proposed = payload.value.contextHash;
+    // Observe the renderer's proposal without acknowledging or committing an append.
+    return new Promise<never>(() => {});
+  };
+  const root = await openRoot(host, journal, 1);
+  try {
+    root.render(<Harness counts={{ harness: 0, prompt: 0 }} maxTurns={4} turnNote={turnNote} />);
+    await waitFor(() => proposed !== undefined, "a newly rendered input fingerprint");
+    assert(proposed !== undefined);
+    assertEquals(host.requests("turn"), []);
+    assertEquals(host.requests("read"), []);
+    assertEquals(host.journalEntries(journal).length, original);
+    return proposed;
+  } finally {
+    root.unmount();
+    host.shutdown();
+  }
+}
+
 Deno.test("a coder that fails its check once passes on its second turn, which carries the check's output", async () => {
   const host = new CoderHost([
     { status: "completed", output: "first edit", commit: "first" },
@@ -216,10 +259,26 @@ Deno.test("a coder that fails its check once passes on its second turn, which ca
       encodeKey(untilScope(agent, 2)),
     ]);
     assertEquals(entriesNamed(host, "$thread").map((e) => e.key), [threadKey(agent)]);
-    assertEquals(entriesNamed(host, "$input").map((e) => e.key), [
+    const inputs = entriesNamed(host, "$input");
+    assertEquals(inputs.map((e) => e.key), [
       inputKey(turnKey(agent, 1)),
       inputKey(turnKey(agent, 2)),
     ]);
+    const originalContext = rendererContextHash(second.agent.instructions, second.input);
+    assertEquals(
+      (inputs[1].payload as { value: { contextHash: string } }).value.contextHash,
+      originalContext,
+    );
+    assertEquals(await recomposeBeforeTurn(host.journalEntries(journal), inputs[1]), originalContext);
+    const changed = await recomposeBeforeTurn(
+      host.journalEntries(journal),
+      inputs[1],
+      "Use a different path.",
+    );
+    assert(
+      changed !== originalContext,
+      "changing the prompt against the same prefix changes its fingerprint",
+    );
     const settled = host.journalEntries(journal).find((e) => encodeKey(e.key) === `${journal}/coder/$settle`);
     assertEquals(settled?.payload, {
       status: "done",
@@ -229,6 +288,44 @@ Deno.test("a coder that fails its check once passes on its second turn, which ca
     assertEquals(rootResult(host), { status: "done", output: "test fixed", commit: "passing" });
     await assertRecovers(host, element);
   } finally {
+    host.shutdown();
+  }
+});
+
+Deno.test("a recovered draft whose input disagrees with its fingerprint makes no turn call", async () => {
+  const host = new CoderHost([]);
+  const instructions = "Pinned instructions.";
+  const key = turnKey(agent, 1);
+  host.hostAppend(journal, {
+    key: threadKey(agent),
+    kind: "read",
+    payload: { value: { model: "gpt-5", worktree: "fix-parse", sandbox: "read-only", instructions } },
+  });
+  host.hostAppend(journal, {
+    key: inputKey(key),
+    kind: "read",
+    payload: {
+      value: {
+        turn: "",
+        input: "changed prompt",
+        contextHash: rendererContextHash(instructions, "original"),
+      },
+    },
+  });
+  const errors: unknown[] = [];
+  const root = await openRoot(host, journal, 1, { onUncaughtError: (error) => errors.push(error) });
+  try {
+    root.render(<Harness counts={{ harness: 0, prompt: 0 }} maxTurns={4} />);
+    await waitFor(() => errors.length > 0, "the mismatched fingerprint to be rejected");
+    assert(errors[0] instanceof HostError);
+    assertEquals(errors[0].code, "invalid");
+    assertEquals(
+      errors[0].message,
+      `Renderer context fingerprint does not match the frozen turn ${encodeKey(key)}`,
+    );
+    assertEquals(host.requests("turn"), []);
+  } finally {
+    root.unmount();
     host.shutdown();
   }
 });

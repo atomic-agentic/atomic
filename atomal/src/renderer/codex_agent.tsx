@@ -46,7 +46,7 @@ import {
   type TurnRequest,
 } from "../host.ts";
 import { encodeKey } from "../keys.ts";
-import { type AgentPlanState, planNext } from "./codex_turns.ts";
+import { type AgentPlanState, planNext, rendererContextHash } from "./codex_turns.ts";
 import type { PromptInstance } from "./host_config.ts";
 import type { JournalStore } from "./journal_store.ts";
 import { type OutputSchema, PromptHost, serializePrompt } from "./prompt.tsx";
@@ -116,6 +116,8 @@ export function untilScope(agent: Key, turn: number): Key {
 
 interface InputRecord {
   input: string;
+  /** Fingerprint of the recorded renderer messages. Older journals omit it. */
+  contextHash?: string;
   /** The `Turn` content this attempt carried, to tell whether it changed since. */
   turn: string;
   after?: TurnRequest["after"];
@@ -430,6 +432,7 @@ function act(
   if (!beginRequest(store, scope, requests, text)) return;
   const record: InputRecord = {
     input,
+    contextHash: rendererContextHash(spec.instructions, input),
     turn: prompt.turn,
     ...(after === undefined ? {} : { after }),
     reserveTokens: tokenReservation(props.maxTokens, view.turns) ?? null,
@@ -478,6 +481,10 @@ async function send(
     requests.sent.delete(text);
     return;
   }
+  if (
+    record.contextHash !== undefined &&
+    record.contextHash !== rendererContextHash(agent.instructions, record.input)
+  ) throw new HostError("invalid", `Renderer context fingerprint does not match the frozen turn ${text}`);
   const reservation = record.reserveTokens === undefined
     ? tokenReservation(maxTokens, view.turns)
     : record.reserveTokens;

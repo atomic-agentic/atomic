@@ -8,6 +8,7 @@ use atomic_durable::{
     usage::{GuardedAdmission, Ledger, Request},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{ops::ControlFlow, sync::Arc};
 
 use crate::{
@@ -232,6 +233,32 @@ fn check_frozen_request(entries: &[Value], params: &Value) -> Result<()> {
             "renderer turn does not match its frozen policy, input or recorded anchor",
         ));
     }
+    check_context_hash(spec, input)?;
+    Ok(())
+}
+
+fn check_context_hash(spec: &Value, input: &Value) -> Result<()> {
+    let Some(recorded) = input.get("contextHash") else {
+        return Ok(());
+    };
+    let instructions = spec["instructions"]
+        .as_str()
+        .ok_or_else(|| invalid("missing frozen instructions"))?;
+    let submitted = input["input"]
+        .as_str()
+        .ok_or_else(|| invalid("missing frozen input"))?;
+    let messages = json!([
+        "atomal-renderer-context/1",
+        ["developer", instructions],
+        ["user", submitted]
+    ]);
+    let encoded = serde_json::to_vec(&messages).map_err(|error| invalid(error.to_string()))?;
+    let computed = format!("sha256:{:x}", Sha256::digest(encoded));
+    if recorded.as_str() != Some(computed.as_str()) {
+        return Err(invalid(
+            "renderer context fingerprint does not match the frozen turn",
+        ));
+    }
     Ok(())
 }
 
@@ -261,6 +288,21 @@ fn text(value: &str) -> Param {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_renderer_message_fingerprint_and_legacy_inputs() {
+        let spec = json!({ "instructions": "Use café.\n" });
+        let mut input = json!({ "input": "工具\t\"quoted\"" });
+        check_context_hash(&spec, &input).expect("accept a legacy input without a fingerprint");
+        input["contextHash"] =
+            json!("sha256:8513f62280c81fca53f8303b7e142a5fd1284993e96e99ed97825a55fa26ae7c");
+        check_context_hash(&spec, &input).expect("verify the renderer's UTF-8 fingerprint");
+        input["input"] = json!("different input");
+        assert!(
+            matches!(check_context_hash(&spec, &input), Err(DurableError::Failed(message))
+            if message == "renderer context fingerprint does not match the frozen turn")
+        );
+    }
 
     #[test]
     fn only_the_recorded_successor_can_reserve() {

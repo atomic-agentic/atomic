@@ -7,8 +7,8 @@
     "atomal/src/digest.ts": "bd68a72d8ed814c589ea88ffeebb7b7ba07ef758facdac19f62a44781d20024a",
     "atomal/src/host.ts": "a2401d56dcbbde902f314cb5d462cc3328d5ba25b2e69f6d9d16a0b1f911dc25",
     "atomal/src/keys.ts": "a69cb3b5de83a673738a75c4683cae351ee91e5fddc0032c6f4453c8bc1e28e8",
-    "atomal/src/renderer/codex_agent.tsx": "564ffb71afd9990059779d4a07eaba9d0387510d3bc1982919916a2ae90d7cc5",
-    "atomal/src/renderer/codex_turns.ts": "f1cd42fa8f418d570f814acac9ab483358360747042a48651531bbcdf68f241a",
+    "atomal/src/renderer/codex_agent.tsx": "cbe3505556401a606eeb3dd74e485ec5b3892493c74bef8a834bab9c3a490e5c",
+    "atomal/src/renderer/codex_turns.ts": "f982677ad4c0121e1a18426303889e81dd1adeac09cdb0c8fc760bfcf7c4d7b1",
     "atomal/src/renderer/delivery.ts": "5c17b2defcaca170026354970c0a3365a5f4e0303ca8975117028c1f6fa4ab20",
     "atomal/src/renderer/elements.tsx": "469d97eba3229f91545e0221582167b03c8649543f100ae85790f77614574eb0",
     "atomal/src/renderer/error_boundary.tsx": "01532aba0115a4f704da9836f97a0a8edcb894aae3c32728a6b5564668427652",
@@ -25,10 +25,10 @@
     "atomal/src/renderer/state.ts": "4da3c2d55282f6dc34faf3286fa35c3827cfa52ad171f84d946a54deacaa03ec",
     "crates/atomic/tests/fixtures/renderer/agent.tsx": "ff7b3ac3b2648d38f79be9ddb054e6886540f29f35b6c3859483842bc7464268",
     "crates/atomic/tests/fixtures/renderer/bundle.ts": "0ff68e15c5c1716644cef3f5d282ad4f508232b775c7e524d0821e29ab9de9df",
-    "crates/atomic/tests/fixtures/renderer/codex_agent.tsx": "9da8f6967bb3ea63e4c1c33e8af19cc69158998f05b62a565672d73fe9206cfe"
+    "crates/atomic/tests/fixtures/renderer/codex_agent.tsx": "dd202ea8a76fef3d1c025bb0d8fcb9be8d6f584298b30b732b59a35d0b025d30"
   },
   "outputs": {
     "crates/atomic/tests/fixtures/renderer/react.mjs": "af4081986f38105d51680f24e76e8f1362f14cbe44f5e05adffc469042562ac2",
-    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "b5fd02327144a73c5218ab65bfae47116f61f3339ac135e8408735cec36da42c"
+    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "eb9c5b4ded47f0f6c63c79f4903d8c0f7f1d80d1c2dea0c02cdd7473cf5c9bce"
   }
 }
