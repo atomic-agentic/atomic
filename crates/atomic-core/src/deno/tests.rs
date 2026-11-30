@@ -2120,7 +2120,11 @@ fn a_confined_script_writes_only_scratch_and_is_denied_its_state() {
     assert_eq!(confined.denied, [other, fixture.path("outside/state")]);
     assert!(confined.network.is_empty());
     assert_eq!(confined.cwd, fixture.path("project"));
-    let script = command(&declaration, LIMIT).expect("command");
+    let mut script = command(&declaration, LIMIT).expect("command");
+    let mut request: Request = serde_json::from_str(&script.args[1]).expect("direct request");
+    assert!(!request.state_masked);
+    request.state_masked = cfg!(target_os = "macos");
+    script.args[1] = serde_json::to_string(&request).expect("expected confined request");
     assert_eq!((confined.args, confined.env), (script.args, script.env));
     assert_eq!(confined.stdin, b"in");
     assert_eq!(confined.supervise_worker, cfg!(target_os = "macos"));
