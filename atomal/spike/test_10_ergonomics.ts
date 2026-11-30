@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { createElement, Suspense, useLayoutEffect } from "react";
 import { Migration } from "../examples/migrate/migrate_temporal.tsx";
 import { assertAgentsLint, assertNoSuppressions } from "../lint/lint_agents.ts";
@@ -335,6 +335,30 @@ spike(10, "Example 2 under chaos with unsuppressed lint", async () => {
   }
 });
 
-spike(10, "Example 1 under chaos with unsuppressed lint", async () => {}, {
-  blocked: "not written yet: Example 1 is on the branch (examples/fix_ci) and has its own chaos test",
+spike(10, "Example 1 under chaos with unsuppressed lint", async () => {
+  const paths = (await agentFiles("examples/fix_ci")).sort();
+  assert(paths.includes("examples/fix_ci/fix_ci.tsx"), "expected the Fix CI agent");
+  await assertUnsuppressedLint(paths);
+
+  // Reuse the example's two-round run, approval gate and exactly-once sink assertions.
+  const acceptance = "Fix CI under chaos records the same journal shape and sink deliveries";
+  const output = await new Deno.Command(Deno.execPath(), {
+    cwd: projectDir,
+    args: [
+      "test",
+      "--cached-only",
+      "--allow-env=NODE_ENV",
+      "--reporter=pretty",
+      "--filter",
+      `/^${acceptance}$/`,
+      "examples/fix_ci/fix_ci_test.tsx",
+    ],
+    env: { NO_COLOR: "1" },
+    signal: AbortSignal.timeout(30_000),
+  }).output();
+  const decoder = new TextDecoder();
+  const stdout = decoder.decode(output.stdout);
+  assertEquals(output.code, 0, stdout + decoder.decode(output.stderr));
+  assertStringIncludes(stdout, `${acceptance} ... ok`);
+  assertStringIncludes(stdout, "ok | 1 passed | 0 failed");
 });

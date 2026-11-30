@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Result } from "../../src/renderer/elements.tsx";
-import { sleep, step } from "../../src/renderer/reads.ts";
+import { shell, sleep, step } from "../../src/renderer/reads.ts";
 import { Scope } from "../../src/renderer/scope.tsx";
 
 export const TEN_MINUTES_MS = 600_000;
@@ -32,6 +32,29 @@ export function SiblingScopes(): ReactNode {
       <Scope name="working" onDone={() => {}}>
         <Progress />
       </Scope>
+    </>
+  );
+}
+
+export const TEST_COMMAND = ["test-suite"];
+export const TEST_TIMEOUT_MS = 600_000;
+
+function LongTestRun(): ReactNode {
+  const report = shell(TEST_COMMAND, { name: "test-run", timeoutMs: TEST_TIMEOUT_MS });
+  return <Result value={report} />;
+}
+
+export function ShellSiblings({ startSibling }: { startSibling: boolean }): ReactNode {
+  return (
+    <>
+      <Scope name="test" onDone={() => {}}>
+        <LongTestRun />
+      </Scope>
+      {startSibling && (
+        <Scope name="working" onDone={() => {}}>
+          <Progress />
+        </Scope>
+      )}
     </>
   );
 }
