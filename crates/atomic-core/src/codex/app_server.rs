@@ -3725,6 +3725,7 @@ mod tests {
                 project: dir.join("project"),
                 denied: Vec::new(),
                 temps: Mutex::new(Vec::new()),
+                client_dir: None,
             };
             let asked: ThreadStartParams = serde_json::from_value(json!({
                 "cwd": dir.join("project/src"),
@@ -3839,6 +3840,7 @@ mod tests {
                 project: dir.join("project"),
                 denied: vec![home.clone()],
                 temps: Mutex::new(Vec::new()),
+                client_dir: None,
             };
             let asked: ThreadStartParams = serde_json::from_value(json!({})).expect("params");
             let config = session_config(&plan, &asked).await.expect("a session");
