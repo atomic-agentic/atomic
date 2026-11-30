@@ -237,13 +237,16 @@ fn exec_answers_on_atomics_endpoint_and_exits_zero() {
         "on atomic's model: {:?}",
         requests.iter().map(|r| &r["model"]).collect::<Vec<_>>()
     );
+    // atomic makes the terminal client's prompt history, empty, before any
+    // thread: nothing is in it.
     let saved: Vec<_> = files(&codex_home)
         .into_iter()
         .filter(|p| {
-            let p = p.strip_prefix(&codex_home).unwrap();
-            p.starts_with("sessions")
-                || p.starts_with("archived_sessions")
-                || p.ends_with("history.jsonl")
+            let named = p.strip_prefix(&codex_home).unwrap();
+            let kept = named.starts_with("sessions")
+                || named.starts_with("archived_sessions")
+                || named.ends_with("history.jsonl");
+            kept && std::fs::metadata(p).map_or(true, |m| m.len() > 0)
         })
         .collect();
     assert_eq!(saved, Vec::<PathBuf>::new(), "no transcript is saved");
