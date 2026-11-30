@@ -28,9 +28,10 @@ milestone (M14 and M27 to M32), described below. The user-facing summary is in
   MCP connections and notification adapters each have their own destination,
   credential and data policy; restricting the shell's network does not restrict
   hosted search. Scripts' runtime is built into the atomic binary and downloads
-  nothing; only `atomic runtimes lock` reaches a package registry, the one the
-  project's `.npmrc` names, and a run loads packages only from atomic's cache,
-  as the lockfile pins them.
+  nothing; only `atomic runtimes lock` and `atomic runtimes install` (without
+  `--from`) reach a package registry, the one the project's `.npmrc` names,
+  over https, and a run loads packages only from atomic's cache, as the
+  lockfile pins them.
 - **A reproducible record.** Every step checkpoint records the content hash of
   the atom, workflow and code that ran.
 - **Change control.** Definitions and code are pinned by hash; code-carrying
