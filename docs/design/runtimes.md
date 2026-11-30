@@ -75,7 +75,7 @@ atomic keeps prompt text and executable code apart.
 | --- | --- | --- |
 | `.atom.astro` declarative atom | Nothing: the compiler parses a bounded TypeScript-shaped syntax tree and interprets it | v0.1 |
 | [TypeScript helper](../reference/atom-files.md#typescript-helpers) imported by an atom | A pure function, one call at a time, in an isolate with no network, files, environment or host clock | v0.1 |
-| Exec script on Deno | A script step with declared hosts, environment and credentials | v0.7 (M52) |
+| Exec script on Deno | A script step with declared hosts, environment and effects | v0.3 (M52a). Named credentials are planned for v0.7 |
 | `.atom.ts` code atom | A whole atom in TypeScript on Deno | v0.7 (M17a) |
 | `.workflow.ts` | A workflow in TypeScript with deterministic replay | v1.0 (M17b) |
 | Rust atom | Native code behind the `Atom` trait | v0.1 |
@@ -218,8 +218,9 @@ Naming a credential the manifest lacks fails the load. See
 
 ## The embedded Deno runtime
 
-Declarative atoms, helpers and scripts all run on V8 linked into the atomic
-binary. No Deno executable is downloaded, installed or called.
+Atomic parses declarative atoms and interprets their bounded syntax trees.
+The bundled compiler, helper isolates and Deno script runtime use V8 linked
+into the atomic binary.
 
 - **Declarative atoms and helpers.** The bundled Astro compiler, which every
   declarative atom passes through, and helper isolates run on V8 through
@@ -228,11 +229,10 @@ binary. No Deno executable is downloaded, installed or called.
 - **Scripts (v0.3).** An exec atom's `exec.script` runs on Deno's runtime
   crates, embedded in the same binary: atomic starts itself as a child
   process, with Deno's permissions built from the atom's declaration (see the
-  table above), under the exec backend's OS sandbox. A backend that cannot
-  confine it, as on macOS and Windows today, or whose sandbox does not deny
-  atomic's private state, refuses to run it. There is one Deno version per atomic release, the one built in, so
-  two machines never disagree on it, and nothing a developer installed is
-  used or disturbed.
+  table above). The exec backend uses bubblewrap on Linux and Seatbelt on macOS.
+  A backend that cannot confine the script or deny access to atomic's private
+  state refuses it. Windows builds lack the script runtime. Each Unix release
+  uses the Deno version embedded in its binary.
 - **Packages.** `atomic runtimes lock` resolves the npm packages scripts
   import, from the registry the project's `.npmrc` names, under
   `runtime.deno.minimum_dependency_age` and `allow_packages`, writes the

@@ -1,0 +1,1 @@
+workflow-status-error-redacted|crates/atomic/src/workflow_tools.rs|let shown = atomic_core::redact::excerpt(&error, MAX_ERROR_CHARS);|let shown = error.clone(); // CONTROL_OFF|-p atomic-agentic --lib -- workflow_tools::tests::workflow_status_shows_a_failure_redacted_and_bounded

@@ -103,6 +103,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+mod bridge;
 mod relay;
 
 pub use relay::{CONNECT_TIMEOUT, DEFAULT_CONNECTIONS_PER_COMMAND, MAX_CONNECTIONS_PER_COMMAND};
@@ -403,14 +404,28 @@ const BRIDGE_CONNECTIONS: u64 = MAX_CONNECTIONS_PER_COMMAND as u64;
 
 /// The file descriptors atomic reserves for a command allowed `limit`
 /// connections at once: one in the relay for each connection its bridge
-/// may have open, which the relay closes at once past the limit; and for
+/// may have open, which the relay closes at once past the limit, and on
+/// macOS the bridge's own two for each ([`BRIDGE_OWN`]); and for
 /// each connection the relay lets through, its own to the proxy, the
 /// proxy's end of that, and up to three dials the proxy makes at once for
 /// it; a margin for secondary dials; and some to spare. The pinned Codex
 /// proxy separately limits all actual direct dials to [`DIRECT_DIALS_RESERVE`].
 pub const fn descriptors_per_command(limit: u32) -> u64 {
-    BRIDGE_CONNECTIONS + (5 + 2 * relay::CONNECTIONS_PER_LINGER as u64) * limit as u64 + 16
+    BRIDGE_CONNECTIONS
+        + BRIDGE_OWN
+        + (5 + 2 * relay::CONNECTIONS_PER_LINGER as u64) * limit as u64
+        + 16
 }
+
+/// On macOS, where atomic runs a command's bridge itself, the two
+/// descriptors the bridge holds for each connection it may have open: the
+/// command's end and its own to the relay. Elsewhere the bridge is the
+/// sandbox helper's, in the command's sandbox.
+const BRIDGE_OWN: u64 = if cfg!(target_os = "macos") {
+    2 * bridge::MAX_CONNECTIONS as u64
+} else {
+    0
+};
 
 /// [`descriptors_per_command`] for [`DEFAULT_CONNECTIONS_PER_COMMAND`].
 pub const DESCRIPTORS_PER_COMMAND: u64 = descriptors_per_command(DEFAULT_CONNECTIONS_PER_COMMAND);
@@ -535,6 +550,50 @@ struct Leased {
     /// it registered; dropped before the proxy might stop.
     _scope: NetworkProxy,
     _running: Arc<Running>,
+}
+
+/// A command's [`Lease`], held for it by a backend: the same hold, which
+/// needs to know nothing of where the command runs.
+pub(crate) struct Leasing {
+    pub(crate) _lease: Lease,
+}
+
+impl atomic_exec::Holds for Leasing {}
+
+/// What a command confined under Seatbelt holds while it runs: its bridge,
+/// told the process group the command starts in, and its lease on the
+/// proxy, given up after the bridge has stopped.
+pub(crate) struct Bridged {
+    bridge: bridge::Bridge,
+    _lease: Lease,
+}
+
+impl atomic_exec::Holds for Bridged {
+    fn started(&self, group: u32) {
+        self.bridge.started(group);
+    }
+
+    fn ended(&self, group: u32) {
+        self.bridge.ended(group);
+    }
+}
+
+/// How a bridge tells which process holds a connection: from the kernel's
+/// own tables on macOS, the only system a command runs under Seatbelt.
+/// Elsewhere nothing is attributed, so every connection is refused.
+fn seatbelt_attribution() -> bridge::Attribute {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(bridge::attribution::held)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(|_, _, _| {
+            Err(std::io::Error::other(
+                "atomic attributes bridge connections on macOS only",
+            ))
+        })
+    }
 }
 
 /// A token for one command's bridge to open its connections with: 32 random
@@ -761,6 +820,78 @@ impl Proxies {
             _running: running,
         });
         Ok((prepared, lease))
+    }
+
+    /// For a command confined under Seatbelt, which has no network
+    /// namespace and no sandbox helper's bridge: [`prepare`](Self::prepare),
+    /// with a bridge of the command's own in front of the relay. The
+    /// command's environment names the bridge wherever the proxy's names the
+    /// relay, and holds no token: the bridge adds it. The sandbox context
+    /// lets the command reach the bridge's port alone, with no local
+    /// binding and no Unix socket. Refused when the proxy prepared anything
+    /// else. Called from a blocking thread, never from inside an async task.
+    pub(crate) fn prepare_bridged(
+        &self,
+        hosts: &[String],
+        loopback: &[String],
+        env: HashMap<String, String>,
+    ) -> anyhow::Result<(
+        HashMap<String, String>,
+        codex_network_proxy::ManagedNetworkSandboxContext,
+        Arc<Bridged>,
+    )> {
+        self.prepare_bridged_with(hosts, loopback, env, seatbelt_attribution())
+    }
+
+    /// [`prepare_bridged`](Self::prepare_bridged), with `attribute` to tell
+    /// whose a connection is.
+    fn prepare_bridged_with(
+        &self,
+        hosts: &[String],
+        loopback: &[String],
+        env: HashMap<String, String>,
+        attribute: bridge::Attribute,
+    ) -> anyhow::Result<(
+        HashMap<String, String>,
+        codex_network_proxy::ManagedNetworkSandboxContext,
+        Arc<Bridged>,
+    )> {
+        let (prepared, lease) = self.prepare(hosts, loopback, env)?;
+        let context = &prepared.sandbox_context;
+        anyhow::ensure!(
+            !context.allow_local_binding
+                && context.allow_unix_sockets.is_empty()
+                && !context.dangerously_allow_all_unix_sockets,
+            "the proxy would let the command bind or reach local sockets"
+        );
+        let [relay_port] = context.loopback_ports[..] else {
+            anyhow::bail!(
+                "the proxy routes the command to the ports {:?}, not only its relay's",
+                context.loopback_ports
+            );
+        };
+        let relay = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, relay_port));
+        let token = prepared
+            .env
+            .get(codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY)
+            .cloned()
+            .unwrap_or_default();
+        let bridge = runtime()?.block_on(bridge::Bridge::start(relay, token, attribute))?;
+        let (env, _token) = bridge::bridged_env(prepared.env, relay, bridge.addr())?;
+        let context = codex_network_proxy::ManagedNetworkSandboxContext {
+            loopback_ports: vec![bridge.addr().port()],
+            allow_local_binding: false,
+            allow_unix_sockets: Vec::new(),
+            dangerously_allow_all_unix_sockets: false,
+        };
+        Ok((
+            env,
+            context,
+            Arc::new(Bridged {
+                bridge,
+                _lease: lease,
+            }),
+        ))
     }
 
     /// This machine's addresses now, or, in a test that set them, the
@@ -1410,6 +1541,142 @@ mod tests {
             .reserve(2 * (each + DIRECT_DIALS_RESERVE), each)
             .expect("the exact budget admits one command");
         drop(room);
+    }
+
+    /// What `request`, sent raw through the relay at `addr` with `token`'s
+    /// attribution frame, gets back: `<status> <reason>`, the reason from
+    /// the JSON body, or the proxy's `x-proxy-error` header and its text,
+    /// or what went wrong. Read to the end of the answer's body, since a connection the
+    /// proxy answered may stay open.
+    fn send(addr: &str, token: &str, request: &str) -> String {
+        use std::io::{Read, Write};
+        let attempt = || -> std::io::Result<String> {
+            let mut stream = std::net::TcpStream::connect(addr)?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+            codex_network_proxy::write_attribution_frame(&mut stream, token)?;
+            stream.write_all(request.as_bytes())?;
+            let mut response = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                response.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&response);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            let (name, value) = l.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+            }
+            let response = String::from_utf8_lossy(&response).into_owned();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+            let status = head.split(' ').nth(1).unwrap_or("none").to_owned();
+            let header = head.lines().find_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                name.eq_ignore_ascii_case("x-proxy-error")
+                    .then(|| value.trim().to_owned())
+            });
+            let reason = serde_json::from_str::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["reason"].as_str().map(str::to_owned))
+                .or_else(|| header.map(|h| format!("{h} {}", body.trim())))
+                .unwrap_or_default();
+            Ok(format!("{status} {reason}").trim().to_owned())
+        };
+        attempt().unwrap_or_else(|e| format!("{:?}", e.kind()))
+    }
+
+    /// The proxy dials what it admitted, and nothing a request names besides:
+    /// a request for a declared host whose `Host` names another place, one
+    /// that names that place in `Host` alone, one that tries to have `Host`
+    /// dropped as a hop-by-hop header, a CONNECT to that place carrying a
+    /// declared host's `Host`, and a CONNECT to a declared name that
+    /// resolves to this machine are each refused, and a listener at that
+    /// place, on this machine's loopback address, is never reached.
+    #[test]
+    fn the_proxy_dials_only_the_host_it_admitted() {
+        use std::sync::atomic::AtomicUsize;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener B");
+        let b = listener.local_addr().expect("address").port();
+        let reached = Arc::new(AtomicUsize::new(0));
+        {
+            let reached = Arc::clone(&reached);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    reached.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+        }
+        let proxies = Proxies::default();
+        // `allowed.invalid` never resolves; `localhost` resolves to this
+        // machine.
+        let hosts = ["allowed.invalid".to_owned(), "localhost".to_owned()];
+        let (prepared, lease) = proxies
+            .prepare(&hosts, &[], HashMap::new())
+            .expect("starts");
+        let addr = prepared.env["HTTP_PROXY"]
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        let token = prepared.env[codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY].clone();
+        let got: Vec<(&str, String)> = [
+            (
+                "absolute-form for a declared host, Host naming B",
+                format!(
+                    "GET http://allowed.invalid/ HTTP/1.1\r\nHost: 127.0.0.1:{b}\r\n\
+                     Connection: close\r\n\r\n"
+                ),
+            ),
+            (
+                "origin-form, Host naming B",
+                format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{b}\r\nConnection: close\r\n\r\n"),
+            ),
+            (
+                "origin-form for a declared host, Host named hop-by-hop",
+                "GET / HTTP/1.1\r\nHost: allowed.invalid\r\nConnection: host\r\n\r\n".to_owned(),
+            ),
+            (
+                "CONNECT to B, Host naming a declared host",
+                format!("CONNECT 127.0.0.1:{b} HTTP/1.1\r\nHost: allowed.invalid:443\r\n\r\n"),
+            ),
+            (
+                "CONNECT to a declared name on this machine",
+                "CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .map(|(what, request)| (what, send(&addr, &token, &request)))
+        .collect();
+        let expected = [
+            // A Host that is not the request-URI's authority.
+            "400",
+            // B is this machine's: on the deny list, before any decider.
+            "403 denied",
+            // Admitted by its name, which resolves nowhere public.
+            "403 not_allowed_local",
+            "403 blocked-by-denylist Domain denied by the sandbox policy.",
+            // Admitted by name and port, and refused at each address it
+            // resolves to.
+            "403 blocked-by-allowlist Sandbox policy blocks local/private network addresses.",
+        ];
+        for ((what, answer), expected) in got.iter().zip(expected) {
+            assert_eq!(answer, expected, "{what}");
+        }
+        // Long enough for B to have accepted, had any request got there.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "B was reached: {got:?}");
+        drop(lease);
     }
 
     /// The variables that name the proxy name the relay instead, the

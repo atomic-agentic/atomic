@@ -1,0 +1,1 @@
+workflow-start-recheck-input|crates/atomic/src/pipeline.rs|        if let Some(error) = validator.iter_errors(&start.input).next() {|        if let (Some(error), false) = (validator.iter_errors(&start.input).next(), true) { // CONTROL_OFF|-p atomic-agentic --test pipeline -- a_start_rewritten_in_its_checkpoint_is_refused

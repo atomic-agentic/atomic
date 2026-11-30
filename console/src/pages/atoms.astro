@@ -1,45 +1,9 @@
 ---
 import Console from '../layouts/Console.astro';
 import PageHeader from '../components/PageHeader.astro';
-import RecordPicker from '../components/RecordPicker.astro';
-import Disclosure from '../components/Disclosure.astro';
-import StatePill from '../components/StatePill.astro';
-import { atoms, steps } from '../data/atoms';
-import { pipeline } from '../data/run-record';
-import { count, dollars } from '../lib/format';
+import Build from '../components/react/Build';
 ---
-<Console active="atoms" title="Atoms and workflows · Atomic">
+<Console active="atoms" title="Atoms and workflows · Atomic" live>
   <PageHeader title="Atoms and workflows" />
-  <RecordPicker initial="implement-step" class="inspect-workspace">
-    <section class="console-panel record-list" aria-label="Definitions">
-      <div class="panel-bar"><h2>Workflow</h2></div>
-      <a class="inspect-link record-link" href="#change-request" data-record-link><strong>change-request</strong><small>{steps.length} steps</small></a>
-      <div class="panel-bar"><h2>Atoms</h2><span class="panel-count">{atoms.length}</span></div>
-      {atoms.map((atom) => <a class="inspect-link record-link" href={`#${atom.name}`} data-record-link aria-current={atom.selected ? 'location' : undefined}><strong>{atom.name}</strong><small>{atom.kind}</small></a>)}
-    </section>
-    <div class="inspect-content">
-      <section class="console-panel" id="change-request" data-record-panel tabindex="-1" aria-label="Workflow change-request">
-        <div class="record-heading"><h2>change-request</h2><code>workflows/change-request.workflow.yaml</code></div>
-        <div class="panel-content"><dl class="compact-facts"><div><dt>Spend limit</dt><dd>{dollars(pipeline.budget.cost_usd)}</dd></div><div><dt>Token limit</dt><dd>{count(pipeline.budget.tokens)}</dd></div><div><dt>Time limit</dt><dd>{pipeline.budget.minutes} min</dd></div></dl></div>
-        <ol class="definition-steps" aria-label="Workflow steps">
-          {steps.map((step) => <li class="line-item"><StatePill tone={step.kind === 'Gate' ? 'amber' : 'neutral'}>{step.kind}</StatePill><span class="record-stack"><strong>{step.id}</strong><small>{step.line1} · {step.line2}</small></span></li>)}
-        </ol>
-      </section>
-      {atoms.map((atom) => <section class="console-panel" id={atom.name} data-record-panel tabindex="-1" aria-label={atom.name}>
-        <div class="record-heading"><div class="decision-kicker"><StatePill>{atom.kind}</StatePill></div><h2>{atom.name}</h2>{atom.selected && <code>atoms/implement-step.atom.astro</code>}</div>
-        <div class="panel-content stack-12">
-          <dl class="compact-facts"><div><dt>Sandbox</dt><dd data-sandbox={atom.sandbox} class="sandbox-value">{atom.sandbox}</dd></div><div><dt>Network</dt><dd>{atom.network}</dd></div><div><dt>External effects</dt><dd>{atom.effects}</dd></div></dl>
-          {atom.selected && <>
-            <Disclosure title="Input and output schemas">
-              <div class="definition-schema"><div class="record-stack"><strong>Input</strong><pre class="prompt-source">{'task: string\nplan: Plan\nbase: string'}</pre></div><div class="record-stack"><strong>Output</strong><pre class="prompt-source">{'summary: string\nfiles: string[]\ntests_passed: boolean'}</pre></div></div>
-            </Disclosure>
-            <Disclosure title="Rendered prompt" detail="No model called">
-              <pre class="prompt-source">{'Developer\nImplement one step of the plan in this worktree.\nChange only the files the step names. Run the tests before you finish and report whether they passed.\n\nUser\n<data-task origin="input">[TASK TEXT]</data-task>\n<data-plan origin="input">[PLAN JSON]</data-plan>'}</pre>
-            </Disclosure>
-            <Disclosure title="Review policy">Self-review, then review-patch and security-review. Both must approve. Two repair rounds before escalation.</Disclosure>
-          </>}
-        </div>
-      </section>)}
-    </div>
-  </RecordPicker>
+  <Build mode="atoms" client:only="react" />
 </Console>

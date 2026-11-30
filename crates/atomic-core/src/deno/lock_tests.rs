@@ -646,6 +646,63 @@ fn install_from_an_archive_fetches_nothing_and_the_script_runs() {
     assert_eq!(answer["out"], "aged 1.0.0");
 }
 
+#[test]
+fn offline_install_shares_peer_tarballs_and_distinguishes_matching_basenames() {
+    use crate::testing::npm_registry::{integrity, tar, tarball};
+    let registry = FakeRegistry::start(BTreeMap::new());
+    let project = Project::new("install-peer-variants");
+    let plugin = Release::commonjs("team-tool", "1.0.0", Some(OLD), "'plugin'");
+    let scoped = Release::commonjs("@team/tool", "1.0.0", Some(OLD), "'scoped'");
+    let first = Release::commonjs("peer", "1.0.0", Some(OLD), "'first'");
+    let second = Release::commonjs("peer", "2.0.0", Some(OLD), "'second'");
+    let lockfile = serde_json::json!({
+        "version": "5",
+        "specifiers": {
+            "npm:team-tool@1": "1.0.0_peer@1.0.0",
+            "npm:team-tool@1.0.0": "1.0.0_peer@2.0.0",
+            "npm:@team/tool@1": "1.0.0"
+        },
+        "npm": {
+            "team-tool@1.0.0_peer@1.0.0": {"integrity": integrity(&plugin), "dependencies": ["peer@1.0.0"]},
+            "team-tool@1.0.0_peer@2.0.0": {"integrity": integrity(&plugin), "dependencies": ["peer@2.0.0"]},
+            "@team/tool@1.0.0": {"integrity": integrity(&scoped)},
+            "peer@1.0.0": {"integrity": integrity(&first)},
+            "peer@2.0.0": {"integrity": integrity(&second)}
+        }
+    });
+    project.write("project/deno.lock", &lockfile.to_string());
+    let archive = project.path("packages.tar");
+    std::fs::write(
+        &archive,
+        tar(&[
+            ("first/team-tool-1.0.0.tgz".into(), tarball(&plugin)),
+            ("second/team-tool-1.0.0.tgz".into(), tarball(&scoped)),
+            ("peer-1.0.0.tgz".into(), tarball(&first)),
+            ("peer-2.0.0.tgz".into(), tarball(&second)),
+        ]),
+    )
+    .expect("archive");
+    let installed = lock(&project.install(&registry, Some(archive))).expect("offline install");
+    assert_eq!(
+        installed.packages,
+        [
+            "@team/tool@1.0.0",
+            "peer@1.0.0",
+            "peer@2.0.0",
+            "team-tool@1.0.0"
+        ]
+    );
+    assert_eq!(registry.requests(), 0);
+    for name in [
+        "@team/tool/1.0.0",
+        "team-tool/1.0.0",
+        "peer/1.0.0",
+        "peer/2.0.0",
+    ] {
+        assert!(project.cached(&registry, name), "{name}");
+    }
+}
+
 // An archive whose copy of a package differs from the lockfile's integrity,
 // or that lacks a package, installs nothing.
 #[test]

@@ -17,7 +17,7 @@
 
 use crate::gate::Principal;
 use crate::gate::credential::{self, HumanCredential, Verified};
-use crate::publication::{FOR_PROJECT, PARKS, Park, park_from, project_param};
+use crate::publication::{FOR_PROJECT, PARKS, Park, park_from, project_param, read};
 use crate::runtime::{DurableError, DurableRuntime, Param, Tx};
 use crate::usage::{Allowance, Caps};
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,7 @@ async fn read_park(
 /// Park `id` of `rt`'s project, released or not.
 pub async fn park<R: DurableRuntime>(rt: &R, id: &str) -> crate::runtime::Result<Option<Park>> {
     let (id, project) = (id.to_owned(), project_param(rt.project()));
-    rt.control_transaction(move |mut tx| {
+    read(rt, move |mut tx| {
         let (id, project) = (id.clone(), project.clone());
         Box::pin(async move { read_park(&mut tx, &id, &project).await })
     })
@@ -501,26 +501,25 @@ pub async fn redeliver<R: DurableRuntime>(rt: &R) -> crate::runtime::Result<usiz
     crate::failpoint("release:redeliver");
     // Only the runtime's own project's: another's wakes its runs itself.
     let project = project_param(rt.project());
-    let waiting: Vec<Park> = rt
-        .control_transaction(move |mut tx| {
-            let project = project.clone();
-            Box::pin(async move {
-                tx.query_all(
-                    &format!(
-                        "{PARKS} JOIN atomic_park_releases r ON r.park_id = p.park_id \
+    let waiting: Vec<Park> = read(rt, move |mut tx| {
+        let project = project.clone();
+        Box::pin(async move {
+            tx.query_all(
+                &format!(
+                    "{PARKS} JOIN atomic_park_releases r ON r.park_id = p.park_id \
                          JOIN workflow_status w ON w.workflow_uuid = p.run \
                          WHERE w.status IN ('PENDING', 'ENQUEUED') AND {FOR_PROJECT} \
                          ORDER BY p.parked_at, p.park_id"
-                    ),
-                    &[project],
-                )
-                .await?
-                .iter()
-                .map(park_from)
-                .collect()
-            })
+                ),
+                &[project],
+            )
+            .await?
+            .iter()
+            .map(park_from)
+            .collect()
         })
-        .await?;
+    })
+    .await?;
     for park in &waiting {
         wake(rt, park).await?;
     }
@@ -530,7 +529,7 @@ pub async fn redeliver<R: DurableRuntime>(rt: &R) -> crate::runtime::Result<usiz
 /// Every release recorded, oldest first, of every project that shares the
 /// store: the journal is the store's, not one project's.
 pub async fn releases<R: DurableRuntime>(rt: &R) -> crate::runtime::Result<Vec<Released>> {
-    rt.control_transaction(|mut tx| {
+    read(rt, |mut tx| {
         Box::pin(async move {
             tx.query_all(
                 "SELECT detail FROM atomic_admin_actions WHERE action = 'release' \
@@ -549,7 +548,7 @@ pub async fn releases<R: DurableRuntime>(rt: &R) -> crate::runtime::Result<Vec<R
 /// Every park of `rt`'s project not yet released, oldest first.
 pub async fn waiting<R: DurableRuntime>(rt: &R) -> crate::runtime::Result<Vec<Park>> {
     let project = project_param(rt.project());
-    rt.control_transaction(move |mut tx| {
+    read(rt, move |mut tx| {
         let project = project.clone();
         Box::pin(async move {
             tx.query_all(
@@ -573,7 +572,7 @@ pub async fn waiting<R: DurableRuntime>(rt: &R) -> crate::runtime::Result<Vec<Pa
 /// never released, as far as this one can tell.
 pub async fn is_released<R: DurableRuntime>(rt: &R, id: &str) -> crate::runtime::Result<bool> {
     let (id, project) = (id.to_owned(), project_param(rt.project()));
-    rt.control_transaction(move |mut tx| {
+    read(rt, move |mut tx| {
         let (id, project) = (id.clone(), project.clone());
         Box::pin(async move {
             Ok(tx

@@ -126,9 +126,8 @@ does. See [give code short-lived credentials](../guides/scripts-and-cloud-sdks.m
 
 ## Settings for atom code
 
-Atom code and scripts run on the Deno runtime built into the atomic binary,
-with only what each atom declares, so there is no Deno to install. This
-block tightens the project-wide defaults:
+Exec scripts use the Deno runtime embedded in the atomic binary. The project's
+manifest can set the lockfile, minimum package age and allowed packages.
 
 ```yaml
 atomic: 1
@@ -143,9 +142,7 @@ runtime:
 | --- | --- | --- |
 | `lock` | `deno.lock` | The lockfile every run must match: a relative path is taken from the manifest's directory, and the lockfile must stay inside the project |
 | `minimum_dependency_age` | `1d` | How old a release must be before it can be locked; hours or days, such as `12h` or `7d` |
-| `install_scripts` | None | Packages allowed to run install scripts, named one by one |
 | `allow_packages` | Any pinned package | When set, the only packages atom code may import, such as `npm:@aws-sdk/*` |
-| `audit_permissions` | `false` | Record each permission the code uses in the step's trace |
 
 This version reads `lock`, `minimum_dependency_age` and `allow_packages` for
 [exec scripts](atom-files.md#scripts-on-the-embedded-deno-runtime). Every run
@@ -159,11 +156,9 @@ script's declaration and its sandbox are for. `allow_packages` governs only the
 project's direct imports: what an allowed package imports is its own
 business, and a `require()` of a package's file by its path is held to the
 lockfile but not to the list, since `require()` does not say which module
-asks. When an atom loads, a first check refuses a script whose own file names
-an `npm:` package the list does not cover; the control is the script's
-runtime, which refuses a lockfile whose top level pins such a package, and
-any import of one from the project's modules when the script runs, however
-it is written. `minimum_dependency_age`
+asks. When an atom loads, atomic checks the entry module's imports,
+re-exports and literal dynamic imports against the list. The runtime
+checks the top-level lockfile pins and the project's module imports. `minimum_dependency_age`
 applies when [`atomic runtimes lock`](cli.md#lock-a-projects-script-packages)
 locks packages: it does not lock a release published less than that long ago,
 nor one the registry gives no publish time for, including one the lockfile

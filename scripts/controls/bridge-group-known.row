@@ -1,0 +1,1 @@
+bridge-group-known|crates/atomic-core/src/network/bridge.rs|    let Some(group) = group(&shared).await else {|    let Some(group) = Some(group(&shared).await.unwrap_or(0)) else { // CONTROL_OFF: an unknown group is taken for group 0|-p atomic-agentic-core --lib -- network::bridge::tests::a_connection_before_the_commands_group_is_known_is_closed

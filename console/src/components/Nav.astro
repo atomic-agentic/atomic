@@ -1,10 +1,10 @@
 ---
 import { groups, type Screen } from '../data/navigation';
-import { queue } from '../data/decisions';
 interface Props {
   active: Screen;
+  live: boolean;
 }
-const { active } = Astro.props;
+const { active, live } = Astro.props;
 ---
 
 <nav aria-label="Console" class="console-nav" data-console-nav>
@@ -21,7 +21,7 @@ const { active } = Astro.props;
     >
     <span class="wordmark">atomic</span>
     </a>
-    <span class="sample-indicator" title="Example records and local decision actions">Sample data</span>
+    {!live && <span class="sample-indicator" title="This page shows example records">Sample data</span>}
     <button type="button" class="nav-toggle" aria-expanded="true" aria-controls="console-menu" hidden>Menu</button>
   </div>
   <div id="console-menu" class="nav-menu">
@@ -38,7 +38,7 @@ const { active } = Astro.props;
             <a href={item.href} aria-current={item.id === active ? 'page' : undefined} class="nav-link">
               <span aria-hidden="true" class="nav-dot" />
               <span class="grow">{item.label}</span>
-              {item.id === 'decisions' && <span class="nav-count" data-pending-count={queue.length}>{queue.length}</span>}
+              {item.id === 'decisions' && <span class="nav-count" data-waiting-count hidden />}
             </a>
           ))}
         </div>
@@ -52,6 +52,23 @@ const { active } = Astro.props;
 </nav>
 
 <script>
+  import { api } from '../lib/session';
+
+  // How many decisions wait, from the project's own records, when this tab
+  // holds a session; nothing is shown without one.
+  const counts = [...document.querySelectorAll<HTMLElement>('[data-waiting-count]')];
+  Promise.all([api('/api/v0/gates'), api('/api/v0/parks')])
+    .then(([gates, parks]) => {
+      if (gates.status !== 200 || parks.status !== 200) return;
+      if (!Array.isArray(gates.body) || !Array.isArray(parks.body)) return;
+      const waiting = gates.body.length + parks.body.length;
+      for (const count of counts) {
+        count.textContent = String(waiting);
+        count.hidden = waiting === 0;
+      }
+    })
+    .catch(() => {});
+
   // Collapse the menu on load and let the button open it. The CSS only hides
   // a collapsed menu at phone width, so this changes nothing on a wide screen.
   const nav = document.querySelector<HTMLElement>('[data-console-nav]');

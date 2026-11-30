@@ -93,8 +93,13 @@ On Linux, an atom that runs commands, an exec atom or a codex atom, needs
 bubblewrap and unprivileged user namespaces. Where the sandbox cannot start,
 atomic stops before such a step runs, saying what it needs and recording
 nothing, so the run continues once resumed where the sandbox can start; atoms
-that run no commands, such as lite atoms, run as usual. On macOS and Windows the
-command is not confined yet.
+that run no commands, such as lite atoms, run as usual. On macOS an exec atom's
+command runs under Seatbelt, the macOS sandbox; on Windows exec commands are
+refused. On macOS any process of your user, another atom's command among them,
+can read a running command's arguments and environment, and Seatbelt does not
+stop it: keep secrets out of an exec atom's `command` and `env`, which are in
+the atom file anyway. atomic itself hands a confined command no secret there,
+and refuses one it would have to.
 
 ### Scripts on the embedded Deno runtime
 
@@ -136,8 +141,9 @@ sandbox, even to a declared host.
 
 A script runs only under the OS sandbox, which keeps it out of atomic's
 private state, as it keeps a command, whatever Deno's own permissions would
-allow. Where atomic cannot confine it, on macOS and Windows today, the step
-fails and the script does not run.
+allow. The exec backend uses bubblewrap on Linux and Seatbelt on macOS.
+If that sandbox is unavailable, the step fails before starting the script.
+On Windows, atomic reports that the embedded Deno runtime is unavailable.
 
 A step runs at least once, and Atomic cannot see what a command does to other
 systems. If execution is interrupted after the command started and before its
@@ -359,9 +365,21 @@ Know what a listed host can get:
   and a shared host missing from the list is not caught. List exact names
   where you can.
 
-The rule is enforced on Linux only. On macOS and Windows exec commands run
-unconfined, with whatever network the machine has, and a declaration restricts
-nothing.
+The rule is enforced on Linux and macOS. On macOS there is no network
+namespace: atomic runs a bridge of the command's own on this machine's
+loopback interface, in front of the same proxy, and the command's Seatbelt
+policy lets it connect to that bridge's port, on 127.0.0.1 and on `::1`, and
+nothing else. atomic holds the port on both; on `::1` it closes every
+connection. The bridge passes on only connections held by a process in the
+command's process group, which it reads from the kernel's tables for each
+connection; one held by any other process, including one that left the
+group, is closed. While a program that runs as another user, such as a
+setuid one like `sudo` or `ping`, runs in the command's group, the bridge
+cannot read it, and refuses every connection. The policy also denies the
+command the security server, which would answer keychain queries for it, so
+certificate authorities you added to your own keychain are not trusted
+there: give a command its CA as a file, as `curl --cacert` takes it. On
+Windows exec commands are refused.
 
 Only exec atoms declare network access at this version; a codex or lite atom
 that declares `network.allow` is refused, and its commands run with none.
@@ -521,6 +539,7 @@ time rather than passing unchecked.
 | `evals` | The eval-case directory relative to the atom file, or `{dir, pass_rate}`; see [eval cases](eval-cases.md#pass-rate-and-threshold) |
 | `context` | The atom's public execution-context schema, or a local schema reference; the usual `…context.schema.*` sidecar beside the atom stands in for it, and a schema written in the field wins over the sidecar. Writing no `context`, or writing `context: null`, leaves the sidecar in charge. An atom that ends up with no context schema has no `context` to read anywhere in it and is run with no snapshot; one that has a schema — even a schema with no properties — is run only with a snapshot of it. An [exec atom](#exec-atoms) is the exception named under [Prompt and execution context](#prompt-and-execution-context). See [context schemas](#context-schemas) |
 | `exec`, `effects`, `env` | An exec atom's command, what it does outside Atomic, and its environment. See [exec atoms](#exec-atoms). A codex atom may declare `env` too, for its turn's commands (see [exec atoms](#exec-atoms) for what it cannot set) |
+| `tools` | The atomic tools a codex atom's turn is offered: `tools: { atomic: [names] }`. See [atomic tools](#atomic-tools) |
 
 A Codex atom's shell inherits only the platform's core variables, such as
 `PATH`, `HOME`, `USER` and the locale, without any whose name holds `KEY`,
@@ -540,7 +559,8 @@ configuration directory, nor the file behind a link in it, nor the places in
 your real home directory where credentials are kept: `.ssh`, `.aws`, `.netrc`, `.codex`, `.config/gcloud`,
 `.azure`, `.kube`, `.docker/config.json`, `.gnupg`, `.npmrc`, `.pypirc`,
 `.git-credentials`, `.config/gh`, cargo's `credentials` files,
-`.password-store`, `.local/share/keyrings`, and the shell startup, logout
+`.password-store`, `.local/share/keyrings`, macOS's `Library/Keychains`, and
+the shell startup, logout
 and history files of bash, zsh and fish, among others; nor read or write
 your browsers' profiles and caches, which hold every site's cookies (the
 local console's session among them) and the pages they cached:
@@ -566,9 +586,9 @@ local console's session among them) and the pages they cached:
   `AppData/Local/Microsoft/Edge/User Data`, `AppData/Local/Mozilla` and
   `AppData/Roaming/Mozilla`.
 
-The macOS and Windows places are denied under the home on Linux too, and
-listed for when commands are confined on those systems, which they are not
-yet. A browser not listed here, or a profile kept somewhere else, is not
+The macOS and Windows places are denied under the home on every system, and
+the Windows ones are listed for when commands are confined there, which they
+are not yet. A browser not listed here, or a profile kept somewhere else, is not
 denied. These places are denied
 under `$HOME` and under the home directory the system records for your user,
 wherever the variables that move them (`XDG_CONFIG_HOME`, `ZDOTDIR`,
@@ -779,6 +799,69 @@ Some integrations shown in the catalog remain staged. Unavailable permissions,
 remote atoms, credentials, skills and runtime declarations fail explicitly in the
 production loader. See [availability](availability.md); metadata does not grant a
 capability.
+
+### Atomic tools
+
+A codex atom's turn reaches atomic's tools through atomic's `atomic` MCP
+server. `tools.atomic` chooses them, by name, from the server's model-safe
+tools: the graph tools `graph_ready`, `graph_show`, `graph_create`,
+`graph_close`, `graph_dep_add` and `graph_remember`, and the workflow tools
+`workflow_status` and `{ workflow_start: [workflows] }`.
+
+```ts
+export const config: AtomConfig<Input, Output> = {
+  kind: 'codex',
+  sandbox: 'workspace-write',
+  tools: { atomic: ['graph_show', 'workflow_status', { workflow_start: ['triage'] }] },
+};
+```
+
+- **No `tools.atomic`:** the turn gets what atomic gives every codex atom's
+  turn. A step that claims a graph item in its own worktree is offered all
+  six graph tools; any other turn is offered none, and never a workflow tool.
+- **A list:** the turn is offered exactly the listed tools, and a call to any
+  other is refused. An empty list offers none, even to a step that claims a
+  graph item. A step that would not be given a listed tool fails before its
+  turn starts, naming the tool. The graph tools are given only to a codex
+  step that claims a graph item in its own worktree.
+- **`workflow_start`** names the workflows the turn may start. Calling it
+  with one of them and an input that fits that workflow's input schema starts
+  nothing yet: it answers with the run's id, `<run>+start.<step>.<attempt>.<n>`,
+  and the run starts once the step's result is accepted and published, after
+  its review and any repair round, at most eight per attempt. The same
+  workflow and input asked again in one attempt, as a turn repairing its
+  output may ask, is the start already recorded, under the same id. A
+  repeated or recovered step starts nothing twice; an attempt that is sent
+  back or fails, and a run that stops before its step is accepted, start
+  nothing. Each start is checked again, against the step's own atom's list
+  and the workflow's input schema, when it is read back to start. A started
+  run starts when its step is published, so before any later step of the
+  run that started it, a gate included: a later gate does not hold it back.
+  atomic cannot cancel a run yet, so what cancelling the starting run would
+  do to the runs it started is not settled. The started run's input is `external` data, as
+  every workflow's input is. Its model calls and its exec atoms' command time
+  are charged to the run that started it as well as to its own budget, so it
+  cannot spend more than that run has left of its tokens, time and dollars;
+  when that run has nothing left, the started run parks. The listed
+  workflows are pinned with the run when it starts. `atomic check` refuses a
+  listed workflow the project does not have. A run is refused when a listed
+  workflow's own atoms list workflows to start (a started run cannot start
+  runs at this version), when an atom that lists workflows to start reviews
+  a step (as its reviewer, a panel member, its self-review or its controls
+  proof), since a review's result is never published, and when it is a graph
+  run whose atoms list workflows to start.
+- **`workflow_status`** reads where the turn's own run, or a run it started,
+  is: `running`, `not started`, `succeeded`, `failed` with its error
+  (redacted, and at most 2,000 characters), or `stopped`. Any other run's id
+  is refused, and so is another project's run on a store several projects
+  share.
+- **Refused when the atom loads**, naming the entry: a name that is not one
+  of these (a human-only action of `atomic-admin`, such as `gate_approve`,
+  is named as such), a name listed twice, `workflow_start` without its
+  workflows, an empty or repeated workflow list, an entry that is not a name
+  or that map, an `atomic` that is not a list, a `tools` that is not a map,
+  `tools.atomic` on a lite or exec atom, and any other kind of tools, such as
+  OpenAPI or MCP tools, which this version does not offer yet.
 
 ## Typed validation
 

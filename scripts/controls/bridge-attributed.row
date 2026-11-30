@@ -1,0 +1,1 @@
+bridge-attributed|crates/atomic-core/src/network/bridge.rs|    if !matches!(held, Ok(Ok(true))) {|    if std::hint::black_box(false) { // CONTROL_OFF: every connection is passed on|-p atomic-agentic-core --lib -- network::bridge::tests::a_connection_the_group_does_not_hold_or_that_cannot_be_attributed_is_closed
