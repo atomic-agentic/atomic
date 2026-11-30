@@ -167,6 +167,7 @@ enum RecoveryCut {
     Delivery,
     ErrorDelivery,
     AdvanceDelivery,
+    ResultDelivery,
 }
 
 impl RecoveryCut {
@@ -177,6 +178,7 @@ impl RecoveryCut {
             Self::Delivery => "checkpoint:after:renderer-z-delivery",
             Self::ErrorDelivery => "checkpoint:after:renderer-error-delivery",
             Self::AdvanceDelivery => "checkpoint:after:renderer-advance-delivery",
+            Self::ResultDelivery => "checkpoint:after:renderer-result-delivery",
         }
     }
 
@@ -189,6 +191,10 @@ impl RecoveryCut {
             Self::AdvanceDelivery => {
                 return entry["kind"] == "delivery"
                     && entry["key"] == json!([{"name": RUN}, {"name": "$advance", "id": "next"}]);
+            }
+            Self::ResultDelivery => {
+                return entry["kind"] == "delivery"
+                    && entry["key"] == json!([{"name": RUN}, {"name": "ship"}]);
             }
         };
         entry["kind"] == kind
@@ -518,6 +524,7 @@ async fn journal(ctx: impl WorkflowContext, wait: JournalWait) -> Result<Vec<Val
             RecoveryCut::Delivery,
             RecoveryCut::ErrorDelivery,
             RecoveryCut::AdvanceDelivery,
+            RecoveryCut::ResultDelivery,
         ] {
             if reply
                 .entries
@@ -717,6 +724,24 @@ async fn render(
                             .expect("arm the renderer's timer");
                         let armed = wait_for(async || timer_checkpoint(&runtime).await).await;
                         Ok(json!({"status": "new", "fireAt": armed.completed_at.expect("timer deadline")}))
+                    }
+                    Some("propose" | "hold") if callback == "effect-result" => {
+                        assert_eq!(params["journal"], RUN);
+                        assert_eq!(params["epoch"], lease.epoch);
+                        assert_eq!(params["key"], json!([{"name": RUN}, {"name": "ship"}]));
+                        let projection = durable_projection(&runtime).await;
+                        let outcome = projection.entries().iter().find(|entry| {
+                            entry["kind"] == "outcome" && entry["key"] == params["key"]
+                        }).expect("the fixture's committed effect outcome");
+                        assert_eq!(outcome["payload"]["outcomeId"], "existing-outcome");
+                        assert_eq!(outcome["payload"]["status"], "done");
+                        if method == Some("propose") {
+                            assert_eq!(params["tool"], json!({"name": "sink", "binding": "callback-test"}));
+                            assert_eq!(params["input"], "already applied");
+                            Ok(json!({"status": "existing", "stage": "done", "operationId": "existing-operation"}))
+                        } else {
+                            Ok(json!({"stage": "done"}))
+                        }
                     }
                     Some("turn") if codex.is_some() => {
                         let (worktrees, old_checkout) = codex.as_ref().expect("Codex fixture");
@@ -1077,6 +1102,20 @@ async fn renderer_does_not_repeat_a_committed_advance_after_worker_death() {
     .await;
 }
 
+#[tokio::test]
+async fn renderer_does_not_redeliver_a_committed_effect_result_after_worker_death() {
+    assert_committed_callback_recovery(
+        "effect-result",
+        RecoveryCut::ResultDelivery,
+        json!({"status": "done", "value": "recorded receipt"}),
+        "result-count",
+        json!({"key": [{"name": RUN}, {"name": "ship"}], "kind": "outcome", "payload": {
+            "status": "done", "outcomeId": "existing-outcome", "value": "recorded receipt",
+        }}),
+    )
+    .await;
+}
+
 async fn assert_committed_callback_recovery(
     name: &'static str,
     cut: RecoveryCut,
@@ -1089,6 +1128,20 @@ async fn assert_committed_callback_recovery(
     let epoch = lease.epoch;
     let first = Worker::with_failpoint(&scratch.0, Scenario::Baseline, Some(cut.checkpoint()));
     running(&runtime).await;
+    if matches!(cut, RecoveryCut::ResultDelivery) {
+        // Start from a host-owned outcome already in the Durare journal. The
+        // renderer can reissue its stable request and recover the recorded outcome.
+        let seeded = send(
+            &runtime,
+            Request::append(
+                "existing-effect-outcome".into(),
+                lease.clone(),
+                vec![trigger.clone()],
+            ),
+        )
+        .await;
+        assert_eq!(seeded.into_entries().count(), 1);
+    }
     let interrupted = report(
         render(
             runtime.clone(),
@@ -1204,7 +1257,10 @@ async fn assert_callback_recovery(
                 "{interrupted}"
             );
         }
-        RecoveryCut::Read | RecoveryCut::ErrorDelivery | RecoveryCut::AdvanceDelivery => {
+        RecoveryCut::Read
+        | RecoveryCut::ErrorDelivery
+        | RecoveryCut::AdvanceDelivery
+        | RecoveryCut::ResultDelivery => {
             unreachable!("not an onDone crash cut")
         }
     }
