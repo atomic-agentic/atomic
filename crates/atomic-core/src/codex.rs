@@ -3575,10 +3575,8 @@ fn run_seatbelt_launcher() -> ! {
         .collect::<Result<_, _>>()
     {
         Ok(args) => args,
-        Err(arg) => refuse(format!(
-            "the Seatbelt launcher was given an argument that is not UTF-8 ({})",
-            arg.to_string_lossy()
-        )),
+        // Not shown: after `--` the arguments name the command's environment.
+        Err(_) => refuse("the Seatbelt launcher was given an argument that is not UTF-8".into()),
     };
     let places = match take_env(PLACES).map(|v| {
         v.to_str()
@@ -4845,7 +4843,8 @@ type LauncherCommand = (Vec<String>, Vec<(String, String)>);
 /// `/usr/bin/env -i` gives the command exactly its own environment, named
 /// in its arguments after `--`, as the Linux helper does. Refused when the
 /// arguments have no `--` before the command, or the command's program has a
-/// `=`, which `env` would read as one more variable.
+/// `=`, which `env` would read as one more variable, or starts with `-`,
+/// which it would read as an option.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn seatbelt_launch(
     mut args: Vec<String>,
@@ -4862,6 +4861,11 @@ fn seatbelt_launch(
     if program.contains('=') {
         return Err(format!(
             "{program} has a `=`, which `env` would take for a variable"
+        ));
+    }
+    if program.starts_with('-') {
+        return Err(format!(
+            "{program} starts with `-`, which `env` would take for an option"
         ));
     }
     let given = std::iter::once("/usr/bin/env".to_owned())
@@ -8327,6 +8331,15 @@ mod tests {
         let refused = seatbelt_launch(odd, &env, None).expect_err("refused");
         assert!(
             refused.contains("which `env` would take for a variable"),
+            "{refused}"
+        );
+        // With no variable before it, a program that `env` would take for an
+        // option.
+        let mut option = args.clone();
+        option[4] = "-u".into();
+        let refused = seatbelt_launch(option, &[], None).expect_err("refused");
+        assert!(
+            refused.contains("which `env` would take for an option"),
             "{refused}"
         );
     }
