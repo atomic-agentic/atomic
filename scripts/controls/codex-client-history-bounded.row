@@ -1,0 +1,1 @@
+codex-client-history-bounded|crates/atomic-core/src/codex_client.rs|        format!("history.max_bytes={HISTORY_MAX_BYTES}"),|        // CONTROL_OFF: the prompt history grows without bound|-p atomic-agentic-core --lib -- codex_client::tests::atomic_settings_come_after_the_persons

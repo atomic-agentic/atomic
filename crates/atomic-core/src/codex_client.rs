@@ -14,9 +14,14 @@
 //! The client reads its configuration and sign-in from the Codex home
 //! [`crate::codex::dispatch`] pointed `CODEX_HOME` at, never the person's
 //! own, and keeps its state databases and logs in a private directory the
-//! caller names (`ProjectState::codex_records`). Its session transcripts
-//! (`sessions/`) and prompt history (`history.jsonl`) stay in that Codex
-//! home: Codex has no setting that moves them. Without a remote address it
+//! caller names (`ProjectState::codex_records`). Its prompt history
+//! (`history.jsonl`, at most [`HISTORY_MAX_BYTES`]), a marker for each thread
+//! it opens (`tui-thread-reference-capabilities/`) and, on an app-server of
+//! its own, its session transcripts (`sessions/`) stay in that Codex home:
+//! Codex has no setting that moves them. Atoms' commands are denied them
+//! by name, whether or not they are there yet when an atom's thread starts.
+//! On atomic's app-server a session's transcript is kept in the server's
+//! memory, never on disk. Without a remote address it
 //! never starts or attaches to Codex's shared background daemon. Its settings turn off the check of
 //! Codex's releases for an update and its plugins; a requirement the
 //! machine's managed Codex configuration sets still wins over them, as it
@@ -298,11 +303,16 @@ fn keep_panic_hook() {
     crate::redact::keep_panic_hook();
 }
 
+/// The most the client's prompt history (`history.jsonl` in the Codex home)
+/// keeps, in bytes: the oldest prompts are dropped first beyond it.
+pub const HISTORY_MAX_BYTES: usize = 1024 * 1024;
+
 /// The client's settings: the person's root `-c` overrides first, then the
 /// client's own, then atomic's, which come last and so win over both.
 ///
 /// atomic's are: what the client records goes in `records` (its state
-/// databases in it, its logs in `log/`) rather than the Codex home; no check
+/// databases in it, its logs in `log/`) rather than the Codex home; its
+/// prompt history, which stays there, keeps [`HISTORY_MAX_BYTES`] at most; no check
 /// of Codex's releases for an update; and no plugins, whose startup sync
 /// clones Codex's plugin repository into the Codex home. Without a remote
 /// address it never starts or attaches to Codex's shared background daemon,
@@ -325,6 +335,8 @@ fn client_cli(parsed: CommandLine, remote: bool, records: &Path) -> anyhow::Resu
         format!("log_dir={}", toml_path(&records.join("log"))?),
         "check_for_update_on_startup=false".to_owned(),
         "features.plugins=false".to_owned(),
+        // `scripts/controls/codex-client-history-bounded.row` switches this off.
+        format!("history.max_bytes={HISTORY_MAX_BYTES}"),
     ];
     inner.config_overrides.raw_overrides.extend(atomic);
     // `scripts/controls/codex-client-no-daemon.row` switches this off.
@@ -387,6 +399,7 @@ mod tests {
                 "log_dir=\"/state/private/p/codex/log\"",
                 "check_for_update_on_startup=false",
                 "features.plugins=false",
+                "history.max_bytes=1048576",
             ]
         );
         assert!(cli.no_alt_screen);

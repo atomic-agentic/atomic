@@ -841,8 +841,15 @@ When the client closes it prints the session's token usage, and no hint to
 
 What the client records, its state databases, is in the project's private
 state, `codex-client/`; it writes no log of its own, its tracing being set to
-go nowhere, and its prompt history stays in the project's Codex home, as any
-Codex client's there would. While the client is open, whatever the process
+go nowhere. Two things stay in the project's Codex home, as any Codex client's
+there would, since Codex has no setting that moves them: the prompts you type,
+in `history.jsonl` (readable by you alone, and at most 1 MiB, the oldest
+prompts dropped first), and an empty marker for each session the client opens,
+in `tui-thread-reference-capabilities/`. Atoms' commands are denied both, and
+the `sessions/` a client with an app-server of its own keeps transcripts in,
+by name, so even what the client writes while an atom's turn runs is out of
+the atom's reach. A session's transcript is kept by atomic's app-server in
+memory, never on disk. While the client is open, whatever the process
 writes to standard error, atomic's own lines included, goes to
 `terminal-client-<pid>.log` in the project's private state, each line
 redacted, instead of drawing over the client: a line longer than 64 KiB is

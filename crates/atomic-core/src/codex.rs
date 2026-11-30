@@ -1781,6 +1781,16 @@ fn denied_paths_with(
             own.push(entry);
         }
     }
+    // What Codex's terminal client keeps in the Codex home, which it may
+    // write only once this thread runs, as a person types into a session
+    // while an atom works: denied by name, there yet or not.
+    // `scripts/controls/client-records-denied.row` switches this off.
+    let unseen: Vec<PathBuf> = CLIENT_RECORDS
+        .iter()
+        .map(|name| codex_home.join(name))
+        .filter(|path| !own.contains(path))
+        .collect();
+    own.extend(unseen);
     for entry in own {
         if std::fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_symlink()) {
             all.extend(std::fs::canonicalize(&entry).ok());
@@ -2813,6 +2823,17 @@ fn refuse_uncovered_store(
 /// core inheritance already leaves them out; this keeps them out if it ever
 /// widens.
 pub(crate) const ATOMIC_OWN: [&str; 3] = ["ATOMIC_*", "DBOS__*", "OTEL_*"];
+
+/// What Codex's terminal client writes in the Codex home, whose files are
+/// denied to atoms' commands: its prompt history, a marker for each thread
+/// it opens and, on an app-server of its own rather than atomic's, its
+/// threads' transcripts. A session on atomic's app-server keeps its
+/// transcript in that server's memory, never on disk.
+pub(crate) const CLIENT_RECORDS: [&str; 3] = [
+    "history.jsonl",
+    "tui-thread-reference-capabilities",
+    "sessions",
+];
 
 /// The environment of every command a thread runs: the platform's core
 /// variables from this process (`PATH`, `USER` and the like), except any
