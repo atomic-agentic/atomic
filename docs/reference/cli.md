@@ -227,6 +227,12 @@ and that process records it and wakes the run. The credential goes only to
 the process holding the project's execution lock; with no such process, or
 if the connection fails before the decision is sent, they decide in their
 own. Either way it is the same decision, under the same `--command-id`.
+A process that stops, because its last run finished or it was signalled,
+still answers every decision already sent to it: it takes no new connection,
+serves the open ones while decisions keep coming, for at most three seconds,
+then answers one still being carried out that whether it was recorded is not
+known (read the gate before deciding again), and one sent after that that
+nothing was done.
 
 From Codex's terminal client, in the session opened in the project, type
 `!atomic gates approve <gate-id>`: a `!` command runs as you, outside the

@@ -1152,7 +1152,7 @@ async fn stop(signals: &mut Signals, who: &str, exit: Exit) -> ! {
     atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("{who}: {what}"));
     // Its socket goes with it: exiting drops nothing.
     #[cfg(target_os = "linux")]
-    crate::admin::stop();
+    crate::admin::stop().await;
     // Exit here, not by returning: the runtime would wait for the blocked
     // threads of the stopped commands, which never return.
     std::process::exit(match exit {

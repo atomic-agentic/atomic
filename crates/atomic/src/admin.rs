@@ -65,13 +65,16 @@ pub(crate) fn refused_credential(user: &str) -> String {
 static SERVED: std::sync::Mutex<Option<AdminServer>> = std::sync::Mutex::new(None);
 
 /// Stop the server this process serves, removing its socket: as the process
-/// exits, however it exits.
-pub(crate) fn stop() {
+/// exits, however it exits. Every call a client has sent is answered first,
+/// within [`atomic_core::admin::AdminServer::stop`]'s bound.
+pub(crate) async fn stop() {
     let served = SERVED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    drop(served);
+    if let Some(served) = served {
+        served.stop().await;
+    }
 }
 
 impl GateAdmin {

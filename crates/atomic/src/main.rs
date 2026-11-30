@@ -397,7 +397,7 @@ fn real_main() -> anyhow::Result<()> {
         let ran = run(cli, paths, state).await;
         // The atomic-admin it served, if any, stops with the command.
         #[cfg(target_os = "linux")]
-        admin::stop();
+        admin::stop().await;
         if let Err(e) = ran {
             failure::report(&failure::analyze(&e), json);
             flush_spans().await;
