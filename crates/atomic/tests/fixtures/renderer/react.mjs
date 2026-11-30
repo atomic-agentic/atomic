@@ -4,6 +4,8 @@
 //
 // react/index.js sha256 60caffdecbdc5db3bc4ec4e83df9488345ccb271d07533b9210bf5750918d97e
 // react/cjs/react.production.js sha256 ae0aae9b31dcccfc8b194dc6ab1cc9cc4525e25b887d10cc22ae4f8fbd2482cc
+// react/jsx-runtime.js sha256 b392951a77d0a2e6a6bd017e49d768481ae5b63c4109c6c31f622cf7b2433edc
+// react/cjs/react-jsx-runtime.production.js sha256 1e46f15002696985e80c61d47aaa30dabb03c954270a690f5f7dfbbacfa9002b
 // scheduler/index.js sha256 145965504d60007bc25486ab930b0367867dcd5d579ccd343c148d69349a7cfb
 // scheduler/cjs/scheduler.production.js sha256 679adff761d31e9426604f80c0e99be44a3e6f4c6834b0218ecf0312a67c171f
 // react-reconciler/index.js sha256 fc1202d3830276707d2eecaa0a664e7ca358a264e690dc6aec6c2f797523d2b5
@@ -565,6 +567,53 @@ exports.useTransition = function () {
   return ReactSharedInternals.H.useTransition();
 };
 exports.version = "19.2.0";
+
+}],
+  "react/jsx-runtime.js": [{"./cjs/react-jsx-runtime.production.js":"react/cjs/react-jsx-runtime.production.js"}, function (module, exports, require) {
+'use strict';
+
+if (process.env.NODE_ENV === 'production') {
+  module.exports = require('./cjs/react-jsx-runtime.production.js');
+} else {
+  module.exports = require('./cjs/react-jsx-runtime.development.js');
+}
+
+}],
+  "react/cjs/react-jsx-runtime.production.js": [{}, function (module, exports, require) {
+/**
+ * @license React
+ * react-jsx-runtime.production.js
+ *
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is licensed under the MIT license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+"use strict";
+var REACT_ELEMENT_TYPE = Symbol.for("react.transitional.element"),
+  REACT_FRAGMENT_TYPE = Symbol.for("react.fragment");
+function jsxProd(type, config, maybeKey) {
+  var key = null;
+  void 0 !== maybeKey && (key = "" + maybeKey);
+  void 0 !== config.key && (key = "" + config.key);
+  if ("key" in config) {
+    maybeKey = {};
+    for (var propName in config)
+      "key" !== propName && (maybeKey[propName] = config[propName]);
+  } else maybeKey = config;
+  config = maybeKey.ref;
+  return {
+    $$typeof: REACT_ELEMENT_TYPE,
+    type: type,
+    key: key,
+    ref: void 0 !== config ? config : null,
+    props: maybeKey
+  };
+}
+exports.Fragment = REACT_FRAGMENT_TYPE;
+exports.jsx = jsxProd;
+exports.jsxs = jsxProd;
 
 }],
   "scheduler/index.js": [{"./cjs/scheduler.production.js":"scheduler/cjs/scheduler.production.js"}, function (module, exports, require) {
@@ -12577,6 +12626,7 @@ function load(file) {
 }
 
 export const React = load("react/index.js");
+export const JsxRuntime = load("react/jsx-runtime.js");
 export const Scheduler = load("scheduler/index.js");
 export const createReconciler = load("react-reconciler/index.js");
 export const ReconcilerConstants = load("react-reconciler/constants.js");

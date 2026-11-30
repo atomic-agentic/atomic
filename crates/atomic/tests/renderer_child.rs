@@ -34,9 +34,23 @@ struct Run {
 fn run(entry: &str) -> Run {
     let mut modules = serde_json::Map::new();
     modules.insert(ENTRY.to_owned(), Value::from(entry));
+    run_graph(ENTRY, modules, |call| match call["method"].as_str() {
+        Some("hello") => Ok(json!({ "protocol": 1, "host": "atomic-test" })),
+        _ => Err("this host answers hello only"),
+    })
+}
+
+/// Starts the child with `modules` and the React bundle as its graph, answers
+/// each call it makes with `answer` (a result, or the message of an
+/// `unavailable` error), and collects what it sends.
+fn run_graph(
+    entry: &str,
+    mut modules: serde_json::Map<String, Value>,
+    mut answer: impl FnMut(&Value) -> Result<Value, &'static str> + Send + 'static,
+) -> Run {
     modules.insert(REACT.to_owned(), Value::from(REACT_SOURCE));
     let bootstrap = json!({
-        "entry": ENTRY,
+        "entry": entry,
         "modules": modules,
         "env": { "NODE_ENV": "production" },
     });
@@ -72,14 +86,11 @@ fn run(entry: &str) -> Run {
                 report = Some(found.clone());
                 break;
             }
-            let reply = match message["method"].as_str() {
-                Some("hello") => json!({
+            let reply = match answer(&message) {
+                Ok(result) => json!({ "id": message["id"], "result": result }),
+                Err(reason) => json!({
                     "id": message["id"],
-                    "result": { "protocol": 1, "host": "atomic-test" },
-                }),
-                _ => json!({
-                    "id": message["id"],
-                    "error": { "code": "unavailable", "message": "this host answers hello only" },
+                    "error": { "code": "unavailable", "message": reason },
                 }),
             };
             calls.push(message);
@@ -212,4 +223,159 @@ fn the_renderer_child_refuses_a_static_import_outside_its_graph() {
         "{}",
         run.stderr
     );
+}
+
+/// The renderer package (`atomal/src`) and a small agent, transpiled by
+/// `fixtures/renderer/bundle.ts`, as `{"entry": …, "modules": {…}}`.
+const RENDERER_GRAPH: &str = include_str!("fixtures/renderer/renderer-graph.json");
+
+/// A scripted host, as the renderer's own fake host answers: an empty journal
+/// at epoch 1 that records what the renderer appends, and an effect ledger
+/// that takes every proposal as new.
+#[derive(Default)]
+struct ScriptedHost {
+    entries: Vec<Value>,
+}
+
+impl ScriptedHost {
+    fn answer(&mut self, call: &Value) -> Result<Value, &'static str> {
+        let params = &call["params"];
+        match call["method"].as_str() {
+            Some("hello") => Ok(json!({ "protocol": 1, "host": "atomic-test" })),
+            Some("fold") => {
+                let after = params["after"].as_u64().unwrap_or(0);
+                let newer: Vec<Value> = self
+                    .entries
+                    .iter()
+                    .filter(|entry| entry["seq"].as_u64().unwrap_or(0) > after)
+                    .cloned()
+                    .collect();
+                Ok(json!({
+                    "journal": params["journal"],
+                    "epoch": 1,
+                    "head": self.entries.len(),
+                    "entries": newer,
+                }))
+            }
+            Some("append") => {
+                let mut recorded = Vec::new();
+                for sent in params["entries"].as_array().into_iter().flatten() {
+                    let mut entry = json!({
+                        "journal": params["journal"],
+                        "seq": self.entries.len() + 1,
+                        "key": sent["key"],
+                        "kind": sent["kind"],
+                        "payload": sent["payload"],
+                        "epoch": params["epoch"],
+                    });
+                    if let Some(answers) = sent.get("answers") {
+                        entry["answers"] = answers.clone();
+                    }
+                    self.entries.push(entry.clone());
+                    recorded.push(json!({ "entry": entry, "existing": false }));
+                }
+                Ok(json!({ "entries": recorded }))
+            }
+            Some("propose") => Ok(json!({
+                "status": "new",
+                "stage": "proposed",
+                "operationId": "op-1",
+            })),
+            Some("hold") => Ok(json!({
+                "stage": if params["held"] == true { "held" } else { "proposed" },
+            })),
+            _ => Err("the scripted host does not serve this method"),
+        }
+    }
+}
+
+/// A call as "method" for most, and "append kind key" for an append of one
+/// entry, with the key's names joined by "/".
+fn shape(call: &Value) -> String {
+    let method = call["method"].as_str().unwrap_or_default();
+    let key = |key: &Value| {
+        key.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|segment| segment["name"].as_str())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    match method {
+        "append" => call["params"]["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                format!(
+                    "append {} {}",
+                    entry["kind"].as_str().unwrap_or_default(),
+                    key(&entry["key"])
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        "propose" | "hold" => format!("{method} {}", key(&call["params"]["key"])),
+        _ => method.to_owned(),
+    }
+}
+
+#[test]
+fn the_renderer_package_runs_an_agent_in_the_child_against_a_scripted_host() {
+    let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
+    let entry = graph["entry"].as_str().expect("an entry");
+    let modules = graph["modules"].as_object().expect("modules").clone();
+    let mut host = ScriptedHost::default();
+    let run = run_graph(entry, modules, move |call| host.answer(call));
+    let calls: Vec<String> = run.calls.iter().map(shape).collect();
+    let Some(report) = run.report else {
+        panic!(
+            "the child sent no report ({}): {}\n{calls:#?}",
+            run.status, run.stderr
+        );
+    };
+    let shown = format!(
+        "{calls:#?}\n{}\n{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default(),
+        run.stderr
+    );
+    assert!(run.status.success(), "{}: {shown}", run.status);
+    assert_eq!(report["uncaught"], json!([]), "{shown}");
+    assert_eq!(report["storeErrors"], json!([]), "{shown}");
+    assert_eq!(report["issues"], json!([]), "{shown}");
+    assert_eq!(
+        report["settled"],
+        json!({ "status": "done", "output": { "loaded": 42 } }),
+        "{shown}"
+    );
+    // Negotiation and recovery first. The effect sits beside the read in a
+    // scope the read suspends: it renders before the read's result exists but
+    // does not commit, so nothing is proposed for it until the result is
+    // appended and the scope commits. The scope's result, the delivery of its
+    // onDone (which set the agent's state) and the journal's settlement follow.
+    // The effect is held when the settled scope's content is removed.
+    let journal = "renderer-child";
+    let expected = [
+        "hello".to_owned(),
+        "fold".to_owned(),
+        format!("append read {journal}/work/load"),
+        format!("propose {journal}/work/send"),
+        format!("append settle {journal}/work/$settle"),
+        format!("append delivery {journal}/work/$settle"),
+        format!("append settle {journal}/$settle"),
+        format!("hold {journal}/work/send"),
+    ];
+    assert_eq!(calls, expected, "{shown}");
+    let propose = &run.calls[3]["params"];
+    assert_eq!(propose["input"], json!({ "value": 1 }), "{shown}");
+    assert_eq!(
+        propose["tool"],
+        json!({ "name": "sink", "binding": { "channel": "renderer-child" } }),
+        "{shown}"
+    );
+    // The delivery answers the scope's settlement, and carries the state its
+    // callback set.
+    let delivery = &run.calls[5]["params"]["entries"][0];
+    assert_eq!(delivery["answers"], 2, "{shown}");
+    assert_eq!(delivery["payload"]["sets"][0]["value"], 42, "{shown}");
 }
