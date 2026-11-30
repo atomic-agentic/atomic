@@ -531,7 +531,14 @@ atomic serve: open the console with http://127.0.0.1:7357/open/<token> (it opens
 The token is 64 random hex digits, new each time, and opens one browser
 session once, within 10 minutes of being printed: opening the link with `GET`
 sets a session cookie (`HttpOnly`, `SameSite=Strict`, named
-`atomic-console-<port>`) and redirects to the console. Opening the same link
+`atomic-console-<port>`) and redirects to `/#k=<key>`: the session's page key,
+64 random hex digits, in the fragment of the address, which a browser sends to
+no server. The page moves the key into the tab's session storage, which only
+pages of the console's own origin, its port included, can read, and takes it
+out of the address bar and history (`history.replaceState`); it sends it, in
+`X-Atomic-Key`, with every request to the API, and to no other address. So the
+session lasts in that tab, and in a tab duplicated from it, but a new tab
+opened at the console's address has none: open a new link there. Opening the same link
 again, a link older than 10 minutes, or any token atomic did not make, gets
 403, and so does a link followed from another site's page (`Sec-Fetch-Site`
 `cross-site` or `same-site`), which leaves the link unspent. Any other method,
@@ -551,8 +558,12 @@ atomic serve: the console's link is printed on a terminal only; run `atomic` in 
 Running bare `atomic` in the project from a terminal then gives a link to that
 console (see below).
 
-Every request under `/api/v0/` must carry the session cookie, or it gets 401
-with `{"error": {"kind": "console.no_session", …}}`, whatever the path. A
+Every request under `/api/v0/` must carry the session cookie and, in
+`X-Atomic-Key`, exactly once, the session's page key, compared in constant
+time, or it gets 401 with `{"error": {"kind": "console.no_session", …}}`,
+whatever the path: the cookie without the key, as another server on
+`127.0.0.1` would receive it, reads nothing, and neither does the key without
+the cookie. A
 request the browser marks as coming from another site (`Sec-Fetch-Site` other
 than `same-origin` or `none`) gets 403 (`console.cross_origin`). A `POST`, which
 changes something, must also carry `Origin: http://127.0.0.1:<port>` (or
@@ -577,13 +588,16 @@ them; see [availability](availability.md)), so there they can read and write
 the project's private state, where a link file can be left, as they can its
 store. A browser sends a cookie to every port of the host it was set for, so
 the session cookie also reaches another server you open in that browser at
-`127.0.0.1` on another port. And a browser keeps its cookies on disk, in its
+`127.0.0.1` on another port; without the page key, which that server never
+receives, it reads nothing from the API, but such a server can still learn
+that a console session is open. And a browser keeps its cookies on disk, in its
 profile. On Linux atoms' commands cannot read the profiles and caches of the
 browsers listed under [configuration](atom-files.md#configuration), but a
 browser not listed there, or a profile kept elsewhere, they can read, as
 they can on macOS, where their commands are not confined yet: while a
-session is open, a command that reads the cookie there and reaches the port
-can use it.
+session is open, a command that reads the cookie and the page key there (a
+browser can keep session storage on disk to restore a tab) and reaches the
+port can use them.
 
 #### The read API
 

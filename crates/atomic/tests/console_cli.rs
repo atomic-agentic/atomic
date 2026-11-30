@@ -1486,6 +1486,8 @@ fn wait_for_link(running: &mut Running, needle: &str) -> (SocketAddr, String) {
 struct Browser {
     addr: SocketAddr,
     cookie: String,
+    /// The page key the link's redirect gave, in its address's fragment.
+    key: String,
     csrf: String,
 }
 
@@ -1504,7 +1506,13 @@ impl Browser {
             "{}",
             String::from_utf8_lossy(&opened.body)
         );
-        assert_eq!(opened.header("location"), "/");
+        // The page key comes in the fragment of the address it redirects to.
+        let location = opened.header("location").to_owned();
+        let key = location
+            .strip_prefix("/#k=")
+            .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or_else(|| panic!("no page key in {location:?}"))
+            .to_owned();
         assert_secure(&opened, path);
         assert_no_cors(&opened, "an opened link");
         let set = opened.header("set-cookie").to_owned();
@@ -1523,7 +1531,11 @@ impl Browser {
             addr,
             "GET",
             "/api/v0/session",
-            &[("Host", &addr.to_string()), ("Cookie", &cookie)],
+            &[
+                ("Host", &addr.to_string()),
+                ("Cookie", &cookie),
+                ("X-Atomic-Key", &key),
+            ],
         );
         assert_eq!(
             session.status,
@@ -1533,7 +1545,12 @@ impl Browser {
         );
         let doc: serde_json::Value = serde_json::from_slice(&session.body).expect("JSON");
         let csrf = doc["csrf"].as_str().expect("a CSRF token").to_owned();
-        Self { addr, cookie, csrf }
+        Self {
+            addr,
+            cookie,
+            key,
+            csrf,
+        }
     }
 
     fn host(&self) -> String {
@@ -1543,7 +1560,11 @@ impl Browser {
     /// `GET path` with the session, and `extra` headers.
     fn get(&self, path: &str, extra: &[(&str, &str)]) -> Response {
         let host = self.host();
-        let mut headers = vec![("Host", host.as_str()), ("Cookie", self.cookie.as_str())];
+        let mut headers = vec![
+            ("Host", host.as_str()),
+            ("Cookie", self.cookie.as_str()),
+            ("X-Atomic-Key", self.key.as_str()),
+        ];
         headers.extend_from_slice(extra);
         request_with(self.addr, "GET", path, &headers)
     }
@@ -1551,7 +1572,11 @@ impl Browser {
     /// `POST path` with the session and exactly `extra` headers besides.
     fn post(&self, path: &str, extra: &[(&str, &str)]) -> Response {
         let host = self.host();
-        let mut headers = vec![("Host", host.as_str()), ("Cookie", self.cookie.as_str())];
+        let mut headers = vec![
+            ("Host", host.as_str()),
+            ("Cookie", self.cookie.as_str()),
+            ("X-Atomic-Key", self.key.as_str()),
+        ];
         headers.extend_from_slice(extra);
         request_with(self.addr, "POST", path, &headers)
     }
@@ -1669,10 +1694,37 @@ fn serve_on_a_terminal_prints_a_link_that_opens_one_session_once() {
             addr,
             "GET",
             "/api/v0/session",
-            &[("Host", &host), ("Cookie", cookie)],
+            &[
+                ("Host", &host),
+                ("Cookie", cookie),
+                ("X-Atomic-Key", &browser.key),
+            ],
         );
         assert_eq!(response.status, 401, "{cookie}");
         assert_eq!(error_kind(&response), "console.no_session");
+    }
+    // The cookie alone, as a server on another port of this host receives
+    // it, reads nothing; nor does the page key alone, a wrong one, or two.
+    let wrong = "0".repeat(64);
+    let without: [&[(&str, &str)]; 4] = [
+        &[("Host", &host), ("Cookie", &browser.cookie)],
+        &[("Host", &host), ("X-Atomic-Key", &browser.key)],
+        &[
+            ("Host", &host),
+            ("Cookie", &browser.cookie),
+            ("X-Atomic-Key", &wrong),
+        ],
+        &[
+            ("Host", &host),
+            ("Cookie", &browser.cookie),
+            ("X-Atomic-Key", &browser.key),
+            ("X-Atomic-Key", &browser.key),
+        ],
+    ];
+    for headers in without {
+        let response = request_with(addr, "GET", "/api/v0/session", headers);
+        assert_eq!(response.status, 401, "{headers:?}");
+        assert_eq!(error_kind(&response), "console.no_session", "{headers:?}");
     }
     let response = browser.get("/api/v0/session", &[("Sec-Fetch-Site", "same-origin")]);
     assert_eq!(response.status, 200);
@@ -1684,7 +1736,11 @@ fn serve_on_a_terminal_prints_a_link_that_opens_one_session_once() {
         addr,
         "GET",
         "/api/v0/session",
-        &[("Host", &host), ("Cookie", &beside)],
+        &[
+            ("Host", &host),
+            ("Cookie", &beside),
+            ("X-Atomic-Key", &browser.key),
+        ],
     );
     assert_eq!(
         response.status,

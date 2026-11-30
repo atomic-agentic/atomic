@@ -333,7 +333,10 @@ async fn open(
             StatusCode::SEE_OTHER,
             [
                 (header::SET_COOKIE, opened.set_cookie),
-                (header::LOCATION, "/".to_owned()),
+                // The page key in the fragment, which the browser keeps and
+                // sends to no server; the page moves it into session storage
+                // and takes it out of the address.
+                (header::LOCATION, format!("/#k={}", opened.key)),
             ],
         )
             .into_response(),

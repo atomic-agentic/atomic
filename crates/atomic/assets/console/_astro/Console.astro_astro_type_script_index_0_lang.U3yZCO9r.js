@@ -1,0 +1,1 @@
+function e(e){let t=/^#k=([0-9a-f]{64})$/.exec(e);return t?t[1]:null}function t(){let t=e(window.location.hash);if(t!==null){try{window.sessionStorage.setItem(`atomic.console.key`,t)}catch{}window.history.replaceState(null,``,window.location.pathname+window.location.search)}}t();
