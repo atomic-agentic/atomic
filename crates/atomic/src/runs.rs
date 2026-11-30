@@ -114,6 +114,10 @@ const PARKING: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a stopping process gives running work to reach a checkpoint.
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
+/// How long each of Codex's app-servers this process hosts has to stop, its
+/// steps already done, before the process exits without waiting for it.
+const APP_SERVER_STOP: Duration = Duration::from_secs(5);
+
 /// How long bare `atomic` waits for the project's app-server to answer.
 const ATTACH_PATIENCE: Duration = Duration::from_secs(5);
 
@@ -1136,6 +1140,24 @@ async fn stop(signals: &mut Signals, who: &str, exit: Exit) -> ! {
     if interrupted > 0 {
         atomic_core::log_line!(
             "{who}: settled {interrupted} model call(s) or command(s) that had not finished"
+        );
+    }
+    // The app-servers this process hosts stop now, their steps done, with
+    // every task they started, and their sockets and links go with them: a
+    // client attached to one is told it closed, and none is left to find a
+    // socket nothing answers at.
+    // `scripts/controls/serve-stops-app-server.row` switches this off.
+    let late = tokio::select! {
+        late = atomic_core::codex::stop_app_servers(APP_SERVER_STOP) => late,
+        again = signals.next() => {
+            atomic_core::log_line!("{who}: {again}: stopping now, without stopping Codex's app-server");
+            0
+        }
+    };
+    if late > 0 {
+        atomic_core::log_line!(
+            "{who}: {late} Codex app-server(s) did not stop within {} seconds",
+            APP_SERVER_STOP.as_secs()
         );
     }
     // Spans still open end and are sent; a collector that does not answer

@@ -98,3 +98,13 @@ export function executionRows(run: RunShown): { attempt: number; started: string
     said: a.replayed > 0 ? `ran ${a.ran}, reused ${a.replayed} from checkpoints` : `ran ${a.ran}`,
   }));
 }
+
+/**
+ * The API path of run `id`, or null for an id no run has: an empty one, or
+ * `.` or `..`, which the browser would fold away to another path before it
+ * asked.
+ */
+export function runPath(id: string): string | null {
+  if (id === '' || id === '.' || id === '..') return null;
+  return `/api/v0/runs/${encodeURIComponent(id)}`;
+}

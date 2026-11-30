@@ -1,0 +1,1 @@
+hosted-stops-with-runtime|crates/atomic-core/src/codex/app_server.rs|        self.0.request_stop();|        let _ = &self.0; // CONTROL_OFF: the server outlives the runtime that started it|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_server_stops_with_the_runtime_that_started_it
