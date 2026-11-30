@@ -155,6 +155,169 @@ async fn a_call_is_reserved_before_dispatch_and_settled_once<R: DurableRuntime>(
     assert_eq!(journal[0].usage, Some((30, 12)));
 }
 
+async fn write_admission_marker(tx: &mut Tx<'_, '_>) -> Result<()> {
+    tx.execute("INSERT INTO usage_test_authority (id) VALUES (1)", &[])
+        .await?;
+    Ok(())
+}
+
+async fn admission_markers(rt: &impl DurableRuntime) -> i64 {
+    rt.read_transaction(|mut tx| {
+        Box::pin(async move {
+            tx.query_one("SELECT COUNT(*) AS n FROM usage_test_authority", &[])
+                .await?
+                .int("n")
+        })
+    })
+    .await
+    .expect("read markers")
+}
+
+async fn guarded_admission_writes_its_marker_only_with_a_reservation<R: DurableRuntime>(rt: R) {
+    rt.control_transaction(|mut tx| {
+        Box::pin(async move {
+            tx.execute(
+                "CREATE TABLE usage_test_authority (id INTEGER PRIMARY KEY)",
+                &[],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+    .expect("create the authority table");
+    let ledger = rt.ledger();
+    let run = unique("guard");
+    let mut invalid = request(&run, 1, 0, 200, 200);
+    invalid.chain.clear();
+    let declined = ledger
+        .admit_guarded(invalid, |tx| {
+            Box::pin(async move {
+                write_admission_marker(tx).await?;
+                Ok(ControlFlow::Break("paused"))
+            })
+        })
+        .await
+        .expect("the guard declines before checking the invalid request");
+    assert_eq!(declined, GuardedAdmission::Declined("paused"));
+    assert_eq!(admission_markers(&rt).await, 0);
+
+    let error: Result<GuardedAdmission<()>> = ledger
+        .admit_guarded(request(&run, 1, 0, 200, 200), |tx| {
+            Box::pin(async move {
+                write_admission_marker(tx).await?;
+                Err(DurableError::Failed("authority check failed".into()))
+            })
+        })
+        .await;
+    assert!(
+        matches!(error, Err(DurableError::Failed(reason)) if reason == "authority check failed")
+    );
+    assert_eq!(admission_markers(&rt).await, 0);
+
+    let refused = ledger
+        .admit_guarded(request(&run, 1, 0, 200, 50), |tx| {
+            Box::pin(async move {
+                write_admission_marker(tx).await?;
+                Ok(ControlFlow::<()>::Continue(()))
+            })
+        })
+        .await
+        .expect("ledger refusal");
+    let run_scope = format!("run:{run}");
+    let atom_scope = format!("atom:{run}:1");
+    assert!(
+        matches!(refused, GuardedAdmission::Ledger(Admission::Refused { scope, .. }) if scope == atom_scope)
+    );
+    assert_eq!(admission_markers(&rt).await, 0);
+    for scope in [&run_scope, &atom_scope] {
+        assert!(
+            ledger
+                .allowance(scope)
+                .await
+                .expect("read allowance")
+                .is_none()
+        );
+    }
+    assert!(
+        ledger
+            .attempts(&run)
+            .await
+            .expect("read attempts")
+            .is_empty()
+    );
+
+    let reserved = ledger
+        .admit_guarded(request(&run, 1, 0, 200, 200), |tx| {
+            Box::pin(async move {
+                write_admission_marker(tx).await?;
+                Ok(ControlFlow::<()>::Continue(()))
+            })
+        })
+        .await
+        .expect("reserve guarded call");
+    assert!(matches!(
+        reserved,
+        GuardedAdmission::Ledger(Admission::Admitted { attempt: 1, .. })
+    ));
+    assert_eq!(admission_markers(&rt).await, 1);
+    assert_eq!(charged(&ledger, &run_scope).await, BOUND);
+    assert_eq!(charged(&ledger, &atom_scope).await, BOUND);
+
+    let unguarded = ledger
+        .admit(request(&run, 2, 0, 200, 200))
+        .await
+        .expect("reserve unguarded call");
+    assert_eq!(admitted(&unguarded).1, 1);
+    assert_eq!(admission_markers(&rt).await, 1);
+    assert_eq!(charged(&ledger, &format!("atom:{run}:2")).await, BOUND);
+    assert_eq!(
+        charged(&ledger, &run_scope).await,
+        Charge {
+            tokens: BOUND.tokens * 2,
+            millis: BOUND.millis * 2,
+            micro_usd: BOUND.micro_usd * 2,
+        }
+    );
+}
+
+async fn declined_guarded_retry_preserves_an_active_reservation<R: DurableRuntime>(rt: R) {
+    use std::sync::atomic::AtomicI64;
+
+    let now = Arc::new(AtomicI64::new(1_000_000_000));
+    let clock = now.clone();
+    let ledger = rt.ledger().with_clock(move || clock.load(Ordering::SeqCst));
+    let run = unique("guard_retry");
+    let request = request(&run, 1, 0, 200, 200);
+    let (id, attempt) = admitted(&ledger.admit(request.clone()).await.expect("reserve call"));
+    now.fetch_add(40, Ordering::SeqCst);
+    ledger.heartbeat(&id, attempt, 40).await.expect("heartbeat");
+    let beat = beat_of(&ledger, &id, attempt).await;
+    assert_eq!(beat, Some(1_000_000_040));
+    let original = ledger.attempts(&run).await.expect("read active attempt");
+
+    now.fetch_add(40, Ordering::SeqCst);
+    let declined = ledger
+        .admit_guarded(request, |_| {
+            Box::pin(async { Ok(ControlFlow::Break("already dispatched")) })
+        })
+        .await
+        .expect("decline the duplicate");
+    assert_eq!(declined, GuardedAdmission::Declined("already dispatched"));
+    assert_eq!(
+        ledger.attempts(&run).await.expect("read active attempt"),
+        original
+    );
+    assert_eq!(charged(&ledger, &format!("run:{run}")).await, BOUND);
+    assert_eq!(beat_of(&ledger, &id, attempt).await, beat);
+
+    ledger
+        .heartbeat(&id, attempt, 80)
+        .await
+        .expect("live heartbeat");
+    assert_eq!(beat_of(&ledger, &id, attempt).await, Some(1_000_000_080));
+}
+
 async fn an_unsettled_attempt_stays_charged_until_admission_refuses<R: DurableRuntime>(rt: R) {
     let ledger = rt.ledger();
     let run = unique("unsettled");
@@ -1352,6 +1515,8 @@ on_sqlite!(
     progress_is_charged_until_the_settlement_replaces_it,
     progress_racing_its_settlement_leaves_what_was_used,
     a_call_is_reserved_before_dispatch_and_settled_once,
+    guarded_admission_writes_its_marker_only_with_a_reservation,
+    declined_guarded_retry_preserves_an_active_reservation,
     a_dead_call_is_never_charged_its_processs_downtime,
     a_heartbeat_is_kept_only_until_its_attempts_time_is_settled,
     a_machine_that_slept_is_not_charged_the_sleep,
@@ -1377,6 +1542,8 @@ on_postgres!(
     progress_is_charged_until_the_settlement_replaces_it,
     progress_racing_its_settlement_leaves_what_was_used,
     a_call_is_reserved_before_dispatch_and_settled_once,
+    guarded_admission_writes_its_marker_only_with_a_reservation,
+    declined_guarded_retry_preserves_an_active_reservation,
     a_dead_call_is_never_charged_its_processs_downtime,
     a_heartbeat_is_kept_only_until_its_attempts_time_is_settled,
     a_machine_that_slept_is_not_charged_the_sleep,

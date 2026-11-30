@@ -19,9 +19,13 @@ use atomic_durable::{
     renderer_journal::{
         FoldPage, Projection, SNAPSHOT_FORMAT, SNAPSHOT_OPERATION, entry_fits_fold,
     },
+    usage::{
+        Admission as UsageAdmission, Caps, Charge, GuardedAdmission, Request as UsageRequest,
+        Scope, Settlement,
+    },
 };
 use atomic_graph::{
-    renderer_lifecycle::{self, TurnState},
+    renderer_admission::{TurnAuthority, TurnDecline, advance_journal_head},
     sqlite::SqliteStore,
     store::{Actor, Draft, GraphStore, Lease},
     transactional_claim,
@@ -39,7 +43,6 @@ use std::time::{Duration, SystemTime};
 const RUN: &str = "renderer-recovery";
 const TOPIC: &str = "renderer-append-input";
 const ADMIT: &str = "renderer-append";
-const TURN_CHECK: &str = "renderer-turn-check";
 const CHECKPOINT: &str = "checkpoint:after:renderer-append";
 const RECOVERY_ENTRY: &str = "atomic-renderer:///durare-recovery.mjs";
 const SIGNAL_ENTRY: &str = "atomic-renderer:///durare-signal.mjs";
@@ -51,7 +54,6 @@ const SUBSCRIBED: &str = "renderer-subscribed";
 const RELEASE: &str = "renderer-release";
 const WAIT: Duration = Duration::from_secs(30);
 const LEASE_TTL: Duration = Duration::from_secs(30);
-static NEXT_RENDERER_SESSION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Request {
@@ -60,8 +62,6 @@ struct Request {
     entries: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_up_to: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    turn_key: Option<Value>,
 }
 
 impl Request {
@@ -71,7 +71,6 @@ impl Request {
             lease,
             entries,
             snapshot_up_to: None,
-            turn_key: None,
         }
     }
 
@@ -81,17 +80,6 @@ impl Request {
             lease,
             entries: Vec::new(),
             snapshot_up_to: Some(up_to),
-            turn_key: None,
-        }
-    }
-
-    fn turn(receipt: String, lease: Lease, key: Value) -> Self {
-        Self {
-            receipt,
-            lease,
-            entries: Vec::new(),
-            snapshot_up_to: None,
-            turn_key: Some(key),
         }
     }
 }
@@ -109,8 +97,6 @@ struct Admission {
     entries: Option<Vec<Recorded>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_up_to: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    turn_state: Option<TurnState>,
     #[serde(default)]
     entry_too_large: bool,
 }
@@ -214,7 +200,7 @@ impl Drop for Worker {
 
 fn admissions(steps: &[StepRecord]) -> impl Iterator<Item = Admission> + '_ {
     steps.iter().filter_map(|step| {
-        if step.name != ADMIT && step.name != SNAPSHOT_OPERATION && step.name != TURN_CHECK {
+        if step.name != ADMIT && step.name != SNAPSHOT_OPERATION {
             return None;
         }
         assert_eq!(step.error, None);
@@ -324,9 +310,8 @@ async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, 
             .await?
             .ok_or_else(|| DurableError::Failed("timed out waiting for renderer append".into()))?;
         let history = journal.clone();
-        let operation = if request.turn_key.is_some() {
-            TURN_CHECK
-        } else if request.snapshot_up_to.is_some() {
+        let run = ctx.workflow_id().to_owned();
+        let operation = if request.snapshot_up_to.is_some() {
             SNAPSHOT_OPERATION
         } else {
             ADMIT
@@ -338,28 +323,16 @@ async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, 
                     lease,
                     entries,
                     snapshot_up_to,
-                    turn_key,
                 } = request.clone();
                 let history = history.clone();
+                let run = run.clone();
                 Box::pin(async move {
                     let mut reply = Admission {
                         receipt,
                         entries: None,
                         snapshot_up_to: None,
-                        turn_state: None,
                         entry_too_large: false,
                     };
-                    if let Some(key) = turn_key {
-                        reply.turn_state =
-                            match renderer_lifecycle::turn_state(&mut tx, &lease, &history, &key)
-                                .await
-                            {
-                                Ok(state) => Some(state),
-                                Err(DurableError::Parked { .. }) => None,
-                                Err(error) => return Err(error),
-                            };
-                        return Ok(reply);
-                    }
                     // The same full graph lease fences appends and snapshot watermarks.
                     match transactional_claim::validate(&mut tx, &lease).await {
                         Ok(()) => {
@@ -373,6 +346,23 @@ async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, 
                             } else {
                                 reply.entries = checkpoint_append(&history, &lease, entries);
                                 reply.entry_too_large = reply.entries.is_none();
+                                if let Some(last) = reply
+                                    .entries
+                                    .iter()
+                                    .flatten()
+                                    .rfind(|record| !record.existing)
+                                {
+                                    let head =
+                                        last.entry["seq"].as_u64().expect("recorded sequence");
+                                    advance_journal_head(
+                                        &mut tx,
+                                        &lease,
+                                        &run,
+                                        journal_head(&history),
+                                        head,
+                                    )
+                                    .await?;
+                                }
                             }
                         }
                         Err(DurableError::Parked { .. }) => {}
@@ -466,7 +456,6 @@ async fn render(
         });
         let mut signal_published = false;
         let mut paused_first_turn = false;
-        let session = NEXT_RENDERER_SESSION.fetch_add(1, Ordering::Relaxed);
         process::run_graph(entry, modules, env, move |call| {
             handle.block_on(async {
                 let params = &call["params"];
@@ -537,17 +526,32 @@ async fn render(
                     }
                     Some("turn") if codex.is_some() => {
                         let (worktrees, old_checkout) = codex.as_ref().expect("Codex fixture");
-                        let receipt =
-                            format!("turn-check:{}:{session}:{}", lease.epoch, call["id"]);
                         if !paused_first_turn {
                             paused_first_turn = true;
                             // The child has sent its first request, but the host has yet to check
                             // admission. Order an operator pause before that check.
+                            let mut forged = params.clone();
+                            forged["input"] = json!("different input");
+                            assert_eq!(
+                                admit_scripted_turn(
+                                    &runtime,
+                                    &lease,
+                                    &forged,
+                                    durable_projection(&runtime).await
+                                )
+                                .await
+                                .expect_err("frozen input substitution is refused"),
+                                ("invalid", "turn does not match committed input or policy")
+                            );
+                            let stale = durable_projection(&runtime).await;
                             let pause = record_operator_command(&runtime, &lease, "pause").await;
+                            assert!(matches!(
+                                admit_scripted_turn(&runtime, &lease, params, stale).await?,
+                                GuardedAdmission::Declined(TurnDecline::Refold)
+                            ));
                             let result = finish_scripted_turn(
                                 &runtime,
                                 &lease,
-                                receipt,
                                 params,
                                 worktrees,
                                 old_checkout,
@@ -558,6 +562,14 @@ async fn render(
                                 json!({ "status": "paused", "commandSeq": pause["seq"] })
                             );
                             assert!(
+                                runtime
+                                    .ledger()
+                                    .attempts(RUN)
+                                    .await
+                                    .expect("usage before resume")
+                                    .is_empty()
+                            );
+                            assert!(
                                 !worktrees
                                     .path(RUN, &checkout_for(lease.epoch))
                                     .try_exists()
@@ -566,15 +578,8 @@ async fn render(
                             record_operator_command(&runtime, &lease, "resume").await;
                             return Ok(result);
                         }
-                        finish_scripted_turn(
-                            &runtime,
-                            &lease,
-                            receipt,
-                            params,
-                            worktrees,
-                            old_checkout,
-                        )
-                        .await
+                        finish_scripted_turn(&runtime, &lease, params, worktrees, old_checkout)
+                            .await
                     }
                     Some("append") => {
                         assert_eq!(params["journal"], RUN);
@@ -632,7 +637,6 @@ async fn publish_signal(runtime: &Durare, lease: &Lease) -> bool {
             receipt: "received-release".into(),
             lease: lease.clone(),
             snapshot_up_to: None,
-            turn_key: None,
             entries: vec![json!({
                 "key": key,
                 "kind": "signal",
@@ -785,7 +789,6 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
             receipt: "old-epoch-retry".into(),
             lease: old_lease,
             snapshot_up_to: None,
-            turn_key: None,
             entries: vec![old_read],
         },
     )
@@ -1194,10 +1197,47 @@ async fn prepare_scripted_follow_up(
     Ok(restored)
 }
 
+async fn admit_scripted_turn(
+    runtime: &Durare,
+    lease: &Lease,
+    params: &Value,
+    projection: Projection,
+) -> Result<GuardedAdmission<TurnDecline>, HostError> {
+    let authority = TurnAuthority::new(lease.clone(), RUN.into(), projection, params.clone())
+        .map_err(|_| ("invalid", "turn does not match its lease"))?;
+    let cap = Caps {
+        tokens: 256,
+        millis: 2_000,
+        micro_usd: None,
+    };
+    let bound = Charge {
+        tokens: 32,
+        millis: 100,
+        micro_usd: 0,
+    };
+    let request = UsageRequest {
+        id: String::new(),
+        run: RUN.into(),
+        model: "pinned-model".into(),
+        chain: vec![Scope::run(RUN, cap), Scope::atom(RUN, 1, cap)],
+        reserve: bound,
+        maximum: bound,
+        turn: true,
+        longest: Some(1_000),
+    };
+    match authority.admit(&runtime.ledger(), request).await {
+        Ok(admission) => Ok(admission),
+        Err(DurableError::Parked { .. }) => Err(("stale-epoch", "bead lease has been replaced")),
+        Err(DurableError::Failed(_)) => {
+            Err(("invalid", "turn does not match committed input or policy"))
+        }
+        Err(error) => panic!("guarded ledger admission: {error}"),
+    }
+}
+
 async fn finish_scripted_turn(
     runtime: &Durare,
     lease: &Lease,
-    receipt: String,
     params: &Value,
     worktrees: &Worktrees,
     old_checkout: &Path,
@@ -1208,16 +1248,39 @@ async fn finish_scripted_turn(
     {
         return Err(("invalid", "invalid scripted turn request"));
     }
-    let lifecycle = send(
-        runtime,
-        Request::turn(receipt, lease.clone(), params["key"].clone()),
-    )
-    .await;
-    match lifecycle.turn_state {
-        Some(TurnState::Ready) => {}
-        Some(state) => return Ok(json!(state)),
-        None => return Err(("stale-epoch", "bead lease has been replaced")),
-    }
+    let projection = durable_projection(runtime).await;
+    let (request, attempt) = match admit_scripted_turn(runtime, lease, params, projection).await? {
+        GuardedAdmission::Declined(TurnDecline::Paused(seq)) => {
+            return Ok(json!({ "status": "paused", "commandSeq": seq }));
+        }
+        GuardedAdmission::Declined(TurnDecline::Cancelled) => {
+            return Ok(json!({ "status": "cancelled" }));
+        }
+        GuardedAdmission::Declined(TurnDecline::Existing) => {
+            return Ok(json!({ "status": "existing" }));
+        }
+        GuardedAdmission::Declined(TurnDecline::Refold) => {
+            return Err(("unavailable", "journal advanced during turn admission"));
+        }
+        GuardedAdmission::Ledger(UsageAdmission::Refused { .. }) => {
+            return Ok(json!({ "status": "parked" }));
+        }
+        GuardedAdmission::Ledger(UsageAdmission::Admitted {
+            request, attempt, ..
+        }) => (request, attempt),
+    };
+    let mut duplicate = params.clone();
+    duplicate["key"][2] = json!({ "id": "2", "name": "$turn" });
+    assert!(matches!(
+        admit_scripted_turn(
+            runtime,
+            lease,
+            &duplicate,
+            durable_projection(runtime).await
+        )
+        .await?,
+        GuardedAdmission::Declined(TurnDecline::Existing)
+    ));
     let restored = prepare_scripted_follow_up(runtime, lease, params, worktrees).await?;
     assert_ne!(restored.path.as_path(), old_checkout);
     assert_eq!(
@@ -1252,7 +1315,6 @@ async fn finish_scripted_turn(
             receipt: "scripted-follow-up".into(),
             lease: lease.clone(),
             snapshot_up_to: None,
-            turn_key: None,
             entries: vec![json!({
                 "kind": "turn",
                 "key": params["key"],
@@ -1268,7 +1330,76 @@ async fn finish_scripted_turn(
     if reply.entries.is_none() {
         return Err(("stale-epoch", "bead lease has been replaced"));
     }
+    runtime
+        .ledger()
+        .settle(
+            &request,
+            attempt,
+            Settlement::Reported {
+                input_tokens: 11,
+                output_tokens: 7,
+                millis: 25,
+                micro_usd: 0,
+            },
+        )
+        .await
+        .expect("settle the single guarded reservation");
     Ok(json!({"status": "started"}))
+}
+
+#[tokio::test]
+async fn a_cancelled_renderer_scope_never_reserves_usage() {
+    let (scratch, graph, _, runtime) = setup().await;
+    let lease = claim(&graph, "cancelled-renderer").await;
+    let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
+    running(&runtime).await;
+    let spec = json!({"model": "pinned-model", "worktree": CODEX_WORKTREE, "sandbox": "read-only", "instructions": ""});
+    let inputs = send(&runtime, Request::append("cancelled-input".into(), lease.clone(), vec![
+        json!({ "kind": "read", "key": [{"name": RUN}, {"name": "coder"}, {"name": "$thread"}], "payload": { "value": spec } }),
+        json!({ "kind": "read", "key": codex_key("$input", "1"), "payload": { "value": { "input": "recorded task", "reserveTokens": 64 } } }),
+    ])).await;
+    assert_eq!(inputs.into_entries().count(), 2);
+    record_operator_command(&runtime, &lease, "cancel").await;
+    record_operator_command(&runtime, &lease, "resume").await;
+    let params = json!({
+        "journal": RUN, "epoch": lease.epoch, "key": codex_key("$turn", "1"),
+        "agent": spec, "input": "recorded task", "reserveTokens": 64,
+    });
+    let result = admit_scripted_turn(
+        &runtime,
+        &lease,
+        &params,
+        durable_projection(&runtime).await,
+    )
+    .await
+    .expect("a typed terminal refusal");
+    assert_eq!(result, GuardedAdmission::Declined(TurnDecline::Cancelled));
+    assert!(
+        runtime
+            .ledger()
+            .attempts(RUN)
+            .await
+            .expect("read ledger")
+            .is_empty()
+    );
+    assert_eq!(
+        send(
+            &runtime,
+            Request::append(
+                "cancelled-finish".into(),
+                lease,
+                vec![json!({
+                    "kind": "settle", "key": [{"name": RUN}, {"name": "$settle"}],
+                    "payload": {"status": "failed", "output": "cancelled"},
+                })]
+            )
+        )
+        .await
+        .into_entries()
+        .count(),
+        1
+    );
+    assert_worker_finished(worker.output().await);
 }
 
 #[tokio::test]
@@ -1312,7 +1443,6 @@ async fn renderer_reuses_the_checkpointed_codex_anchor_through_graph_reclaim() {
                 receipt: receipt.into(),
                 lease: lease.clone(),
                 snapshot_up_to: None,
-                turn_key: None,
                 entries: vec![thread.clone(), input, turn.clone()],
             },
             receipt,
@@ -1348,7 +1478,6 @@ async fn renderer_reuses_the_checkpointed_codex_anchor_through_graph_reclaim() {
             receipt: "stale-anchor-write".into(),
             lease: lease.clone(),
             snapshot_up_to: None,
-            turn_key: None,
             entries: vec![replacement, replaced_turn, forged_turn],
         },
     )
@@ -1376,6 +1505,17 @@ async fn renderer_reuses_the_checkpointed_codex_anchor_through_graph_reclaim() {
         .await
         .expect_err("reject the old lease before preparing a worktree");
     assert_eq!(error.0, "stale-epoch");
+    assert_eq!(
+        admit_scripted_turn(
+            &runtime,
+            &lease,
+            &stale_turn,
+            durable_projection(&runtime).await
+        )
+        .await
+        .expect_err("an old lease cannot reserve usage"),
+        ("stale-epoch", "bead lease has been replaced")
+    );
     for (object, field, value) in [
         ("after", "threadId", json!("other-thread")),
         ("after", "turnId", json!("other-turn")),
@@ -1425,6 +1565,15 @@ async fn renderer_reuses_the_checkpointed_codex_anchor_through_graph_reclaim() {
     assert_worker_finished(second.output().await);
     assert_eq!(seen["errors"], json!([]), "{seen}");
     assert_eq!(seen["storeErrors"], json!([]), "{seen}");
+    let usage = runtime
+        .ledger()
+        .attempts(RUN)
+        .await
+        .expect("the guarded attempt");
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].state, "settled");
+    assert_eq!(usage[0].usage, Some((11, 7)));
+    assert_eq!(usage[0].charged.tokens, 18);
     assert_eq!(
         seen["settled"],
         json!({

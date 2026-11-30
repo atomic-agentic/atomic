@@ -391,6 +391,13 @@ const MIGRATIONS: &[Migration] = &[
         name: "work-graph-first-claim-time",
         sql: &["ALTER TABLE atomic_graph_items ADD COLUMN first_claimed_at BIGINT"],
     },
+    Migration {
+        version: 29,
+        name: "renderer-journal-heads",
+        sql: &[
+            "CREATE TABLE atomic_renderer_journal_heads (run_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, head BIGINT NOT NULL)",
+        ],
+    },
 ];
 
 const SQLITE_SEARCH_SQL: &[&str] = &[
