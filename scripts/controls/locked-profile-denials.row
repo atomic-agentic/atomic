@@ -1,0 +1,1 @@
+locked-profile-denials|crates/atomic-core/src/codex.rs|    if drops_a_denial(&given_files, &files) {|    if false { // CONTROL_OFF: a denial may be dropped|-p atomic-agentic-core --lib --features fake-model -- codex::tests::a_threads_permissions_keep_what_atomic_gave_it

@@ -224,6 +224,7 @@ async fn engine(dir: &Path, project: &Path, base_url: &str) -> Durare {
             trial_denied: Vec::new(),
             budgets: Arc::default(),
             context: None,
+            runs: None,
         },
     );
     rt.launch().await.expect("launch");

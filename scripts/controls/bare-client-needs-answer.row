@@ -1,0 +1,1 @@
+bare-client-needs-answer|crates/atomic/src/runs.rs|            let client = if terminal && answering.is_some() {|            let client = if terminal { // CONTROL_OFF: a client opens on a link nothing answers at|-p atomic-agentic --test codex_client -- a_second_bare_atomic_opens_no_client_where_nothing_answers
