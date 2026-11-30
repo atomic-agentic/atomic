@@ -89,6 +89,7 @@ interface SnapshotRow {
   state: string;
 }
 
+const rendererSnapshotFormat = "atomal.entries/2";
 const rendererKinds = new Set(["read", "state", "delivery", "settle", "error", "admission"]);
 const uniqueKeyKinds = "kind IN ('read', 'settle', 'error', 'admission')";
 
@@ -284,6 +285,7 @@ export function openReferenceHost(
     const closeJournal = db.prepare("UPDATE journals SET status = 'closed', close_result = ? WHERE id = ?");
     const getHead = db.prepare("SELECT COALESCE(MAX(seq), 0) AS head FROM entries WHERE journal = ?");
     const getEntries = db.prepare("SELECT * FROM entries WHERE journal = ? AND seq > ? ORDER BY seq");
+    const getEntryPrefix = db.prepare("SELECT * FROM entries WHERE journal = ? AND seq <= ? ORDER BY seq");
     const getAnswer = db.prepare("SELECT seq FROM entries WHERE journal = ? AND seq = ?");
     const getDelivery = db.prepare(
       "SELECT * FROM entries WHERE journal = ? AND answers = ? AND kind = 'delivery'",
@@ -315,6 +317,19 @@ export function openReferenceHost(
 
     function head(journal: string): number {
       return (getHead.get(journal) as { head: number }).head;
+    }
+
+    // Rebuild typed snapshots from committed rows on write and recovery. Recovery rereads the
+    // prefix to cover old unchecked snapshots. Incremental folds bypass snapshot resolution.
+    function snapshotState(journal: string, upTo: number, state: Json): Json {
+      if (
+        state === null || typeof state !== "object" || Array.isArray(state) ||
+        state.format !== rendererSnapshotFormat
+      ) {
+        return state;
+      }
+      const rows = getEntryPrefix.all(journal, upTo) as unknown as EntryRow[];
+      return { format: rendererSnapshotFormat, entries: rows.map(decodeEntry) } as unknown as Json;
     }
 
     function leaseDeadline(at: number, ttlMs: number): number {
@@ -513,7 +528,12 @@ export function openReferenceHost(
               epoch,
               head: head(journal),
               ...(snapshot
-                ? { snapshot: { upTo: snapshot.up_to, state: JSON.parse(snapshot.state) as Json } }
+                ? {
+                  snapshot: {
+                    upTo: snapshot.up_to,
+                    state: snapshotState(journal, snapshot.up_to, JSON.parse(snapshot.state) as Json),
+                  },
+                }
                 : {}),
               entries: entries.map(decodeEntry),
             };
@@ -530,7 +550,7 @@ export function openReferenceHost(
           if (!Number.isSafeInteger(upTo) || upTo < 0 || upTo > head(journal)) {
             throw new HostError("invalid", `Snapshot sequence ${upTo} is outside the journal range`);
           }
-          putSnapshot.run(journal, upTo, JSON.stringify(state));
+          putSnapshot.run(journal, upTo, JSON.stringify(snapshotState(journal, upTo, state)));
         });
       },
 
