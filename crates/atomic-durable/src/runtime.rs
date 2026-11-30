@@ -1808,6 +1808,71 @@ impl Durare {
             .collect())
     }
 
+    /// This runtime's project's runs, the newest first by creation and then
+    /// by id, at most `limit` of them, each with what it was given and what
+    /// it returned or failed with: one query picks and orders them in the
+    /// store, so a store several projects share is not read whole. A run
+    /// recorded for no project is a runtime for no project's, as
+    /// [`own_run_record`](Self::own_run_record) says.
+    pub async fn own_runs_newest(&self, limit: i64) -> Result<Vec<(RunKey, RunContents)>> {
+        let project = self.project.as_deref().unwrap_or_default().to_owned();
+        let keys: Vec<RunKey> = self
+            .control_transaction(move |mut tx| {
+                let project = project.clone();
+                Box::pin(async move {
+                    let rows = tx
+                        .query_all(
+                            "SELECT w.workflow_uuid AS id, w.created_at AS created_at \
+                             FROM workflow_status w \
+                             LEFT JOIN atomic_run_projects p ON p.run_id = w.workflow_uuid \
+                             WHERE COALESCE(p.project, '') = ? \
+                             ORDER BY w.created_at DESC, w.workflow_uuid DESC LIMIT ?",
+                            &[Param::Text(project), Param::Int(limit)],
+                        )
+                        .await?;
+                    rows.iter()
+                        .map(|r| {
+                            Ok(RunKey {
+                                id: r.text("id")?,
+                                created_at: r.int("created_at")?,
+                            })
+                        })
+                        .collect()
+                })
+            })
+            .await?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut found: std::collections::BTreeMap<String, durare::WorkflowStatus> = self
+            .engine
+            .list_workflows(&durare::ListFilter {
+                workflow_ids: keys.iter().map(|k| k.id.clone()).collect(),
+                ..durare::ListFilter::default()
+            })
+            .await
+            .map_err(from_durare)?
+            .into_iter()
+            .map(|w| (w.id.clone(), w))
+            .collect();
+        // A run removed since its key was read is passed over.
+        Ok(keys
+            .into_iter()
+            .filter_map(|key| {
+                let w = found.remove(&key.id)?;
+                Some((
+                    key,
+                    RunContents {
+                        input: w.input.clone(),
+                        output: w.output.clone(),
+                        error: w.error.clone(),
+                        record: RunRecord::from(w),
+                    },
+                ))
+            })
+            .collect())
+    }
+
     /// Every unfinished run of this runtime's project, whoever owns it and
     /// whatever its version: on a store several projects share, another
     /// project's run is not one, even under the same executor identity.

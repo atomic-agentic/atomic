@@ -25,6 +25,91 @@ pub struct ShowArgs {
     pub run_id: String,
 }
 
+/// `atomic runs list`.
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// List at most this many runs, the newest first (1 to 1000).
+    #[arg(long, default_value_t = LIST_LIMIT)]
+    pub limit: usize,
+}
+
+/// How many runs `atomic runs list` lists without `--limit`.
+pub(crate) const LIST_LIMIT: usize = 100;
+
+/// Refused unless `limit` is one `atomic runs list` takes.
+pub(crate) fn check_list_limit(limit: usize) -> anyhow::Result<()> {
+    if !(1..=1000).contains(&limit) {
+        anyhow::bail!("--limit must be between 1 and 1000");
+    }
+    Ok(())
+}
+
+/// The workflow a run ran, as `atomic runs show` names it: run_pipeline's
+/// input names it, and any other run's record does.
+fn workflow_of(record: &atomic_durable::RunRecord, input: &Value) -> String {
+    input["pipeline"]["name"]
+        .as_str()
+        .map_or_else(|| record.workflow.clone(), str::to_owned)
+}
+
+/// The project's own runs, the newest first, at most `limit` of them, each
+/// with the fields `atomic runs show` puts at the top of its document and
+/// when its first execution started: what `atomic runs list --json` prints,
+/// and the console's API answers. Another project's runs in a store they
+/// share are not listed.
+pub(crate) async fn listed(rt: &Durare, limit: usize) -> anyhow::Result<Value> {
+    // Picked, ordered and bounded in the store, for this project only.
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let own = rt.own_runs_newest(limit).await?;
+    let mut runs = Vec::new();
+    for (key, contents) in own {
+        let record = &contents.record;
+        let executions = history::executions(rt, &key.id).await?;
+        let error = match &record.status {
+            RunStatus::Failed(why) => Some(why.clone()),
+            _ => None,
+        };
+        runs.push(json!({
+            "run": record.id,
+            "workflow": workflow_of(record, &contents.input),
+            "status": status_word(&record.status),
+            "error": error,
+            "layout": record.version,
+            "executor": record.executor,
+            "started_at": executions.first().map(|e| e.started_at),
+        }));
+    }
+    Ok(Value::Array(runs))
+}
+
+/// `atomic runs list`.
+pub async fn list(
+    args: ListArgs,
+    project: Option<&std::path::Path>,
+    json: bool,
+) -> anyhow::Result<()> {
+    check_list_limit(args.limit)?;
+    let state = crate::runs::state(project)?;
+    let rt = open_store(&state).await?;
+    let runs = listed(&rt, args.limit).await?;
+    if json {
+        // What a model or a command wrote is in it: escaped for the
+        // terminal, and still the same JSON.
+        println!("{}", crate::shown::pretty(&runs)?);
+        return Ok(());
+    }
+    for run in runs.as_array().into_iter().flatten() {
+        let started = run["started_at"].as_i64().map(utc).unwrap_or_default();
+        println!(
+            "{}  {}  {}  {started}",
+            field(&run["run"]),
+            field(&run["workflow"]),
+            field(&run["status"])
+        );
+    }
+    Ok(())
+}
+
 /// A run's status as a word.
 fn status_word(status: &RunStatus) -> String {
     match status {
@@ -57,6 +142,38 @@ fn utc(ms: i64) -> String {
     )
 }
 
+/// What the ledger charged `attempts`: every model call among them that
+/// reported usage, settled, known in part, or a turn still running or whose
+/// process died, by what it last recorded, and its tokens; and every
+/// attempt's micro-dollars. An exec command's time is metered too, as work,
+/// but it is no call.
+fn usage_of<'a>(
+    attempts: impl Iterator<Item = &'a atomic_durable::usage::Attempt> + Clone,
+) -> Value {
+    let settled: Vec<_> = attempts
+        .clone()
+        .filter(|a| a.usage.is_some() && a.model != atomic_core::usage::WORK_MODEL)
+        .collect();
+    json!({
+        "calls": settled.len(),
+        "input_tokens": settled.iter().filter_map(|a| a.usage).map(|u| u.0).sum::<i64>(),
+        "output_tokens": settled.iter().filter_map(|a| a.usage).map(|u| u.1).sum::<i64>(),
+        "micro_usd": attempts.map(|a| a.charged.micro_usd).sum::<i64>(),
+    })
+}
+
+/// The step position a ledger request of run `run` names: atomic's meter
+/// makes each request id `<run>:<step>:<call>`, and a run's id may itself
+/// hold colons. An id of any other shape, or of another run, names none.
+fn step_of(run: &str, request: &str) -> Option<i32> {
+    let mut parts = request.rsplitn(3, ':');
+    let (_call, step, of) = (parts.next()?, parts.next()?, parts.next()?);
+    if of != run {
+        return None;
+    }
+    step.parse().ok()
+}
+
 /// Gather what the store has about `id` as one JSON document: what
 /// `atomic runs show --json` prints, and the console's API answers.
 pub(crate) async fn gather(rt: &Durare, id: &str) -> anyhow::Result<Option<Value>> {
@@ -65,6 +182,7 @@ pub(crate) async fn gather(rt: &Durare, id: &str) -> anyhow::Result<Option<Value
     };
     let steps = rt.steps(id).await?;
     let executions = history::executions(rt, id).await?;
+    let calls = rt.ledger().attempts(id).await?;
     let recorded: Vec<Option<i64>> = steps
         .iter()
         .map(|s| history::recorded_by(s, &executions))
@@ -97,6 +215,10 @@ pub(crate) async fn gather(rt: &Durare, id: &str) -> anyhow::Result<Option<Value
                 "completed_at": s.completed_at,
                 "output": s.output,
                 "error": s.error,
+                // What the ledger charged the calls this step made, in
+                // every execution: a step replayed from its checkpoint made
+                // none, and adds nothing.
+                "usage": usage_of(calls.iter().filter(|a| step_of(id, &a.request) == Some(s.step_id))),
             })
         })
         .collect();
@@ -108,20 +230,7 @@ pub(crate) async fn gather(rt: &Durare, id: &str) -> anyhow::Result<Option<Value
         RunStatus::Failed(why) => Some(why.clone()),
         _ => None,
     };
-    let calls = rt.ledger().attempts(id).await?;
-    // Every model call that reported usage: settled, known in part, or a
-    // turn still running, or whose process died, by what it last recorded.
-    // An exec command's time is metered too, as work, but it is no call.
-    let settled: Vec<_> = calls
-        .iter()
-        .filter(|a| a.usage.is_some() && a.model != atomic_core::usage::WORK_MODEL)
-        .collect();
-    let usage = json!({
-        "calls": settled.len(),
-        "input_tokens": settled.iter().filter_map(|a| a.usage).map(|u| u.0).sum::<i64>(),
-        "output_tokens": settled.iter().filter_map(|a| a.usage).map(|u| u.1).sum::<i64>(),
-        "micro_usd": calls.iter().map(|a| a.charged.micro_usd).sum::<i64>(),
-    });
+    let usage = usage_of(calls.iter());
     let gates: Vec<Value> = gate::gates(
         rt,
         GateFilter {
@@ -143,9 +252,7 @@ pub(crate) async fn gather(rt: &Durare, id: &str) -> anyhow::Result<Option<Value
         })
         .collect();
     // run_pipeline's input names the workflow and holds the run's own input.
-    let workflow = record.input["pipeline"]["name"]
-        .as_str()
-        .map_or_else(|| record.workflow.clone(), str::to_owned);
+    let workflow = workflow_of(&record, &record.input);
     let graph = if let Some(epic) = record.input.get("epic").and_then(Value::as_str) {
         let (epic, run) = (epic.to_owned(), id.to_owned());
         Some(rt.read_transaction(move |mut tx| {
@@ -308,8 +415,19 @@ fn render(doc: &Value) -> String {
             .as_str()
             .map(|e| format!("  failed: {}", plain(e)))
             .unwrap_or_default();
+        // What its own calls used, when it made any.
+        let used = &s["usage"];
+        let spent = match used["calls"].as_u64() {
+            Some(calls) if calls > 0 => format!(
+                "  {calls} call{}, {} input and {} output tokens",
+                if calls == 1 { "" } else { "s" },
+                used["input_tokens"],
+                used["output_tokens"]
+            ),
+            _ => String::new(),
+        };
         out.push_str(&format!(
-            "  {:>3}  {:<28}  {by}{failed}\n",
+            "  {:>3}  {:<28}  {by}{spent}{failed}\n",
             s["position"],
             field(&s["name"])
         ));
@@ -496,6 +614,15 @@ mod tests {
         );
         let unknown = line(Value::Null);
         assert!(!unknown.contains("Codex"), "{unknown}");
+    }
+
+    #[test]
+    fn a_ledger_request_names_its_runs_step() {
+        assert_eq!(super::step_of("r1", "r1:3:0"), Some(3));
+        assert_eq!(super::step_of("a:b", "a:b:12:4"), Some(12));
+        for other in ["r2:3:0", "r1:x:0", "r1:3", "3:0", "", "r1:-:0"] {
+            assert_eq!(super::step_of("r1", other), None, "{other}");
+        }
     }
 
     #[test]
