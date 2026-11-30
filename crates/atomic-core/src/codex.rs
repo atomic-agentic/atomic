@@ -4193,6 +4193,25 @@ impl ExecSandbox {
         ))
     }
 
+    /// The hosts `command` declares, checked again here, whoever built the
+    /// command: only atomic's policy decides what a command may reach, and
+    /// a loopback address only for a test that asked for it. With them, the
+    /// loopback addresses among them that a test allowed.
+    fn declared_hosts(
+        &self,
+        command: &atomic_exec::Command,
+        fail: &dyn Fn(String) -> atomic_exec::ExecError,
+    ) -> Result<(Vec<String>, Vec<String>), atomic_exec::ExecError> {
+        let (loopback, hosts): (Vec<String>, Vec<String>) = command
+            .network
+            .iter()
+            .cloned()
+            .partition(|h| self.loopback_for_tests.contains(h));
+        let hosts = crate::network::check_hosts(&hosts);
+        let hosts = hosts.map_err(|e| fail(format!("its network: {e}")))?;
+        Ok((hosts, loopback))
+    }
+
     /// `command` confined on macOS: run by `/usr/bin/sandbox-exec` under the
     /// Seatbelt policy Codex writes for the profile the Linux helper is
     /// given, which denies network and every socket. Its environment is
@@ -4226,16 +4245,7 @@ impl ExecSandbox {
         let mut managed_network = None;
         let mut held: Option<atomic_exec::Held> = None;
         if !command.network.is_empty() {
-            // Checked again here, whoever built the command: only atomic's
-            // policy decides what a command may reach, and a loopback
-            // address only for a test that asked for it.
-            let (loopback, hosts): (Vec<String>, Vec<String>) = command
-                .network
-                .iter()
-                .cloned()
-                .partition(|h| self.loopback_for_tests.contains(h));
-            let hosts = crate::network::check_hosts(&hosts)
-                .map_err(|e| fail(format!("its network: {e}")))?;
+            let (hosts, loopback) = self.declared_hosts(command, &fail)?;
             let (bridged, context, lease) = self
                 .proxies
                 .prepare_bridged(&hosts, &loopback, command.env.iter().cloned().collect())
@@ -4493,16 +4503,7 @@ impl atomic_exec::Confine for ExecSandbox {
         let mut held = None;
         let mut secret = atomic_exec::SecretEnv::default();
         if !command.network.is_empty() {
-            // Checked again here, whoever built the command: only atomic's
-            // policy decides what a command may reach, and a loopback
-            // address only for a test that asked for it.
-            let (loopback, hosts): (Vec<String>, Vec<String>) = command
-                .network
-                .iter()
-                .cloned()
-                .partition(|h| self.loopback_for_tests.contains(h));
-            let hosts = crate::network::check_hosts(&hosts)
-                .map_err(|e| fail(format!("its network: {e}")))?;
+            let (hosts, loopback) = self.declared_hosts(command, &fail)?;
             let (prepared, lease) = self
                 .proxies
                 .prepare(&hosts, &loopback, command.env.iter().cloned().collect())
