@@ -515,7 +515,8 @@ configuration directory, nor the file behind a link in it, nor the places in
 your real home directory where credentials are kept: `.ssh`, `.aws`, `.netrc`, `.codex`, `.config/gcloud`,
 `.azure`, `.kube`, `.docker/config.json`, `.gnupg`, `.npmrc`, `.pypirc`,
 `.git-credentials`, `.config/gh`, cargo's `credentials` files,
-`.password-store`, `.local/share/keyrings`, and the shell startup, logout
+`.password-store`, `.local/share/keyrings`, macOS's `Library/Keychains`, and
+the shell startup, logout
 and history files of bash, zsh and fish, among others; nor read or write
 your browsers' profiles and caches, which hold every site's cookies (the
 local console's session among them) and the pages they cached:

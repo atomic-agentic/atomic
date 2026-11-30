@@ -172,7 +172,9 @@ pub enum GraphCriteriaCommand {
     Clear { id: String },
 }
 
-fn policy_json(id: &str, policy: Option<&ItemClosePolicy>) -> serde_json::Value {
+/// What `atomic graph policy show <id> --json` prints, and the console's
+/// API answers.
+pub(crate) fn policy_json(id: &str, policy: Option<&ItemClosePolicy>) -> serde_json::Value {
     json!({
         "item_id": id,
         "policy": policy.map(|policy| json!({
@@ -245,17 +247,26 @@ fn print_criteria(
     record: Option<&atomic_graph::store::ItemCriteria>,
     as_json: bool,
 ) -> anyhow::Result<()> {
-    let value = json!({
-        "item_id": id,
-        "criteria": record.map_or(&[][..], |record| record.criteria.as_slice()),
-        "set_by": record.map(|record| record.set_by.as_str()),
-    });
+    let value = criteria_json(id, record);
     if as_json {
         println!("{}", serde_json::to_string(&value)?);
     } else {
         println!("{}", serde_json::to_string_pretty(&value)?);
     }
     Ok(())
+}
+
+/// What `atomic graph criteria show <id> --json` prints, and the console's
+/// API answers.
+pub(crate) fn criteria_json(
+    id: &str,
+    record: Option<&atomic_graph::store::ItemCriteria>,
+) -> serde_json::Value {
+    json!({
+        "item_id": id,
+        "criteria": record.map_or(&[][..], |record| record.criteria.as_slice()),
+        "set_by": record.map(|record| record.set_by.as_str()),
+    })
 }
 
 fn edge_kind(name: &str) -> anyhow::Result<EdgeKind> {
