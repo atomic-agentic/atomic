@@ -1,0 +1,1 @@
+workflow-start-not-graph|crates/atomic/src/pipeline.rs|    if graph && let Some(atom) = starts {|    if false && let Some(atom) = starts { // CONTROL_OFF|-p atomic-agentic --test graph_work_loop -- a_graph_run_refuses_an_atom_that_may_start_workflows

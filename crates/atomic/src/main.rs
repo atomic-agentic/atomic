@@ -907,12 +907,27 @@ fn check_with_profile(
         );
     }
     let mut warnings = Vec::new();
+    let mut workflow_names = std::collections::BTreeSet::new();
     for source in &files["workflows"] {
         let loaded = workflow::load(&source.path, &atoms, &mut registry)?;
+        workflow_names.insert(loaded.name.clone());
         for w in loaded.warnings {
             // Redacted here, so the JSON form is too, not only the log lines.
             let w = format!("{}: {w}", loaded.file.display());
             warnings.push(atomic_core::redact::text(&w).into_owned());
+        }
+    }
+    // Each workflow an atom may start is one of the project's.
+    for atom in atoms.values() {
+        for name in atom.startable_workflows() {
+            // `scripts/controls/check-workflow-start-exists.row` switches this off.
+            if !workflow_names.contains(&name) {
+                anyhow::bail!(
+                    "{}: `tools.atomic` lets the atom start the workflow `{name}`, which the \
+                     project does not have",
+                    atom.file.display()
+                );
+            }
         }
     }
     // Each OpenAPI toolset must give tools whose schemas compile.
