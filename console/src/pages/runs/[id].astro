@@ -54,7 +54,7 @@ const tabs = [{ id: 'steps', label: 'Steps' }, ...(fullRecord ? [
         <strong>{decision.title}</strong>
         <small>{decision.kind} · {decision.due}{decision.panel !== 'park' && ' left'}</small>
       </div>
-      <a class="action-primary" href={`/decisions/${decision.panel}/`}>
+      <a class="action-primary" href="/decisions/">
         {decision.panel === 'approval' ? 'Review gate' : decision.panel === 'question' ? 'Answer question' : 'Review cap'}
         <span aria-hidden="true">↗</span>
       </a>

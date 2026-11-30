@@ -1,6 +1,5 @@
 ---
 import Nav from '../components/Nav.astro';
-import DemoState from '../components/DemoState.astro';
 import type { Screen } from '../data/navigation';
 import '../styles/global.css';
 import '../styles/console.css';
@@ -9,8 +8,10 @@ import '../styles/geometry.css';
 interface Props {
   active: Screen;
   title: string;
+  /** The page shows the project's own records, not sample ones. */
+  live?: boolean;
 }
-const { active, title } = Astro.props;
+const { active, title, live = false } = Astro.props;
 ---
 
 <!doctype html>
@@ -24,12 +25,11 @@ const { active, title } = Astro.props;
   <body>
     <a class="skip-link" href="#workspace">Skip to workspace</a>
     <div class="console-shell">
-      <div class="nav-column"><Nav {active} /></div>
+      <div class="nav-column"><Nav {active} {live} /></div>
       <main class="console-main" id="workspace">
         <slot />
       </main>
     </div>
-    <DemoState />
     <script>
       // A link's redirect leaves the session's page key in the address:
       // keep it in this tab, and out of the address bar and history.

@@ -482,9 +482,12 @@ made there, and need atomic-admin's human credential.
 `http://127.0.0.1:7357/`, and names that URL once it has started. On a terminal
 it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see
 [opening the console](#opening-the-console)). Its [read API](#the-read-api)
-answers the project's records in the CLI's JSON. In **v0.3** its pages still
-show sample records, marked "Sample data", while the decisions in the browser
-and the screens on the project's own records are built.
+answers the project's records in the CLI's JSON. In **v0.3** its Decisions
+screen (`/decisions/`, `/decisions/history/`) shows the project's own gates,
+questions and parked runs, read from that API in the tab that opened a link:
+for each gate its proposal digest, evidence digests, approvers, tier, deadline
+and resolution, all as text. Its other pages still show sample records, marked
+"Sample data", while their screens on the project's own records are built.
 
 | Flag | Effect |
 | --- | --- |

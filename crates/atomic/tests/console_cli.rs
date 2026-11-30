@@ -805,6 +805,11 @@ fn bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere() {
     let page = get(addr, "/decisions/");
     assert_eq!(page.status, 200);
     assert_secure(&page, "/decisions/");
+    // The Decisions screen shows the project's own records, read in the
+    // browser from the API, and says nothing of sample data.
+    let html = String::from_utf8_lossy(&page.body);
+    assert!(!html.contains("Sample data"), "{html}");
+    assert!(html.contains("client=\"only\""), "{html}");
     bare.stop();
 }
 

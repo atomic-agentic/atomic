@@ -803,6 +803,43 @@ mod tests {
         headers
     }
 
+    /// The records the Decisions screen's tests read
+    /// (`console/tests/fixtures/decisions.json`) are what `atomic gates list
+    /// --json --all` and `atomic parks list --json` print: each reads into
+    /// the store's own record and writes back the same JSON, no field added
+    /// or missing.
+    #[test]
+    fn the_decisions_screens_fixture_is_in_the_clis_shapes() {
+        let text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../console/tests/fixtures/decisions.json"
+        ));
+        let doc: serde_json::Value = serde_json::from_str(text).expect("JSON");
+        let gates: Vec<atomic_durable::gate::Gate> =
+            serde_json::from_value(doc["gates"].clone()).expect("gates as the CLI prints them");
+        assert_eq!(serde_json::to_value(&gates).expect("JSON"), doc["gates"]);
+        let parks: Vec<atomic_durable::publication::Park> =
+            serde_json::from_value(doc["parks"].clone()).expect("parks as the CLI prints them");
+        assert_eq!(serde_json::to_value(&parks).expect("JSON"), doc["parks"]);
+        // Each kind the screen tells apart is there: approvals and questions
+        // waiting, each resolution, and a park.
+        let resolutions: Vec<&str> = gates
+            .iter()
+            .map(|g| match &g.resolution {
+                None if g.question.is_some() => "question",
+                None => "approval",
+                Some(atomic_durable::gate::Resolution::Decided(_)) => "decided",
+                Some(atomic_durable::gate::Resolution::Expired { .. }) => "expired",
+                Some(atomic_durable::gate::Resolution::Defaulted { .. }) => "defaulted",
+            })
+            .collect();
+        assert_eq!(
+            resolutions,
+            ["approval", "question", "decided", "expired", "defaulted"]
+        );
+        assert_eq!(parks.len(), 1);
+    }
+
     #[test]
     fn only_the_consoles_own_origin_writes() {
         let v4: SocketAddr = "127.0.0.1:7357".parse().expect("an address");
