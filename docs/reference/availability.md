@@ -446,9 +446,9 @@ a command, or another program atomic starts. On Linux, atomic uses
 it has neither, atomic does not start, and the helper does not start the
 command. Codex's process launcher also marks, as far as it can, what a turn's
 commands would inherit close-on-exec. On macOS atomic marks them from
-the list in `/dev/fd`. Tests on macOS show that an exec atom's command
-holds none of them, run on atomic's own backend or through a runner. That a
-turn's commands hold none on macOS is not yet tested. Windows, where a process
+the list in `/dev/fd`. Tests on macOS show that an exec atom's command, run
+on atomic's own backend or through a runner, and a Codex turn's command, run
+under Seatbelt, hold none of them. Windows, where a process
 inherits handles rather than descriptors, is not covered. A turn's commands run with no
 login shell; a `workspace-write` turn's `HOME` (and `ZDOTDIR`) is a private
 scratch directory of the attempt's own, a `read-only` turn's `HOME` is
