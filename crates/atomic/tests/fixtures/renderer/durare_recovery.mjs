@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import React from "atomic-renderer:///npm/react.mjs";
 import { connectHostObjects } from "atomic-renderer:///atomal/src/channel/host_client.ts";
+import { Advance } from "atomic-renderer:///atomal/src/renderer/advance.tsx";
 import { Prompt, Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
 import { step } from "atomic-renderer:///atomal/src/renderer/reads.ts";
 import { openRoot } from "atomic-renderer:///atomal/src/renderer/root.ts";
@@ -12,6 +13,7 @@ const channel = globalThis.__atomicChannel;
 const host = connectHostObjects(channel);
 const journal = "renderer-recovery";
 const recovered = process.env.RECOVER === "true";
+const callback = process.env.CALLBACK;
 const loadTurns = Number(process.env.LOAD_TURNS ?? 0);
 const epoch = Number(process.env.EPOCH);
 const evaluations = [];
@@ -68,6 +70,43 @@ function LoadReplay({ onCommit }) {
   return h(Prompt, null, `completed ${turns} turns, first result ${first}, last result ${last}`);
 }
 
+function Broken() {
+  evaluations.push("broken");
+  throw new Error("fixture scope failure");
+}
+
+function ErrorAgent() {
+  const [count, setCount] = useAgentState("error-count", 0);
+  return h(
+    React.Fragment,
+    null,
+    h(Scope, {
+      name: "broken",
+      onError(error) {
+        callbacks.push(error);
+        setCount((previous) => previous + 1);
+      },
+    }, h(Broken)),
+    count > 0 ? h(Result, { value: count }) : null,
+  );
+}
+
+function AdvanceAgent() {
+  const [count, setCount] = useAgentState("advance-count", 0);
+  return h(
+    React.Fragment,
+    null,
+    h(Advance, {
+      name: "next",
+      set() {
+        callbacks.push("advance");
+        setCount((previous) => previous + 1);
+      },
+    }),
+    count > 0 ? h(Result, { value: count }) : null,
+  );
+}
+
 let resolveError;
 const failure = new Promise((resolve) => {
   resolveError = resolve;
@@ -121,7 +160,8 @@ if (loadTurns > 0) {
     },
   });
 } else {
-  root.render(h(Agent));
+  const SelectedAgent = { "scope-error": ErrorAgent, advance: AdvanceAgent }[callback] ?? Agent;
+  root.render(h(SelectedAgent));
   let timer;
   const settled = await Promise.race([
     root.store.waitFor(settleKey([{ name: journal }]), "settle"),
