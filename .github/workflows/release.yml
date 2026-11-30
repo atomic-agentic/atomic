@@ -29,6 +29,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           repo="repos/${GITHUB_REPOSITORY}"
+          gh api -H "Accept: application/vnd.github.raw+json" "$repo/contents/scripts/macos-release-smoke.py?ref=$GITHUB_SHA" > scripts/macos-release-smoke.py
           gh api "$repo/actions/runs/$SOURCE_RUN" | jq -e \
             --arg sha "$SOURCE_SHA" --arg branch "$SOURCE_BRANCH" \
             '.head_sha == $sha and .head_branch == $branch and .path == ".github/workflows/release.yml" and .event == "workflow_dispatch" and .conclusion == "success"'
@@ -62,29 +63,5 @@ jobs:
               --certificate-github-workflow-sha "$SOURCE_SHA" "$file"
           done
 
-      - name: Check the packaged binary and run the offline helper catalog
-        shell: python3 {0}
-        run: |
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-          import subprocess
-          import tarfile
-          import tempfile
-
-          dist = Path(os.environ["RUNNER_TEMP"]) / "atomic-aarch64-apple-darwin"
-          archive, = dist.glob("*.tar.gz")
-          sbom, = dist.glob("*.cdx.json")
-          with tempfile.TemporaryDirectory(prefix="atomic extracted ", dir=Path.home()) as folder:
-              with tarfile.open(archive) as bundle:
-                  bundle.extractall(folder, filter="data")
-              binary = Path(folder) / archive.name.removesuffix(".tar.gz") / "atomic"
-              components = json.loads(sbom.read_bytes())["metadata"]["component"]["components"]
-              application, = [entry for entry in components if entry["name"] == "atomic" and entry["type"] == "application"]
-              digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-              if {"alg": "SHA-256", "content": digest} not in application["hashes"]:
-                  raise ValueError("extracted atomic binary differs from the signed SBOM")
-              print(f"Extracted atomic SHA-256 {digest}", flush=True)
-              subprocess.run([binary, "--version"], cwd=folder, check=True)
-              subprocess.run(["python3", "scripts/release-helper-smoke.py", binary], check=True)
+      - name: Exercise the candidate pre-sign consumer against the signed archive
+        run: python3 scripts/macos-release-smoke.py "$RUNNER_TEMP"/atomic-aarch64-apple-darwin/*.tar.gz "$RUNNER_TEMP"/atomic-aarch64-apple-darwin/*.cdx.json
