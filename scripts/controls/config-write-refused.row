@@ -1,0 +1,1 @@
+config-write-refused|crates/atomic-core/src/codex/app_server.rs|        Some(CONFIG_WRITE_REFUSED.to_owned())|        None // CONTROL_OFF: a client writes the server's configuration and reloads it into its threads|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_clients_config_write_is_refused_and_an_atoms_thread_keeps_its_tools

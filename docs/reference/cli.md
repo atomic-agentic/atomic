@@ -466,7 +466,17 @@ configuration (`.codex/`, with its MCP servers, hooks and command rules), so
 none of it runs, in a session or an atom's thread, even after a client writes
 configuration or reloads MCP servers. Start
 a stock `codex --remote` client at the project's root: in any other directory
-it asks whether to trust that folder before it opens a session.
+it asks whether to trust that folder, and cannot save the answer, since atomic
+refuses every write of the server's configuration: it shows "Failed to set
+trust" with atomic's refusal and opens no session there. The server refuses
+every request that writes its configuration or reloads it into the threads,
+and every request that signs it in or out, which `atomic model login` and
+`atomic model logout` do; [availability](availability.md) lists the requests. In Codex's terminal
+client, then, these fail with atomic's refusal: saving a default (such as a
+model or reasoning effort chosen for later sessions), choosing the approvals
+reviewer, turning an experimental feature on or off, trusting a hook,
+dismissing a notice for good, trusting a folder outside the project's root,
+and signing in or out.
 
 Windows has no such link. There each server's socket is `<pid>-<n>.sock` in
 the `app-server` directory of the atomic home's `private` directory, which

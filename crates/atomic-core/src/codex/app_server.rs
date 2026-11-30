@@ -438,6 +438,17 @@ const RELOAD_REFUSED: &str = "atomic builds the configuration of every thread on
      itself: no thread is forked here, and one that is not running is not loaded again; start a \
      new one";
 
+/// Why a client's request to write the server's configuration, or to apply
+/// it to the server's threads, is refused on atomic's server.
+const CONFIG_WRITE_REFUSED: &str = "atomic sets the configuration of every thread on \
+     its app-server, an atom's and a session's alike: a client's write of the server's \
+     configuration, or a reload of it into the threads, is refused here";
+
+/// Why a client's request to sign atomic's server in or out is refused.
+const ACCOUNT_CHANGE_REFUSED: &str = "atomic signs its app-server in and out itself, with \
+     `atomic model login` and `atomic model logout`: a client's sign-in or sign-out, which \
+     every later atom's turn would run on, is refused here";
+
 /// Why a thread another client starts on atomic's server, without atomic's
 /// key, is refused.
 const KEYLESS_REFUSED: &str =
@@ -1165,6 +1176,33 @@ impl AppServerHost for AtomHost {
         // a configuration atomic did not build.
         // `scripts/controls/thread-reload-refused.row` switches this off.
         Some(RELOAD_REFUSED.to_owned())
+    }
+
+    fn config_write_refused(&self) -> Option<String> {
+        // A write would land in the Codex home atomic keeps for the server,
+        // which its own configuration is built from, and a reload would put
+        // what it says, MCP servers included, into every running thread.
+        // `scripts/controls/config-write-refused.row` switches this off.
+        Some(CONFIG_WRITE_REFUSED.to_owned())
+    }
+
+    fn account_change_refused(&self) -> Option<String> {
+        // The server's authentication is the one every atom's turn on it
+        // runs with, which `atomic model login` sets: a person's sign-out from
+        // Codex's client would sign later atoms' turns out, and a sign-in
+        // would run them on another account.
+        // `scripts/controls/account-change-refused.row` switches this off.
+        Some(ACCOUNT_CHANGE_REFUSED.to_owned())
+    }
+
+    fn thread_config_refresh_refused(&self, _thread_id: ThreadId) -> bool {
+        // Every thread here is one atomic built: an atom's, or a session's
+        // under atomic's sandbox and denials. A refresh from the server's
+        // files would replace its MCP servers with theirs, dropping an
+        // atom's `atomic` server, and give a session servers that run
+        // outside its sandbox.
+        // `scripts/controls/thread-refresh-refused.row` switches this off.
+        true // every thread here is one atomic built
     }
 
     fn on_thread_started(&self, thread_id: ThreadId, thread: &Arc<CodexThread>) {
@@ -3088,6 +3126,34 @@ mod tests {
                 .await
                 .expect_err("feedback upload");
             assert!(format!("{upload:#}").contains("disabled"), "{upload:#}");
+        });
+    }
+
+    /// The hosted server keeps every thread on it, an atom's it started and
+    /// any other, out of a refresh of threads' configuration from its
+    /// files. No client request reaches such a refresh on atomic's server,
+    /// which refuses configuration writes and sign-ins and sign-outs before
+    /// them, so the server's own question is asked here.
+    #[test]
+    fn the_hosted_server_keeps_every_thread_out_of_a_configuration_refresh() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("refresh-refused");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let endpoint = endpoint_of(&model);
+            let config = new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0)
+                .await
+                .expect("config");
+            let thread = hosted
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("an atom's thread");
+            for id in [thread.thread_id, ThreadId::new()] {
+                assert!(
+                    hosted.host.thread_config_refresh_refused(id),
+                    "thread {id} would be refreshed from the server's files"
+                );
+            }
         });
     }
 

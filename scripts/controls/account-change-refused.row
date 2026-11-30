@@ -1,0 +1,1 @@
+account-change-refused|crates/atomic-core/src/codex/app_server.rs|        Some(ACCOUNT_CHANGE_REFUSED.to_owned())|        None // CONTROL_OFF: a client signs atomic's server in or out|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_clients_config_write_is_refused_and_an_atoms_thread_keeps_its_tools
