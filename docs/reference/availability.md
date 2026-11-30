@@ -519,17 +519,16 @@ places in your home where credentials are kept, through a link or not, nor any
 descriptor atomic was started with; that they cannot reach another turn's
 scratch is not yet tested there. A `workspace-write` turn writes a home of its
 own there too, and a tool that walks a full path down from `/`, such as
-`mkdir -p "$HOME/.cache"`, works. Two limits remain on macOS. A command a model
-runs can read the arguments and environment of your other processes; atomic
-moves its own environment out of reach when it starts (see below). And a file
-linked into a credential place after a turn began,
-such as `~/.aws/credentials` made a link to a key kept elsewhere, is denied
-through the link but stays readable by its own path for the rest of that turn:
-on Linux the sandbox helper looks for new links as each command starts, and on
-macOS nothing does yet. An exec atom's command, which has a scratch
+`mkdir -p "$HOME/.cache"`, works. On macOS a command can read the arguments
+and initial environment of other processes running as the same user.
+The `atomic` binary protects its own initial environment at startup (see below).
+On Linux the sandbox helper refreshes denied paths before each command
+starts. On macOS the binary's Seatbelt launcher performs the same check.
+A library caller that uses Seatbelt directly keeps the paths from the start
+of the turn. An exec atom's command, which has a scratch
 directory of its own too, is kept out of the others in the same way, its own
-apart, wherever its command is confined, on Linux; where exec atoms' commands
-run unconfined, it is not. (Codex's sandbox keeps its registry of the mount
+apart, on Linux and, under Seatbelt, on macOS (Windows refuses exec atoms'
+commands). (Codex's sandbox keeps its registry of the mount
 points it makes in a directory every turn of the project shares, which no
 turn's command may write.) Tools found through `HOME` are therefore not found: cargo's registry and tools, pyenv, nvm,
 Maven's `~/.m2` and the like. Every Codex turn's `CARGO_HOME` is `.cargo` in the
@@ -790,6 +789,30 @@ can start at the drive root even though Windows assigned the worktree as the
 process directory. Select `cmd.exe` for commands that use relative file paths
 in that layout. Standalone exec commands on Windows return an
 unsupported-confinement error.
+
+## What macOS refuses today
+
+- **Command environment.** macOS lets processes running as the same user
+  inspect another process's initial environment, so `atomic` refuses to pass
+  secret variables to a confined command. An exec atom also cannot declare dynamic
+  loader variables such as `DYLD_*` or `LD_*`, since the launcher starts
+  before Seatbelt confines the command.
+- **Declared hosts.** The per-command bridge refuses connections while a
+  process in the command's group runs as a different user. A confined command
+  cannot use a certificate authority from the user's keychain. Give the
+  command its certificate as a file. See [network access](atom-files.md#network-access).
+- **Gate commands.** On macOS, run `atomic gates approve`, `reject` or
+  `answer` directly with your enrolled operator credential. The
+  `atomic-admin` service is available on Linux.
+
+The macOS execution backend samples each command's processes to enforce its
+memory limit. Short-lived allocations can fall between samples. During
+shutdown it can find descendants whose parents are still in its process tree.
+See [exec command process limits](../development.md#exec-command-process-limits).
+
+The `atomic` binary configures the Seatbelt launcher at startup. Programs
+that embed the library can call `use_seatbelt_launcher` with the path to
+that binary to repeat path checks as each command starts.
 
 ## Observability stages
 

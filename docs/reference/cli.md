@@ -521,8 +521,7 @@ the atoms' threads but not start one of its own.
 
 A Codex atom's turn asks for approvals only when the atom declares
 `approvals: attended` (see [atom files](atom-files.md#configuration)), on
-Linux and macOS only, where no atom's command can reach the socket: elsewhere
-atomic has not shown that, so an attended turn is refused there. Attended covers
+supported platforms listed in [availability](availability.md). Attended covers
 commands only. Its thread asks before each command that Codex's own rules do
 not allow, and the turn waits until a client following the thread answers:
 atomic's own connection leaves those approvals alone. Under Codex's
