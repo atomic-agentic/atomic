@@ -17,7 +17,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 | `atomic definitions` | List the project's atoms and workflows as `atomic check` loads them: each atom's kind, description, file, schemas and permissions (environment variable names, not values), each workflow's file and its steps in order. Writes nothing; `--json` for the document | v0.3, built |
 | `atomic eval [<atom>…]` | Evaluate atoms against their cases, from cassettes unless `--live` or `--no-cassettes`; exits non-zero below an atom's threshold. `--case`, `--sample`/`--seed`, `--junit`, `--report`, `--revision`, `--allow-unscored`. See [eval cases](eval-cases.md#cases-golden-fixtures-and-recordings) | v0.1 |
 | `atomic evals list` | List the eval reports `atomic eval` kept, the newest first: each atom's, with its revision, pass rate and where its answers came from; `--atom <name>`, `--limit N` (1 to 1000, 100 by default). See [eval cases](eval-cases.md#cases-golden-fixtures-and-recordings) | v0.3, built |
-| `atomic config --explain` | Inspect resolved values, sources and detected defaults | v0.1, built |
+| `atomic config --explain` | Inspect resolved values, sources and detected defaults; `--json` also names the selected profile and the project's profiles (each `atomic.<name>.yaml` beside its manifest) | v0.1, built |
 | `atomic runs show <run-id>` | Inspect saved results, metadata and run state | v0.1 |
 | `atomic runs list` | List the project's runs, the newest first, `--limit N` of them (1 to 1000, 100 by default) | v0.3, built |
 | `atomic runs resume <run-id>` | Continue the same unfinished local run in the foreground | v0.1 |
@@ -554,12 +554,20 @@ graph (`/graph/`: the items ready to claim, a search, and one item at
 policy and structured criteria), blockers, edges, handoffs and notes, and who
 holds its lease) and its Goals (`/goals/`, one goal
 at `/goals/?goal=<name>` with its limits left this period, its measure and
-last sample, its wakes, its work items and its feedback)
+last sample, its wakes, its work items and its feedback), its Atoms and
+workflows (`/atoms/`: each workflow's steps in order, at `/atoms/?workflow=<name>`,
+and each atom's kind, file, schemas and permissions, the variables it sets by
+name only, at `/atoms/?atom=<name>`), its Evals (`/evals/`: each atom's newest
+kept report, failing atoms first, and at `/evals/?atom=<name>` its pass rate
+against its threshold, where its answers came from and each case's failed
+assertions and output) and its Configuration (`/config/`: every resolved
+setting with its source, values masked as `atomic config` masks them; picking
+another of the project's profiles, `/config/?profile=<name>`, shows its
+settings and changes nothing that runs)
 show the project's own records; the Decisions screen its gates,
 questions and parked runs, read from that API in the tab that opened a link:
 for each gate its proposal digest, evidence digests, approvers, tier, deadline
-and resolution, all as text. Its other pages still show sample records, marked
-"Sample data", while their screens on the project's own records are built.
+and resolution, all as text.
 
 | Flag | Effect |
 | --- | --- |
@@ -702,7 +710,7 @@ in the JSON the matching `--json` command prints, made by the same code:
 | `/api/v0/goals/<name>` | `atomic goals show <name> --json` |
 | `/api/v0/definitions` | `atomic definitions --json` |
 | `/api/v0/evals`, `?atom=<name>`, `&limit=<n>` | `atomic evals list --json`, `--atom <name>`, `--limit <n>` |
-| `/api/v0/config` | `atomic config --json`, with the flags `atomic serve` was started with (bare `atomic` takes none): secrets masked and redacted |
+| `/api/v0/config`, `?profile=<name>` | `atomic config --json`, with the flags `atomic serve` was started with (bare `atomic` takes none), `--profile <name>` in place of its own: secrets masked and redacted. Showing another profile changes nothing the process runs; one the project does not have is 400 |
 | `/api/v0/session` | `{"csrf": "<token>"}`, the session's CSRF token |
 
 An error the command would report is answered with the document its `--json`

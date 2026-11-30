@@ -19,7 +19,7 @@
 //! | `GET /api/v0/goals/<name>` | `atomic goals show <name> --json` |
 //! | `GET /api/v0/definitions` | `atomic definitions --json` |
 //! | `GET /api/v0/evals[?atom=A][&limit=N]` | `atomic evals list --json [--atom A] [--limit N]` |
-//! | `GET /api/v0/config` | `atomic config --json`, with the flags this process was started with |
+//! | `GET /api/v0/config[?profile=P]` | `atomic config --json [--profile P]`, with the other flags this process was started with |
 //!
 //! An error the command would report is answered with the document its
 //! `--json` prints, `{"error": {kind, description, action}}`: status 404 for
@@ -374,14 +374,33 @@ impl Api {
                 Ok(doc)
             }
             ["config"] => {
-                none(query)?;
-                let (engine, root) = (self.engine.clone(), self.state.root().to_owned());
-                let doc = tokio::task::spawn_blocking(move || {
-                    crate::settings::config_document(&engine, Some(&root))
+                let given = parameters(query, &["profile"])?;
+                let (mut engine, root) = (self.engine.clone(), self.state.root().to_owned());
+                // Another profile's settings, for the page to show: what
+                // `atomic config --profile <name>` prints. Nothing this
+                // process runs changes.
+                let other = given.get("profile").cloned();
+                if other.is_some() {
+                    engine.profile = other.clone();
+                }
+                let answered = tokio::task::spawn_blocking(move || {
+                    let refused = other.as_ref().is_some_and(|name| {
+                        !crate::settings::profile_names(&crate::settings::config_dir(&root))
+                            .is_ok_and(|names| names.contains(name))
+                    });
+                    (
+                        crate::settings::config_document(&engine, Some(&root)),
+                        refused,
+                    )
                 })
                 .await
-                .map_err(anyhow::Error::from)??;
-                Ok(doc)
+                .map_err(anyhow::Error::from)?;
+                match answered {
+                    (Ok(doc), _) => Ok(doc),
+                    // A profile the project does not have is the request's doing.
+                    (Err(e), true) => Err(Refused::Command(StatusCode::BAD_REQUEST, e)),
+                    (Err(e), false) => Err(e.into()),
+                }
             }
             _ => Err(Refused::no_endpoint()),
         }

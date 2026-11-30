@@ -545,11 +545,25 @@ fn serve_serves_the_console_with_its_security_headers() {
     assert_secure(&page, "/");
     let html = String::from_utf8_lossy(&page.body);
     assert!(html.contains("<title>Overview · Atomic</title>"), "{html}");
-    // The Overview shows the project's own records; a page not yet moved
-    // onto them says it shows samples.
-    assert!(!html.contains("Sample data"), "{html}");
-    let sample = get(addr, "/atoms/");
-    assert!(String::from_utf8_lossy(&sample.body).contains("Sample data"));
+    // Every screen shows the project's own records: none says it shows
+    // samples.
+    for path in [
+        "/",
+        "/runs/",
+        "/decisions/",
+        "/decisions/history/",
+        "/graph/",
+        "/goals/",
+        "/atoms/",
+        "/evals/",
+        "/config/",
+        "/timeline/",
+    ] {
+        let shown = get(addr, path);
+        assert_eq!(shown.status, 200, "{path}");
+        let body = String::from_utf8_lossy(&shown.body);
+        assert!(!body.contains("Sample data"), "{path}: {body}");
+    }
     assert!(!html.contains("href=\"/fleet/\""), "{html}");
 
     let script = a_script_of(&page);
@@ -2194,6 +2208,14 @@ fn cli_json(dir: &Path, project: &Path, args: &[&str]) -> (bool, serde_json::Val
 /// gate, a run parked, graph items, a goal, and the operator enrolled.
 fn api_fixture(dir: &Path, project: &Path) {
     write_definitions(project);
+    // A profile the configuration screen can show instead.
+    std::fs::write(
+        project.join("atomic.ci.yaml"),
+        "exec:\n  connections_per_command: 3\n",
+    )
+    .expect("a profile");
+    // A checkout's own file, which no profile names.
+    std::fs::write(project.join("atomic.local.yaml"), "{}\n").expect("a local file");
     std::fs::create_dir_all(project.join("goals")).expect("goals");
     std::fs::write(
         project.join("goals/review.goal.yaml"),
@@ -2208,7 +2230,7 @@ fn api_fixture(dir: &Path, project: &Path) {
         let id = format!("{at}-1-0-0");
         let report = serde_json::json!({
             "atom": "classify-note", "revision": revision,
-            "cases": [{"id": "evals/classify-note/cases.jsonl:1", "passed": true}],
+            "cases": [{"id": "evals/classify-note/cases.jsonl:1", "passed": true, "failures": [], "output": {"category": "bug"}}],
             "pass_rate": 1.0, "threshold": 1.0, "scorers": [], "not_scored": [],
             "passed": true, "failures": [],
         });
@@ -2449,6 +2471,10 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
             vec!["goals", "show", "review"],
         ),
         ("/api/v0/config".into(), vec!["config"]),
+        (
+            "/api/v0/config?profile=ci".into(),
+            vec!["config", "--profile", "ci"],
+        ),
         ("/api/v0/definitions".into(), vec!["definitions"]),
         ("/api/v0/evals".into(), vec!["evals", "list"]),
         (
@@ -2472,6 +2498,18 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     }
     // The documents hold what the fixture made, so the comparison above is
     // of something.
+    let (_, _, config) = api_get(&browser, "/api/v0/config");
+    assert_eq!(config["profiles"], serde_json::json!(["ci"]), "{config}");
+    assert_eq!(config["profile"], serde_json::Value::Null, "{config}");
+    let (_, _, ci) = api_get(&browser, "/api/v0/config?profile=ci");
+    assert_eq!(ci["profile"], "ci", "{ci}");
+    let connections = ci["settings"]
+        .as_array()
+        .expect("settings")
+        .iter()
+        .find(|s| s["setting"] == "exec.connections_per_command")
+        .unwrap_or_else(|| panic!("no exec.connections_per_command: {ci}"));
+    assert_eq!(connections["value"], 3, "{ci}");
     let (_, _, evals) = api_get(&browser, "/api/v0/evals?atom=classify-note&limit=1");
     assert_eq!(evals["reports"][0]["revision"], "r2", "the newest: {evals}");
     assert_eq!(
@@ -2565,6 +2603,59 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     ] {
         assert_eq!(keys(real), keys(theirs), "{what}: {real}");
     }
+    // And the Atoms and workflows and Configuration screens' records
+    // (definitions.json and config.json), as the API answers them.
+    let definition_records: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../console/tests/fixtures/definitions.json"
+    ))
+    .expect("the console's definition records");
+    let config_records: serde_json::Value =
+        serde_json::from_str(include_str!("../../../console/tests/fixtures/config.json"))
+            .expect("the console's configuration records");
+    let (_, _, definitions) = api_get(&browser, "/api/v0/definitions");
+    let (_, _, configured) = api_get(&browser, "/api/v0/config?profile=ci");
+    let exec_atom = |doc: &serde_json::Value| {
+        doc["atoms"]
+            .as_array()
+            .expect("atoms")
+            .iter()
+            .find(|a| a["kind"] == "exec")
+            .cloned()
+            .unwrap_or_else(|| panic!("no exec atom: {doc}"))
+    };
+    let (real_exec, their_exec) = (exec_atom(&definitions), exec_atom(&definition_records));
+    for (what, real, theirs) in [
+        ("definitions", &definitions, &definition_records),
+        (
+            "atom",
+            &definitions["atoms"][0],
+            &definition_records["atoms"][0],
+        ),
+        ("exec atom", &real_exec, &their_exec),
+        (
+            "permissions",
+            &real_exec["permissions"],
+            &their_exec["permissions"],
+        ),
+        (
+            "workflow",
+            &definitions["workflows"][0],
+            &definition_records["workflows"][0],
+        ),
+        (
+            "step",
+            &definitions["workflows"][0]["steps"][0],
+            &definition_records["workflows"][0]["steps"][0],
+        ),
+        ("config", &configured, &config_records),
+        (
+            "setting",
+            &configured["settings"][0],
+            &config_records["settings"][0],
+        ),
+    ] {
+        assert_eq!(keys(real), keys(theirs), "{what}: {real}");
+    }
 
     // An error is the one its command prints, with a status of its own.
     let long_phrase = "x".repeat(257);
@@ -2604,6 +2695,16 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         (
             "/api/v0/evals?limit=0",
             vec!["evals", "list", "--limit", "0"],
+            400,
+        ),
+        (
+            "/api/v0/config?profile=nothing",
+            vec!["config", "--profile", "nothing"],
+            400,
+        ),
+        (
+            "/api/v0/config?profile=Not+A+Name",
+            vec!["config", "--profile", "Not A Name"],
             400,
         ),
         (
@@ -2670,16 +2771,16 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     );
     assert_eq!(refused.status, 405);
 
-    // No credential the configuration names is in its answer.
-    let config = browser.get("/api/v0/config", &[]);
-    let body = String::from_utf8_lossy(&config.body);
-    for secret in [API_KEY, URL_PASSWORD] {
-        assert!(
-            !body.contains(secret),
-            "the configuration shows {secret}: {body}"
-        );
+    // No credential the configuration names is in its answer, whichever
+    // profile it shows.
+    for path in ["/api/v0/config", "/api/v0/config?profile=ci"] {
+        let config = browser.get(path, &[]);
+        let body = String::from_utf8_lossy(&config.body);
+        for secret in [API_KEY, URL_PASSWORD] {
+            assert!(!body.contains(secret), "{path} shows {secret}: {body}");
+        }
+        assert!(body.contains("CONSOLE_API_TEST_KEY"), "{path}: {body}");
     }
-    assert!(body.contains("CONSOLE_API_TEST_KEY"), "{body}");
 
     // Without the session, every endpoint answers only the refusal.
     let host = addr.to_string();

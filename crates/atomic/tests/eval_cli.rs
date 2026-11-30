@@ -2133,6 +2133,35 @@ fn each_evals_reports_are_kept_privately_and_listed_newest_first() {
             "{all}"
         );
         assert_eq!(all["unreadable"], json!([]), "{all}");
+        // The console's Evals screen reads records of this shape
+        // (console/tests/fixtures/evals.json): each has every field a real
+        // one has, and no other.
+        let console: Value =
+            serde_json::from_str(include_str!("../../../console/tests/fixtures/evals.json"))
+                .expect("the console's eval records");
+        let keys = |v: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = v
+                .as_object()
+                .unwrap_or_else(|| panic!("not an object: {v}"))
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        };
+        let theirs = &console["reports"][0];
+        for (what, real, theirs) in [
+            ("list", &all, &console),
+            ("record", newest, theirs),
+            ("report", &newest["report"], &theirs["report"]),
+            (
+                "case",
+                &newest["report"]["cases"][0],
+                &theirs["report"]["cases"][0],
+            ),
+        ] {
+            assert_eq!(keys(real), keys(theirs), "{what}: {real}");
+        }
         assert_eq!(listed(&["--limit", "1"])["reports"][0], *newest);
         assert_eq!(listed(&["--atom", "graded"])["reports"], json!([]));
         assert_eq!(listed(&["--atom", "note"])["reports"], all["reports"]);

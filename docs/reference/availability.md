@@ -202,8 +202,9 @@ the operator starts a new run; completed review turns remain checkpointed.
 For v0.3, `atomic serve`, and bare `atomic` in a project, serve the local web
 console from the binary on loopback (`atomic serve` not on a shared store unless
 `--console-addr` is given; bare `atomic` on any store), its Overview, Runs,
-Timeline, Decisions, Work graph and Goals screens on the project's own runs, gates, questions and parks and its
-other pages on sample records for now
+Timeline, Decisions, Work graph, Goals, Atoms and workflows, Evals and
+Configuration screens on the project's own runs, gates, questions, parks,
+items, goals, definitions, kept eval reports and settings
 ([CLI reference](cli.md#the-local-console)). A link printed on atomic's own
 terminal opens a browser session once, within 10 minutes, and the session
 lapses after 12 idle hours; everything under `/api/v0/` needs that session's
@@ -217,9 +218,8 @@ matching `--json` commands' shapes, with conditional GET; `atomic runs list` and
 `/api/v0/evals` its kept eval reports. On Linux, with
 the operator's credential enrolled, its Decisions screen approves, rejects,
 answers and releases through the same path as `atomic gates` and `atomic parks
-release`; elsewhere its controls are shown disabled with the reason. Its
-Atoms and workflows, Evals and Configuration screens on the project's own
-records are not built yet; the timeline links to no trace backend yet.
+release`; elsewhere its controls are shown disabled with the reason. The timeline
+links to no trace backend yet.
 For v0.3, `atomic exec` is built on Linux and macOS: Codex's non-interactive
 mode, linked unmodified, on one prompt in the working directory under session
 permissions, with Codex's flags, `--json` event stream and exit codes
