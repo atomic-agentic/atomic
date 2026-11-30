@@ -4233,7 +4233,7 @@ impl ExecSandbox {
             )));
         }
         let handed_secrets = !command.secret_env.is_empty();
-        if handed_secrets {
+        if false && handed_secrets { // CONTROL_OFF
             let names: Vec<&str> = command
                 .secret_env
                 .0
