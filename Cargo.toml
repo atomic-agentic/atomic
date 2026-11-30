@@ -84,10 +84,29 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 tokio = { version = "1", default-features = false }
 # MCP, from the same commit Codex pins (its workspace Cargo.toml).
 rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "98a54789b80110ad210495c4ad845c89e1980471", version = "=3.5.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
-# The embedded V8 the Astro compiler worker and captured helpers run on:
-# deno_core alone, without deno_runtime's I/O extensions (deps/README.md,
-# "One V8"). The patch block carries it onto Codex's V8.
+# The embedded V8 the Astro compiler worker and captured helpers run on,
+# through deno_core alone (deps/README.md, "One V8"). The patch block carries
+# it onto Codex's V8.
 deno_core = { version = "=0.413.0", features = ["v8", "v8_use_custom_libcxx"] }
+# The embedded Deno runtime scripts run on (atomic_core::deno): Deno's runtime
+# crates from the same release as deno_core, deno_runtime trimmed to the
+# extensions atomic uses (third_party/deno/README.md), and the library crates
+# that read deno.lock and npm packages from the package cache.
+deno_runtime = { version = "=0.268.0", features = ["transpile"] }
+deno_resolver = { version = "=0.91.0", features = ["sync", "graph", "deno_ast"] }
+node_resolver = { version = "=0.98.0", features = ["sync"] }
+deno_npm_installer = "=0.55.0"
+deno_npm_cache = "=0.79.0"
+deno_npmrc = "=0.21.0"
+deno_semver = "=0.10.1"
+deno_ast = { version = "=0.53.3", features = ["transpiling"] }
+deno_error = "=0.7.1"
+deno_config = { version = "=0.110.0", features = ["workspace"] }
+sys_traits = { version = "0.1.28", features = ["real", "libc", "getrandom"] }
+async-trait = "0.1"
+# The address ranges the embedded runtime guards, as deno_permissions takes them.
+ipnet = "2.11"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 # Lets a test binary serve as the Astro compiler's child before libtest's
 # main; only in tests (atomic-core's compiler-in-tests feature). The version
 # already in the lockfile.
@@ -177,9 +196,28 @@ v8 = { git = "https://github.com/openai-oss-forks/rusty_v8.git", rev = "90a65f88
 # rmcp = { path = "../../rust-sdk/crates/rmcp" }
 # atomic: the Postgres driver from the same sqlx fork revision as sqlx-core.
 sqlx-postgres = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
-# atomic: deno_core and deno_v8 carried onto the v8 above (third_party/deno/README.md).
+# atomic: the Deno crates carried onto the v8 above and onto the versions Codex locks (third_party/deno/README.md).
 deno_core = { path = "third_party/deno/deno_core" }
 deno_v8 = { path = "third_party/deno/deno_v8" }
+deno_runtime = { path = "third_party/deno/deno_runtime" }
+deno_node = { path = "third_party/deno/deno_node" }
+deno_node_sqlite = { path = "third_party/deno/deno_node_sqlite" }
+deno_crypto = { path = "third_party/deno/deno_crypto" }
+deno_node_crypto = { path = "third_party/deno/deno_node_crypto" }
+deno_crypto_provider = { path = "third_party/deno/deno_crypto_provider" }
+deno_net = { path = "third_party/deno/deno_net" }
+deno_fetch = { path = "third_party/deno/deno_fetch" }
+deno_websocket = { path = "third_party/deno/deno_websocket" }
+deno_inspector_server = { path = "third_party/deno/deno_inspector_server" }
+deno_native_certs = { path = "third_party/deno/deno_native_certs" }
+deno_tls = { path = "third_party/deno/deno_tls" }
+deno_fs = { path = "third_party/deno/deno_fs" }
+deno_io = { path = "third_party/deno/deno_io" }
+deno_process = { path = "third_party/deno/deno_process" }
+deno_subprocess_windows = { path = "third_party/deno/deno_subprocess_windows" }
+deno_npm_cache = { path = "third_party/deno/deno_npm_cache" }
+deno_permissions = { path = "third_party/deno/deno_permissions" }
+libnghttp2 = { path = "third_party/deno/libnghttp2" }
 
 [patch."ssh://git@github.com/openai-oss-forks/tungstenite-rs.git"]
 tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "bc589d684755a8c02da0fc7e58d0861cbfc306f1" }

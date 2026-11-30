@@ -28,6 +28,10 @@ fake-model = ["dep:tokio-rustls", "dep:codex-app-server-client"]
 # reach this machine's loopback interface on any port, for the sandbox suites
 # that serve on it. Never in a build that runs atoms.
 exec-loopback-tests = []
+# atomic_core::deno::run and run_command, which start a script's child with
+# no OS sandbox, for the suites that test the runtime itself; atoms run
+# scripts only through run_confined. Never in a build that runs atoms.
+deno-unconfined-tests = []
 # A test binary that links atomic-core serves as the Astro compiler's child
 # process, as the atomic binary does, so other crates' tests can compile atoms
 # in-process. For other crates' tests; never in a release build.
@@ -65,6 +69,9 @@ hyper-util = { workspace = true, features = ["client-proxy-system", "tokio", "se
 http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The person's own settings in a Codex home's `config.toml`, read where atomic
+# keeps the smaller of a cap and theirs (`codex_client`). The version Codex locks.
+toml = "=0.9.11"
 sha2 = { workspace = true }
 hmac = { workspace = true }
 getrandom = { workspace = true }
@@ -120,6 +127,23 @@ url = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 seccompiler = { workspace = true }
 
+# The embedded Deno runtime scripts run on (`deno`), on Unix.
+[target.'cfg(unix)'.dependencies]
+deno_runtime = { workspace = true }
+deno_resolver = { workspace = true }
+node_resolver = { workspace = true }
+deno_npm_installer = { workspace = true }
+deno_npm_cache = { workspace = true }
+deno_npmrc = { workspace = true }
+deno_semver = { workspace = true }
+deno_ast = { workspace = true }
+deno_error = { workspace = true }
+deno_config = { workspace = true }
+sys_traits = { workspace = true }
+async-trait = { workspace = true }
+ipnet = { workspace = true }
+rustls = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 # Package the service binary from the same locked Codex graph as atomic.exe.
 codex-windows-sandbox-service = { workspace = true }
@@ -129,6 +153,12 @@ windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage
 
 [build-dependencies]
 sha2 = { workspace = true }
+
+# The Deno runtime's startup snapshot, made by the build script with the same
+# deno_runtime the binary links (`build/deno_snapshot.rs`).
+[target.'cfg(unix)'.build-dependencies]
+deno_runtime = { workspace = true, features = ["snapshot"] }
+deno_core = { workspace = true }
 
 [dev-dependencies]
 ctor = { workspace = true }

@@ -98,6 +98,7 @@ fn a_writing_turn_walks_to_its_own_home_and_no_further() {
             meter: atomic_core::usage::Metering::none(),
             guard: StateGuard::for_project(&state).unwrap(),
             caches: None,
+            sessions: None,
         };
         let backend = atomic_exec::Backend::connect(state.run_backend()).unwrap();
         let answer = atomic_core::runtime::run_turn(

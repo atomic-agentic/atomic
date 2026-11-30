@@ -1,0 +1,1 @@
+argument-area-whole-answer|crates/atomic-core/src/argument_area.rs|    if size >= room {|    if false && size >= room { // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- argument_area::tests::an_answer_that_filled_its_buffer_refuses

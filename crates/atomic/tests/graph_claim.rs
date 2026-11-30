@@ -204,12 +204,15 @@ async fn heartbeat_advances_the_lease_during_a_delayed_bounded_turn() {
         .await
         .expect("bounded turn started");
     let before = lease_expiry(&rt).await;
-    tokio::time::sleep(Duration::from_millis(160)).await;
-    let after = lease_expiry(&rt).await;
-    assert!(
-        after > before + 50,
-        "heartbeat must advance lease expiry while a turn is active: {before} -> {after}"
-    );
+    // The original 500 ms lease had at most 100 ms left when the turn
+    // started. Observe renewals beyond that point before trying a takeover.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while lease_expiry(&rt).await <= before + 100 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("heartbeat must advance lease expiry while the turn is active");
     assert!(
         store
             .claim(

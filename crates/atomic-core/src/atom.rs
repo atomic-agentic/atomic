@@ -416,13 +416,25 @@ fn check_exec(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (St
 
 /// Variables the dynamic loader reads. A codex atom's turn starts Codex's
 /// sandbox helper, outside the sandbox, with the environment its commands
-/// get, so one of these would load code there. (An exec atom's command gets
-/// its environment only inside the sandbox; the helper that starts it gets
-/// none of it.)
+/// get, so one of these would load code there. An exec atom's command gets
+/// its environment only inside the sandbox; the helper that starts it, or on
+/// macOS atomic's Seatbelt launcher, gets none of it. On macOS they are
+/// refused for an exec atom too, should that ever change: `sandbox-exec`,
+/// which started those commands before, dropped them, so none ever worked
+/// there.
 fn loads_code(name: &str) -> bool {
     name.starts_with("LD_")
         || name.starts_with("DYLD_")
         || matches!(name, "GCONV_PATH" | "GLIBC_TUNABLES")
+}
+
+/// Whether an atom of `kind` may not declare a variable that [`loads_code`]:
+/// a codex atom anywhere, an exec atom on macOS (`macos`).
+pub(crate) fn refuses_loading_code(kind: &str, macos: bool) -> bool {
+    if kind == "codex" {
+        return true;
+    }
+    macos && kind == "exec"
 }
 
 /// Whether `name`, in any case, is a variable that names a proxy or the
@@ -515,12 +527,17 @@ fn check_env(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (Str
                         ),
                     );
                 }
-                if kind == "codex" && loads_code(name) {
+                if refuses_loading_code(kind, cfg!(target_os = "macos")) && loads_code(name) {
                     return refuse(
                         &format!("/env/{name}"),
                         &format!(
-                            "`{name}` would load code into Codex's sandbox helper, which runs \
-                             outside the sandbox; a codex atom cannot declare it"
+                            "`{name}` would load code into the program that starts the \
+                             atom's commands, which runs outside the sandbox; {}",
+                            if kind == "codex" {
+                                "a codex atom cannot declare it"
+                            } else {
+                                "an exec atom cannot declare it on macOS"
+                            }
                         ),
                     );
                 }

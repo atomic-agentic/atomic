@@ -48,6 +48,16 @@ if grep -qa "ATOMIC_COMPILER_TEST_DISPATCH" "${BIN}"; then
     exit 1
 fi
 
+# Nor one that holds the path of this checkout: the build machine's layout,
+# and maybe its user's name, would ship, and two checkouts of one commit
+# would build different binaries. release.yml remaps it (RUSTFLAGS
+# --remap-path-prefix); a path that remains came from somewhere the remap
+# does not reach, such as env!("CARGO_MANIFEST_DIR") or a build script.
+if grep -qaF -- "${ROOT}/" "${BIN}"; then
+    echo "scripts/release-package.sh: ${BIN} holds the checkout's path ${ROOT}; build it as release.yml does, with the path remapped" >&2
+    exit 1
+fi
+
 VERSION="$(cd "${ROOT}" && cargo pkgid -p atomic-agentic)"
 VERSION="${VERSION##*@}"
 NAME="atomic-${VERSION}-${TARGET}"

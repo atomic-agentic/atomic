@@ -65,6 +65,12 @@ const THREAD_KEY: &str = "atomic.thread";
 /// waits under the key it names.
 const NO_WAITING_THREAD: &str = "atomic has no thread waiting under that key";
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Hold this test's start after registration, before the server can take the key.
+    static PENDING_START_INSERTED: Arc<tokio::sync::Notify>;
+}
+
 /// How long the server has to start listening.
 const START_PATIENCE: Duration = Duration::from_secs(60);
 
@@ -85,6 +91,10 @@ pub(super) const STOP_PATIENCE: Duration = Duration::from_secs(10);
 /// and its answer good, so a slow machine is given longer before the step
 /// fails, and a correct answer is not spent again.
 pub(super) const STOP_PATIENCE_ANSWERED: Duration = Duration::from_secs(60);
+
+/// How long, once a thread has shut down, atomic waits for the server to
+/// pass on the rest of its events, up to the last one it sends.
+const STOP_EVENTS_PATIENCE: Duration = Duration::from_secs(1);
 
 /// Whether the hosted server writes logs of its own: its standard-error
 /// printer, its log database and its feedback buffer. It does not: what it
@@ -493,9 +503,9 @@ fn sessions(plan: &ServerPlan<'_>) -> Sessions {
     }
     let Some(project) = plan.project else {
         return Sessions::Refused(
-            "this process started its app-server for an atom's turn, and knows no project \
-             directory for a session to work in"
-                .into(),
+            "this app-server was started knowing no project directory for a session to work \
+             in"
+            .into(),
         );
     };
     Sessions::Built(Box::new(SessionPlan {
@@ -512,15 +522,32 @@ fn sessions(plan: &ServerPlan<'_>) -> Sessions {
 
 /// The directory a session works in: the one its `thread/start` names, when
 /// that resolves to a directory inside the project, else the project's root.
-fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
-    let root = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_owned());
+/// Only a directory that is not there falls back to the root: one atomic
+/// cannot resolve for any other reason (permission denied, a loop of links)
+/// refuses the session, and so does a project root it cannot resolve.
+fn session_dir(project: &Path, asked: Option<&str>) -> anyhow::Result<PathBuf> {
+    // `scripts/controls/session-root-resolved.row` switches this off.
+    let root = std::fs::canonicalize(project)
+        .with_context(|| format!("resolve the project's root {}", project.display()))?;
     let Some(asked) = asked.map(Path::new).filter(|p| p.is_absolute()) else {
-        return root;
+        return Ok(root);
     };
-    // `scripts/controls/session-dir-in-project.row` switches this off.
-    match std::fs::canonicalize(asked) {
-        Ok(dir) if dir.starts_with(&root) && dir.is_dir() => dir,
-        _ => root,
+    let directory = std::fs::canonicalize(asked).and_then(|dir| {
+        // `scripts/controls/session-dir-in-project.row` switches this off.
+        if !dir.starts_with(&root) {
+            return Ok(None);
+        }
+        let metadata = std::fs::metadata(&dir)?;
+        Ok(metadata.is_dir().then_some(dir))
+    });
+    match directory {
+        Ok(dir) => Ok(dir.unwrap_or(root)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(root),
+        // `scripts/controls/session-dir-unresolved.row` switches this off.
+        Err(e) => Err(anyhow::Error::new(e).context(format!(
+            "resolve the session's directory {}",
+            asked.display()
+        ))),
     }
 }
 
@@ -595,7 +622,7 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
              {provider:?}"
         );
     }
-    let cwd = session_dir(&plan.project, params.cwd.as_deref());
+    let cwd = session_dir(&plan.project, params.cwd.as_deref())?;
     // `scripts/controls/session-scratch-made.row` switches this off.
     let denied: Vec<PathBuf> = make_denied(&plan.denied)?;
     #[cfg(not(windows))]
@@ -650,7 +677,7 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
     refuse_uncovered_store(Sandbox::WorkspaceWrite, &plan.guard, &writable)?;
     let temp = TurnTemp::create(&plan.guard)?;
     let mut env = BTreeMap::new();
-    if cfg!(target_os = "linux")
+    if crate::codex::walks_places_again()
         && let Some(places) = places_text(&plan.guard)?
     {
         env.insert(PLACES.to_owned(), places);
@@ -1557,6 +1584,13 @@ impl Hosted {
         let key = thread_key()?;
         // Taken by the server, or, however this ends, never to be.
         let pending = Pending::insert(Arc::clone(&self.host), key.clone(), config);
+        #[cfg(test)]
+        if PENDING_START_INSERTED
+            .try_with(|ready| ready.notify_one())
+            .is_ok()
+        {
+            std::future::pending::<()>().await;
+        }
         let answers = if attended {
             Answers::LeaveApprovals
         } else {
@@ -1685,7 +1719,7 @@ impl Drop for Pending {
         self.host
             .pending
             .lock()
-            .expect("pending threads")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key);
     }
 }
@@ -2015,11 +2049,54 @@ impl HostedThread {
     /// within `patience`.
     pub(super) async fn stop(&mut self, patience: Duration) -> anyhow::Result<()> {
         self.stopped = true;
-        match tokio::time::timeout(patience, self.thread.shutdown_and_wait()).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(anyhow::Error::new(e).context("shut down the Codex thread")),
-            Err(_) => bail!("the Codex thread did not stop within {patience:?}"),
+        let stopped = tokio::time::timeout(patience, self.thread.shutdown_and_wait()).await;
+        stopped_within(stopped, patience)
+    }
+
+    /// [`HostedThread::stop`], handing `observe` every event the thread
+    /// sends until it has stopped. A turn atomic has given up on may still
+    /// be running, and a model call it completes before the shutdown takes
+    /// is said only in these events. They are read as the shutdown runs and,
+    /// once it is done, until the server passes on the thread's last one,
+    /// for at most [`STOP_EVENTS_PATIENCE`]. A thread that did not stop has
+    /// only what it had sent by then read.
+    pub(super) async fn stop_observing(
+        &mut self,
+        patience: Duration,
+        mut observe: impl FnMut(&EventMsg),
+    ) -> anyhow::Result<()> {
+        self.stopped = true;
+        let thread = Arc::clone(&self.thread);
+        let shutdown = tokio::time::timeout(patience, thread.shutdown_and_wait());
+        tokio::pin!(shutdown);
+        let mut last = false;
+        let stopped = loop {
+            tokio::select! {
+                biased;
+                Some(event) = self.events.recv() => {
+                    observe(&event.msg);
+                    last |= matches!(event.msg, EventMsg::ShutdownComplete);
+                }
+                stopped = &mut shutdown => break stopped,
+            }
+        };
+        let stopped = stopped_within(stopped, patience);
+        if stopped.is_ok() && !last {
+            let _ = tokio::time::timeout(STOP_EVENTS_PATIENCE, async {
+                while let Some(event) = self.events.recv().await {
+                    observe(&event.msg);
+                    if matches!(event.msg, EventMsg::ShutdownComplete) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        } else {
+            while let Ok(event) = self.events.try_recv() {
+                observe(&event.msg);
+            }
         }
+        stopped
     }
 
     /// Wait until the thread is idle, as `thread/read` reports it, so the
@@ -2190,6 +2267,18 @@ impl HostedThread {
             .await
             .map(|_| ())
             .context("interrupt the Codex turn")
+    }
+}
+
+/// How a thread's shutdown, given `patience`, ended.
+fn stopped_within(
+    stopped: Result<codex_core_api::CodexResult<()>, tokio::time::error::Elapsed>,
+    patience: Duration,
+) -> anyhow::Result<()> {
+    match stopped {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context("shut down the Codex thread")),
+        Err(_) => bail!("the Codex thread did not stop within {patience:?}"),
     }
 }
 
@@ -2878,6 +2967,7 @@ mod tests {
                 &endpoint,
                 &Metering::none(),
                 &StateGuard::NoProjectState,
+                None,
                 &TurnSpec {
                     prompt: "ping".into(),
                     thread_name: Some("implement · item-42".into()),
@@ -2939,6 +3029,7 @@ mod tests {
             &endpoint_of(model),
             meter,
             &StateGuard::NoProjectState,
+            None,
             &TurnSpec {
                 prompt: prompt.into(),
                 native_tools: tools,
@@ -3014,6 +3105,81 @@ mod tests {
             assert_eq!(model.calls(), 1, "calls when atomic returned");
             tokio::time::sleep(Duration::from_secs(6)).await;
             assert_eq!(model.calls(), 1, "a call made after atomic returned");
+        });
+    }
+
+    /// A turn whose interrupt landed before its input did runs on after
+    /// atomic gives up on it. Each model call it completes before its
+    /// thread has stopped is charged: here both of its calls complete while
+    /// nothing reads the thread's events, and the turn is settled with both.
+    #[test]
+    fn a_turn_running_on_after_its_cut_off_is_charged_each_call_it_completed() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("charged-until-stopped");
+            let model = FakeModel::start(vec![
+                Reply::Tool {
+                    name: "graph_absent".into(),
+                    arguments: json!({}),
+                },
+                Reply::Text("pong".into()),
+            ])
+            .await
+            .expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("a thread's configuration");
+            let mut thread = hosted
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("a thread");
+            // The cut-off's interrupt, with no turn yet to take, then the
+            // turn's input.
+            thread.interrupt().await.expect("interrupt");
+            thread
+                .start_turn(&TurnSpec {
+                    prompt: "ping".into(),
+                    ..TurnSpec::default()
+                })
+                .await
+                .expect("start the turn");
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while model.calls() < 2 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the turn made {} calls",
+                    model.calls()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            thread
+                .await_idle(Duration::from_secs(30))
+                .await
+                .expect("the turn completes");
+            // What atomic saw of the turn before it gave up: nothing.
+            let mut progress = Progress::default();
+            stop_observing(&mut thread, &mut progress)
+                .await
+                .expect("the thread stops");
+            let both = Usage {
+                input_tokens: 2,
+                output_tokens: 2,
+            };
+            assert_eq!(
+                settled_as(&progress, (0, 0), true, true),
+                Some(Settled {
+                    outcome: Outcome::Reported(both),
+                    grown: both,
+                    totals: (2, 2, 4),
+                }),
+                "{progress:?}"
+            );
+            assert_eq!(model.calls(), 2);
         });
     }
 
@@ -3172,18 +3338,22 @@ mod tests {
             let hosted = hosted(&home, &model).await;
             let endpoint = endpoint_of(&model);
             let config = || new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0);
-            // Abandoned: polled once, as far as its first wait, then dropped.
+            // Abandon a start that has registered its config but has not sent
+            // the key to the server, regardless of how fast the server runs.
             {
+                let inserted = Arc::new(tokio::sync::Notify::new());
                 let start =
                     hosted.start_thread(config().await.expect("config"), None, None, false, &[]);
+                let start = PENDING_START_INSERTED.scope(Arc::clone(&inserted), start);
                 tokio::pin!(start);
-                let polled = futures_util::poll!(start.as_mut());
-                assert!(polled.is_pending(), "the start finished at once");
-                assert_eq!(
-                    hosted.host.pending.lock().expect("pending").len(),
-                    1,
-                    "the configuration waits while the start does"
-                );
+                tokio::select! {
+                    registered = tokio::time::timeout(START_PATIENCE, inserted.notified()) => {
+                        registered.expect("thread start did not register its configuration");
+                    }
+                    _ = &mut start => panic!("the start finished before abandonment"),
+                }
+                let waiting = hosted.host.pending.lock().expect("pending").len();
+                assert_eq!(waiting, 1, "the configuration waits while the start does");
             }
             assert!(hosted.host.pending.lock().expect("pending").is_empty());
             assert!(hosted.host.threads.lock().expect("threads").is_empty());
@@ -3204,6 +3374,38 @@ mod tests {
             );
             assert!(hosted.host.pending.lock().expect("pending").is_empty());
             assert!(hosted.host.threads.lock().expect("threads").is_empty());
+        });
+    }
+
+    /// Dropping a waiting start after another thread panicked still releases
+    /// its key. A clean-up panic here could abort an already unwinding test.
+    #[test]
+    fn abandoning_a_thread_start_removes_its_key_from_a_poisoned_map() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("poisoned-pending");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("config");
+            let pending = Pending::insert(Arc::clone(&hosted.host), "waiting".into(), config);
+            let map = &hosted.host.pending;
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = map.lock().expect("pending");
+                panic!("failed while inspecting a pending start");
+            }));
+            assert!(failure.is_err() && map.is_poisoned());
+            drop(pending);
+            assert!(
+                map.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            );
         });
     }
 
@@ -3794,8 +3996,8 @@ mod tests {
         .expect("a hosted app-server")
     }
 
-    /// A server started for an atom's turn knows no project directory, and
-    /// refuses a thread another client starts there, before it starts.
+    /// A server started knowing no project directory refuses a thread
+    /// another client starts there, before it starts.
     #[test]
     fn a_thread_another_client_starts_is_refused_where_it_cannot_be_built() {
         crate::testing::on_codex_runtime(async {
@@ -3812,8 +4014,8 @@ mod tests {
             let why = format!("{refused:#}");
             assert!(
                 why.contains(&format!(
-                    "{KEYLESS_REFUSED}: this process started its app-server for an atom's \
-                     turn, and knows no project directory for a session to work in"
+                    "{KEYLESS_REFUSED}: this app-server was started knowing no project \
+                     directory for a session to work in"
                 )),
                 "{why}"
             );
@@ -3832,6 +4034,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_session_works_inside_the_project_only() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = scratch("session-dir");
         let project = dir.join("project");
         std::fs::create_dir_all(project.join("src")).expect("a directory");
@@ -3840,7 +4043,10 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("outside"), project.join("out")).expect("a link");
         let root = std::fs::canonicalize(&project).expect("the root");
         let src = project.join("src");
-        assert_eq!(session_dir(&project, src.to_str()), root.join("src"));
+        assert_eq!(
+            session_dir(&project, src.to_str()).expect("resolved"),
+            root.join("src")
+        );
         for asked in [
             Some("src".to_owned()),
             Some(dir.join("outside").display().to_string()),
@@ -3849,8 +4055,36 @@ mod tests {
             Some(project.join("gone").display().to_string()),
             None,
         ] {
-            assert_eq!(session_dir(&project, asked.as_deref()), root, "{asked:?}");
+            assert_eq!(
+                session_dir(&project, asked.as_deref()).expect("resolved"),
+                root,
+                "{asked:?}"
+            );
         }
+        // What cannot be resolved for another reason than not being there
+        // refuses the session: a link to itself, a directory below one
+        // atomic may not search, and a project root that is gone.
+        std::os::unix::fs::symlink(project.join("loop"), project.join("loop")).expect("a link");
+        let refused = session_dir(&project, project.join("loop").to_str()).expect_err("a loop");
+        assert!(
+            format!("{refused:#}").contains("resolve the session's directory"),
+            "{refused:#}"
+        );
+        let shut = project.join("shut");
+        std::fs::create_dir_all(shut.join("in")).expect("a directory");
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).expect("mode");
+        let refused = session_dir(&project, shut.join("in").to_str());
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let refused = refused.expect_err("a directory atomic may not search");
+        assert!(
+            format!("{refused:#}").contains("Permission denied"),
+            "{refused:#}"
+        );
+        let refused = session_dir(&dir.join("no-project"), None).expect_err("no root");
+        assert!(
+            format!("{refused:#}").contains("resolve the project's root"),
+            "{refused:#}"
+        );
     }
 
     /// A session's configuration, as atomic builds it for a thread another
@@ -4386,7 +4620,7 @@ mod tests {
         (state, guard)
     }
 
-    /// The command a [`command_caller`] runs.
+    /// The command a test asks its model to run.
     #[cfg(unix)]
     const TOUCH: &str = "touch approved.txt";
 
@@ -4394,29 +4628,41 @@ mod tests {
     #[cfg(target_os = "linux")]
     const PATCH: &str = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: approved.txt\n+hi\n*** End Patch\nEOF\n";
 
-    /// A model that calls `exec_command` with `arguments`, and once it has
-    /// the command's outcome answers `Done.`.
+    /// A model that sends `call` and answers when it has the outcome.
     #[cfg(unix)]
-    async fn caller_of(arguments: Value) -> FakeModel {
+    async fn caller_of(call: Reply) -> FakeModel {
         FakeModel::respond(move |request| {
             if request.to_string().contains("function_call_output") {
                 Reply::Text("Done.".into())
             } else {
-                Reply::Tool {
-                    name: "exec_command".into(),
-                    arguments: arguments.clone(),
-                }
+                call.clone()
             }
         })
         .await
         .expect("fake model")
     }
 
-    /// A model that asks to run `cmd`, and once it has the command's outcome
-    /// answers `Done.`.
     #[cfg(unix)]
-    async fn command_caller(cmd: &'static str) -> FakeModel {
-        caller_of(json!({"cmd": cmd, "yield_time_ms": 20000})).await
+    fn command_call(arguments: Value) -> Reply {
+        Reply::Tool {
+            name: "exec_command".into(),
+            arguments,
+        }
+    }
+
+    #[cfg(unix)]
+    fn command(cmd: &str) -> Reply {
+        command_call(json!({"cmd": cmd, "yield_time_ms": 20000}))
+    }
+
+    /// Keep a followed turn open until the stock client's thread/resume
+    /// succeeds. A fast model can otherwise finish before the client attaches.
+    #[cfg(target_os = "linux")]
+    fn after_follow(state: &Path, reply: Reply) -> Reply {
+        Reply::Gated {
+            file: state.join("follower-ready"),
+            reply: Box::new(reply),
+        }
     }
 
     /// One attended turn of `prompt`, named `name`, on a thread of the
@@ -4445,6 +4691,7 @@ mod tests {
                 &endpoint,
                 &Metering::none(),
                 &guard,
+                None,
                 &spec,
                 |_| std::future::ready(None),
             )
@@ -4460,7 +4707,44 @@ mod tests {
         crate::testing::stock::wait_for(&link).await;
         let client = StockClient::attach(&link).await;
         let id = client.follow(name).await;
+        std::fs::write(state.join("follower-ready"), "").expect("release the model reply");
         (client, id)
+    }
+
+    /// Even an immediate text answer waits for the named thread's follower.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stock_client_follows_before_the_scripted_turn_finishes() {
+        crate::testing::on_codex_runtime(async {
+            let (state, guard) = project_state("follow-then-finish");
+            advertise_app_server(&state);
+            let asked = Arc::new(tokio::sync::Notify::new());
+            let requested = Arc::clone(&asked);
+            let reply = after_follow(&state, Reply::Text("Done.".into()));
+            let model = FakeModel::respond(move |_| {
+                requested.notify_one();
+                reply.clone()
+            })
+            .await
+            .expect("fake model");
+            let mut turn = attended_turn(&state, guard, &model, "check · followed");
+            tokio::time::timeout(START_PATIENCE, asked.notified())
+                .await
+                .expect("the model was never asked");
+            let follow = tokio::time::timeout(START_PATIENCE, follower(&state, "check · followed"));
+            let (_client, id) = tokio::select! {
+                followed = follow => followed.expect("the stock client did not follow the thread"),
+                _ = &mut turn => panic!("the scripted turn finished before the client followed"),
+            };
+            assert!(!id.is_empty());
+            let (answer, _) = tokio::time::timeout(START_PATIENCE, turn)
+                .await
+                .expect("the followed turn did not finish")
+                .expect("turn task")
+                .expect("the followed turn");
+            assert_eq!(answer, "Done.");
+            assert_eq!(model.calls(), 1);
+        });
     }
 
     /// The outcome of the first tool call that reached `model`.
@@ -4485,7 +4769,7 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended");
             advertise_app_server(&state);
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(after_follow(&state, command(TOUCH))).await;
             let turn = attended_turn(&state, guard, &model, "check · run-1");
             let (mut client, id) = follower(&state, "check · run-1").await;
             let approval = client
@@ -4538,7 +4822,7 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-patch");
             advertise_app_server(&state);
-            let model = command_caller(PATCH).await;
+            let model = caller_of(after_follow(&state, command(PATCH))).await;
             let turn = attended_turn(&state, guard, &model, "check · run-3");
             let (mut client, _) = follower(&state, "check · run-3").await;
             let (answer, _) = turn.await.expect("the turn's task").expect("the turn");
@@ -4565,12 +4849,15 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-escalation");
             advertise_app_server(&state);
-            let model = caller_of(json!({
-                "cmd": TOUCH,
-                "yield_time_ms": 20000,
-                "sandbox_permissions": "require_escalated",
-                "justification": "Allow it?",
-            }))
+            let model = caller_of(after_follow(
+                &state,
+                command_call(json!({
+                    "cmd": TOUCH,
+                    "yield_time_ms": 20000,
+                    "sandbox_permissions": "require_escalated",
+                    "justification": "Allow it?",
+                })),
+            ))
             .await;
             let turn = attended_turn(&state, guard, &model, "check · run-4");
             let (mut client, _) = follower(&state, "check · run-4").await;
@@ -4617,7 +4904,7 @@ mod tests {
             {
                 let (state, guard) = project_state(&format!("attended-once-{n}"));
                 advertise_app_server(&state);
-                let model = command_caller(TOUCH).await;
+                let model = caller_of(after_follow(&state, command(TOUCH))).await;
                 let name = format!("check · once-{n}");
                 let turn = attended_turn(&state, guard, &model, &name);
                 let (mut client, _) = follower(&state, &name).await;
@@ -4831,16 +5118,8 @@ mod tests {
                         ((*id).to_owned(), "exec_command".to_owned(), (*args).clone())
                     })
                     .collect();
-                let model = FakeModel::respond(move |request| {
-                    if request.to_string().contains("function_call_output") {
-                        Reply::Text("Done.".into())
-                    } else {
-                        Reply::Calls(calls.clone())
-                    }
-                })
-                .await
-                .expect("fake model");
                 let (state, guard) = project_state(&format!("attended-ids-{n}"));
+                let model = caller_of(after_follow(&state, Reply::Calls(calls))).await;
                 advertise_app_server(&state);
                 let name = format!("check · ids-{n}");
                 let turn = attended_turn(&state, guard, &model, &name);
@@ -4941,7 +5220,7 @@ mod tests {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-unanswered");
             advertise_app_server(&state);
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(command(TOUCH)).await;
             let turn = attended_turn(&state, guard, &model, "check · run-5");
             let ended = tokio::time::timeout(ATTENDED_PATIENCE * 12, turn)
                 .await
@@ -4962,7 +5241,7 @@ mod tests {
     fn an_attended_turn_on_a_server_the_link_does_not_name_is_refused() {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-unlinked");
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(command(TOUCH)).await;
             let refused = attended_turn(&state, guard, &model, "check · run-6")
                 .await
                 .expect("the turn's task")
@@ -4981,7 +5260,7 @@ mod tests {
     fn an_attended_turn_off_linux_is_refused_before_the_model_is_called() {
         crate::testing::on_codex_runtime(async {
             let (state, guard) = project_state("attended-platform");
-            let model = command_caller(TOUCH).await;
+            let model = caller_of(command(TOUCH)).await;
             let refused = attended_turn(&state, guard, &model, "check · run-7")
                 .await
                 .expect("the turn's task")
@@ -5056,6 +5335,7 @@ mod tests {
                 &endpoint_of(&model),
                 &Metering::none(),
                 &StateGuard::NoProjectState,
+                None,
                 &TurnSpec {
                     prompt: "Run it.".into(),
                     approvals: crate::typed::Approvals::Attended,

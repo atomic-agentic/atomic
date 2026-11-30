@@ -237,13 +237,16 @@ fn exec_answers_on_atomics_endpoint_and_exits_zero() {
         "on atomic's model: {:?}",
         requests.iter().map(|r| &r["model"]).collect::<Vec<_>>()
     );
+    // atomic makes the terminal client's prompt history, empty, before any
+    // thread: nothing is in it.
     let saved: Vec<_> = files(&codex_home)
         .into_iter()
         .filter(|p| {
-            let p = p.strip_prefix(&codex_home).unwrap();
-            p.starts_with("sessions")
-                || p.starts_with("archived_sessions")
-                || p.ends_with("history.jsonl")
+            let named = p.strip_prefix(&codex_home).unwrap();
+            let kept = named.starts_with("sessions")
+                || named.starts_with("archived_sessions")
+                || named.ends_with("history.jsonl");
+            kept && std::fs::metadata(p).map_or(true, |m| m.len() > 0)
         })
         .collect();
     assert_eq!(saved, Vec::<PathBuf>::new(), "no transcript is saved");
@@ -914,22 +917,63 @@ fn tool_outputs(model: &FakeModel) -> String {
 #[cfg(feature = "sandbox-tests")]
 #[test]
 fn exec_edits_a_file_in_its_working_directory() {
+    check_exec_edit(false);
+}
+
+// needs_sandbox
+#[cfg(feature = "sandbox-tests")]
+#[test]
+fn exec_collects_the_edit_output_after_the_command_yields() {
+    check_exec_edit(true);
+}
+
+#[cfg(feature = "sandbox-tests")]
+fn check_exec_edit(wait_for_poll: bool) {
     support::require_sandbox();
+    let s = Scratch::new(if wait_for_poll {
+        "edits-after-poll"
+    } else {
+        "edits"
+    });
+    let release = s.work().join("continue-edit");
+    let edit = "printf 'edited\\n' > note.txt && cat note.txt && echo wrote-it";
+    // In the delayed case only the model's first poll lets the edit proceed.
+    let command = if wait_for_poll {
+        format!("while [ ! -f continue-edit ]; do sleep 0.1; done; {edit}")
+    } else {
+        edit.to_owned()
+    };
     let rt = runtime();
     let model = rt
-        .block_on(FakeModel::start(vec![
+        .block_on(FakeModel::respond(move |request| {
+            if request.to_string().contains("Generate a concise") {
+                return Reply::Text("A title".into());
+            }
+            let output = request["input"].as_array().and_then(|items| {
+                items.iter().rev().find(|item| item["type"] == "function_call_output")
+            });
+            if let Some(output) = output {
+                let text = output["output"].as_str().expect("edit tool output");
+                if let Some(id) = text.lines().find_map(|line| line.strip_prefix("Process running with session ID ")) {
+                    if wait_for_poll {
+                        std::fs::write(&release, "").expect("release fixture edit");
+                    }
+                    return Reply::Tool {
+                        name: "write_stdin".into(),
+                        arguments: serde_json::json!({"session_id": id.parse::<i32>().expect("edit session id"), "chars": "", "yield_time_ms": 1000}),
+                    };
+                }
+                return Reply::Text(ANSWER.into());
+            }
             Reply::Tool {
                 name: "exec_command".into(),
                 arguments: serde_json::json!({
-                    "cmd": "printf 'edited\\n' > note.txt && cat note.txt && echo wrote-it",
-                    "yield_time_ms": 20000
+                    "cmd": command,
+                    "yield_time_ms": if wait_for_poll { 1 } else { 20000 }
                 }),
-            },
-            Reply::Text(ANSWER.into()),
-            Reply::Text("A title".into()),
-        ]))
+            }
+        }))
         .unwrap();
-    let s = Scratch::new("edits");
     let out = s.run(s.atomic(&model.base_url(), &["exec", "Write the note."]));
     let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
     assert_eq!(
@@ -942,11 +986,15 @@ fn exec_edits_a_file_in_its_working_directory() {
         std::fs::read_to_string(s.work().join("note.txt")).unwrap(),
         "edited\n"
     );
-    assert!(
-        tool_outputs(&model).contains("wrote-it"),
-        "{}",
-        tool_outputs(&model)
-    );
+    let outputs = tool_outputs(&model);
+    assert!(outputs.contains("wrote-it"), "{outputs}");
+    assert!(outputs.contains("Process exited with code 0"), "{outputs}");
+    if wait_for_poll {
+        assert!(
+            outputs.contains("Process running with session ID "),
+            "{outputs}"
+        );
+    }
 }
 
 /// The session's commands get Codex's core variables, the time zone and
@@ -1181,13 +1229,21 @@ fn exec_commands_cannot_reach_atomics_denied_places() {
     }
     let planted = planted.expect("the project's private directory exists");
     let outside = home.join("outside.txt");
+    // A socket where Codex keeps its app-servers', in the directory its
+    // sandbox hides: not to be looked up, nor connected to.
+    let daemon = support::codex_daemon_socket("codex-exec");
     let cmd = format!(
         "cat {ssh}; echo ssh=$?; cat {cookie}; echo cookie=$?; cat {private}; echo private=$?; \
-         echo out > {outside}; echo outside=$?; echo looked",
+         echo out > {outside}; echo outside=$?; test -e {socket}; echo daemon_seen=$?; \
+         python3 -c 'import os, socket; os.chdir(\"{dir}\"); \
+         socket.socket(socket.AF_UNIX).connect(\"{name}\")'; echo daemon_connect=$?; echo looked",
         ssh = home.join(".ssh/id_ed25519").display(),
         cookie = home.join(".mozilla/firefox/cookies.sqlite").display(),
         private = planted.display(),
         outside = outside.display(),
+        socket = daemon.path().display(),
+        dir = daemon.dir().display(),
+        name = daemon.path().file_name().unwrap().to_string_lossy(),
     );
     let rt = runtime();
     let model = rt
@@ -1212,7 +1268,14 @@ fn exec_commands_cannot_reach_atomics_denied_places() {
     for canary in ["canary-ssh-key", "canary-cookie", "canary-private"] {
         assert!(!seen.contains(canary), "{canary} reached the model: {seen}");
     }
-    for status in ["ssh=1", "cookie=1", "private=1", "outside=1"] {
+    for status in [
+        "ssh=1",
+        "cookie=1",
+        "private=1",
+        "outside=1",
+        "daemon_seen=1",
+        "daemon_connect=1",
+    ] {
         assert!(seen.contains(status), "{status} refused: {seen}");
     }
     assert!(

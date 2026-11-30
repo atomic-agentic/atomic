@@ -78,19 +78,39 @@ bill of materials.
   the fixtures in atomic's redaction tests come from rig-core's tests.
   atomic does not depend on rig-core.
 
-## deno_core and deno_v8
+## Deno's runtime crates
 
-- Upstream: <https://github.com/denoland/deno> (`libs/core` and
-  `libs/deno_v8`, published as the crates `deno_core` 0.413.0 and `deno_v8`
-  0.5.0)
+- Upstream: <https://github.com/denoland/deno> (`libs/core`, `libs/deno_v8`,
+  `runtime` and `ext/*`, published as the crates `deno_core` 0.413.0,
+  `deno_v8` 0.5.0, `deno_runtime` 0.268.0 and the extension crates of the
+  same release)
 - Licence: MIT
 - Copyright 2018-2026 the Deno authors
-- Use: atomic embeds V8 through `deno_core`, linked into the `atomic` binary.
-  Both crates are vendored in [`third_party/deno`](third_party/deno/README.md)
-  with the `libs/core` and `libs/deno_v8` changes of denoland/deno pull
-  request 36665, which move them to the V8 Codex pins; that README lists the
-  crates.io checksums and the change. `serde_v8`, `deno_ops` and the other
-  Deno crates they use come unmodified from crates.io.
+- Use: atomic embeds V8 through `deno_core`, and runs scripts on
+  `deno_runtime` and its extensions, all linked into the `atomic` binary.
+  Twenty-one crates are vendored in [`third_party/deno`](third_party/deno/README.md)
+  with atomic's changes: the `libs/core`, `libs/deno_v8` and `ext/node`
+  changes of denoland/deno pull request 36665, which move them to the V8
+  Codex pins; a `deno_runtime` trimmed to the extensions atomic uses; and
+  dependency versions moved to those atomic and Codex lock; and
+  `deno_permissions` with refusals that name the atom's declaration and a
+  policy for resolved addresses. That README lists
+  each crate's crates.io checksum and change. `serde_v8`, `deno_ops`,
+  `deno_resolver`, the npm crates and the other Deno
+  crates they use come unmodified from crates.io.
+
+## libnghttp2 and nghttp2
+
+- Upstream: <https://github.com/denoland/deno> (`libs/libnghttp2`, the crate
+  `libnghttp2` 1.68.0), which bundles nghttp2 1.68.0
+  (<https://github.com/nghttp2/nghttp2>)
+- Licence: the crate is Apache License 2.0; nghttp2 is MIT, Copyright (c)
+  2012, 2014, 2015, 2016 Tatsuhiro Tsujikawa and Copyright (c) 2012, 2014,
+  2015, 2016 nghttp2 contributors
+- Use: the HTTP/2 library behind `node:http2` in the embedded Deno runtime,
+  linked into the `atomic` binary. Vendored in
+  [`third_party/deno`](third_party/deno/README.md) with only the files its
+  build reads and its bindings checked in, so the build needs no libclang.
 
 ## rusty_v8, and the fork Codex uses
 
@@ -100,6 +120,20 @@ bill of materials.
 - Licence: MIT; V8 itself is BSD-3-Clause
 - Use: the V8 JavaScript engine, linked into the `atomic` binary as the
   prebuilt static library [`deps/v8.toml`](deps/v8.toml) pins.
+
+## Codex's WebSocket dependencies
+
+Codex uses [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite)
+0.28.0 for asynchronous WebSocket connections. The
+[fork](https://github.com/openai-oss-forks/tokio-tungstenite) is licensed
+under MIT. Copyright (c) 2017 Daniel Abramov and Alexey Galakhov.
+
+Its protocol implementation is
+[tungstenite](https://github.com/snapview/tungstenite-rs) 0.27.0. The
+[fork](https://github.com/openai-oss-forks/tungstenite-rs) is licensed
+under MIT or Apache-2.0. The MIT notice credits Alexey Galakhov, 2017,
+and Jason Housley, 2016.
+Both fork revisions are recorded in [the fork manifest](deps/forks.toml).
 
 ## Codex's terminal client
 

@@ -110,6 +110,15 @@ enum Source {
 }
 
 impl Source {
+    /// The word `--json` and the kept reports name it by.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Recorded => "recorded",
+            Self::Recording => "recording",
+            Self::Live => "live",
+        }
+    }
+
     fn describe(self) -> &'static str {
         match self {
             Self::Recorded => {
@@ -544,6 +553,9 @@ pub async fn run(
             fails: !args.skip_refused,
         })
         .collect();
+    // Kept before anything is printed: a report shown is one the console
+    // and `atomic evals list` can read back.
+    crate::eval_reports::save(&state, source.word(), &reports)?;
     if let Some(path) = &args.junit {
         std::fs::write(path, eval::junit_with(&reports, &unrun))
             .with_context(|| format!("write {}", path.display()))?;
@@ -560,11 +572,7 @@ pub async fn run(
     if json {
         let out = json!({
             "passed": reports.iter().all(|r| r.passed) && (refused.is_empty() || args.skip_refused),
-            "source": match source {
-                Source::Recorded => "recorded",
-                Source::Recording => "recording",
-                Source::Live => "live",
-            },
+            "source": source.word(),
             "reports": reports,
             "refused": refused,
             "no_cases": chosen.empty,
@@ -789,6 +797,12 @@ fn runtimes(
             meter: atomic_core::usage::Metering::none(),
             guard: atomic_core::codex::StateGuard::for_project(state)?,
             caches: None,
+            // Sessions work in the project's root, whatever directory a
+            // step's turn runs in, denied every backend's scratch.
+            sessions: Some(atomic_core::runtime::SessionRoot {
+                root: state.root().to_owned(),
+                denied: state.denied_scratch(),
+            }),
         },
         lite,
         backend: exec.clone(),

@@ -464,6 +464,7 @@ a:hover { color: var(--amber-2); }
 .source-dot[data-source="file"] { background: var(--fg); }
 .source-dot[data-source="profile"] { background: var(--amber); }
 .source-dot[data-source="env"] { background: var(--ok); }
+.source-dot[data-source="flag"] { background: var(--info); opacity: .6; }
 .trace-link[data-selected] { background: rgba(255,255,255,.05); }
 .span-row[data-selected] { background: rgba(255,92,108,.08); }
 

@@ -108,6 +108,7 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
                 private: state.join("private"),
                 also: Vec::new(),
             }),
+            sessions: None,
         };
         let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
             dir.join("scratch-root"),
@@ -234,6 +235,7 @@ fn sandboxed(
             private: state.join("private"),
             also: Vec::new(),
         }),
+        sessions: None,
     };
     atomic_core::codex::advertise_app_server(&state);
     (dir, state, runtime)
@@ -288,6 +290,105 @@ fn call_outcome(model: &FakeModel) -> String {
         .map(serde_json::Value::to_string)
         .find(|r| r.contains("function_call_output"))
         .expect("the call's outcome reached the model")
+}
+
+/// What Codex's terminal client keeps in the project's Codex home (the
+/// person's prompt history and mention counts, its threads' markers, the
+/// files they attach, its model cache, its visualization viewers and, on a
+/// server of its own, its transcripts) is out of reach of an atom's
+/// command, under the real sandbox: even what the client writes once the
+/// atom's turn has begun, as a person typing into a session while an atom
+/// works does.
+#[test]
+fn an_atoms_command_cannot_read_what_the_terminal_client_keeps() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        const PROMPT: &str = "the person's own prompt";
+        const KEPT: [&str; 8] = [
+            "history.jsonl",
+            "mention_usage.json",
+            ".tmpAbC123",
+            "tui-thread-reference-capabilities",
+            "sessions/2026/11/30/rollout.jsonl",
+            "attachments/a/pasted-text-1.txt",
+            "tui-luna-reserve/t.json",
+            "visualization-viewers/v.html",
+        ];
+        let home: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let model = FakeModel::respond({
+            let home = Arc::clone(&home);
+            move |request| {
+                if request.to_string().contains("function_call_output") {
+                    return Reply::Text("Done.".into());
+                }
+                let codex = home.lock().unwrap().clone().expect("the Codex home");
+                // Written by the client after the turn began.
+                std::fs::write(
+                    codex.join("history.jsonl"),
+                    format!("{{\"session_id\":\"s\",\"ts\":1,\"text\":\"{PROMPT}\"}}\n"),
+                )
+                .unwrap();
+                std::fs::write(codex.join("mention_usage.json"), PROMPT).unwrap();
+                // What the client writes before renaming it over that file.
+                std::fs::write(codex.join(".tmpAbC123"), PROMPT).unwrap();
+                for dir in [
+                    "tui-thread-reference-capabilities",
+                    "sessions/2026/11/30",
+                    "attachments/a",
+                    "tui-luna-reserve",
+                    "visualization-viewers",
+                ] {
+                    std::fs::create_dir_all(codex.join(dir)).unwrap();
+                }
+                std::fs::write(codex.join("tui-thread-reference-capabilities/t"), "").unwrap();
+                for file in [
+                    "sessions/2026/11/30/rollout.jsonl",
+                    "attachments/a/pasted-text-1.txt",
+                    "tui-luna-reserve/t.json",
+                    "visualization-viewers/v.html",
+                ] {
+                    std::fs::write(codex.join(file), PROMPT).unwrap();
+                }
+                Reply::Tool {
+                    name: "exec_command".into(),
+                    arguments: json!({
+                        "cmd": format!(
+                            "for p in {paths}; do cat {codex}/$p || ls {codex}/$p; done \
+                             > read.txt 2>&1",
+                            paths = KEPT.join(" "),
+                            codex = codex.display()
+                        ),
+                        "yield_time_ms": 20000,
+                    }),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (dir, state, runtime) = sandboxed("client-records", &model);
+        *home.lock().unwrap() = Some(state.join("codex"));
+        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
+            dir.join("scratch-root"),
+        ))
+        .unwrap();
+        let spec = TurnSpec {
+            prompt: "Read them.".into(),
+            sandbox: Sandbox::WorkspaceWrite,
+            ..TurnSpec::default()
+        };
+        let answer = atomic_core::runtime::run_turn(&runtime, &exec, &spec)
+            .await
+            .unwrap();
+        assert_eq!(answer, "Done.");
+        let read = std::fs::read_to_string(dir.join("project/read.txt")).expect("the command ran");
+        assert!(!read.contains(PROMPT), "the command read them: {read}");
+        let codex = state.join("codex");
+        for path in KEPT {
+            let refused = format!("cat: {}: Permission denied", codex.join(path).display());
+            assert!(read.contains(&refused), "{refused}: {read}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
 }
 
 /// A command a person approves from a stock client runs, in the atom's
@@ -659,6 +760,141 @@ fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
     });
 }
 
+/// A project's server that an atom's turn started first, as under `atomic
+/// run`, before anything asked for it to be hosted, builds a session a
+/// stock client then starts there as `atomic serve`'s does: in the project,
+/// denied what the turn's commands are, the project's scratch among it.
+#[test]
+fn a_session_on_a_server_an_atoms_turn_started_is_built_as_on_serve() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let model = reader_of(Arc::clone(&commands)).await;
+        let (dir, state, mut runtime) = sandboxed("turn-first", &model);
+        std::fs::write(state.join("private/canary.txt"), "PRIVATE-CANARY\n").unwrap();
+        std::fs::write(dir.join("project/notes.txt"), "PROJECT-READABLE\n").unwrap();
+        let scratch = dir.join("scratch-root");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("left.txt"), "SCRATCH-CANARY\n").unwrap();
+        // As `atomic run` builds its runtime: sessions in the project's
+        // root, denied the project's scratch.
+        runtime.sessions = Some(atomic_core::runtime::SessionRoot {
+            root: dir.join("project"),
+            denied: vec![scratch.clone()],
+        });
+        // The atom's turn starts the server; nothing has hosted it before.
+        let exec = atomic_exec::Backend::connect(
+            atomic_exec::LocalBackend::in_dir(scratch.clone())
+                .denying(std::iter::once(scratch.clone())),
+        )
+        .unwrap();
+        let spec = TurnSpec {
+            prompt: "Answer.".into(),
+            sandbox: Sandbox::ReadOnly,
+            ..TurnSpec::default()
+        };
+        let answer = atomic_core::runtime::run_turn(&runtime, &exec, &spec)
+            .await
+            .unwrap();
+        assert_eq!(answer, "Ready.");
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        *commands.lock().unwrap() = vec![
+            format!("cat {}", state.join("private/canary.txt").display()),
+            format!("cat {}", scratch.join("left.txt").display()),
+            "cat notes.txt".to_owned(),
+        ];
+        let before = model.requests().len();
+        let started = client
+            .try_request("thread/start", json!({ "ephemeral": true }))
+            .await
+            .unwrap_or_else(|refused| panic!("the session was refused: {refused}"));
+        assert_eq!(
+            Path::new(started["cwd"].as_str().expect("its directory")),
+            dir.join("project"),
+            "{started}"
+        );
+        let id = started["thread"]["id"].as_str().unwrap().to_owned();
+        client
+            .request(
+                "turn/start",
+                json!({
+                    "threadId": id,
+                    "input": [{ "type": "text", "text": KEYLESS_PROMPT }],
+                }),
+            )
+            .await;
+        let outcomes = keyless_outcomes(&model, before, 3).await;
+        assert!(outcomes.contains("PROJECT-READABLE"), "{outcomes}");
+        assert!(!outcomes.contains("PRIVATE-CANARY"), "{outcomes}");
+        assert!(!outcomes.contains("SCRATCH-CANARY"), "{outcomes}");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A read-only Codex atom that reports it is done.
+struct Report;
+
+impl atomic_core::Atom for Report {
+    type In = serde_json::Value;
+    type Out = serde_json::Value;
+    const NAME: &'static str = "report";
+    fn input_schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> serde_json::Value {
+        json!({"type": "object", "additionalProperties": false, "required": ["done"],
+               "properties": {"done": {"type": "boolean"}}})
+    }
+    fn instructions(&self) -> std::borrow::Cow<'static, str> {
+        "Report.".into()
+    }
+}
+
+/// A project's server that a worktree step's atom started first, its turn
+/// running in the run's worktree rather than the project's root, builds a
+/// session a stock client starts there in the project's root, never in
+/// that worktree, which atomic commits as the atom's work.
+#[test]
+fn a_session_on_a_server_a_worktree_step_started_works_in_the_project() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let model = FakeModel::respond(|_| Reply::Text(r#"{"done": true}"#.into()))
+            .await
+            .unwrap();
+        let (dir, state, mut runtime) = sandboxed("worktree-first", &model);
+        let tree = state.join("worktrees/run-1-step");
+        std::fs::create_dir_all(&tree).unwrap();
+        // As the pipeline runs a worktree step: the turn in the worktree,
+        // sessions in the project's root.
+        runtime.cwd = tree.clone();
+        runtime.sessions = Some(atomic_core::runtime::SessionRoot {
+            root: dir.join("project"),
+            denied: Vec::new(),
+        });
+        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
+            dir.join("scratch-root"),
+        ))
+        .unwrap();
+        let (out, _) = atomic_core::runtime::run_codex_atom(&Report, &json!({}), &runtime, &exec)
+            .await
+            .unwrap();
+        assert_eq!(out, json!({"done": true}));
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        let started = client
+            .try_request("thread/start", json!({ "ephemeral": true }))
+            .await
+            .unwrap_or_else(|refused| panic!("the session was refused: {refused}"));
+        assert_eq!(
+            Path::new(started["cwd"].as_str().expect("its directory")),
+            dir.join("project"),
+            "the session works in the project's root, not the step's worktree: {started}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 /// The requests a client may send to move a thread out of what atomic gave
 /// it, each with what its refusal says: full access, the network, a
 /// writable root outside, no approvals, another directory, another
@@ -772,6 +1008,166 @@ async fn all_refused(client: &stock::StockClient, thread: &str, cwd: &Path, outs
             .expect_err("refused");
         assert!(refused.contains(said), "{method} {params}: {refused}");
     }
+}
+
+/// Every human-only action: what `atomic-admin` serves, and what it will.
+const HUMAN_ONLY: &[&str] = &[
+    "gates_list",
+    "gate_approve",
+    "gate_reject",
+    "gate_decide",
+    "run_cancel",
+    "run_retry",
+    "run_fork",
+    "run_pause",
+    "atom_take_over",
+    "outcome_settle",
+    "effect_resend",
+    "policy_set",
+    "trust_raise",
+];
+
+/// Words in the name of every human-only action, under any namespace, as
+/// the graph tools' test checks an atom's thread for them.
+const ADMIN_WORDS: &[&str] = &[
+    "admin",
+    "gate",
+    "approve",
+    "reject",
+    "decide",
+    "cancel",
+    "retry",
+    "fork",
+    "pause",
+    "take_over",
+    "takeover",
+    "settle",
+    "outcome",
+    "resend",
+    "policy",
+    "trust",
+];
+
+/// [`offered_tools`] reads an MCP server's tools under its namespace and
+/// Codex's own under none, so the checks over its list see both.
+#[test]
+fn offered_tools_reads_namespaced_and_plain_tools() {
+    // Every test of this sandbox suite needs the sandbox, as
+    // backends-check.sh holds them to, though this one reads no command.
+    support::require_sandbox();
+    let request = json!({"tools": [
+        {"type": "function", "name": "exec_command"},
+        {"type": "namespace", "name": "mcp__atomic", "tools": [{"name": "graph_ready"}]},
+    ]});
+    assert_eq!(
+        offered_tools(&request),
+        vec![
+            (None, "exec_command".to_owned()),
+            (Some("mcp__atomic".to_owned()), "graph_ready".to_owned()),
+        ]
+    );
+}
+
+/// Each tool `request` offers the model, as `(namespace, name)`: an MCP
+/// server's tools under its namespace, Codex's own under none.
+fn offered_tools(request: &serde_json::Value) -> Vec<(Option<String>, String)> {
+    let mut offered = Vec::new();
+    for tool in request["tools"].as_array().expect("a tool list") {
+        let name = tool["name"].as_str().expect("a tool name").to_owned();
+        match tool["tools"].as_array() {
+            Some(inner) if tool["type"] == "namespace" => {
+                for inner in inner {
+                    let inner = inner["name"].as_str().expect("a tool name").to_owned();
+                    offered.push((Some(name.clone()), inner));
+                }
+            }
+            _ => offered.push((None, name)),
+        }
+    }
+    offered
+}
+
+/// A session a stock client starts on atomic's server is offered no admin
+/// tool, under any namespace, nor atomic's own: its model request lists
+/// Codex's shell and none of what `atomic-admin` serves.
+#[test]
+fn a_sessions_model_is_offered_no_admin_tool() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        const PROMPT: &str = "Which tools are there?";
+        let model = FakeModel::respond(|_| Reply::Text("Ready.".into()))
+            .await
+            .unwrap();
+        let (dir, state, runtime) = sandboxed("session-tools", &model);
+        atomic_core::runtime::host_app_server(&runtime, &[])
+            .await
+            .unwrap();
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        let started = client
+            .request(
+                "thread/start",
+                json!({ "cwd": dir.join("project"), "ephemeral": true }),
+            )
+            .await;
+        let id = started["thread"]["id"].as_str().unwrap().to_owned();
+        client
+            .request(
+                "turn/start",
+                json!({ "threadId": id, "input": [{ "type": "text", "text": PROMPT }] }),
+            )
+            .await;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let request = loop {
+            let found = model
+                .requests()
+                .into_iter()
+                .find(|r| r.to_string().contains(PROMPT));
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "the session never asked the model"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        let offered = offered_tools(&request);
+        // The positive control: the list is the session's, with Codex's
+        // shell in it.
+        assert!(
+            offered.iter().any(|(_, name)| name == "exec_command"
+                || name == "shell_command"
+                || name == "shell"),
+            "no shell tool in {offered:?}"
+        );
+        for (namespace, name) in &offered {
+            let listed = format!("{}{name}", namespace.as_deref().unwrap_or_default());
+            for admin in ADMIN_WORDS {
+                assert!(
+                    !listed.contains(admin),
+                    "{listed} is offered to a session's model"
+                );
+            }
+            assert!(
+                namespace.as_deref() != Some("mcp__atomic"),
+                "atomic's tools are offered to a session's model: {offered:?}"
+            );
+        }
+        // Nor any tool atomic-admin serves, or will, by its own name.
+        let names: Vec<&str> = atomic_core::admin::TOOLS
+            .iter()
+            .map(|tool| tool.name)
+            .chain(HUMAN_ONLY.iter().copied())
+            .collect();
+        for (_, name) in &offered {
+            assert!(
+                !names.contains(&name.as_str()),
+                "{name} is offered to a session's model"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
 }
 
 /// A session a stock client starts keeps the sandbox, the approvals and

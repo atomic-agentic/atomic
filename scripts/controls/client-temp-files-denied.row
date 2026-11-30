@@ -1,0 +1,1 @@
+client-temp-files-denied|crates/atomic-core/src/codex.rs|        format!("{home}/{TEMP_FILES}"),|        // CONTROL_OFF: the client temporary files stay readable|-p atomic-agentic --features sandbox-tests --test app_server_socket -- an_atoms_command_cannot_read_what_the_terminal_client_keeps

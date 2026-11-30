@@ -119,6 +119,7 @@ fn runtime(model: &FakeModel, tag: &str) -> CodexRuntime {
         artifacts: Artifacts::none(),
         meter: crate::usage::Metering::none(),
         caches: None,
+        sessions: None,
     }
 }
 
@@ -1579,6 +1580,52 @@ fn exec_declarations_are_checked_at_load() {
         let error =
             atom::load(&dir.join("atoms/x.atom.astro"), &mut Registry::new()).expect_err(problem);
         assert!(error.message.contains(problem), "{config}: {error}");
+    }
+}
+
+/// A variable the dynamic loader reads may not be declared by a codex atom
+/// anywhere, nor by an exec atom on macOS, where the program that starts its
+/// command would read it outside the sandbox should the command's
+/// environment ever reach it; an exec atom may declare one on Linux, where
+/// only the command inside the sandbox gets it.
+#[test]
+fn loader_variables_are_refused_where_they_could_load_code_outside_the_sandbox() {
+    use crate::atom::refuses_loading_code;
+    assert!(refuses_loading_code("codex", false));
+    assert!(refuses_loading_code("codex", true));
+    assert!(refuses_loading_code("exec", true));
+    assert!(!refuses_loading_code("exec", false));
+    assert!(!refuses_loading_code("lite", true));
+    let dir = scratch("exec-loader-variables");
+    std::fs::create_dir_all(dir.join("atoms")).expect("atoms");
+    std::fs::write(
+        dir.join("atoms/x.atom.astro"),
+        "---\nimport type { Props, Input, Output } from './.atomic/types/x';\n\
+         import type { AtomConfig } from './.atomic/types/authoring';\n\
+         const { input }: Props = Astro.props;\n\
+         export const config: AtomConfig<Input, Output> = { description: 'x', kind: 'exec', \
+         exec: { command: ['x'] }, env: { DYLD_INSERT_LIBRARIES: 'hook.dylib' } };\n---\n\
+         X {input.text}\n",
+    )
+    .expect("atom");
+    for role in ["input", "output"] {
+        std::fs::write(
+            dir.join(format!("atoms/x.{role}.schema.yaml")),
+            "type: object\nadditionalProperties: false\nrequired: [text]\nproperties:\n  text: {type: string}\n",
+        )
+        .expect("schema");
+    }
+    let loaded = crate::atom::load(&dir.join("atoms/x.atom.astro"), &mut Registry::new());
+    if cfg!(target_os = "macos") {
+        let error = loaded.expect_err("an exec atom's loader variable on macOS");
+        assert!(
+            error
+                .message
+                .contains("an exec atom cannot declare it on macOS"),
+            "{error}"
+        );
+    } else {
+        loaded.expect("an exec atom's loader variable on Linux");
     }
 }
 

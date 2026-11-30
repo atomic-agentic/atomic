@@ -1,0 +1,28 @@
+atomic: 1
+input: { $ref: ../atoms/triage-findings.input.schema.yaml }
+output: { $ref: ../schemas/walk-text.schema.yaml }
+steps:
+  triage:
+    atom: triage-findings.records
+    with:
+      item: input.item
+      findings: input.findings
+  pause:
+    after: [triage]
+    atom: wait-for-recovery
+    with: { text: steps.triage.output.summary }
+  browser:
+    after: [pause]
+    gate:
+      title: "'Accept the recovered summary in the browser'"
+      show: steps.pause.output
+  confirm:
+    after: [browser]
+    atom: confirm-number
+    with: { text: steps.pause.output.text }
+  terminal:
+    after: [confirm]
+    gate:
+      title: "'Confirm the result from the terminal'"
+      show: steps.confirm.output
+returns: steps.confirm.output

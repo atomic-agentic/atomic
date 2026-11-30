@@ -214,5 +214,6 @@ fn runtime(dir: &Path, model: &FakeModel) -> CodexRuntime {
         meter: Metering::none(),
         guard: atomic_core::codex::StateGuard::NoProjectState,
         caches: None,
+        sessions: None,
     }
 }

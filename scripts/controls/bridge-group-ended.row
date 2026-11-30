@@ -1,0 +1,1 @@
+bridge-group-ended|crates/atomic-core/src/network/bridge.rs|                *current = None;|                let _ = &current; // CONTROL_OFF: an ended group still counts|-p atomic-agentic-core --lib -- network::bridge::tests::once_the_commands_group_has_ended_nothing_is_passed_on

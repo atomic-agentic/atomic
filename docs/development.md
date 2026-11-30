@@ -575,6 +575,7 @@ ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m12
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m39a
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m45
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m49a
+ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m9a
 ```
 
 Each clause is written as the milestones state it, and a clause of several
@@ -617,6 +618,116 @@ clause its tests do not yet show in full is marked `pending:` with the reason,
 and the verdict names it. The Postgres and sandbox tests it lists need their
 backends, as in the test jobs, hence `ATOMIC_DEV_SANDBOX=on`.
 `scripts/acceptance-test.sh` (in CI) tests the check itself.
+
+### M9a's checks by hand
+
+Two halves of M9a's clauses need a person at a terminal, and are marked
+`pending:` in `scripts/acceptance/m9a.txt`: what a stock Codex terminal client
+shows and sends, as distinct from the protocol calls the tests make for it.
+Check them with a release build, a model endpoint atomic can reach, and Codex's
+own `codex` binary at the pinned rev (deps/codex.toml), in a project with a
+workflow whose Codex atom declares `approvals: attended` and runs a command:
+
+1. **A stock TUI follows an atom and answers its approval.** Start the run with
+   `atomic run <workflow>`, which hosts the project's app-server while it runs.
+   In a second terminal, run `codex --remote unix://<state>/app-server.sock`,
+   where `<state>` is what `atomic debug state-dir` prints. Open `/resume` and pick
+   the atom's thread, named `<step> · <run id>`: its transcript so far is shown.
+   When the command's approval appears, approve it once. The step finishes,
+   `atomic runs show <run-id>` shows it done, and what the command wrote is in
+   the atom's workspace only.
+2. **A gate approved from the terminal client resumes the workflow.** With a
+   run waiting at a gate, open bare `atomic` in the project and type
+   `!atomic gates approve <gate-id>` in its composer. The command prints the
+   approval, and the run goes past the gate.
+
+Record the date, the Codex rev and what was seen in the pull request that
+closes the milestone.
+
+### M49a by hand
+
+Two of M49a's clauses need a browser: that every console page draws with the
+network off, and that markup in a record is shown as text. This walk checks
+both in a few minutes, on Linux, with an
+atomic build on `PATH`, `python3` and a browser on the same machine. It needs
+no model.
+
+Make a project whose one workflow runs a model-free exec atom and then waits at
+a gate titled with what it was given:
+
+```sh
+mkdir -p console-check/atoms console-check/tools console-check/workflows
+cd console-check
+printf 'atomic: 1\nname: console-check\n' > atomic.yaml
+cat > atoms/echo.atom.astro <<'EOF'
+---
+export const config = {
+  description: 'Hand the note back <b>as it came</b>.',
+  kind: 'exec',
+  exec: {command: ['python3', 'tools/echo.py']},
+};
+---
+EOF
+echo '{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}' > atoms/echo.input.schema.json
+cp atoms/echo.input.schema.json atoms/echo.output.schema.json
+printf 'import json, sys\njson.dump({"text": json.load(sys.stdin)["text"]}, sys.stdout)\n' > tools/echo.py
+cat > workflows/check.workflow.yaml <<'EOF'
+atomic: 1
+input: { $ref: ../atoms/echo.input.schema.json }
+output: { $ref: ../atoms/echo.output.schema.json }
+steps:
+  echo:
+    atom: echo
+    with: { text: input.text }
+  ship:
+    after: [echo]
+    gate:
+      title: steps.echo.output.text
+      show: "{'note': steps.echo.output.text}"
+returns: steps.echo.output
+EOF
+echo '{"id":"cc-1","title":"Fix <script>alert(1)</script> in titles","description":"Body <b>bold</b>","status":"open","priority":1,"issue_type":"task","created_at":"2026-01-01T00:00:00Z"}' > items.jsonl
+atomic check                  # checked 1 Astro atoms, 1 workflows and 0 toolset operations
+atomic gates enroll           # enrolled local:<you>
+atomic graph import items.jsonl
+```
+
+In a first terminal, start a run that waits at its gate:
+
+```sh
+atomic run check --data '{"text":"<script>alert(1)</script>"}' < /dev/null
+```
+
+It prints `run <id> waits at gate <id>:ship: decide it from a terminal with …`
+and waits. Now turn the machine's network off (Wi-Fi and any cable), and in a
+second terminal, in the project, run `atomic < /dev/null`. This keeps the
+terminal client closed while standard error is still a terminal for the
+one-time console link. It prints the loopback address and the link. Open the link in the browser. In its developer tools, open the network panel and preserve the log.
+
+1. Visit each entry of the navigation in turn: Overview, Runs, Decisions, Work
+   graph, Goals, Atoms and workflows, Evals, Configuration and Timeline. On Decisions, also open Decision history.
+   All ten pages draw. Check that every request succeeded at the loopback
+   address and port atomic printed. This is the first clause.
+2. On the Overview, "Needs attention" lists `<script>alert(1)</script>` as
+   those characters. On Decisions, the gate's title and its note show the same
+   characters. On the Work graph, the ready item reads
+   `Fix <script>alert(1)</script> in titles`, and opening it shows the body
+   `Body <b>bold</b>` with its tags as characters. On Atoms and workflows, open the
+   `echo` atom. Its description reads `Hand the note back <b>as it came</b>.` with
+   its tags as characters. No alert opens at any point.
+3. Approve the gate on Decisions with a comment. The first terminal's run goes
+   on and ends. On Runs, open that run and expand "Input and output". The
+   input and output each hold `"text": "<script>alert(1)</script>"` as characters,
+   and its Timeline draws both steps. This is the second clause, for titles and outputs.
+
+Turn the network back on when done. Record the date, the atomic commit and the
+browser on the milestone's acceptance bead.
+
+### The v0.3 scenario
+
+The [operator walkthrough](../scripts/fixtures/v03-operator/README.md) combines
+the captured helper, a mid-step crash, terminal command approval and both
+human gate decisions in one recoverable workflow.
 
 ### The v0.1 scenario
 
@@ -703,8 +814,13 @@ in turn:
 | Test (1/3), Test (2/3), Test (3/3) | The workspace's tests, with Postgres and the sandbox, one shard each |
 | Crash suite | `crates/atomic/tests/crash.rs`, the shard `crash` |
 | Acceptance and backends | Builds every test, checks that the shards run each test exactly once, runs the M42a, M12, M35a, M39a and M45 acceptance checks, and runs the Postgres and sandbox suites without their backends |
-| Build, lockfile and SBOM | `cargo build`; the doctests without the test features, which must include the compile-fail doctest showing that `ExecSandbox`'s loopback method is absent without its feature; `scripts/v8-archive-test.sh`, `scripts/lock-resolves.sh`, `scripts/lock-check.sh v8-built` and `scripts/sbom.sh` |
+| Build, lockfile and SBOM | `cargo build`; the doctests without the test features, which must include the compile-fail doctest showing that `ExecSandbox`'s loopback method is absent without its feature; `scripts/v8-archive-test.sh`, `scripts/lock-resolves.sh`, `scripts/lock-check.sh v8-built`, `scripts/lock-check.sh kept-out` and `scripts/sbom.sh` |
 | Rust (ubuntu-24.04) | Passes only when every job above passes |
+
+Every pull request and merge group also runs "Check (macos-15)": Clippy over
+the whole workspace on macOS, every target, with the test features, and no
+tests. Code that only Linux builds, such as a call into a module
+`cfg(target_os = "linux")` keeps off macOS, fails it before it merges.
 
 Pushes to main also run two macOS jobs in parallel. "Clippy (macos-15)" runs
 formatting and Clippy while "Rust (macos-15)" builds and tests the workspace.
@@ -873,10 +989,12 @@ twice against a local scripted Responses endpoint. Each time, the sandboxed
 `cmd.exe` must copy a fixture file in its worktree, hash the copy and receive
 access denied when reading private Atomic state.
 
-To package a build locally:
+To package a build locally, build it as `release.yml` does, with the
+checkout's and cargo's home's paths remapped; `scripts/release-package.sh`
+refuses a binary that holds the checkout's path:
 
 ```bash
-scripts/dev.sh cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu
+scripts/dev.sh bash -c 'RUSTFLAGS="--remap-path-prefix=$PWD=/atomic --remap-path-prefix=$CARGO_HOME=/cargo" cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu'
 scripts/dev.sh python3 scripts/release-helper-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-exec-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-client-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
@@ -1038,14 +1156,20 @@ refuses an output that still holds an inline script or style, a style or
 event-handler attribute, a stylesheet `data:` URL, or any absolute URL but the
 few `console/tools/strict.mjs` lists exactly, each in its own file and with
 why nothing fetches it (XML namespace names and React's error link in the React
-DOM chunk, the icon's namespace, and a sample loopback endpoint shown as text):
-the console is served under a Content-Security-Policy without
-`'unsafe-inline'`, and contacts no outside host. CI's Console job mounts only
+DOM chunk, and the icon's namespace): the console is served under a
+Content-Security-Policy without `'unsafe-inline'`, and contacts no outside
+host. `npm test` includes `console/tests/escaping.test.mjs`, which bundles
+every screen's view with rolldown, renders each from the test fixtures with
+markup added to every string they hold, and fails when any of it comes out as
+an element, a handler or a link off the console, or when a console source
+writes HTML from a string. CI's Console job mounts only
 `console/` and `crates/atomic/assets` into the Node container, with no
 credential left in the checkout, and compares the result with git's diff
 drivers, text conversion and hooks off. It writes `crates/atomic/assets/console-manifest.json`, the
 hashes of every source and built file and the versions and licences of the
-npm packages the pages ship, which the SBOM lists, and copies those packages'
+npm packages the pages ship, which the SBOM lists (the build derives those
+packages from the modules and assets that end up in its output and fails,
+naming them, when they differ from the list in `console/tools/shipped.mjs`), and copies those packages'
 licence files to `crates/atomic/assets/console-licenses`, which release
 archives carry under `licenses/console/`. Dependencies are pinned to exact
 versions in `console/package.json` and locked in `console/package-lock.json`.

@@ -5,7 +5,8 @@
 //! a keychain item this test stores, which `security` reads back outside
 //! any sandbox, cannot be read through the keychain's services from inside
 //! one, and the keychain files under `~/Library/Keychains` cannot be read
-//! or listed.
+//! or listed. That holds for an exec command that declares a host too,
+//! whose policy has Codex's network rules.
 //!
 //! Needs Seatbelt and an unlocked default keychain, so it runs with the
 //! `sandbox-tests` feature; with the feature on, a keychain that cannot be
@@ -161,6 +162,79 @@ fn an_exec_command_cannot_reach_the_keychain() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With a declared host its command's Seatbelt policy has Codex's network
+/// rules, which let it look up the security server for TLS. atomic denies
+/// that lookup, and the item stays out of reach all the same.
+#[test]
+fn an_exec_command_with_network_cannot_reach_the_keychain() {
+    support::require_sandbox();
+    let dir = scratch("exec-network");
+    let service = format!("atomic-keychain-exec-network-{}", std::process::id());
+    let secret = format!("secret-network-{}", std::process::id());
+    let _item = Item::store(&service, &secret);
+    // The positive control: outside any sandbox the item is there to read.
+    let read = Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-a",
+            "atomic-test",
+            "-s",
+            &service,
+            "-w",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), secret);
+
+    let state = dir.join("state");
+    let sandbox = ExecSandbox::new(
+        &CodexPaths::with_helpers(
+            PathBuf::from(env!("CARGO_BIN_EXE_atomic")),
+            dir.join("no-linux-helper"),
+        ),
+        StateGuard::deny_state_dir(&state).unwrap(),
+        state.join("codex"),
+    )
+    .unwrap();
+    let command = atomic_exec::Command {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), probe(&service, &real_home())],
+        cwd: dir.join("project"),
+        writable: vec![dir.join("scratch")],
+        time_limit: std::time::Duration::from_secs(60),
+        output_limit: 64 * 1024,
+        network: vec!["example.com".into()],
+        ..Default::default()
+    };
+    // Held while it runs: its bridge and its proxy.
+    let (confined, held) = sandbox
+        .confine_held(&command, &dir.join("scratch"))
+        .unwrap();
+    assert!(held.is_some(), "a command with a host holds its bridge");
+    let profile = match confined.args.as_slice() {
+        [flag, profile, ..] if flag == "-p" => profile,
+        [launcher, flag, profile, ..]
+            if launcher == atomic_core::codex::SEATBELT_LAUNCHER_ARG && flag == "-p" =>
+        {
+            profile
+        }
+        _ => panic!("expected the Seatbelt profile after -p"),
+    };
+    assert!(
+        profile.contains("(allow network-outbound (remote ip \"localhost:"),
+        "the command has network: {profile}"
+    );
+    let done = LocalBackend::default().run(&confined).unwrap();
+    drop(held);
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&done.stdout),
+        String::from_utf8_lossy(&done.stderr)
+    );
+    assert_refused("an exec command with network", &output, &secret);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_turns_command_cannot_reach_the_keychain() {
     support::require_sandbox();
@@ -202,6 +276,7 @@ fn a_turns_command_cannot_reach_the_keychain() {
             meter: atomic_core::usage::Metering::none(),
             guard: StateGuard::deny_state_dir(&state).unwrap(),
             caches: None,
+            sessions: None,
         };
         let backend =
             atomic_exec::Backend::connect(LocalBackend::in_dir(dir.join("scratch"))).unwrap();

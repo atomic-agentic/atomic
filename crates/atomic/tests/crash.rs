@@ -483,6 +483,7 @@ fn runtimes(dir: &Path, cwd: &Path, base_url: &str) -> Arc<Runtimes> {
             artifacts: Artifacts::none(),
             meter: atomic_core::usage::Metering::none(),
             caches: None,
+            sessions: None,
         },
         lite: LiteRuntime::new(endpoint, AtomConfig::default()),
         backend: Default::default(),
@@ -935,8 +936,10 @@ async fn kill_and_recover(
             .contains(&format!("failpoint {failpoint}: killing the process"))
     {
         fail!(
-            "the first process was not killed there: it ended {}\n{}",
+            "the first process was not killed there: it ended {}\nworkflow outcome: {:?}\nreached failpoints in order: {:?}\nchild stderr:\n{}",
             first.status,
+            written_outcome(&dir),
+            first.reached,
             tail(&first.stderr)
         );
         return failed;

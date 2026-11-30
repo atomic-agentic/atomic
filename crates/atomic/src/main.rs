@@ -17,9 +17,11 @@ use std::path::{Path, PathBuf};
 mod admin;
 mod client;
 mod console;
+mod definitions;
 mod delivery;
 mod delivery_remote;
 mod engine;
+mod eval_reports;
 mod evals;
 mod failure;
 mod gates;
@@ -67,6 +69,10 @@ enum Command {
         #[arg(long)]
         profile: Option<String>,
     },
+    /// List the project's atoms and workflows, as atomic check loads them,
+    /// writing nothing: each atom's kind, file, schemas and permissions, and
+    /// each workflow's steps.
+    Definitions,
     /// Render an Astro prompt without calling a model or running scripts.
     Render(RenderArgs),
     /// Show every setting the project resolves to here; with --explain,
@@ -81,6 +87,9 @@ enum Command {
     /// Run atoms' eval cases and fail when an atom's pass rate is below its
     /// threshold; model calls are answered from cassettes unless --live.
     Eval(evals::EvalArgs),
+    /// Read back the reports `atomic eval` kept.
+    #[command(subcommand)]
+    Evals(Evals),
     /// Continue runs.
     #[command(subcommand)]
     Runs(Runs),
@@ -146,6 +155,13 @@ enum Runs {
     /// List the project's runs, the newest first: each run's workflow,
     /// status and when it started.
     List(show::ListArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum Evals {
+    /// List the eval reports kept in the project's state, the newest first:
+    /// one per atom per `atomic eval`, with its revision and pass rate.
+    List(eval_reports::ListArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -231,8 +247,17 @@ fn main() -> std::process::ExitCode {
     // On macOS any process of atomic's user, a confined command among them,
     // can read the environment atomic was started with from its argument
     // area: before anything else, atomic moves it out of there, or stops.
+    // atomic's Seatbelt launcher is not scrubbed: its environment is the
+    // places a command's list was built with, or the environment of the
+    // turn's command it starts, which that command then holds in its own
+    // area; and its argument area, which holds the command's whole Seatbelt
+    // policy, can be one the kernel will not read back to it.
     #[cfg(target_os = "macos")]
-    if let Err(e) = environment_out_of_argument_area() {
+    if std::env::args_os()
+        .nth(1)
+        .is_none_or(|first| first != atomic_core::codex::SEATBELT_LAUNCHER_ARG)
+        && let Err(e) = environment_out_of_argument_area()
+    {
         atomic_core::redact::log(format!(
             "error: keep atomic's environment from other processes: {e}"
         ));
@@ -431,7 +456,7 @@ fn real_main() -> anyhow::Result<()> {
         let ran = run(cli, paths, state).await;
         // The atomic-admin it served, if any, stops with the command.
         #[cfg(target_os = "linux")]
-        admin::stop().await;
+        admin::stop_unless_signalled().await;
         if let Err(e) = ran {
             failure::report(&failure::analyze(&e), json);
             flush_spans().await;
@@ -688,8 +713,13 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
             let path = path.or_else(|| project.map(|_| state.root().to_path_buf()));
             tokio::task::spawn_blocking(move || check_with_profile(path, profile, json)).await?
         }
+        Some(Command::Definitions) => {
+            let root = state.root().to_path_buf();
+            tokio::task::spawn_blocking(move || definitions::command(&root, json)).await?
+        }
         Some(Command::Run(args)) => runs::run(args, project, &paths, json).await,
         Some(Command::Eval(args)) => evals::run(args, project, &paths, json).await,
+        Some(Command::Evals(Evals::List(args))) => eval_reports::list(args, &state, json),
         Some(Command::Runs(Runs::Resume(args))) => runs::resume(args, project, &paths, json).await,
         Some(Command::Runs(Runs::Show(args))) => show::show(args, project, json).await,
         Some(Command::Runs(Runs::List(args))) => show::list(args, project, json).await,
@@ -1541,6 +1571,10 @@ async fn prompt(
         meter: atomic_core::usage::Metering::none(),
         guard: codex::StateGuard::for_project(state)?,
         caches: None,
+        sessions: Some(atomic_core::runtime::SessionRoot {
+            root: state.root().to_owned(),
+            denied: state.denied_scratch(),
+        }),
     };
     let spec = codex::TurnSpec {
         prompt: args.prompt.join(" "),

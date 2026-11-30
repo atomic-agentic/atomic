@@ -643,7 +643,7 @@ pub(crate) fn park_from(r: &crate::runtime::Row) -> Result<Park> {
 /// The parks recorded for run `run` of `rt`'s project, oldest first.
 pub async fn parks<R: DurableRuntime>(rt: &R, run: &str) -> Result<Vec<Park>> {
     let (run, project) = (run.to_owned(), project_param(rt.project()));
-    rt.control_transaction(move |mut tx| {
+    read(rt, move |mut tx| {
         let (run, project) = (run.clone(), project.clone());
         Box::pin(async move {
             let rows = tx
@@ -658,6 +658,23 @@ pub async fn parks<R: DurableRuntime>(rt: &R, run: &str) -> Result<Vec<Park>> {
         })
     })
     .await
+}
+
+/// Run read-only `body` on `rt`'s tables in a transaction that takes no
+/// write lock, as [`crate::gate::gates`] does: parks and their releases are
+/// read while a run, the engine or a person's command holds the lock, and
+/// a read never waits for it or fails for it.
+pub(crate) fn read<'r, R, T, F>(
+    rt: &'r R,
+    body: F,
+) -> impl std::future::Future<Output = Result<T>> + Send + 'r
+where
+    R: DurableRuntime,
+    T: Send + 'static,
+    F: for<'t, 'c> Fn(Tx<'t, 'c>) -> crate::runtime::TxFuture<'t, T> + Send + Sync + 'static,
+{
+    // `scripts/controls/parks-take-no-lock.row` switches this off.
+    rt.read_transaction(body)
 }
 
 /// Decide whether `candidate` may be published. Reviewers attach here as
