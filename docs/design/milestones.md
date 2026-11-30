@@ -1517,6 +1517,32 @@ linked into it; no Deno executable is downloaded or called.
   log or the model's context.
 - An atom that names a credential the manifest does not define fails to load.
 
+### M52a
+
+The v0.3 portion covers embedded scripts on Linux and macOS, package preparation,
+and retries. Named credentials, lifecycle scripts, permission auditing and
+`--effects preview` belong to later phases.
+
+**Acceptance:**
+
+- An exec atom runs its script on the embedded runtime through both the local
+  and process runners without an installed Deno executable.
+- A script reaches its declared host and reports an undeclared host by name.
+- A script reads declared environment variables and sees undeclared ones as unset.
+- Atomic redacts secrets in script diagnostics before publishing them.
+- An import missing from the frozen lockfile fails the run.
+- Locking refuses a release younger than `minimum_dependency_age`, and loading
+  refuses an import outside `allow_packages`.
+- An offline archive installs the locked packages without fetching and preserves
+  the lockfile. An archive with mismatching contents installs nothing.
+- A run missing a locked package names `atomic runtimes install --from` and
+  sends no request to the registry, including when run by a server.
+- The manifest refuses `runtime.deno.binary`, `install_scripts` and
+  `audit_permissions` by name.
+- A retried create-only write returns its earlier result and replaces nothing.
+- Evals refuse exec atoms that declare external writes, and rendering an atom
+  runs no exec script.
+
 ## M53: Retrieval (RAG)
 
 **Delivers:** an `embed` capability in the model layer (hosted providers, local
