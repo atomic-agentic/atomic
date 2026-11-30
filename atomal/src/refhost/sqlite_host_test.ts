@@ -387,7 +387,7 @@ Deno.test("negotiation, missing and duplicate journals, and closure return contr
       "protocol",
       `Expected host protocol ${HOST_PROTOCOL}, received ${HOST_PROTOCOL + 1}`,
     );
-    await rejects(() => host.ledger(journal), "unavailable", "ledger is unavailable on the reference host");
+    assertEquals(await host.ledger(journal), []);
     await rejects(
       () => host.claim({ journal: "absent", worker, ttlMs: 100 }),
       "not-found",
