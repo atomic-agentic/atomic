@@ -235,17 +235,24 @@ address space. They are not aggregate quotas for the command's process tree.
 macOS refuses an `RLIMIT_DATA` below the size of a process's whole address
 map, so there the process that waits on the command holds `data_bytes`
 instead (`crates/atomic-exec/src/process.rs`, `mod memory`). About every ten
-milliseconds it finds the command's processes, the command itself, its
-process group's members, each process found before that is still the same
-process, and their descendants, and reads the physical footprint of each. It
-stops the command when one process is over the limit, or when one cannot be
-listed, identified or read, and reports why on the command's stderr. So a
-process the command starts in a runner's group, or one that leaves its group,
-is held too once a reading has found it. When the watch ends, every process
-it found that is still running is killed. As on Linux, the limit applies to
-each process on its own. A process can exceed it briefly between two
-readings, and one whose parent ended before any reading found it, as a double
-fork can make between two readings, is not found.
+milliseconds it finds the command's processes, the command itself, the
+members of its process group (for a runner's command, of the runner's group,
+which the runner leads and which holds that one command; never the runner
+itself), each process found before that is still the same process, and their
+descendants, and reads the physical footprint of each. A process is known by
+the unique identifier macOS gives it, which no later process shares and which
+it gives for any user's process, and a listed process counts only while
+macOS still says it is a child of the parent, or a member of the group, it
+was listed under. It stops the command when one process is over the limit,
+or when one cannot be listed, identified or read, and reports why on the
+command's stderr; it finds the rest first, and keeps one it cannot identify
+among them. So a process the command starts, one that leaves its group
+included, is held too once a reading has found it. When the watch ends,
+every process it found that is still running and not known to be another
+process now is killed. As on Linux, the limit applies to each process on
+its own. A process can exceed it briefly between two readings, and one
+outside the command's group whose parent ended before any reading found it,
+as a double fork and `setsid` can make between two readings, is not found.
 The fields are optional and default to no OS limit; a caller that requires
 these bounds must set them. Non-Unix backends refuse a command that sets either
 field. The command's existing wall time and output limits still apply.
