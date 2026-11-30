@@ -13,6 +13,7 @@
 import { createElement } from "react";
 import {
   type AppendRequest,
+  type EffectTool,
   type EntryKind,
   type Host,
   HostError,
@@ -21,6 +22,7 @@ import {
 } from "../src/host.ts";
 import { encodeKey } from "../src/keys.ts";
 import { openReferenceHost } from "../src/refhost/sqlite_host.ts";
+import { openFakeSink } from "../src/refhost/testing/fake_sink.ts";
 import { createDeliverer } from "../src/renderer/delivery.ts";
 import { openRoot } from "../src/renderer/root.ts";
 
@@ -38,6 +40,23 @@ export interface WorkerArgs {
   tickMs?: number;
   /** A named kill point: the worker SIGKILLs itself at the first matching append. */
   kill?: KillPoint;
+  /** Fake effect tools backed by a delivery log shared across workers. */
+  tools?: FakeToolArgs[];
+  /** Signal this worker at the first hit on a named effect point in the host. */
+  failpoint?: EffectFailpoint;
+}
+
+interface FakeToolArgs {
+  name: string;
+  path: string;
+  dedupesById: boolean;
+  /** Keep the outcome in flight after the sink has recorded the delivery. */
+  delayAfterSendMs?: number;
+}
+
+interface EffectFailpoint {
+  name: "effect:after-intent" | "effect:after-send";
+  action: "kill" | "stop";
 }
 
 /**
@@ -79,9 +98,10 @@ export type WorkerEvent =
   | { event: "issue"; issue: Json }
   | { event: "settled"; seq: number; output: Json }
   | { event: "closed"; status: "done" | "failed" }
-  | { event: "lost"; reason: string }
+  | { event: "lost"; reason: string; code?: HostError["code"] }
   | { event: "already-closed" }
-  | { event: "killing"; at: KillPoint };
+  | { event: "killing"; at: KillPoint }
+  | { event: "effect-failpoint"; at: EffectFailpoint };
 
 function emit(event: WorkerEvent): void {
   Deno.stdout.writeSync(new TextEncoder().encode(`${JSON.stringify(event)}\n`));
@@ -90,7 +110,40 @@ function emit(event: WorkerEvent): void {
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 async function main(args: WorkerArgs): Promise<number> {
-  const host = openReferenceHost({ path: args.db });
+  const sinks: ReturnType<typeof openFakeSink>[] = [];
+  try {
+    const tools = args.tools?.map(({ name, path, dedupesById, delayAfterSendMs }) => {
+      const sink = openFakeSink(path, { name, dedupesById });
+      sinks.push(sink);
+      if (delayAfterSendMs === undefined) return sink;
+      return {
+        ...sink,
+        async send(...sendArgs: Parameters<typeof sink.send>) {
+          const value = await sink.send(...sendArgs);
+          await sleep(delayAfterSendMs);
+          return value;
+        },
+      };
+    });
+    return await render(args, tools);
+  } finally {
+    for (const sink of sinks) sink.close();
+  }
+}
+
+async function render(args: WorkerArgs, tools: EffectTool[] | undefined): Promise<number> {
+  const point = args.failpoint;
+  let hit = false;
+  const host = openReferenceHost({
+    path: args.db,
+    tools,
+    failpoint(name) {
+      if (name !== point?.name || hit) return;
+      hit = true;
+      emit({ event: "effect-failpoint", at: point });
+      Deno.kill(Deno.pid, point.action === "kill" ? "SIGKILL" : "SIGSTOP");
+    },
+  });
   const tickMs = args.tickMs ?? 20;
   let stopped = false;
   const ticking = (async () => {
@@ -138,6 +191,7 @@ async function main(args: WorkerArgs): Promise<number> {
 
     // Heartbeat until the root settles; a refused heartbeat means another holder took over.
     let lost: string | undefined;
+    let lostCode: HostError["code"] | undefined;
     const beating = (async () => {
       while (!stopped && lost === undefined) {
         await sleep(Math.max(10, Math.floor(args.ttlMs / 3)));
@@ -146,6 +200,7 @@ async function main(args: WorkerArgs): Promise<number> {
           await host.heartbeat({ journal: args.journal, epoch, ttlMs: args.ttlMs });
         } catch (error) {
           lost = error instanceof Error ? error.message : String(error);
+          if (point && error instanceof HostError) lostCode = error.code;
         }
       }
     })();
@@ -155,13 +210,13 @@ async function main(args: WorkerArgs): Promise<number> {
     for (;;) {
       const done = await Promise.race([settled, sleep(25).then(() => undefined)]);
       if (lost !== undefined) {
-        emit({ event: "lost", reason: lost });
+        emit({ event: "lost", reason: lost, code: lostCode });
         return 3;
       }
       if (root.store.errors.length > 0) {
         const error = root.store.errors[0];
         if (error instanceof HostError && error.code === "stale-epoch") {
-          emit({ event: "lost", reason: error.message });
+          emit({ event: "lost", reason: error.message, code: point && error.code });
           return 3;
         }
         throw error;
@@ -184,6 +239,10 @@ async function main(args: WorkerArgs): Promise<number> {
         return 0;
       }
     }
+  } catch (error) {
+    if (!point || !(error instanceof HostError) || error.code !== "stale-epoch") throw error;
+    emit({ event: "lost", reason: error.message, code: error.code });
+    return 3;
   } finally {
     stopped = true;
     await ticking.catch(() => {});
