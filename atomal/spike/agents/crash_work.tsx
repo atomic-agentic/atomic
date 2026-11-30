@@ -2,12 +2,13 @@ import { type ReactNode, useLayoutEffect } from "react";
 import type { ErrorPayload, Json } from "../../src/host.ts";
 import { Advance } from "../../src/renderer/advance.tsx";
 import { Parallel, Sequence } from "../../src/renderer/containers.tsx";
-import { Prompt, Result } from "../../src/renderer/elements.tsx";
+import { Effect, Prompt, Result } from "../../src/renderer/elements.tsx";
 import { step } from "../../src/renderer/reads.ts";
 import { currentScope } from "../../src/renderer/runtime.ts";
 import { Scope } from "../../src/renderer/scope.tsx";
 import { useAgentState } from "../../src/renderer/state.ts";
 import { encodeKey } from "../../src/keys.ts";
+import { crashEffectTool } from "./crash_effect.tsx";
 
 export type Observation =
   | { kind: "compute"; key: string; value: number }
@@ -77,7 +78,7 @@ function Finish({ total, timing }: { total: number; timing: Timing }): ReactNode
 }
 
 function View({ output, auditPath, observe }: {
-  output: typeof expectedOutput;
+  output: Json;
   auditPath?: string;
   observe?: () => void;
 }): ReactNode {
@@ -142,6 +143,30 @@ export function CrashWork({ observe, ...timing }: Timing & { observe?: () => voi
         </Scope>
       )}
       {total > 0 && <View output={{ ...state, total }} auditPath={timing.auditPath} observe={observe} />}
+    </>
+  );
+}
+
+export const effectResultValue = 5;
+
+export function CrashEffectCallback({ auditPath }: { auditPath?: string }): ReactNode {
+  const [result, setResult] = useAgentState<number>("result", 0);
+  return (
+    <>
+      <Effect
+        name="send"
+        tool={crashEffectTool}
+        input={effectResultValue}
+        onResult={(outcome) => {
+          if (outcome.status !== "done" || typeof outcome.value !== "number") {
+            throw new Error("Expected a completed effect with a numeric result");
+          }
+          const value = outcome.value;
+          record(auditPath, { kind: "callback", name: "result" });
+          setResult((previous) => previous + value);
+        }}
+      />
+      {result > 0 && <View output={{ result }} auditPath={auditPath} />}
     </>
   );
 }

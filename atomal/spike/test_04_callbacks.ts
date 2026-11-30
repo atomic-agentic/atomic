@@ -3,11 +3,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { EntryKind, FoldResult } from "../src/host.ts";
 import { encodeKey } from "../src/keys.ts";
 import { stateKey } from "../src/renderer/runtime.ts";
-import { expectedOutput, observations } from "./agents/crash_work.tsx";
+import { openFakeSink } from "../src/refhost/testing/fake_sink.ts";
+import { crashEffectTool } from "./agents/crash_effect.tsx";
+import { effectResultValue, expectedOutput, observations } from "./agents/crash_work.tsx";
 import { settledOutput, spike, startWorker, tempDb } from "./harness.ts";
 import type { KillPoint } from "./renderer_worker.ts";
 
-const agent = new URL("./agents/crash_work.tsx", import.meta.url).href + "#CrashWork";
+const agents = new URL("./agents/crash_work.tsx", import.meta.url).href;
 const journal = "callbacks";
 const ttlMs = 500;
 
@@ -16,6 +18,7 @@ const cases = [
   { title: "container child onDone", key: "series/load/$settle", kind: "settle", name: "child" },
   { title: "onError", key: "batch/broken/$error", kind: "error", name: "error" },
   { title: "<Advance>", key: "$advance#start", kind: "read", name: "advance" },
+  { title: "effect onResult", key: "send", kind: "outcome", name: "result" },
 ] as const;
 
 function entriesAt(fold: FoldResult, key: string, kind: EntryKind) {
@@ -26,17 +29,23 @@ for (const { title, key, kind, name } of cases) {
   for (const when of ["before", "after"] as const) {
     spike(4, `${title} takes effect once when SIGKILL lands ${when} its delivery append`, async () => {
       const db = await tempDb();
+      const effect = kind === "outcome";
+      const expected = effect ? { result: effectResultValue } : expectedOutput;
+      const tool = { name: crashEffectTool.name, path: `${db.dir}/sink.sqlite`, dedupesById: false };
+      let sink: ReturnType<typeof openFakeSink> | undefined;
       try {
-        await db.host.createBead({ journal, effects: {} });
+        if (effect) sink = openFakeSink(tool.path, tool);
+        await db.host.createBead({ journal, effects: effect ? { [tool.name]: { max: 1 } } : {} });
 
-        async function run(workerName: string, kill: KillPoint) {
+        const run = async (workerName: string, kill: KillPoint) => {
           const auditPath = `${db.dir}/${workerName}.ndjson`;
           await Deno.writeTextFile(auditPath, "");
           const worker = startWorker({
             db: db.path,
             journal,
             worker: workerName,
-            agent,
+            agent: `${agents}#${effect ? "CrashEffectCallback" : "CrashWork"}`,
+            tools: effect ? [tool] : undefined,
             props: { auditPath },
             ttlMs,
             kill,
@@ -55,7 +64,7 @@ for (const { title, key, kind, name } of cases) {
             clock.abort();
             await worker.kill();
           }
-        }
+        };
 
         const address = `${journal}/${key}`;
         const firstPoint = { when, kind: "delivery", keyPrefix: address } as const;
@@ -68,6 +77,7 @@ for (const { title, key, kind, name } of cases) {
         const sources = entriesAt(before, address, kind);
         assertEquals(sources.length, 1, address);
         const [source] = sources;
+        if (sink !== undefined) assertEquals(sink.total(), 1, "the outcome followed a single sink send");
         assertEquals(entriesAt(before, address, "delivery").length, when === "before" ? 0 : 1);
 
         // Leave the root settlement on disk with the journal still open so the third holder can render.
@@ -85,7 +95,7 @@ for (const { title, key, kind, name } of cases) {
         const rootSettlements = entriesAt(resumed, rootKey, "settle");
         assertEquals(rootSettlements.length, 1);
         const [settled] = rootSettlements;
-        assertEquals(settled.payload, { status: "done", output: expectedOutput });
+        assertEquals(settled.payload, { status: "done", output: expected });
         assert(settled.epoch > before.epoch, "the second worker must settle under a reclaimed epoch");
         assertEquals(entriesAt(resumed, address, kind), [source]);
 
@@ -96,7 +106,10 @@ for (const { title, key, kind, name } of cases) {
         assert(delivery.seq > source.seq, "the callback must answer the earlier source entry");
         assertEquals(delivery.epoch, when === "before" ? resumed.epoch : before.epoch);
         assertEquals<unknown>(delivery.payload, {
-          sets: [{ key: stateKey([{ name: journal }], name), value: expectedOutput[name] }],
+          sets: [{
+            key: stateKey([{ name: journal }], name),
+            value: effect ? effectResultValue : expectedOutput[name],
+          }],
         });
         assertEquals(resumed.entries.filter((entry) => entry.kind === "state"), []);
 
@@ -112,10 +125,10 @@ for (const { title, key, kind, name } of cases) {
           "third worker must fold the journal",
         );
         assert(third.worker.events.some(({ event }) => event === "rendered"));
-        assertEquals(settledOutput(third.worker), expectedOutput);
+        assertEquals(settledOutput(third.worker), expected);
         assert(third.log.length > 0, "third worker must observe the recovered tree");
         for (const observation of third.log) {
-          assertEquals(observation, { kind: "view", output: expectedOutput });
+          assertEquals(observation, { kind: "view", output: expected });
         }
         assertEquals((await db.host.fold({ journal })).entries, resumed.entries);
         assertEquals(
@@ -124,13 +137,14 @@ for (const { title, key, kind, name } of cases) {
           "the recovering worker must finish without a host refusal",
         );
         assertEquals(third.worker.events.at(-1), { event: "closed", status: "done" });
+        if (sink !== undefined) assertEquals(sink.total(), 1, "recovery never repeats the sink send");
       } finally {
-        await db.close();
+        try {
+          sink?.close();
+        } finally {
+          await db.close();
+        }
       }
     });
   }
 }
-
-spike(4, "onResult takes effect once across crashes and re-renders", async () => {}, {
-  blocked: "not written yet: the renderer worker can now register effect tools (WorkerArgs.tools)",
-});
