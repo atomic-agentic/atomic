@@ -26,8 +26,8 @@ the declarative atoms (M11a).
 - Exactly one JSON value goes in on standard input and exactly one comes back on
   standard output; diagnostics belong on standard error. A non-zero exit fails
   the attempt, and the runner checks both values against their schemas.
-- When a runtime is declared, `exec.script` names a file for it in place of a
-  command, and atomic assembles the command line (M52).
+- In v0.3, `exec.script` names a script file and atomic assembles the command
+  line for its embedded Deno runtime (M52a).
 - A script that runs for a long time is a step of its own, with a timeout, a
   heartbeat to keep the run's lease alive, and a clean kill when cancelled.
 
@@ -134,37 +134,25 @@ the embedded runtime from what the atom declares:
 | --- | --- |
 | `network.allow` | Net permission for exactly those hosts, reached through the sandbox's proxy |
 | `env` | The entire environment the code gets; env permission for those names plus `HOME`, pointed at scratch; any other variable reads as unset |
-| `runtime.deno.sys` | The machine facts code may read, the OS release for example |
+| Machine information | v0.3 grants no system-information access. Atom-level `runtime.deno.sys` is planned for v0.7 |
 | Project, inputs and the package cache | Read permission |
 | Scratch workspace | Write permission |
 | Always | No prompts, a frozen lockfile with packages read from atomic's cache only, no modules loaded from a URL, no subprocesses, no native code |
 
-Code therefore begins with nothing. It reaches no host, sees only its declared
-variables and no machine facts, reads only the project and its inputs, writes
-only to scratch, runs no install scripts, and imports only exact versions
-present in the lockfile. A refused permission is an error naming the host or
-variable involved. These requirements are what atomic asks of a runtime for
-atom code: network rules per host, no package install scripts, and a lockfile
-enforced when code runs rather than only at install time.
+A script can read its project, inputs and package cache and can write to
+scratch. Undeclared environment variables read as unset. A network request
+to an undeclared host fails with an error naming the host. Linux and macOS
+also apply the exec backend's OS sandbox.
 
-Under `runtime.deno` a manifest can narrow things further: how old a release
-must be before it can be locked (one day unless changed), which packages may
-run install scripts (none unless named), an `allow_packages` list that is the
-complete set of packages atom code may import, and `audit_permissions`, which
-writes every permission actually used into the step's trace. Managed
-requirements may tighten each setting and restrict which hosts and facts atoms
-may declare. Nothing at any layer can allow subprocesses or native code. See
+In v0.3, the manifest's `runtime.deno` settings select the lockfile, minimum
+dependency age (one day by default) and allowed direct packages.
+`atomic runtimes lock` resolves the script imports under those rules and
+writes the lockfile for review. `atomic check` checks direct npm imports
+and re-exports in the script's entry file against the allowed packages.
+At execution time the runtime checks the frozen lockfile and refuses a
+missing pin. Package install scripts never run. The manifest refuses
+`install_scripts` and `audit_permissions` in v0.3. See
 [settings for atom code](../reference/manifest.md#settings-for-atom-code).
-
-The OS sandbox (Landlock on Linux, Seatbelt on macOS) stays in force; Deno's
-permissions sit inside it as a second layer. What the second layer adds is that
-authority is written down once, in the atom, and the same declaration also
-drives the policy lock and the risk view.
-
-`atomic runtimes lock` finds every package that atom code imports, applies the
-manifest's age and package rules, and writes `deno.lock` for review and commit.
-`atomic check` rejects an import missing from the lockfile and tells the author
-to run that command.
 
 ## Reads before the turn, writes in their own step
 
@@ -183,14 +171,11 @@ repetition. The S3 example writes with create-only semantics and, if the object
 exists, compares checksums, so a repeated step recognises its own earlier write
 and never overwrites some other object.
 
-Nothing that writes runs in a dry run. `atomic eval`, `atomic render` and
-`--effects preview` execute `read-only` code and skip anything that declares a
-write. An eval of an atom that writes is refused and points at `atomic test`; a
-preview notes that the step would have run, together with its input. Code gets
-tested as code: The project's tests are to run under `atomic test` (v0.7), on
-the embedded runtime, and to open connections to the local machine and
-nowhere else. See [test
-code as code](../guides/testing-and-evals.md#test-code-as-code).
+`atomic render` shows the rendered atom and never starts its exec command
+or script. `atomic eval` refuses an atom that could write unless its
+invocation is being skipped. The staged `--effects preview` mode is planned
+for v0.5. A project's code tests under `atomic test` are planned for v0.7.
+See [test code as code](../guides/testing-and-evals.md#test-code-as-code).
 
 ## Named credentials
 

@@ -128,7 +128,7 @@ A script gets nothing it is not given. It may read the project, the inputs it
 is given and the npm package cache, write only its scratch directory (its
 `HOME` and `TMPDIR`), and read the variables its atom declares in `env`, with
 `TMPDIR`, the effect variables and, when it is given files, `ATOMIC_INPUTS`
-and `ATOMIC_OUTPUTS`; reading any other variable fails, naming it. It cannot
+and `ATOMIC_OUTPUTS`. An undeclared variable reads as unset. It cannot
 start a process, load native code, start a worker or prompt, and it imports
 only from the project and from `deno.lock`'s packages in the cache, with
 nothing downloaded and no module loaded from a URL.
