@@ -43,7 +43,7 @@ you work on them.
 | Timeline | `/timeline/`, `/timeline/?run=<id>` | See a run's steps and turns on a time axis from their recorded start and finish, each execution's start, and what a recovered execution reused, from the project's own records |
 
 The islands are `Runs`, `Decisions`, `Work` and `Build` in
-`src/components/react/`, which read the API through `Polled.tsx`;
+`src/components/react/` (`Build` reads the API through `Polled.tsx`);
 `src/lib/definitions-view.ts`, `evals-view.ts` and `config-view.ts` turn what
 the API answers into the Build screens' facts (their tests read
 `tests/fixtures/definitions.json`, `evals.json` and `config.json`); `src/lib/runs-view.ts` turns what the API answers
@@ -52,10 +52,11 @@ Work graph's and Goals' counts and states (its tests read
 `tests/fixtures/graph.json` and `goals.json`),
 and recovery points, and `tests/fixtures/run.json` holds a run in the
 shape `atomic runs show --json` prints.
-Each island's screens are views exported beside it, drawn from the records
-they are given, so `tests/escaping.test.mjs` can render every one of them
-from the fixtures with markup in each string and show that none of it comes
-out as markup (`tests/escaping/pages.tsx` lists the views).
+The screens of `Runs`, `Decisions` and `Build` are views exported beside
+them, drawn from the records they are given, so `tests/escaping.test.mjs` can
+render each from the fixtures with markup in every string and show that none
+of it comes out as markup (`tests/escaping/pages.tsx` lists the views); the
+Work graph and Goals screens are not split out that way yet.
 `src/lib/session.ts` keeps the tab's page key and asks the API with it;
 `src/lib/decision-view.ts` turns what the API answers into the Decisions
 screen's queue and history, and `tests/fixtures/decisions.json` holds records

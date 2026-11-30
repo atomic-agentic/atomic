@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // What a run, a model, an author or a command wrote is shown as text on every
-// console screen: every record's text is given markup, each screen's view is
+// console screen but the Work graph and Goals, whose views are not split out
+// yet: every record's text is given markup, each screen's view is
 // rendered, and none of that markup comes out as markup. The views are
 // bundled with rolldown, the console's own build tool, for Node to import.
 import assert from 'node:assert/strict';
@@ -39,8 +40,6 @@ async function records() {
     decisions: await fixture('decisions.json'),
     run,
     runs: [{ run: run.run, workflow: run.workflow, status: run.status, error: run.error, layout: run.layout, executor: run.executor, started_at: run.attempts[0]?.started_at ?? null }],
-    graph: await fixture('graph.json'),
-    goals: await fixture('goals.json'),
     definitions: await fixture('definitions.json'),
     evals: await fixture('evals.json'),
     config: await fixture('config.json'),
