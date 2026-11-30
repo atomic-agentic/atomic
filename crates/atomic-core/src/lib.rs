@@ -42,6 +42,7 @@ pub mod network;
 pub mod project;
 pub mod redact;
 pub mod render;
+pub mod renderer_child;
 pub mod runtime;
 pub mod signin;
 pub mod spans;
