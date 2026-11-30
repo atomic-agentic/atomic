@@ -25,7 +25,7 @@
 //!   commands ([`crate::codex::StateGuard::for_project`]): atomic's private
 //!   state, its credential store and context keys, the person's own atomic
 //!   configuration, another atomic home's state, and the places that hold
-//!   credentials and browser profiles ([`crate::codex::HOME_SECRETS`] and
+//!   credentials and browser profiles ([`crate::codex::home_secret_places`] and
 //!   the variables that move them). The Codex home is readable and never
 //!   writable.
 //! - **No network**, local sockets included.

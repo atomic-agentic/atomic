@@ -1,0 +1,1 @@
+kerberos-default-cache|crates/atomic-core/src/codex.rs|        out.push(PathBuf::from(format!("/tmp/krb5cc_{uid}")));|        let _ = uid; // CONTROL_OFF|-p atomic-agentic-core --lib -- codex::tests::the_kerberos_caches_that_are_files_are_denied

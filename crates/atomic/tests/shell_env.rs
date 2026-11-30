@@ -1038,6 +1038,48 @@ fn the_helpers_link_is_out_of_every_commands_reach() {
     });
 }
 
+// Developer tools' credentials, git's own configuration and the Kerberos
+// credential cache KRB5CCNAME names are denied to an atom's commands, each
+// read refused.
+#[test]
+fn an_atoms_shell_cannot_read_tool_credentials_git_configuration_or_a_kerberos_cache() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let dir = std::env::temp_dir().join(format!("atomic-tool-secrets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let mut files = support::plant_places(&home, support::TOOL_SECRET_PLACES);
+        files.extend(support::plant_places(&home, support::GIT_CONFIG_PLACES));
+        let cache = dir.join("kerberos/krb5cc_atom");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, "canary-place kerberos\n").unwrap();
+        files.push(cache.clone());
+        let reads: String = files
+            .iter()
+            .map(|file| format!("cat '{}'; echo \"status=$?\";", file.display()))
+            .collect();
+        let named = format!("FILE:{}", cache.display());
+        let printed = look_once(
+            &dir,
+            &home,
+            &format!("{reads} echo looked"),
+            &[("KRB5CCNAME", &named)],
+        )
+        .await;
+        assert!(printed.contains("looked"), "the command ran: {printed}");
+        assert!(
+            !printed.contains("canary-place"),
+            "a denied place was read: {printed}"
+        );
+        assert_eq!(
+            printed.matches("status=1").count(),
+            files.len(),
+            "each read was refused: {printed}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 #[test]
 fn a_secret_kept_behind_a_link_stays_denied_and_commands_still_run() {
     support::require_sandbox();

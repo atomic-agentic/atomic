@@ -289,7 +289,7 @@ pub struct PrivateState {
     /// store, another atomic home's state, the person's own configuration,
     /// which can name a store with its password or an endpoint with its
     /// credential, and the well-known places in the home directory that
-    /// hold credentials ([`HOME_SECRETS`]). A path that does not exist when
+    /// hold credentials ([`home_secret_places`]). A path that does not exist when
     /// a command starts has nothing to deny, and is never created; one made
     /// while the command runs is denied to the commands that start after.
     /// Links among them are followed when the list is made, not later.
@@ -418,6 +418,47 @@ pub const HOME_SECRETS: &[&str] = &[
     "AppData/Roaming/Mozilla",
 ];
 
+/// Where developer tools keep a sign-in, a token or a key, on Linux and
+/// macOS alike: GitHub Copilot's, the Gemini CLI's, hub's, Yarn's, pip's
+/// (which may name an index with its password), Bundler's, doctl's,
+/// Wrangler's, Ollama's key and the 1Password CLI's. Denied with
+/// [`HOME_SECRETS`] (see [`home_secret_places`]).
+pub const TOOL_SECRETS: &[&str] = &[
+    ".config/github-copilot",
+    ".gemini/oauth_creds.json",
+    ".config/hub",
+    ".yarnrc.yml",
+    ".config/pip/pip.conf",
+    ".pip/pip.conf",
+    "Library/Application Support/pip/pip.conf",
+    ".bundle/config",
+    ".config/doctl",
+    "Library/Application Support/doctl",
+    ".wrangler",
+    ".config/.wrangler",
+    "Library/Preferences/.wrangler",
+    ".ollama/id_ed25519",
+    ".config/op",
+    ".op",
+];
+
+/// git's own configuration in the home directory, which can hold a
+/// credential helper's setting, a token in a URL rewrite or an `http`
+/// header. Denied whole rather than handed on cleaned: atomic makes its own
+/// commits outside the sandbox, and a command's git runs on without it, as
+/// git does with a global configuration it may not read.
+pub const GIT_CONFIG: &[&str] = &[".gitconfig", ".config/git/config"];
+
+/// Every place under a home directory that is denied: [`HOME_SECRETS`],
+/// [`TOOL_SECRETS`] and [`GIT_CONFIG`].
+pub fn home_secret_places() -> impl Iterator<Item = &'static str> {
+    HOME_SECRETS
+        .iter()
+        .chain(TOOL_SECRETS)
+        .chain(GIT_CONFIG)
+        .copied()
+}
+
 /// Variables that move a credential file or directory elsewhere, each with
 /// what of the place it names is denied: `""` for the place itself.
 const MOVED_SECRETS: &[(&str, &[&str])] = &[
@@ -447,6 +488,94 @@ const MOVED_SECRETS: &[(&str, &[&str])] = &[
     // `scripts/controls/systemd-credentials-var.row` switches this off.
     ("CREDENTIALS_DIRECTORY", &[""]),
 ];
+
+/// Variables that move one of [`TOOL_SECRETS`] or [`GIT_CONFIG`] elsewhere,
+/// with what in the place they name is denied (all of it for `""`).
+const MOVED_TOOL_SECRETS: &[(&str, &[&str])] = &[
+    ("PIP_CONFIG_FILE", &[""]),
+    ("HUB_CONFIG", &[""]),
+    ("BUNDLE_USER_CONFIG", &[""]),
+    ("OP_CONFIG_DIR", &[""]),
+    ("GIT_CONFIG_GLOBAL", &[""]),
+];
+
+/// The Kerberos credential caches that are files: the one `KRB5CCNAME`
+/// names (`FILE:<path>` or a bare path; `DIR:<dir>` and `DIR::<file>` name
+/// a collection, denied whole), and MIT Kerberos's default,
+/// `/tmp/krb5cc_<uid>`, whatever the variable says. A cache of another type
+/// (`KEYRING:`, `KCM:`, `API:`, `MEMORY:`) is no file and names nothing to
+/// deny. A relative path is resolved against atomic's working directory, as
+/// the library resolves it; when that is unknown, nothing runs.
+#[allow(unsafe_code)]
+fn kerberos_caches(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    here: &dyn Fn() -> std::io::Result<PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid only reads this process's user id.
+        let uid = unsafe { libc::getuid() };
+        out.push(PathBuf::from(format!("/tmp/krb5cc_{uid}")));
+    }
+    let Some(value) = env("KRB5CCNAME").filter(|v| !v.is_empty()) else {
+        return Ok(out);
+    };
+    let value = utf8_cache_name(value)?;
+    let (kind, rest) = match value.split_once(':') {
+        Some((kind, rest)) if !kind.contains('/') => (kind, rest),
+        _ => ("FILE", value.as_str()),
+    };
+    let place = match kind {
+        "FILE" => PathBuf::from(rest),
+        "DIR" => match rest.strip_prefix(':') {
+            // One cache of a collection: the collection is its directory.
+            Some(file) => match Path::new(file).parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
+                _ => PathBuf::from(file),
+            },
+            None => PathBuf::from(rest),
+        },
+        _ => return Ok(out),
+    };
+    // `FILE:` with no path names nothing.
+    if place.as_os_str().is_empty() {
+        return Ok(out);
+    }
+    let place = relative_to_working_directory(place, here)?;
+    out.push(place);
+    Ok(out)
+}
+
+/// `KRB5CCNAME`'s value as text, refused when it is not UTF-8: the
+/// library reads it as text, so a lossy reading could deny another place.
+fn utf8_cache_name(value: std::ffi::OsString) -> Result<String, String> {
+    value.into_string().map_err(|_| {
+        "KRB5CCNAME is not UTF-8, so the Kerberos credential cache it names could not be \
+         denied to atoms' commands"
+            .to_owned()
+    })
+}
+
+/// `place`, a Kerberos cache `KRB5CCNAME` names, as an absolute path: a
+/// relative one joined to the working directory, and refused when that is
+/// unknown.
+fn relative_to_working_directory(
+    place: PathBuf,
+    here: &dyn Fn() -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, String> {
+    if place.is_absolute() {
+        return Ok(place);
+    }
+    let dir = here().map_err(|e| {
+        format!(
+            "KRB5CCNAME names the Kerberos credential cache {} relative to the working \
+             directory, which is unknown ({e}), so it could not be denied to atoms' commands",
+            place.display()
+        )
+    })?;
+    Ok(dir.join(place))
+}
 
 /// Variables that move a credential file or directory elsewhere and are
 /// read as their tools read them, `~` and, for botocore, `$VAR` expanded,
@@ -1246,7 +1375,7 @@ pub fn real_homes(
 }
 
 /// Every credential place denied to atoms' commands, as `env` reads the
-/// variables: [`HOME_SECRETS`] under each of [`real_homes`], those under
+/// variables: [`home_secret_places`] under each of [`real_homes`], those under
 /// `.config/`, `.local/share/` and `.cache/` where the XDG variables move
 /// them too, and what the variables that move a credential name.
 pub fn home_secrets(
@@ -1257,7 +1386,7 @@ pub fn home_secrets(
     let mut out = Vec::new();
     let homes = real_homes(env, passwd)?;
     for home in &homes {
-        out.extend(HOME_SECRETS.iter().map(|p| home.join(p)));
+        out.extend(home_secret_places().map(|p| home.join(p)));
     }
     for (prefix, variable) in [
         (".config/", "XDG_CONFIG_HOME"),
@@ -1266,14 +1395,13 @@ pub fn home_secrets(
     ] {
         if let Some(moved) = absolute(variable) {
             out.extend(
-                HOME_SECRETS
-                    .iter()
+                home_secret_places()
                     .filter_map(|p| p.strip_prefix(prefix))
                     .map(|rest| moved.join(rest)),
             );
         }
     }
-    for (variable, inside) in MOVED_SECRETS {
+    for (variable, inside) in MOVED_SECRETS.iter().chain(MOVED_TOOL_SECRETS) {
         if let Some(place) = absolute(variable) {
             out.extend(inside.iter().map(|p| {
                 if p.is_empty() {
@@ -1284,6 +1412,7 @@ pub fn home_secrets(
             }));
         }
     }
+    out.extend(kerberos_caches(env, &std::env::current_dir)?);
     // KUBECONFIG names a list of files.
     if let Some(list) = env("KUBECONFIG") {
         out.extend(std::env::split_paths(&list).filter(|p| p.is_absolute()));
@@ -6982,6 +7111,165 @@ mod tests {
             !denied.contains(&std::fs::canonicalize(dir.join("kept")).expect("real")),
             "only the file the link names: {denied:?}"
         );
+    }
+
+    // Developer tools' credentials and git's own configuration, under every
+    // home, where XDG_CONFIG_HOME moves those under `.config/`, and where
+    // their tools' variables move them.
+    #[test]
+    fn tool_credentials_and_git_configuration_are_denied_wherever_they_are() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        let secrets = home_secrets(
+            &env(&[
+                ("HOME", "/home/dev"),
+                ("XDG_CONFIG_HOME", "/cfg"),
+                ("PIP_CONFIG_FILE", "/pip/pip.conf"),
+                ("HUB_CONFIG", "/hub/hub"),
+                ("BUNDLE_USER_CONFIG", "/bundle/config"),
+                ("OP_CONFIG_DIR", "/op"),
+                ("GIT_CONFIG_GLOBAL", "/git/global"),
+            ]),
+            None,
+        )
+        .expect("homes");
+        for path in [
+            "/home/dev/.config/github-copilot",
+            "/home/dev/.gemini/oauth_creds.json",
+            "/home/dev/.config/hub",
+            "/home/dev/.yarnrc.yml",
+            "/home/dev/.config/pip/pip.conf",
+            "/home/dev/.pip/pip.conf",
+            "/home/dev/Library/Application Support/pip/pip.conf",
+            "/home/dev/.bundle/config",
+            "/home/dev/.config/doctl",
+            "/home/dev/Library/Application Support/doctl",
+            "/home/dev/.wrangler",
+            "/home/dev/.config/.wrangler",
+            "/home/dev/Library/Preferences/.wrangler",
+            "/home/dev/.ollama/id_ed25519",
+            "/home/dev/.config/op",
+            "/home/dev/.op",
+            "/cfg/github-copilot",
+            "/cfg/hub",
+            "/cfg/pip/pip.conf",
+            "/cfg/doctl",
+            "/cfg/.wrangler",
+            "/cfg/op",
+            "/pip/pip.conf",
+            "/hub/hub",
+            "/bundle/config",
+            "/op",
+        ] {
+            assert!(
+                secrets.contains(&PathBuf::from(path)),
+                "{path} is not among the denied places"
+            );
+        }
+        for path in [
+            "/home/dev/.gitconfig",
+            "/home/dev/.config/git/config",
+            "/cfg/git/config",
+            "/git/global",
+        ] {
+            assert!(
+                secrets.contains(&PathBuf::from(path)),
+                "{path} is not among the denied places"
+            );
+        }
+    }
+
+    // The Kerberos credential caches that are files: the one KRB5CCNAME
+    // names, as a file, a collection or one cache of a collection, and the
+    // default; a cache of another type names no file; a relative one is
+    // resolved against the working directory, and refused when that is
+    // unknown.
+    #[test]
+    fn the_kerberos_caches_that_are_files_are_denied() {
+        let here = || Ok(PathBuf::from("/work"));
+        let lost = || Err(std::io::Error::other("gone"));
+        let caches = |value: &'static str| {
+            kerberos_caches(
+                &move |name: &str| (name == "KRB5CCNAME").then(|| value.into()),
+                &here,
+            )
+            .expect("caches")
+        };
+        // SAFETY: getuid only reads this process's user id.
+        #[allow(unsafe_code)]
+        let default = PathBuf::from(format!("/tmp/krb5cc_{}", unsafe { libc::getuid() }));
+        assert_eq!(caches(""), std::slice::from_ref(&default));
+        for (value, place) in [
+            ("FILE:/k/cache", "/k/cache"),
+            ("/k/bare", "/k/bare"),
+            ("DIR:/k/collection", "/k/collection"),
+            ("DIR::/k/collection/tktabc", "/k/collection"),
+            ("FILE:relative/cache", "/work/relative/cache"),
+        ] {
+            assert_eq!(
+                caches(value),
+                [default.clone(), PathBuf::from(place)],
+                "{value}"
+            );
+        }
+        for value in [
+            "KEYRING:persistent:1000",
+            "KCM:",
+            "API:abc",
+            "MEMORY:x",
+            "FILE:",
+        ] {
+            assert_eq!(caches(value), std::slice::from_ref(&default), "{value}");
+        }
+        let refused = kerberos_caches(
+            &|name: &str| (name == "KRB5CCNAME").then(|| "FILE:relative".into()),
+            &lost,
+        );
+        assert_eq!(
+            refused,
+            Err(
+                "KRB5CCNAME names the Kerberos credential cache relative relative to the working \
+                 directory, which is unknown (gone), so it could not be denied to atoms' commands"
+                    .to_owned()
+            )
+        );
+        // A name that is not UTF-8 cannot be read as the library reads it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let odd = kerberos_caches(
+                &|name: &str| {
+                    (name == "KRB5CCNAME")
+                        .then(|| std::ffi::OsString::from_vec(b"FILE:/k/\xff".to_vec()))
+                },
+                &here,
+            );
+            assert_eq!(
+                odd,
+                Err(
+                    "KRB5CCNAME is not UTF-8, so the Kerberos credential cache it names could not \
+                     be denied to atoms' commands"
+                        .to_owned()
+                )
+            );
+        }
+        // And home_secrets denies them.
+        let secrets = home_secrets(
+            &|name: &str| match name {
+                "HOME" => Some("/home/dev".into()),
+                "KRB5CCNAME" => Some("FILE:/k/named".into()),
+                _ => None,
+            },
+            None,
+        )
+        .expect("homes");
+        assert!(secrets.contains(&PathBuf::from("/k/named")), "{secrets:?}");
+        assert!(secrets.contains(&default), "{secrets:?}");
     }
 
     #[test]

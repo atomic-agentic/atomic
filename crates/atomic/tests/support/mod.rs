@@ -97,6 +97,52 @@ pub fn plant(command: &mut Command, file: &std::path::Path) -> Vec<std::os::fd::
     ]
 }
 
+/// Developer tools' credential places among the denied places in the home
+/// directory, each with whether it is a directory: tests plant them from
+/// this list rather than from atomic's own, so one atomic leaves out is
+/// read.
+#[allow(dead_code)]
+pub const TOOL_SECRET_PLACES: &[(&str, bool)] = &[
+    (".config/github-copilot", true),
+    (".gemini/oauth_creds.json", false),
+    (".config/hub", false),
+    (".yarnrc.yml", false),
+    (".config/pip/pip.conf", false),
+    (".pip/pip.conf", false),
+    ("Library/Application Support/pip/pip.conf", false),
+    (".bundle/config", false),
+    (".config/doctl", true),
+    ("Library/Application Support/doctl", true),
+    (".wrangler", true),
+    (".config/.wrangler", true),
+    ("Library/Preferences/.wrangler", true),
+    (".ollama/id_ed25519", false),
+    (".config/op", true),
+    (".op", true),
+];
+
+/// git's configuration in the home directory, denied too, as
+/// [`TOOL_SECRET_PLACES`] lists it.
+#[allow(dead_code)]
+pub const GIT_CONFIG_PLACES: &[(&str, bool)] =
+    &[(".gitconfig", false), (".config/git/config", false)];
+
+/// Plant a canary naming each of `places` under `home`, in the file or, for
+/// a directory, in a file inside it, and return the files.
+#[allow(dead_code)]
+pub fn plant_places(home: &std::path::Path, places: &[(&str, bool)]) -> Vec<std::path::PathBuf> {
+    places
+        .iter()
+        .map(|(path, dir)| {
+            let at = home.join(path);
+            let file = if *dir { at.join("secret") } else { at };
+            std::fs::create_dir_all(file.parent().expect("a parent")).expect("directories");
+            std::fs::write(&file, format!("canary-place {path}\n")).expect("canary");
+            file
+        })
+        .collect()
+}
+
 /// The browsers' profile and cache directories among
 /// [`atomic_core::codex::HOME_SECRETS`]: a browser keeps every site's
 /// cookies, the console's session among them, and pages it cached, there.
