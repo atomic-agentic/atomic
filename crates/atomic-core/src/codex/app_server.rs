@@ -4557,7 +4557,7 @@ mod tests {
 
     /// Keep a followed turn open until the stock client's thread/resume
     /// succeeds. A fast model can otherwise finish before the client attaches.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn after_follow(state: &Path, reply: Reply) -> Reply {
         Reply::Gated {
             file: state.join("follower-ready"),
@@ -4611,7 +4611,7 @@ mod tests {
     }
 
     /// Even an immediate text answer waits for the named thread's follower.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_stock_client_follows_before_the_scripted_turn_finishes() {
         crate::testing::on_codex_runtime(async {
