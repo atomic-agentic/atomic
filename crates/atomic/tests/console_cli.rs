@@ -1564,6 +1564,16 @@ impl Browser {
             key,
             csrf,
         };
+        // Until it is exchanged, the key the address carried reads the
+        // session and exchanges itself, and nothing else.
+        for path in ["/api/v0/gates", "/api/v0/parks", "/api/v0/config"] {
+            let unrotated = browser.get(path, &[]);
+            assert_eq!(
+                unrotated.status, 401,
+                "{path} answered a key not yet exchanged"
+            );
+            assert_eq!(error_kind(&unrotated), "console.no_session", "{path}");
+        }
         let [origin, site, csrf] = browser.own_page();
         let rotated = browser.post(
             "/api/v0/session/key",
@@ -1590,6 +1600,7 @@ impl Browser {
         );
         browser.key = fresh;
         assert_eq!(browser.get("/api/v0/session", &[]).status, 200);
+        assert_eq!(browser.get("/api/v0/gates", &[]).status, 200);
         browser
     }
 

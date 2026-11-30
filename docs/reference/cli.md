@@ -542,7 +542,10 @@ out of the address bar (`history.replaceState`). The browser has already
 recorded the address, key and all, in its history, which `replaceState` does
 not change on disk or in a synced history; so the page at once exchanges that
 key for a new one, `POST /api/v0/session/key` (with the session's CSRF token,
-as every write), and the recorded key opens nothing from then on. The page
+as every write), and the recorded key opens nothing from then on. Until that
+exchange, the key the address carried reads `GET /api/v0/session` and makes
+the exchange, and every other request with it gets 401; the page tries the
+exchange again before its next request if it failed. The page
 sends its key, in `X-Atomic-Key`, with every request to the API, and to no
 other address. So the
 session lasts in that tab, and in a tab duplicated from it, but a new tab

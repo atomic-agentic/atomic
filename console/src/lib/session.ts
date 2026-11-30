@@ -12,6 +12,8 @@
 // address, and the recorded one opens nothing from then on.
 
 const STORED = 'atomic.console.key';
+/** Set once the key the link's address carried has been exchanged. */
+const ROTATED = 'atomic.console.key.rotated';
 const KEY_HEADER = 'X-Atomic-Key';
 const CSRF_HEADER = 'X-Atomic-Csrf';
 
@@ -26,35 +28,50 @@ export function ownApiPath(path: string): boolean {
   return /^\/api\/v0\/[A-Za-z0-9._~%/?=&+-]*$/.test(path) && !path.startsWith('//');
 }
 
-function store(key: string): void {
+function store(key: string, rotated: boolean): void {
   try {
     window.sessionStorage.setItem(STORED, key);
+    if (rotated) window.sessionStorage.setItem(ROTATED, 'yes');
+    else window.sessionStorage.removeItem(ROTATED);
   } catch {
     // Storage refused: the page has no key, and the API answers it nothing.
   }
 }
 
-let adopted: Promise<void> | null = null;
+function isRotated(): boolean {
+  try {
+    return window.sessionStorage.getItem(ROTATED) === 'yes';
+  } catch {
+    return false;
+  }
+}
+
+let rotating: Promise<void> | null = null;
 
 /**
  * Move a page key the address carries into session storage, take it out of
- * the address bar, and exchange it at once for a new one, so the key the
- * browser recorded with the address opens nothing. Every request to the API
- * waits for this first. Without storage, nothing is kept.
+ * the address bar, and exchange it for a new one, so the key the browser
+ * recorded with the address opens nothing. Until that exchange succeeds the
+ * API answers only the session itself and the exchange, so every request
+ * waits for it and, if it failed, tries it again first. Without storage,
+ * nothing is kept.
  */
 export function adoptKey(): Promise<void> {
-  if (adopted) return adopted;
-  const key = keyFromFragment(window.location.hash);
-  if (key === null) {
-    adopted = Promise.resolve();
-    return adopted;
+  const fromAddress = keyFromFragment(window.location.hash);
+  if (fromAddress !== null) {
+    store(fromAddress, false);
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
   }
-  store(key);
-  window.history.replaceState(null, '', window.location.pathname + window.location.search);
-  adopted = rotate(key).catch(() => {
-    // The old key still holds until it is exchanged; the next page asks again.
-  });
-  return adopted;
+  const key = storedKey();
+  if (key === null || isRotated()) return Promise.resolve();
+  if (rotating === null) {
+    rotating = rotate(key)
+      .catch(() => {})
+      .finally(() => {
+        rotating = null;
+      });
+  }
+  return rotating;
 }
 
 /** Exchange the page key `key` for a new one, and keep that. */
@@ -64,7 +81,7 @@ async function rotate(key: string): Promise<void> {
   if (session.status !== 200 || typeof csrf !== 'string') return;
   const rotated = await send('/api/v0/session/key', key, { body: {}, csrf });
   const fresh = (rotated.body as { key?: unknown } | null)?.key;
-  if (rotated.status === 200 && typeof fresh === 'string' && /^[0-9a-f]{64}$/.test(fresh)) store(fresh);
+  if (rotated.status === 200 && typeof fresh === 'string' && /^[0-9a-f]{64}$/.test(fresh)) store(fresh, true);
 }
 
 function storedKey(): string | null {
