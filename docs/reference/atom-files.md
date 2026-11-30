@@ -765,21 +765,34 @@ export const config: AtomConfig<Input, Output> = {
 - **`workflow_start`** names the workflows the turn may start. Calling it
   with one of them and an input that fits that workflow's input schema starts
   nothing yet: it answers with the run's id, `<run>+start.<step>.<attempt>.<n>`,
-  and the run starts once the step's result is accepted, after its review and
-  any repair round, at most eight per attempt. A repeated or recovered step
-  starts nothing twice; an attempt that is sent back or fails, and a run that
-  stops before its step is accepted, start nothing. The started run's input is
-  `external` data, as every workflow's input is, and each model call it makes
-  is charged to the run that started it as well as to its own budget, so it
-  cannot spend more than that run has left; when that run has nothing left,
-  the started run parks. The listed workflows are pinned with the run when it
-  starts. `atomic check` refuses a listed workflow the project does not have;
-  a run is refused when a listed workflow's own atoms list workflows to start
-  (a started run cannot start runs at this version), and so is a graph run
-  whose atoms list workflows to start.
+  and the run starts once the step's result is accepted and published, after
+  its review and any repair round, at most eight per attempt. The same
+  workflow and input asked again in one attempt, as a turn repairing its
+  output may ask, is the start already recorded, under the same id. A
+  repeated or recovered step starts nothing twice; an attempt that is sent
+  back or fails, and a run that stops before its step is accepted, start
+  nothing. Each start is checked again, against the step's own atom's list
+  and the workflow's input schema, when it is read back to start. A started
+  run starts when its step is published, so before any later step of the
+  run that started it, a gate included: a later gate does not hold it back.
+  atomic cannot cancel a run yet, so what cancelling the starting run would
+  do to the runs it started is not settled. The started run's input is `external` data, as
+  every workflow's input is. Its model calls and its exec atoms' command time
+  are charged to the run that started it as well as to its own budget, so it
+  cannot spend more than that run has left of its tokens, time and dollars;
+  when that run has nothing left, the started run parks. The listed
+  workflows are pinned with the run when it starts. `atomic check` refuses a
+  listed workflow the project does not have. A run is refused when a listed
+  workflow's own atoms list workflows to start (a started run cannot start
+  runs at this version), when an atom that lists workflows to start reviews
+  a step (as its reviewer, a panel member, its self-review or its controls
+  proof), since a review's result is never published, and when it is a graph
+  run whose atoms list workflows to start.
 - **`workflow_status`** reads where the turn's own run, or a run it started,
-  is: `running`, `not started`, `succeeded`, `failed` with its error, or
-  `stopped`. Any other run's id is refused.
+  is: `running`, `not started`, `succeeded`, `failed` with its error
+  (redacted, and at most 2,000 characters), or `stopped`. Any other run's id
+  is refused, and so is another project's run on a store several projects
+  share.
 - **Refused when the atom loads**, naming the entry: a name that is not one
   of these (a human-only action of `atomic-admin`, such as `gate_approve`,
   is named as such), a name listed twice, `workflow_start` without its

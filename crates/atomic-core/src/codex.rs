@@ -173,11 +173,19 @@ pub fn declared_tools(
         .collect();
     // `scripts/controls/atom-tools-all-given.row` switches this off.
     if !missing.is_empty() {
-        return Err(format!(
-            "`{atom}` declares the atomic tools {}, which this step is not given: atomic gives \
-             its graph tools only to a codex step that claims a graph item in its own worktree",
-            missing.join(", ")
-        ));
+        let why: Vec<String> = missing
+            .iter()
+            .map(|name| {
+                let given = if name.starts_with("workflow_") {
+                    "atomic gives its workflow tools only to the steps of a workflow run"
+                } else {
+                    "atomic gives its graph tools only to a codex step that claims a graph item \
+                     in its own worktree"
+                };
+                format!("`{name}`, which this step is not given: {given}")
+            })
+            .collect();
+        return Err(format!("`{atom}` declares {}", why.join("; and ")));
     }
     // With no host, every declared name was missing, and refused above.
     Ok(host.map(|host| Arc::new(DeclaredTools { host, names }) as Arc<dyn NativeToolHost>))
@@ -6469,9 +6477,29 @@ mod tests {
     #[test]
     fn a_declared_tool_the_step_is_not_given_is_refused() {
         let host = Some(Arc::new(Named(&["graph_show"])) as Arc<dyn NativeToolHost>);
-        let expected = "`fix-item` declares the atomic tools graph_create, which this step is not \
-                        given: atomic gives its graph tools only to a codex step that claims a \
-                        graph item in its own worktree";
+        let expected = "`fix-item` declares `graph_create`, which this step is not given: \
+                        atomic gives its graph tools only to a codex step that claims a graph \
+                        item in its own worktree";
+        // Each missing tool is named, with why its kind is not given.
+        assert_eq!(
+            declared_tools(
+                "ask",
+                Some(vec![
+                    "graph_show".into(),
+                    "workflow_status".into(),
+                    "graph_list".into()
+                ]),
+                host.clone()
+            )
+            .err()
+            .as_deref(),
+            Some(
+                "`ask` declares `workflow_status`, which this step is not given: atomic gives \
+                 its workflow tools only to the steps of a workflow run; and `graph_list`, \
+                 which this step is not given: atomic gives its graph tools only to a codex \
+                 step that claims a graph item in its own worktree"
+            )
+        );
         for host in [host, None] {
             let declared = if host.is_some() {
                 vec!["graph_show".into(), "graph_create".into()]

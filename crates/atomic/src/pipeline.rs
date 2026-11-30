@@ -562,8 +562,11 @@ pub struct Pipeline {
 /// `workflow_start`, recorded in its candidate's `metadata` as
 /// `workflow_starts`, each under the id the tool gave it, as a child of this
 /// run, charged to this run's caps `caps` as well as its own. The tool
-/// checked each against the workflows this run pinned and their input
-/// schemas; a start whose workflow is not pinned fails the run.
+/// checked each start; each is checked again here, since what a checkpoint
+/// holds is read back from the store: its id must be one of this step's
+/// (`<run>+start.<step>.`), its workflow one the step's own atom lists and
+/// this run pinned, and its input must fit that workflow's input schema.
+/// Any start that does not fails the run, and none after it starts.
 async fn start_workflows<C: WorkflowContext>(
     ctx: &C,
     pipeline: &Pipeline,
@@ -576,13 +579,52 @@ async fn start_workflows<C: WorkflowContext>(
     };
     let starts: Vec<StartIntent> = serde_json::from_value(starts.clone())
         .map_err(|error| failed(format!("step `{step}`: its workflow starts: {error}")))?;
+    let listed = pipeline
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            Step::Atom(s) if s.id == step => pipeline.atoms.get(&s.atom),
+            _ => None,
+        })
+        .map(Atom::startable_workflows)
+        .unwrap_or_default();
+    let own = format!(
+        "{}{}{step}.",
+        ctx.workflow_id(),
+        crate::workflow_tools::STARTED
+    );
     for start in starts {
+        // `scripts/controls/workflow-start-recheck-id.row` switches this off.
+        if !start.id.starts_with(&own) {
+            return Err(failed(format!(
+                "step `{step}` recorded a start under the id {}, which is not one of its own",
+                start.id
+            )));
+        }
+        // `scripts/controls/workflow-start-recheck-listed.row` switches this off.
+        if !listed.contains(&start.workflow) {
+            return Err(failed(format!(
+                "step `{step}` recorded a start of `{}`, which its atom does not list",
+                start.workflow
+            )));
+        }
         let pinned = pipeline.startable.get(&start.workflow).ok_or_else(|| {
             failed(format!(
                 "step `{step}` asked to start `{}`, which this run did not pin",
                 start.workflow
             ))
         })?;
+        let validator = jsonschema::validator_for(&pinned.input)
+            .map_err(|error| failed(format!("`{}`'s input schema: {error}", start.workflow)))?;
+        // `scripts/controls/workflow-start-recheck-input.row` switches this off.
+        if let Some(error) = validator.iter_errors(&start.input).next() {
+            return Err(failed(format!(
+                "step `{step}` recorded a start of `{}` whose input does not fit its input \
+                 schema: {error} at {}",
+                start.workflow,
+                error.instance_path()
+            )));
+        }
         ctx.start_child_as::<_, Value>(
             STARTED_PIPELINE,
             &start.id,
@@ -603,7 +645,8 @@ async fn start_workflows<C: WorkflowContext>(
 }
 
 /// Who started a run with `workflow_start`: the run, and its run budget's
-/// caps, which the started run's model calls are charged to as well.
+/// caps, which the started run's model calls and command time are charged
+/// to as well.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StartedBy {
     /// The starting run.
@@ -625,9 +668,12 @@ pub struct StartedRun {
 
 /// Pin, into `pipeline`, every workflow its atoms list under
 /// `tools.atomic`'s `workflow_start`, prepared from `workflows` (by name)
-/// with `prepare_one`. Refused: a listed workflow `workflows` does not
-/// have, or one whose own atoms list workflows to start, which a started
-/// run may not do at this version of atomic.
+/// with `prepare_one`. Refused: an atom that lists workflows to start and
+/// reviews a step (as its reviewer, a panel member, its self-review or its
+/// controls proof), since only a step's own published result starts
+/// anything; a listed workflow `workflows` does not have; or one whose own
+/// atoms list workflows to start, which a started run may not do at this
+/// version of atomic.
 pub fn pin_startable(
     pipeline: &mut Pipeline,
     mut prepare_one: impl FnMut(&str) -> std::result::Result<Option<Pipeline>, PrepareError>,
@@ -636,6 +682,30 @@ pub fn pin_startable(
         workflow: pipeline.name.clone(),
         message,
     };
+    for step in &pipeline.steps {
+        let Step::Atom(step) = step else { continue };
+        let Some(review) = &step.review else { continue };
+        let mut reviewing = vec![&review.reviewer];
+        reviewing.extend(&review.reviewers);
+        if let Some(own) = &review.self_review {
+            reviewing.push(&own.atom);
+            reviewing.extend(&own.controls_atom);
+        }
+        let starts = reviewing.into_iter().find(|name| {
+            pipeline
+                .atoms
+                .get(name.as_str())
+                .is_some_and(|atom| !atom.startable_workflows().is_empty())
+        });
+        // `scripts/controls/workflow-start-not-review.row` switches this off.
+        if let Some(name) = starts {
+            return Err(fail(format!(
+                "atom `{name}` may start workflows, and reviews step `{}`: a review's result \
+                 is never published, so a workflow it asked to start would never start",
+                step.id
+            )));
+        }
+    }
     let mut listed: Vec<(String, String)> = Vec::new();
     for atom in pipeline.atoms.values() {
         for name in atom.startable_workflows() {

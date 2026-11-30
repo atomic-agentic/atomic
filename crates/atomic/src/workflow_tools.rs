@@ -14,12 +14,15 @@
 //! nothing twice, a rejected or failed attempt starts nothing, and a run that
 //! stops first starts nothing. The started run's input is the workflow's
 //! input, `external` data as every workflow's input is, never `team`; its
-//! model calls are charged to the starting run's budget as well as its own,
-//! so it cannot spend more than the starting run has left.
+//! model calls and its commands' time are charged to the starting run's
+//! budget as well as its own, so it cannot spend more than the starting run
+//! has left. The same workflow and input asked again in one attempt is the
+//! start already recorded.
 //!
 //! `workflow_status` reads where the calling run is, and where each run it
 //! started is, by id. No other run: an id outside the calling run's own
 //! `+start.` ids is refused, and a person's `--run-id` can never hold `+`.
+//! A started run's failure is shown redacted and bounded.
 
 use atomic_core::codex::{NativeToolHost, NativeToolSpec};
 use atomic_durable::{RunReader, RunStatus};
@@ -35,6 +38,9 @@ pub const MAX_STARTS: usize = 8;
 
 /// Where a run's started runs' ids begin, after the run's own id.
 pub const STARTED: &str = "+start.";
+
+/// The most characters of a started run's failure `workflow_status` shows.
+pub const MAX_ERROR_CHARS: usize = 2000;
 
 /// One workflow an attempt asked to start.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -158,6 +164,19 @@ impl WorkflowTools {
             .intents
             .lock()
             .map_err(|_| "the attempt's starts are not readable".to_owned())?;
+        // The same start asked again, as a contract-repair turn of the same
+        // attempt may, is the one already recorded.
+        let again = intents
+            .iter()
+            .find(|i| i.workflow == workflow && i.input == input);
+        // `scripts/controls/workflow-start-once.row` switches this off.
+        if let Some(again) = again {
+            return Ok(json!({
+                "run_id": again.id,
+                "started": false,
+                "starts": "when this step's result is accepted",
+            }));
+        }
         // `scripts/controls/workflow-start-limit.row` switches this off.
         if intents.len() >= MAX_STARTS {
             return Err(format!(
@@ -218,7 +237,10 @@ impl WorkflowTools {
         };
         let mut answer = json!({"run_id": id, "status": status});
         if let Some(error) = error {
-            answer["error"] = Value::String(error);
+            // A failure can quote what the run read: redacted, and bounded.
+            // `scripts/controls/workflow-status-error-redacted.row` switches this off.
+            let shown = atomic_core::redact::excerpt(&error, MAX_ERROR_CHARS);
+            answer["error"] = Value::String(shown);
         }
         Ok(answer)
     }
@@ -403,10 +425,10 @@ mod tests {
     #[tokio::test]
     async fn workflow_start_records_at_most_its_limit() {
         let t = tools(&["workflow_start"]);
-        for _ in 0..MAX_STARTS {
+        for n in 0..MAX_STARTS {
             t.call(
                 "workflow_start",
-                json!({"workflow": "triage", "input": {"item": "a"}}),
+                json!({"workflow": "triage", "input": {"item": n.to_string()}}),
             )
             .await
             .expect("recorded");
@@ -414,13 +436,92 @@ mod tests {
         assert_eq!(
             t.call(
                 "workflow_start",
-                json!({"workflow": "triage", "input": {"item": "a"}})
+                json!({"workflow": "triage", "input": {"item": "more"}})
             )
             .await,
             Err(format!(
                 "an attempt may start at most {MAX_STARTS} workflows"
             ))
         );
+    }
+
+    /// The same start asked twice in one attempt, as a contract-repair turn
+    /// may ask it again, is recorded once, under the first id.
+    #[tokio::test]
+    async fn the_same_start_asked_again_is_recorded_once() {
+        let t = tools(&["workflow_start"]);
+        let ask = |item: &str| {
+            t.call(
+                "workflow_start",
+                json!({"workflow": "triage", "input": {"item": item}}),
+            )
+        };
+        let first = ask("a").await.expect("recorded");
+        let again = ask("a").await.expect("recorded");
+        assert_eq!(first, again);
+        let other = ask("b").await.expect("recorded");
+        assert_eq!(other["run_id"], "run-1+start.plan.3.1");
+        assert_eq!(
+            t.intents()
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            ["run-1+start.plan.3.0", "run-1+start.plan.3.1"]
+        );
+    }
+
+    /// A started run's failure is shown redacted and bounded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workflow_status_shows_a_failure_redacted_and_bounded() {
+        use atomic_durable::{DurableError, DurableRuntime, Durare};
+        let path = std::env::temp_dir().join(format!(
+            "atomic-workflow-status-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let mut rt = Durare::sqlite(&path).await.expect("engine");
+        let secret = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        let error = format!("the token {secret} was refused: {}", "x".repeat(10_000));
+        let said = error.clone();
+        rt.register("fails", move |_ctx, (): ()| {
+            let said = said.clone();
+            async move { Err::<(), _>(DurableError::Failed(said)) }
+        });
+        rt.launch().await.expect("launch");
+        let child = "run-1+start.plan.3.0";
+        rt.start("fails", child, ()).await.expect("start");
+        assert!(rt.result::<()>(child).await.is_err());
+        let t = WorkflowTools::new(
+            "run-1",
+            "plan",
+            3,
+            &["workflow_status".to_owned()],
+            &[],
+            &BTreeMap::new(),
+            Some(rt.runs()),
+        )
+        .expect("declared");
+        let answer = t
+            .call("workflow_status", json!({"run_id": child}))
+            .await
+            .expect("answered");
+        assert_eq!(answer["status"], "failed");
+        let shown = answer["error"].as_str().expect("an error");
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(shown.starts_with("the token "), "{shown}");
+        assert!(
+            shown.chars().count() <= MAX_ERROR_CHARS + 1,
+            "{}",
+            shown.len()
+        );
+        assert!(shown.ends_with('…'), "{shown}");
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
