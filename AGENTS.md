@@ -1,17 +1,20 @@
 # Atomic instructions for coding agents
 
-Atomic is an agent runtime. In the new model, an agent is a React component
-in a `.tsx` file. A custom React renderer runs the component tree in a Deno
-child process with no permissions of its own. The host in the Rust `atomic`
-binary owns the journal, claims and leases, effects, timers, signals, reads and
-Codex turns. Each result is journaled. After a crash, the next claimant folds
-the journal and renders again to resume the run.
+Atomic is an agent runtime. It is moving to a new model, in which an agent is
+a React component in a `.tsx` file. A custom React renderer is to run the
+component tree in a child process with no permissions of its own, and the host
+in the Rust `atomic` binary is to own the journal, claims and leases, effects,
+timers, signals, reads and Codex turns. Each result is journaled, so after a
+crash the next claimant folds the journal and renders again to resume the run.
 
-**Status.** The v0.3 Rust release line uses the shipped model of typed atoms
-composed in durable workflows. The v0.4 model is being proven in `atomal/`,
-a TypeScript spike under Deno with a reference host on SQLite. Use the bead's
-scope to choose between maintaining the Rust runtime and proving the new
-contract in the spike before it is built into the binary.
+**Status.** None of the new model is in the binary yet. The Rust crates
+implement the earlier model, typed atoms composed in durable workflows, and
+the v0.3 release line is built from them. The new model is being proven in
+`atomal/`: a TypeScript renderer and a reference host on SQLite, run under
+plain Deno, with tests written against the host interface so that the Rust
+host can later be held to the same tests. Use the bead's scope to choose
+between maintaining the Rust runtime and proving the new contract in
+`atomal/`.
 
 ## Where things are
 
@@ -98,7 +101,8 @@ behind it. Honor blockers and, if a dependency is wrong, fix it and say why.
   private reads, credentials and I/O on the host. Use short transactions.
 - **Treat the spike as a reference.** Nothing in `atomal/` is promoted into
   the binary as it stands. Use its tests to verify the production contract.
-  Fixed-order Rust host jobs use durare. The renderer recovers from its journal.
+  In the new model the renderer recovers from its journal, not from durare;
+  durare is for the host's own fixed-order jobs.
 
 ### Existing runtime (Rust crates)
 
@@ -191,7 +195,7 @@ test invocations and report missing packages when working offline.
 ```bash
 deno task test
 deno task check
-deno fmt --check src
+deno fmt --check src spike
 ```
 
 ## Testing rules
