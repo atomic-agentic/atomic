@@ -302,6 +302,7 @@ fn a_macos_turn_cannot_reach_what_atomic_keeps_from_it() {
                 meter: atomic_core::usage::Metering::none(),
                 guard: StateGuard::for_project(&state).unwrap(),
                 caches: None,
+            sessions: None,
             };
             let spec = TurnSpec {
                 prompt: "Do the work.".into(),

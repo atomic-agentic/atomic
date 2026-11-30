@@ -92,6 +92,7 @@ fn a_key_linked_in_after_the_turn_began_is_denied_to_its_next_command() {
             meter: atomic_core::usage::Metering::none(),
             guard: StateGuard::for_project(&state).unwrap(),
             caches: None,
+            sessions: None,
         };
         let backend = atomic_exec::Backend::connect(state.run_backend()).unwrap();
         let spec = TurnSpec {
