@@ -28,6 +28,8 @@ use clap::Parser;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+mod exec;
+pub use exec::{ALLOWED_SETTINGS, Exec, REFUSED};
 /// The name the client's command line is parsed under, in its usage and
 /// errors.
 const COMMAND: &str = "atomic";
