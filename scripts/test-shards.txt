@@ -56,6 +56,7 @@ test late_links
 test macos_turn_home
 test macos_turn_late_links
 test macos_launcher_env
+test macos_turn_sandbox
 test second_mounts
 test stale_roots
 test exec_caches
