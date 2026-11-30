@@ -449,6 +449,52 @@ requires, and refuses to start a server when a directory already there is
 any other way. The whole path to the socket must fit in 107 bytes, so a long
 `ATOMIC_HOME` is refused with that reason.
 
+A thread a client starts there itself, without atomic's key, such as the
+session bare `atomic` opens in Codex's terminal client or one a stock `codex
+--remote` starts, is configured by atomic as it configures an atom's thread,
+afresh each time one starts, from the same inputs; atomic decides its policy,
+whatever sandbox or approvals the request asks for:
+
+- it works in the directory the request names when that resolves to a
+  directory inside the project, and otherwise in the project's root;
+- its commands run sandboxed with workspace-write on that directory and on a
+  temporary directory of its own, with no network (no socket opens), and
+  cannot read what atoms' commands cannot: every project's private state under
+  the atomic home (the store, the console's links and records, Codex's records
+  of threads), atomic's credentials and keys, the credential places in the
+  home directory atoms are denied (`~/.ssh`, `~/.aws`, `~/.netrc`, the
+  browsers' profiles and the rest), the project's scratch directories, and the
+  files in the project's Codex home but its `tmp/`; a working directory a
+  denial could be moved out of, or a link a command could point, refuses the
+  thread, as for an atom;
+- it asks the person for approvals (`on-request`), and atomic decides them
+  first as it does an attended atom's: a person answers a command that asks
+  for nothing past the sandbox, which then runs in the sandbox; a command
+  that asks to run outside the sandbox or for more, a network approval and
+  every file change are refused before anyone is asked. Only what the person
+  runs themselves with `!` in the client runs outside the sandbox;
+- a later request cannot change what atomic gave it: `turn/start`,
+  `thread/settings/update` and `turn/settings/update` asking for another
+  approval policy, another reviewer of its approvals (Codex's automatic
+  reviewer, `approvalsReviewer: "auto_review"`), full access, the network,
+  another writable root or another working directory or workspace root are
+  refused, for an atom's thread too;
+- its commands get atomic's command environment: `HOME` at a path that does
+  not exist, no login shell and no shell snapshot;
+- from the request atomic takes the model (the project's when it names
+  none), its reasoning effort, service tier and personality, its base and
+  developer instructions, and whether it is ephemeral; a request naming a
+  model provider other than the project's endpoint is refused.
+
+Such threads are refused on Windows, and on a server an atom's turn started,
+which knows no project directory. `thread/fork` of any thread, and
+`thread/resume` of a thread that is not running, are refused on atomic's
+server: both would build the thread's configuration from Codex's own files
+rather than atomic's. Following a running thread with `thread/resume` works as
+before. A server an atom's turn started (as under `atomic run`) knows no
+project directory, and refuses sessions: a client attached to it can follow
+the atoms' threads but not start one of its own.
+
 A Codex atom's turn asks for approvals only when the atom declares
 `approvals: attended` (see [atom files](atom-files.md#configuration)), on
 Linux only: elsewhere an exec atom's commands run unconfined and could reach
@@ -735,6 +781,85 @@ prints a link that opens that console once, and exits; otherwise it serves the
 console alone, at the default address or a free port, saying so and naming the
 process, with a link of its own. `atomic serve` itself is refused then, as
 below. Outside a project, bare `atomic` prints help.
+
+On Linux and macOS, when its standard input and standard output are both a
+terminal, bare `atomic` also opens Codex's terminal client, linked into atomic
+from Codex unforked, attached to the app-server at the project's link as
+`codex --remote unix://<state>/app-server.sock` would be. Anywhere else (piped,
+under a supervisor, on Windows) it serves as above, with no client.
+
+- **All-in-one.** Holding the lock, it opens the client once the runtime runs,
+  on its own server, and says `atomic: opening Codex's terminal client on
+  this project's app-server; closing it stops this project's runtime`.
+  Closing the client stops the runtime as a signal does: no step starts,
+  running steps get up to 10 seconds to reach a checkpoint, the console's
+  record is removed, and the process exits, which releases the execution
+  lock; nothing hands the work to a background process, and unfinished runs
+  continue with the next `atomic serve` or `atomic runs resume`. A signal
+  stops it the same way, closing the client first. It exits 0 when the
+  person quit the client and the steps reached their checkpoints, and 1 when
+  the client stopped on an error or could not open (when the app-server did
+  not start, it warns and serves with no client). The client and the runtime
+  are one process, so suspending the client (Ctrl-Z) suspends the runtime
+  too, until it is resumed.
+- **Attached.** Refused the lock, it opens the client on the holder's server,
+  but only when that server answered at the link, after naming the holder's
+  console (or serving the console alone, which closing the client stops).
+  Closing the client then ends only this process: the holder, such as a
+  supervised `atomic serve`, goes on running its workflows.
+
+The client opens a new session in the directory atomic was started in, or the
+project's root when that is outside the project, as `codex` does in a
+directory, on the project's model; Codex asks once whether to trust the
+folder. The session is configured by atomic, not by the client (see [attach a
+Codex client](#attach-a-codex-client)): what it can read and write, and what it
+cannot, is what that section lists. The atoms' threads are in the client's
+session list (`/resume`), but none is opened for you, and the client does not
+steer one: it sends its own working directory, approval policy and sandbox
+with every turn, and atomic refuses a turn whose settings are not the ones it
+gave the thread, so a turn typed into an atom's thread is refused unless the
+client's settings happen to be that atom's own. One that has finished is not
+loaded again.
+
+The same holds for the session itself, whose approval policy atomic sets to
+`on-request`. Answering "no" when Codex asks whether to trust the folder, or
+picking another policy with `/approvals`, makes the client ask for another
+policy with every turn, and every turn is then refused with
+
+```text
+invalid thread settings override: invalid value for `approval_policy`: `UnlessTrusted` is not in the allowed set [OnRequest], which atomic gives this thread (set by <unspecified>)
+```
+
+(naming the policy asked for) until you choose the default preset in
+`/approvals`, which asks for `on-request`. A trusted project whose
+`.codex/config.toml` sets `approvals_reviewer = "auto_review"` has every turn
+refused the same way, naming `approvals_reviewer` and `AutoReview`.
+When the client closes it prints the session's token usage, and no hint to
+`codex resume`, which does not reach atomic's server.
+
+What the client records, its state databases, is in the project's private
+state, `codex-client/`; it writes no log of its own, its tracing being set to
+go nowhere, and its prompt history stays in the project's Codex home, as any
+Codex client's there would. While the client is open, whatever the process
+writes to standard error, atomic's own lines included, goes to
+`terminal-client-<pid>.log` in the project's private state, each line
+redacted, instead of drawing over the client: a line longer than 64 KiB is
+left out whole, and lines the file cannot take in time are left out and
+counted. When the client closes, or the process exits while it is open, the
+count of those lines and the last 20 of them are printed. A panic is written
+through atomic's redaction while the client is open too: Codex's client
+installs a panic hook of its own as it starts, and atomic puts its own back
+within 50 ms, and every 50 ms after, in one swap, whatever hook has taken its place.
+Before the runtime recovers any run, atomic checks what the client starts
+with (its arguments and the configuration it loads), so that an error there
+is said before anything runs rather than ending the process once it does.
+
+Codex's client makes two calls of its own. As it starts it fetches an
+announcement from `raw.githubusercontent.com`, through the machine's proxy
+settings, which no setting turns off; with no network it waits at most two
+seconds and opens without one. Each new session also asks the model for a
+title, a second model call on the project's endpoint that atomic does not yet
+count in its usage records.
 
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,

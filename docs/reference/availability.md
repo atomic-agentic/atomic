@@ -248,7 +248,8 @@ Codex's sandbox, cannot reach it, nor on Linux can an exec atom's commands,
 which run under the same sandbox helper; on macOS an exec atom's commands run
 unconfined and can.
 A Codex atom given atomic's graph tools (a step that claims a graph item and
-runs in a worktree) reaches them through atomic's `atomic` MCP server, not as
+runs in a worktree, narrowed to the ones its file's `tools.atomic` names when
+it names any; see [atomic tools](atom-files.md#atomic-tools)) reaches them through atomic's `atomic` MCP server, not as
 tools of its own thread: one server for each hosted app-server, on a loopback
 port, speaking MCP's Streamable HTTP with rmcp at Codex's pinned revision. The
 thread's configuration names the server with a bearer token
@@ -271,13 +272,18 @@ notice arrives. If the server cannot listen when its app-server starts, only
 threads given atomic tools fail, until the process is restarted. The server lists only model-safe tools:
 `graph_ready` and `graph_show`, and the proposals `graph_create`,
 `graph_close`, `graph_dep_add` and `graph_remember`, which land in the
-attempt's private candidate batch and commit nothing. A thread offered any
+attempt's private candidate batch and commit nothing; and, for an atom whose
+file lists them, `workflow_status`, which reads only its own run and the runs
+it started, and `workflow_start`, which records a start of one of the
+workflows its file lists, started only once the step is accepted and charged
+to the starting run's budget (see [atomic tools](atom-files.md#atomic-tools)).
+A thread offered any
 other name does not start. Every call's arguments are checked against the
 tool's full JSON Schema before the tool runs. The model sees the tools in the
 `mcp__atomic` namespace, and a client of the socket can call them on an atom's
 thread, as that atom, with `mcpServer/tool/call`; a thread another client
-starts has no `atomic` server. Message tools, workflow status and
-`workflow_start` are not on it yet. `atomic-admin`, the server for the
+starts has no `atomic` server. Message tools are not on it yet, and a person's
+own session cannot call `workflow_start` or `workflow_status`. `atomic-admin`, the server for the
 human-only actions, is built for gates on Linux; see below.
 On a ChatGPT sign-in the server also looks up, at the ChatGPT backend and only
 over HTTPS, the workspace the sign-in routes to, as Codex's own clients do.
@@ -292,9 +298,26 @@ start that server when they start, before any atom runs. A second bare
 decides: refused it, bare `atomic` starts no control plane of its own, says
 where the running one's server answers, names its console and exits (or
 serves the console alone when that process serves none); given it, it runs the
-project, whatever answered at the link. Attaching to a remote control plane,
-and opening Codex's terminal client from bare `atomic`, are not built yet. The
-server stops when its process does. On Linux, an atom that declares
+project, whatever answered at the link. On a terminal, on Linux and macOS,
+bare `atomic` opens Codex's terminal client, linked from Codex unforked, on
+the server at the project's link: its own in all-in-one mode, where closing
+the client stops the runtime and releases the lock, or the holder's when it
+attached, where closing the client leaves the holder running. The client opens
+a new session in the directory atomic was started in; while it is open, the
+process's standard error goes, redacted, to a private log, and atomic keeps
+its redacting panic hook in place of the one Codex's client installs. Off a
+terminal and on Windows, bare `atomic` opens no client. Attaching to a remote
+control plane is not built yet. A thread a client starts on that server
+without atomic's key, the person's own session among them, is configured by
+atomic as an atom's thread is, each time one starts: workspace-write in the
+project, no network, approvals asked of the person, and everything atoms'
+commands are denied denied (private state, credential places, scratch
+directories, the Codex home's files); such threads are refused on Windows and
+on a server an atom's turn started. `thread/fork`, and `thread/resume` of a
+thread that is not running, are refused there. Codex's client fetches an
+announcement as it starts and asks the model for each session's title; the
+title call is not counted in usage records yet. The server stops when its
+process does. On Linux, an atom that declares
 `approvals: attended` asks before each command its turn runs that Codex's own
 rules do not allow, and waits, an hour at most when its budget sets no time
 limit, for a client to answer; atomic's own connection answers none. Attended
@@ -580,7 +603,12 @@ policy Codex writes for the same permissions as on Linux. The macOS sandbox
 suite shows such a command cannot read a project's database or write a gate
 decision into it, cannot read the operator credential store, a ChatGPT
 sign-in, another project's database or a key in your home directory, and
-cannot open a socket or a network connection. A command whose atom declares
+cannot open a socket or a network connection. Seatbelt does not stop a
+command reading another process's argument area, which holds the environment
+that process was started with, so atomic moves its environment out of its own
+area when it starts and refuses to start when it cannot; the macOS sandbox
+suite shows neither an exec atom's command nor a turn's finds atomic's
+credentials there. A command whose atom declares
 hosts is refused on macOS for now: there atomic cannot yet tell its
 connections from another command's, so it gives it no proxy. On Windows,
 atomic refuses standalone exec commands. Both platforms refuse credentialed

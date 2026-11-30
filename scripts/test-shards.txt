@@ -30,6 +30,7 @@ lib
 bins
 doc
 examples
+test argument_area
 test astro_cli
 test admin_auth
 test budgets

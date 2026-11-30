@@ -553,6 +553,13 @@ impl RunBudget {
         self
     }
 
+    /// Charge every call of this run to run `parent` as well, against its
+    /// caps `parent_caps`: a run a model started spends no more than the
+    /// run that started it has left.
+    pub fn under_run(self, parent: &str, parent_caps: &Resolved) -> Self {
+        self.under(Scope::run(parent, caps(parent_caps)))
+    }
+
     /// Charge a durable child lane against its parent graph run's pinned cap.
     pub fn under_parent_run(self, parent: &str, plan: &BudgetPlan) -> Self {
         self.under(Scope::run(parent, caps(&plan.run)))

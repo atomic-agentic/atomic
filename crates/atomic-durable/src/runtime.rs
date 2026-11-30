@@ -517,6 +517,22 @@ pub trait WorkflowContext: Clone + Send + Sync + 'static {
         I: Serialize + Send + 'static,
         O: DeserializeOwned + Send + 'static;
 
+    /// [`start_child`](Self::start_child), with the child's id `id` chosen by
+    /// the caller rather than the engine, so it can be named before the
+    /// child starts. A second start with the same id starts nothing. The
+    /// child is the parent's project's before it starts, in a transaction
+    /// step of the parent's own: an id another project already holds is
+    /// refused, and its run is never started.
+    fn start_child_as<I, O>(
+        &self,
+        name: &str,
+        id: &str,
+        input: I,
+    ) -> impl Future<Output = Result<ChildWorkflow<O>>> + Send
+    where
+        I: Serialize + Send + 'static,
+        O: DeserializeOwned + Send + 'static;
+
     /// Run `body` as a durable step: its output is recorded, and on replay
     /// it is returned without running `body` again. The body runs at least
     /// once: a crash after it returns and before its checkpoint commits runs
@@ -662,6 +678,11 @@ pub trait DurableRuntime: Send + Sync + Sized {
     /// The usage ledger in this runtime's database (see [`crate::usage`]):
     /// budget accounting, apart from step outputs and telemetry.
     fn ledger(&self) -> Ledger;
+
+    /// A handle that reads where this runtime's project's runs are, by id,
+    /// from outside any workflow and inside a step alike: what
+    /// [`status`](Self::status) says, for the project's runs only.
+    fn runs(&self) -> RunReader;
 
     /// Stop, giving running work up to `timeout` to finish.
     fn shutdown(&self, timeout: Duration) -> impl Future<Output = Result<()>> + Send;
@@ -846,6 +867,63 @@ impl WorkflowContext for DurareContext {
                 .start_workflow::<I, O>(name, input, durare::WorkflowOptions::default());
         let lost = self.lost.clone();
         async move {
+            let handle = lost.keep(pending.await.map_err(from_durare))?;
+            let id = handle.id().to_owned();
+            Ok(ChildWorkflow {
+                id,
+                result: Box::pin(async move { handle.result().await.map_err(from_durare) }),
+            })
+        }
+    }
+
+    fn start_child_as<I, O>(
+        &self,
+        name: &str,
+        id: &str,
+        input: I,
+    ) -> impl Future<Output = Result<ChildWorkflow<O>>> + Send
+    where
+        I: Serialize + Send + 'static,
+        O: DeserializeOwned + Send + 'static,
+    {
+        // Both positions are claimed now, in this order: the project's
+        // claim on the id, then the start.
+        let claimed = self.project.as_deref().map(|project| {
+            let (run, project) = (id.to_owned(), project.to_owned());
+            self.transaction("atomic.child.project", move |mut tx| {
+                let (run, project) = (run.clone(), project.clone());
+                Box::pin(async move {
+                    tx.execute(
+                        "INSERT INTO atomic_run_projects (run_id, project) VALUES (?, ?) \
+                         ON CONFLICT (run_id) DO NOTHING",
+                        &[Param::Text(run.clone()), Param::Text(project.clone())],
+                    )
+                    .await?;
+                    let holder = tx
+                        .query_one(
+                            "SELECT project FROM atomic_run_projects WHERE run_id = ?",
+                            &[Param::Text(run.clone())],
+                        )
+                        .await?
+                        .text("project")?;
+                    // `scripts/controls/child-project-claimed.row` switches this off.
+                    if holder != project {
+                        return Err(DurableError::Failed(format!(
+                            "run id {run} is another project's, so it is not started"
+                        )));
+                    }
+                    Ok(())
+                })
+            })
+        });
+        let pending =
+            self.engine
+                .start_workflow::<I, O>(name, input, durare::WorkflowOptions::with_id(id));
+        let lost = self.lost.clone();
+        async move {
+            if let Some(claimed) = claimed {
+                claimed.await?;
+            }
             let handle = lost.keep(pending.await.map_err(from_durare))?;
             let id = handle.id().to_owned();
             Ok(ChildWorkflow {
@@ -1146,9 +1224,73 @@ impl Reads {
     }
 }
 
+/// Reads where a project's runs are, by id (see [`DurableRuntime::runs`]).
+/// Cheap to clone; it holds the store, never a workflow.
+#[derive(Clone)]
+pub struct RunReader {
+    provider: Arc<dyn durare::StateProvider>,
+    reads: Reads,
+    /// The project whose runs it reads; `None` reads the runs of none.
+    project: Option<Arc<str>>,
+}
+
+impl std::fmt::Debug for RunReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RunReader(..)")
+    }
+}
+
+impl RunReader {
+    /// Where run `id` is, or `None` if there is no such run of this
+    /// reader's project: another project's run is not seen, as on a store
+    /// several projects share no project reads another's gates.
+    pub async fn status(&self, id: &str) -> Result<Option<RunStatus>> {
+        let (run, project) = (
+            id.to_owned(),
+            self.project.as_deref().unwrap_or_default().to_owned(),
+        );
+        let ours = self
+            .reads
+            .read(move |mut tx| {
+                let (run, project) = (run.clone(), project.clone());
+                Box::pin(async move {
+                    let row = tx
+                        .query_opt(
+                            "SELECT project FROM atomic_run_projects WHERE run_id = ?",
+                            &[Param::Text(run)],
+                        )
+                        .await?;
+                    Ok(match row {
+                        Some(row) => row.text("project")? == project,
+                        None => project.is_empty(),
+                    })
+                })
+            })
+            .await?;
+        // `scripts/controls/run-reader-own-project.row` switches this off.
+        if !ours {
+            return Ok(None);
+        }
+        let found = self
+            .provider
+            .list_workflows(&durare::ListFilter {
+                workflow_ids: vec![id.to_owned()],
+                ..durare::ListFilter::default()
+            })
+            .await
+            .map_err(from_durare)?;
+        Ok(found
+            .into_iter()
+            .next()
+            .map(|w| run_status(&w.status, w.error)))
+    }
+}
+
 /// [`DurableRuntime`] on the durare fork, over SQLite or PostgreSQL.
 pub struct Durare {
     pub(crate) engine: durare::DurableEngine,
+    /// The store, for [`RunReader`]s.
+    provider: Arc<dyn durare::StateProvider>,
     reads: Reads,
     /// Handles of workflows this process started, by id: waiting on one
     /// follows that execution, including a crash, which a lookup by id would
@@ -1781,7 +1923,7 @@ impl Durare {
             app_version: Some(version.to_owned()),
             ..durare::EngineConfig::default()
         };
-        let mut engine = durare::DurableEngine::with_config(provider, config)
+        let mut engine = durare::DurableEngine::with_config(Arc::clone(&provider), config)
             .await
             .map_err(from_durare)?;
         // No queue but the engine's internal one, which atomic puts nothing
@@ -1792,6 +1934,7 @@ impl Durare {
             .map_err(from_durare)?;
         Ok(Self {
             engine,
+            provider,
             reads,
             started: std::sync::Mutex::default(),
             resume_queues: Default::default(),
@@ -2119,6 +2262,14 @@ impl DurableRuntime for Durare {
 
     fn ledger(&self) -> Ledger {
         Ledger::new(self.reads.clone())
+    }
+
+    fn runs(&self) -> RunReader {
+        RunReader {
+            provider: Arc::clone(&self.provider),
+            reads: self.reads.clone(),
+            project: self.project.clone(),
+        }
     }
 
     async fn shutdown(&self, timeout: Duration) -> Result<()> {
