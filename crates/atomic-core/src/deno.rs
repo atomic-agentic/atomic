@@ -62,8 +62,9 @@
 //! places the caller denies, lets it write only scratch and gives it no
 //! network, whatever Deno's permissions allow. A backend that cannot confine
 //! it, as on a platform atomic has no sandbox for, refuses to run it.
-//! [`run`] and [`run_command`] start the child unconfined, for tests and for
-//! a caller that confines it itself.
+//! `run` and `run_command` start the child unconfined, for the suites that
+//! test the runtime itself: only a build with the `deno-unconfined-tests`
+//! feature, which nothing that runs atoms enables, has them.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -763,6 +764,7 @@ pub struct Finished {
 /// it cannot, see `child_memory`) or when it writes more than
 /// [`STDOUT_LIMIT`]; each of those is an error, as is a child stopped by a
 /// signal. A child that exits has finished, whatever its code.
+#[cfg(any(test, feature = "deno-unconfined-tests"))]
 pub fn run(
     declaration: &Declaration,
     stdin: &[u8],
@@ -774,6 +776,7 @@ pub fn run(
 
 /// Run `script`, a command [`command`] made, as [`run`] does: for a caller
 /// that starts another atomic binary than this one.
+#[cfg(any(test, feature = "deno-unconfined-tests"))]
 pub fn run_command(
     script: &ScriptCommand,
     stdin: &[u8],
@@ -939,22 +942,21 @@ fn finished(code: Option<i32>, stdout: Vec<u8>, stderr: &[u8]) -> Result<Finishe
     })
 }
 
-/// The command that runs `script`, which [`command`] made for
-/// `declaration`, through an execution backend's OS sandbox
-/// ([`run_confined`]): in the project, writing only scratch, kept out of
-/// `denied` (the workspace's, such as other attempts' scratch) and the
-/// declaration's state directory, with no network. The sandbox's terms come
-/// from `declaration`, not from the request in `script`, which only Deno's
-/// own permissions read.
+/// The command that runs `declaration`'s script through an execution
+/// backend's OS sandbox ([`run_confined`]): this atomic binary with the
+/// request [`command`] makes, in the project, writing only scratch, kept out
+/// of `denied` (the workspace's, such as other attempts' scratch) and the
+/// declaration's state directory, with no network. The sandbox's terms and
+/// the request come from the one declaration, checked first, and name each
+/// place where its links lead, as Deno's permissions do.
 ///
 /// The child limits its own memory, CPU time and open files, as it does
-/// however it is started, so the command asks the backend for none of them; a child
-/// stopped at its CPU limit is reported as stopped by a signal.
+/// however it is started, so the command asks the backend for none of them;
+/// a child stopped at its CPU limit is reported as stopped by a signal.
 ///
 /// A script that declares hosts is refused: its traffic would have to go
 /// through the sandbox's proxy, which the runtime does not use yet.
 pub fn confined(
-    script: &ScriptCommand,
     declaration: &Declaration,
     stdin: &[u8],
     time_limit: Duration,
@@ -965,17 +967,19 @@ pub fn confined(
             "the script declares the host {host}, and a script that reaches the network cannot run under the OS sandbox yet"
         ));
     }
+    let checked = declaration.check()?;
+    let script = command(declaration, time_limit)?;
     let mut denied = denied.to_vec();
-    denied.push(declaration.state.clone());
+    denied.push(checked.state.clone());
     Ok(atomic_exec::Command {
         program: path_text(&script.program)?,
-        args: script.args.clone(),
-        cwd: declaration.project.clone(),
-        env: script.env.clone(),
+        args: script.args,
+        cwd: checked.project,
+        env: script.env,
         stdin: stdin.to_vec(),
         time_limit,
         output_limit: STDOUT_LIMIT,
-        writable: vec![declaration.scratch.clone()],
+        writable: vec![checked.scratch],
         denied,
         ..Default::default()
     })
@@ -1022,6 +1026,7 @@ fn passed_on(stderr: &str) -> String {
 /// The child's exit status and the CPU time it used, once it has ended;
 /// `None` while it runs. It is reaped here, with its resource use, so the
 /// `Child` is not waited on again.
+#[cfg(any(test, feature = "deno-unconfined-tests"))]
 #[allow(unsafe_code)]
 fn reap(
     child: &std::process::Child,

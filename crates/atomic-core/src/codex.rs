@@ -4336,6 +4336,12 @@ impl atomic_exec::Confine for ExecSandbox {
         ))
     }
 
+    /// Only with a guard that denies atomic's private state: one for no
+    /// project state denies nothing beyond each command's own list.
+    fn keeps_out_private_state(&self) -> bool {
+        matches!(self.guard, StateGuard::Deny(_))
+    }
+
     /// Run `true` confined: the helper, bubblewrap and the user namespaces
     /// it needs either work here or the backend refuses to connect.
     fn check(&self, tmp: &Path) -> Result<(), atomic_exec::ExecError> {

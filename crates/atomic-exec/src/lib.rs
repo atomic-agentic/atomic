@@ -270,6 +270,15 @@ pub trait Confine: Send + Sync {
         Ok((self.confine(command, tmp)?, None))
     }
 
+    /// Whether it keeps commands out of atomic's private state (its
+    /// databases, credentials and keys), not only out of what each command
+    /// is denied: what a command that runs only confined needs
+    /// ([`ExecutionBackend::run_confined`]). One that does not say, the
+    /// default, does not.
+    fn keeps_out_private_state(&self) -> bool {
+        false
+    }
+
     /// Verify that commands can be confined on this machine. The backend
     /// caches a successful check for this confinement implementation.
     fn check(&self, _tmp: &std::path::Path) -> Result<(), ExecError> {
@@ -669,6 +678,14 @@ impl LocalBackend {
             .confine
             .as_deref()
             .ok_or_else(|| ExecError::unconfined(command))?;
+        if !confine.keeps_out_private_state() {
+            return Err(ExecError::Unconfinable {
+                message: format!(
+                    "{} runs only under an OS sandbox that keeps it out of atomic's private state, and this backend's does not",
+                    command.program
+                ),
+            });
+        }
         self.verify_confinement(confine, &command.program)
     }
 

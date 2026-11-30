@@ -641,7 +641,8 @@ child is. A script runs through the exec backend under Codex's Linux
 sandbox, which keeps it out of atomic's private state and its declared state
 directory, lets it write only its scratch directory and gives it no network,
 whatever Deno's permissions allow; a backend that cannot confine it, as on
-macOS and Windows today, refuses to run it, and a script that declares hosts
+macOS and Windows today, or whose sandbox does not deny atomic's private
+state, refuses to run it, and a script that declares hosts
 does not run under the sandbox yet. No atom can name a script yet. No Deno
 executable is downloaded or called. A plain
 `exec.command` is v0.1.

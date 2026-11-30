@@ -1113,6 +1113,23 @@ impl crate::Confine for Echoing {
     fn check(&self, _tmp: &std::path::Path) -> Result<(), ExecError> {
         Ok(())
     }
+
+    fn keeps_out_private_state(&self) -> bool {
+        true
+    }
+}
+
+/// [`Echoing`], but keeping nothing out beyond what each command is denied.
+struct EchoingOpenly;
+
+impl crate::Confine for EchoingOpenly {
+    fn confine(&self, command: &Command, tmp: &std::path::Path) -> Result<Command, ExecError> {
+        Echoing.confine(command, tmp)
+    }
+
+    fn check(&self, _tmp: &std::path::Path) -> Result<(), ExecError> {
+        Ok(())
+    }
 }
 
 // A command that runs only confined is refused by a backend that cannot
@@ -1154,6 +1171,19 @@ fn a_command_that_runs_only_confined_never_runs_unconfined() {
         asked: Default::default(),
     };
     assert_eq!(silent.run_confined(&command), Err(refused));
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        other => panic!("the command ran: {other:?}"),
+    }
+    // Nor by one whose confinement leaves atomic's private state readable.
+    assert_eq!(
+        LocalBackend::default()
+            .confined(std::sync::Arc::new(EchoingOpenly))
+            .run_confined(&command),
+        Err(ExecError::Unconfinable {
+            message: "/bin/sh runs only under an OS sandbox that keeps it out of atomic's private state, and this backend's does not".into(),
+        })
+    );
     match std::fs::symlink_metadata(&marker) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         other => panic!("the command ran: {other:?}"),

@@ -1859,7 +1859,7 @@ fn a_script_runs_on_a_backend_only_under_its_os_sandbox() {
         marker.to_string_lossy()
     ));
     let script = command(&fixture.declaration, LIMIT).expect("command");
-    let confined = confined(&script, &fixture.declaration, b"", LIMIT, &[]).expect("command");
+    let confined = confined(&fixture.declaration, b"", LIMIT, &[]).expect("command");
     let error = run_confined(&atomic_exec::LocalBackend::default(), &confined)
         .expect_err("refused unconfined");
     assert_eq!(
@@ -1882,36 +1882,37 @@ fn a_script_that_declares_hosts_is_not_confined_without_its_network() {
     let fixture = Fixture::new("confined-hosts");
     let mut declaration = fixture.declaration.clone();
     declaration.network = vec!["api.example.com".into()];
-    let script = command(&declaration, LIMIT).expect("command");
     assert_eq!(
-        confined(&script, &declaration, b"", LIMIT, &[]).expect_err("refused"),
+        confined(&declaration, b"", LIMIT, &[]).expect_err("refused"),
         "the script declares the host api.example.com, and a script that reaches the network cannot run under the OS sandbox yet"
     );
 }
 
-// The sandbox's terms come from the declaration: scratch is the one
-// writable place, and the declaration's state directory is denied beside
-// what the caller denies.
+// The sandbox's terms come from the declaration, checked, and name each
+// place where its links lead, as Deno's permissions do: scratch, reached
+// here through a link, is the one writable place, and the state directory,
+// reached through a link and `..`, is denied beside what the caller denies.
 #[test]
 fn a_confined_script_writes_only_scratch_and_is_denied_its_state() {
     let fixture = Fixture::new("confined-terms");
-    let script = command(&fixture.declaration, LIMIT).expect("command");
-    let other = fixture.root.join("outside");
-    let confined = confined(
-        &script,
-        &fixture.declaration,
-        b"in",
-        LIMIT,
-        std::slice::from_ref(&other),
-    )
-    .expect("command");
-    assert_eq!(
-        confined.writable,
-        std::slice::from_ref(&fixture.declaration.scratch)
-    );
-    assert_eq!(confined.denied, [other, fixture.declaration.state.clone()]);
+    let mut declaration = fixture.declaration.clone();
+    std::os::unix::fs::symlink(fixture.path("scratch"), fixture.root.join("scratch-link"))
+        .expect("scratch link");
+    std::fs::create_dir_all(fixture.root.join("outside/deep")).expect("deep directory");
+    std::fs::create_dir_all(fixture.root.join("outside/state")).expect("other state");
+    std::os::unix::fs::symlink(fixture.path("outside/deep"), fixture.root.join("away"))
+        .expect("state link");
+    declaration.scratch = fixture.root.join("scratch-link");
+    // Lexically `<root>/state`; where its links lead, `<root>/outside/state`.
+    declaration.state = fixture.root.join("away/../state");
+    let other = fixture.root.join("elsewhere");
+    let confined =
+        confined(&declaration, b"in", LIMIT, std::slice::from_ref(&other)).expect("command");
+    assert_eq!(confined.writable, [fixture.path("scratch")]);
+    assert_eq!(confined.denied, [other, fixture.path("outside/state")]);
     assert!(confined.network.is_empty());
-    assert_eq!(confined.cwd, fixture.declaration.project);
+    assert_eq!(confined.cwd, fixture.path("project"));
+    let script = command(&declaration, LIMIT).expect("command");
     assert_eq!((confined.args, confined.env), (script.args, script.env));
     assert_eq!(confined.stdin, b"in");
 }

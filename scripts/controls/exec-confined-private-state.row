@@ -1,0 +1,1 @@
+exec-confined-private-state|crates/atomic-exec/src/lib.rs|        if !confine.keeps_out_private_state() {|        if false { // CONTROL_OFF|-p atomic-agentic-exec --lib -- tests::a_command_that_runs_only_confined_never_runs_unconfined
