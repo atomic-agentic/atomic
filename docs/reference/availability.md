@@ -209,11 +209,12 @@ terminal opens a browser session once, within 10 minutes, and the session
 lapses after 12 idle hours; everything under `/api/v0/` needs that session's
 cookie and the page key the console's own tab holds, and a write also the
 console's own origin and the session's CSRF token. Its read API, `/api/v0`, answers runs (listed, and one at a time), gates, parks,
-the work graph (ready, show, search), goals, the project's atoms and workflows
-and the resolved configuration in the matching `--json` commands' shapes, with
-conditional GET; there is no endpoint yet for eval reports; `atomic runs list` and
+the work graph (ready, show, search), goals, the project's atoms and workflows,
+the eval reports `atomic eval` kept and the resolved configuration in the
+matching `--json` commands' shapes, with conditional GET; `atomic runs list` and
 `/api/v0/runs` list the project's runs, and `atomic definitions` and
-`/api/v0/definitions` its atoms and workflows. On Linux, with
+`/api/v0/definitions` its atoms and workflows, and `atomic evals list` and
+`/api/v0/evals` its kept eval reports. On Linux, with
 the operator's credential enrolled, its Decisions screen approves, rejects,
 answers and releases through the same path as `atomic gates` and `atomic parks
 release`; elsewhere its controls are shown disabled with the reason. Its

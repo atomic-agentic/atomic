@@ -21,6 +21,7 @@ mod definitions;
 mod delivery;
 mod delivery_remote;
 mod engine;
+mod eval_reports;
 mod evals;
 mod failure;
 mod gates;
@@ -85,6 +86,9 @@ enum Command {
     /// Run atoms' eval cases and fail when an atom's pass rate is below its
     /// threshold; model calls are answered from cassettes unless --live.
     Eval(evals::EvalArgs),
+    /// Read back the reports `atomic eval` kept.
+    #[command(subcommand)]
+    Evals(Evals),
     /// Continue runs.
     #[command(subcommand)]
     Runs(Runs),
@@ -150,6 +154,13 @@ enum Runs {
     /// List the project's runs, the newest first: each run's workflow,
     /// status and when it started.
     List(show::ListArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum Evals {
+    /// List the eval reports kept in the project's state, the newest first:
+    /// one per atom per `atomic eval`, with its revision and pass rate.
+    List(eval_reports::ListArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -607,6 +618,7 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
         }
         Some(Command::Run(args)) => runs::run(args, project, &paths, json).await,
         Some(Command::Eval(args)) => evals::run(args, project, &paths, json).await,
+        Some(Command::Evals(Evals::List(args))) => eval_reports::list(args, &state, json),
         Some(Command::Runs(Runs::Resume(args))) => runs::resume(args, project, &paths, json).await,
         Some(Command::Runs(Runs::Show(args))) => show::show(args, project, json).await,
         Some(Command::Runs(Runs::List(args))) => show::list(args, project, json).await,

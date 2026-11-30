@@ -18,6 +18,7 @@
 //! | `GET /api/v0/goals` | `atomic goals list --json` |
 //! | `GET /api/v0/goals/<name>` | `atomic goals show <name> --json` |
 //! | `GET /api/v0/definitions` | `atomic definitions --json` |
+//! | `GET /api/v0/evals[?atom=A][&limit=N]` | `atomic evals list --json [--atom A] [--limit N]` |
 //! | `GET /api/v0/config` | `atomic config --json`, with the flags this process was started with |
 //!
 //! An error the command would report is answered with the document its
@@ -357,6 +358,19 @@ impl Api {
                 let doc = tokio::task::spawn_blocking(move || crate::definitions::listed(&root))
                     .await
                     .map_err(anyhow::Error::from)??;
+                Ok(doc)
+            }
+            ["evals"] => {
+                let given = parameters(query, &["atom", "limit"])?;
+                let limit = number(&given, "limit", crate::eval_reports::LIST_LIMIT)?;
+                crate::eval_reports::check_limit(limit)
+                    .map_err(|e| Refused::Command(StatusCode::BAD_REQUEST, e))?;
+                let (state, atom) = (self.state.clone(), given.get("atom").cloned());
+                let doc = tokio::task::spawn_blocking(move || {
+                    crate::eval_reports::listed(&state, atom.as_deref(), limit)
+                })
+                .await
+                .map_err(anyhow::Error::from)??;
                 Ok(doc)
             }
             ["config"] => {

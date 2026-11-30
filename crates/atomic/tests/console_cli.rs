@@ -2202,6 +2202,24 @@ fn api_fixture(dir: &Path, project: &Path) {
     )
     .expect("a goal");
     let private = private_dir(dir, project);
+    // Two evals' reports of one atom, as `atomic eval` keeps them.
+    std::fs::create_dir_all(private.join("evals")).expect("evals");
+    for (at, revision) in [(1_000_u64, "r1"), (2_000, "r2")] {
+        let id = format!("{at}-1-0-0");
+        let report = serde_json::json!({
+            "atom": "classify-note", "revision": revision,
+            "cases": [{"id": "evals/classify-note/cases.jsonl:1", "passed": true}],
+            "pass_rate": 1.0, "threshold": 1.0, "scorers": [], "not_scored": [],
+            "passed": true, "failures": [],
+        });
+        let record = serde_json::json!({
+            "id": id, "eval": format!("{at}-1-0"), "at": at, "atom": "classify-note",
+            "revision": revision, "source": "recorded", "passed": true,
+            "pass_rate": 1.0, "threshold": 1.0, "report": report,
+        });
+        std::fs::write(private.join(format!("evals/{id}.json")), record.to_string())
+            .expect("a kept report");
+    }
     let state_id = private
         .file_name()
         .expect("a project id")
@@ -2432,6 +2450,11 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         ),
         ("/api/v0/config".into(), vec!["config"]),
         ("/api/v0/definitions".into(), vec!["definitions"]),
+        ("/api/v0/evals".into(), vec!["evals", "list"]),
+        (
+            "/api/v0/evals?atom=classify-note&limit=1".into(),
+            vec!["evals", "list", "--atom", "classify-note", "--limit", "1"],
+        ),
     ];
     for (path, args) in &pairs {
         let (ok, printed) = cli_json(&dir, &project, args);
@@ -2449,6 +2472,13 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
     }
     // The documents hold what the fixture made, so the comparison above is
     // of something.
+    let (_, _, evals) = api_get(&browser, "/api/v0/evals?atom=classify-note&limit=1");
+    assert_eq!(evals["reports"][0]["revision"], "r2", "the newest: {evals}");
+    assert_eq!(
+        evals["reports"].as_array().map(Vec::len),
+        Some(1),
+        "{evals}"
+    );
     let (_, _, run) = api_get(&browser, &format!("/api/v0/runs/{gate}"));
     assert_eq!(run["status"], "unfinished", "{run}");
     assert!(!run["steps"].as_array().expect("steps").is_empty(), "{run}");
@@ -2569,6 +2599,11 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         (
             "/api/v0/runs?limit=0",
             vec!["runs", "list", "--limit", "0"],
+            400,
+        ),
+        (
+            "/api/v0/evals?limit=0",
+            vec!["evals", "list", "--limit", "0"],
             400,
         ),
         (
