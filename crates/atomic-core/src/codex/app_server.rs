@@ -65,6 +65,12 @@ const THREAD_KEY: &str = "atomic.thread";
 /// waits under the key it names.
 const NO_WAITING_THREAD: &str = "atomic has no thread waiting under that key";
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Hold this test's start after registration, before the server can take the key.
+    static PENDING_START_INSERTED: Arc<tokio::sync::Notify>;
+}
+
 /// How long the server has to start listening.
 const START_PATIENCE: Duration = Duration::from_secs(60);
 
@@ -1561,6 +1567,13 @@ impl Hosted {
         let key = thread_key()?;
         // Taken by the server, or, however this ends, never to be.
         let pending = Pending::insert(Arc::clone(&self.host), key.clone(), config);
+        #[cfg(test)]
+        if PENDING_START_INSERTED
+            .try_with(|ready| ready.notify_one())
+            .is_ok()
+        {
+            std::future::pending::<()>().await;
+        }
         let answers = if attended {
             Answers::LeaveApprovals
         } else {
@@ -1689,7 +1702,7 @@ impl Drop for Pending {
         self.host
             .pending
             .lock()
-            .expect("pending threads")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.key);
     }
 }
@@ -3306,18 +3319,22 @@ mod tests {
             let hosted = hosted(&home, &model).await;
             let endpoint = endpoint_of(&model);
             let config = || new_config(&endpoint, &home, &home, CodexPaths::without_helpers().0);
-            // Abandoned: polled once, as far as its first wait, then dropped.
+            // Abandon a start that has registered its config but has not sent
+            // the key to the server, regardless of how fast the server runs.
             {
+                let inserted = Arc::new(tokio::sync::Notify::new());
                 let start =
                     hosted.start_thread(config().await.expect("config"), None, None, false, &[]);
+                let start = PENDING_START_INSERTED.scope(Arc::clone(&inserted), start);
                 tokio::pin!(start);
-                let polled = futures_util::poll!(start.as_mut());
-                assert!(polled.is_pending(), "the start finished at once");
-                assert_eq!(
-                    hosted.host.pending.lock().expect("pending").len(),
-                    1,
-                    "the configuration waits while the start does"
-                );
+                tokio::select! {
+                    registered = tokio::time::timeout(START_PATIENCE, inserted.notified()) => {
+                        registered.expect("thread start did not register its configuration");
+                    }
+                    _ = &mut start => panic!("the start finished before abandonment"),
+                }
+                let waiting = hosted.host.pending.lock().expect("pending").len();
+                assert_eq!(waiting, 1, "the configuration waits while the start does");
             }
             assert!(hosted.host.pending.lock().expect("pending").is_empty());
             assert!(hosted.host.threads.lock().expect("threads").is_empty());
@@ -3338,6 +3355,38 @@ mod tests {
             );
             assert!(hosted.host.pending.lock().expect("pending").is_empty());
             assert!(hosted.host.threads.lock().expect("threads").is_empty());
+        });
+    }
+
+    /// Dropping a waiting start after another thread panicked still releases
+    /// its key. A clean-up panic here could abort an already unwinding test.
+    #[test]
+    fn abandoning_a_thread_start_removes_its_key_from_a_poisoned_map() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("poisoned-pending");
+            let model = FakeModel::start(Vec::new()).await.expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("config");
+            let pending = Pending::insert(Arc::clone(&hosted.host), "waiting".into(), config);
+            let map = &hosted.host.pending;
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = map.lock().expect("pending");
+                panic!("failed while inspecting a pending start");
+            }));
+            assert!(failure.is_err() && map.is_poisoned());
+            drop(pending);
+            assert!(
+                map.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
+            );
         });
     }
 
