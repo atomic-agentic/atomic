@@ -264,9 +264,11 @@ pub(crate) fn script_path(script: &Value) -> Result<&str, String> {
 /// where its links lead, and, against its manifest's
 /// `runtime.deno.allow_packages`, every `npm:` package the
 /// script's own file imports must be one the list allows. With no list,
-/// any locked package may be imported. The child refuses every import the
-/// list does not allow when the script runs, from any of the project's
-/// modules and however it is written; this is the same rule, met first.
+/// any locked package may be imported. This is a first check, on the
+/// script's own file; the control is the child, which refuses an import of
+/// a package the list does not allow from any of the project's modules
+/// when the script runs, however the import is written (a `require()` of a
+/// package's file by its path is held to the lockfile only).
 fn check_script_packages(file: &Path, root: &Path, script: &Value) -> Result<(), String> {
     let script = script_path(script)?;
     let dir = file

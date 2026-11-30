@@ -266,6 +266,22 @@ fn runtime_deno_settings_are_read_and_their_defaults_hold() {
 }
 
 // What this version does not read is refused, never ignored.
+// The lockfile is relative to the manifest's directory, as the manifest's
+// documentation says, also when that is an embedded project's `.atomic/`.
+#[test]
+fn the_lockfile_is_taken_from_the_manifests_directory() {
+    let root = tree(&[(".atomic/atomic.yaml", "atomic: 1\n")]);
+    let p = load(&root.join(".atomic/atomic.yaml")).expect("load");
+    assert_eq!(p.root(), root);
+    assert_eq!(p.deno_lock(), Ok(PathBuf::from(".atomic/deno.lock")));
+    let root = tree(&[(
+        "atomic.yaml",
+        "atomic: 1\nruntime:\n  deno:\n    lock: locks/scripts.lock\n",
+    )]);
+    let p = load(&root.join("atomic.yaml")).expect("load");
+    assert_eq!(p.deno_lock(), Ok(PathBuf::from("locks/scripts.lock")));
+}
+
 #[test]
 fn runtime_deno_settings_this_version_does_not_read_are_refused() {
     for (deno, problem) in [

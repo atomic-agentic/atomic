@@ -149,10 +149,19 @@ runtime:
 | `audit_permissions` | `false` | Record each permission the code uses in the step's trace |
 
 This version reads `lock`, `minimum_dependency_age` and `allow_packages` for
-[exec scripts](atom-files.md#scripts-on-the-embedded-deno-runtime): every run
-of a script must match `lock`, and with `allow_packages` set, a script whose
-own file imports any other npm package fails to load, and any import of one
-from the project's modules fails when the script runs. `minimum_dependency_age`
+[exec scripts](atom-files.md#scripts-on-the-embedded-deno-runtime). Every run
+of a script must match `lock`, taken from the manifest's directory (for
+`.atomic/atomic.yaml`, inside `.atomic/`): a package the lockfile does not pin
+cannot be loaded, whether it is imported as `npm:`, by a `file:` URL or a path
+into the package cache, or with `require()`, though a script may still read
+the package cache's files as data. `allow_packages` governs only the
+project's direct imports: what an allowed package imports is its own
+business, and a `require()` of a package's file by its path is held to the
+lockfile but not to the list, since `require()` does not say which module
+asks. When an atom loads, a first check refuses a script whose own file names
+an `npm:` package the list does not cover; the control is the script's
+runtime, which refuses any import of such a package from the project's
+modules when the script runs, however it is written. `minimum_dependency_age`
 applies when `atomic runtimes lock` locks packages, which is not built yet.
 `binary`, `install_scripts` and `audit_permissions` are refused rather than
 ignored until they are built.

@@ -650,6 +650,56 @@ fn installer_factory(rf: Arc<ResolverFactory<Sys>>, project: &Path) -> Installer
 /// all, is refused before it is resolved.
 const SCHEMES: [&str; 3] = ["file", "npm", "node"];
 
+/// The packages the package cache may serve: those the frozen lockfile
+/// pins. A file in the cache is a package's file only by its folder,
+/// `<registry>/<name>/<version>/`, so a path into the cache is mapped back
+/// to its package, which the lockfile's npm resolution must hold, however
+/// the path was reached: an `npm:` specifier, a `file:` URL, a relative
+/// path or `require()` of an absolute one.
+#[derive(Clone)]
+struct Pins {
+    rf: Arc<ResolverFactory<Sys>>,
+    in_npm: deno_resolver::npm::DenoInNpmPackageChecker,
+}
+
+impl Pins {
+    /// The package `url` is a file of, when it is under the package cache,
+    /// and `None` when it is not. A file of a package the lockfile does not
+    /// pin, or in no package's folder, is refused, naming it.
+    fn locked(&self, url: &Url) -> Result<Option<deno_semver::package::PackageNv>, JsErrorBox> {
+        if !self.in_npm.in_npm_package(url) {
+            return Ok(None);
+        }
+        let refuse = |what: String| {
+            JsErrorBox::generic(format!(
+                "atomic: {url} is {what}, so scripts cannot load it"
+            ))
+        };
+        let resolver = self.rf.npm_resolver().map_err(|e| {
+            JsErrorBox::generic(format!("atomic: cannot read the package cache: {e}"))
+        })?;
+        let managed = resolver
+            .as_managed()
+            .ok_or_else(|| refuse("in a package cache this runtime does not manage".into()))?;
+        let folder = managed
+            .resolve_package_cache_folder_id_from_specifier(url)
+            .map_err(|e| {
+                JsErrorBox::generic(format!("atomic: cannot read the package cache: {e}"))
+            })?
+            .ok_or_else(|| refuse("in the package cache but in no package's folder".into()))?;
+        let id = managed
+            .resolution()
+            .resolve_pkg_id_from_pkg_cache_folder_id(&folder)
+            .map_err(|_| {
+                refuse(format!(
+                    "in npm:{}@{}, which the lockfile does not pin",
+                    folder.nv.name, folder.nv.version
+                ))
+            })?;
+        Ok(Some(id.nv))
+    }
+}
+
 /// Loads `file:` modules from the project (TypeScript stripped with
 /// deno_ast), npm packages from the package cache as the frozen lockfile
 /// pins them (CommonJS translated by deno_resolver) and `node:` built-ins
@@ -658,7 +708,7 @@ struct Loader {
     rf: Arc<ResolverFactory<Sys>>,
     resolver: deno_resolver::DefaultRawDenoResolverRc<Sys>,
     npm_loader: deno_resolver::loader::DenoNpmModuleLoaderRc<Sys>,
-    in_npm: deno_resolver::npm::DenoInNpmPackageChecker,
+    pins: Pins,
     project: std::path::PathBuf,
     /// The package cache, resolved: npm files load only from inside it.
     packages: std::path::PathBuf,
@@ -740,6 +790,10 @@ impl ModuleLoader for Loader {
             )
             .map_err(JsErrorBox::from_err)?;
         if resolved.url.scheme() != "npm" {
+            // A path into the package cache, reached without `npm:`, loads
+            // only a package the lockfile pins, and from the project's own
+            // modules only one the manifest allows.
+            self.check_cache_path(&resolved.url, &referrer)?;
             return Ok(resolved.url);
         }
         // `npm:` resolves only against the npm resolution read from the
@@ -784,7 +838,7 @@ impl ModuleLoader for Loader {
         // npm packages resolve to files in the package cache); anything else
         // fails `to_file_path` below.
         let specifier = specifier.clone();
-        if self.in_npm.in_npm_package(&specifier) {
+        if self.pins.in_npm.in_npm_package(&specifier) {
             // The checker matches the URL's text against the cache's; the
             // file it names must really be in the cache, since the npm
             // loader reads it with no permission check.
@@ -843,6 +897,34 @@ impl ModuleLoader for Loader {
 }
 
 impl Loader {
+    /// Refuses `url`, a module the resolver found other than through
+    /// `npm:`, when it is a file in the package cache (as the npm loader
+    /// would read it) of a package the lockfile does not pin, or, imported
+    /// from one of the project's own modules, of one the manifest's
+    /// `allow_packages` does not allow. Its path is checked for hidden
+    /// separators first, as the load would.
+    fn check_cache_path(&self, url: &Url, referrer: &Url) -> Result<(), JsErrorBox> {
+        if !self.pins.in_npm.in_npm_package(url) {
+            return Ok(());
+        }
+        url_path(url)?;
+        let Some(package) = self.pins.locked(url)? else {
+            return Ok(());
+        };
+        let name = package.name.as_str();
+        if let Some(list) = self.allow_packages.as_ref()
+            && referrer.as_str().starts_with(self.project_url.as_str())
+            && !list
+                .iter()
+                .any(|pattern| crate::project::package_allowed(pattern, name))
+        {
+            return Err(JsErrorBox::generic(format!(
+                "atomic: the script imports {url}, a file of npm:{name}, which the manifest's runtime.deno.allow_packages does not allow"
+            )));
+        }
+        Ok(())
+    }
+
     /// A module of the project's own: its real path must be inside the
     /// project, whatever links lead to it.
     fn load_project_module(&self, specifier: &Url) -> Result<ModuleSource, JsErrorBox> {
@@ -908,7 +990,7 @@ impl Loader {
 /// the project, as an imported module must.
 struct RequireLoader {
     cjs_tracker: deno_resolver::cjs::CjsTrackerRc<deno_resolver::npm::DenoInNpmPackageChecker, Sys>,
-    in_npm: deno_resolver::npm::DenoInNpmPackageChecker,
+    pins: Pins,
     project: std::path::PathBuf,
     packages: std::path::PathBuf,
 }
@@ -920,10 +1002,14 @@ impl NodeRequireLoader for RequireLoader {
         path: Cow<'a, Path>,
     ) -> Result<Cow<'a, Path>, JsErrorBox> {
         if let Ok(url) = Url::from_file_path(&path)
-            && self.in_npm.in_npm_package(&url)
+            && self.pins.in_npm.in_npm_package(&url)
             && let Ok(resolved) = path.canonicalize()
             && resolved.starts_with(&self.packages)
         {
+            // Only a package the lockfile pins. require() does not say which
+            // module asks, so allow_packages, which governs the project's
+            // own imports, is not applied here.
+            self.pins.locked(&url)?;
             return Ok(Cow::Owned(resolved));
         }
         let checked = permissions
@@ -1007,10 +1093,13 @@ async fn run(
                 chain(&e)
             ))
         })?;
-    let in_npm = rf
-        .in_npm_package_checker()
-        .map_err(|e| failed("cannot read the package cache", &e))?
-        .clone();
+    let pins = Pins {
+        rf: rf.clone(),
+        in_npm: rf
+            .in_npm_package_checker()
+            .map_err(|e| failed("cannot read the package cache", &e))?
+            .clone(),
+    };
     let loader = Rc::new(Loader {
         rf: rf.clone(),
         resolver: rf
@@ -1022,7 +1111,7 @@ async fn run(
             .npm_module_loader()
             .map_err(|e| failed("cannot load npm packages", &e))?
             .clone(),
-        in_npm: in_npm.clone(),
+        pins: pins.clone(),
         project: checked.project.clone(),
         packages: checked.packages.clone(),
         allow_packages: checked.allow_packages.clone(),
@@ -1055,7 +1144,7 @@ async fn run(
                 .cjs_tracker()
                 .map_err(|e| failed("cannot load npm packages", &e))?
                 .clone(),
-            in_npm,
+            pins,
             project: checked.project.clone(),
             packages: checked.packages.clone(),
         }),

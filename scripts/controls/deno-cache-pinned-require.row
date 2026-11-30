@@ -1,0 +1,1 @@
+deno-cache-pinned-require|crates/atomic-core/src/deno/child.rs|            self.pins.locked(&url)?;|            let _ = self.pins.locked(&url); // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::a_package_the_lockfile_does_not_pin_cannot_be_loaded_by_its_path

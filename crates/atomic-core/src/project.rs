@@ -617,6 +617,22 @@ impl Project {
             &self.dir
         }
     }
+
+    /// `runtime.deno.lock` relative to the project's [`root`](Self::root),
+    /// as a script's workspace mirrors it: the setting is taken from the
+    /// manifest's directory, which for an embedded project is `.atomic/`.
+    pub fn deno_lock(&self) -> Result<PathBuf, String> {
+        let lock = self.dir.join(&self.deno.lock);
+        lock.strip_prefix(self.root())
+            .map(Path::to_owned)
+            .map_err(|_| {
+                format!(
+                    "the lockfile {} is outside the project {}",
+                    lock.display(),
+                    self.root().display()
+                )
+            })
+    }
 }
 
 fn string_list(v: &Value) -> Option<Vec<String>> {

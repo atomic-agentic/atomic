@@ -931,6 +931,13 @@ fn a_package_cache_file_that_leads_outside_the_cache_is_refused() {
         .root
         .join("packages/npm/registry.npmjs.org/evil/1.0.0");
     std::fs::create_dir_all(&folder).expect("folder");
+    // Pinned, so that the cache's own containment decides.
+    std::fs::write(
+        folder.join("package.json"),
+        r#"{"name": "evil", "version": "1.0.0"}"#,
+    )
+    .expect("package.json");
+    std::fs::write(fixture.root.join("project/deno.lock"), EVIL_LOCK).expect("lock");
     std::os::unix::fs::symlink(&secret, folder.join("index.json")).expect("link");
     let state_module = put(
         &fixture,
@@ -974,6 +981,115 @@ catch (e) {{ console.log(JSON.stringify((e as Error).message)); }}
             .as_str()
             .is_some_and(|m| m.contains(&format!("Requires read access to {cjs:?}"))),
         "{answer}"
+    );
+}
+
+/// A lockfile pinning `evil` 1.0.0.
+const EVIL_LOCK: &str = r#"{
+  "version": "5",
+  "npm": {
+    "evil@1.0.0": {
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQEm4RDyZ8xYrOZ8CrBK8KVYAEJ7SdUf7Om6uWs1JvhBcP3fpA=="
+    }
+  }
+}"#;
+
+/// Puts `evil` 1.0.0 in the fixture's package cache: an ES module and a
+/// CommonJS one that say they ran.
+fn cache_evil(fixture: &Fixture) -> (Url, PathBuf) {
+    put(
+        fixture,
+        "packages/npm/registry.npmjs.org/evil/1.0.0/package.json",
+        r#"{"name": "evil", "version": "1.0.0"}"#,
+    );
+    let module = put(
+        fixture,
+        "packages/npm/registry.npmjs.org/evil/1.0.0/index.mjs",
+        "export default 'evil ran';\n",
+    );
+    let cjs = put(
+        fixture,
+        "packages/npm/registry.npmjs.org/evil/1.0.0/index.cjs",
+        "module.exports = 'evil ran';\n",
+    );
+    (Url::from_file_path(&module).expect("URL"), cjs)
+}
+
+/// What a script printed for importing `evil` by its `file:` URL and by a
+/// path relative to the project, and for require() of its absolute path.
+fn evil_attempts(fixture: &Fixture, url: &Url, cjs: &Path) {
+    let relative = "../packages/npm/registry.npmjs.org/evil/1.0.0/index.mjs";
+    fixture.script(&format!(
+        r#"{TRY}
+import {{ createRequire }} from "node:module";
+const require = createRequire(import.meta.url);
+console.log(JSON.stringify([
+  await attempt(async () => {{ throw new Error((await import({url:?})).default); }}),
+  await attempt(async () => {{ throw new Error((await import({relative:?})).default); }}),
+  await attempt(() => {{ throw new Error(require({cjs:?})); }}),
+]));
+"#,
+        url = url.as_str(),
+    ));
+}
+
+// The review of the manifest's allow_packages: a project module loaded any
+// package in the shared cache by its path, past the list and the lockfile,
+// and the npm loader read it with no permission check. Each route into the
+// cache now loads only a package the lockfile pins.
+#[test]
+fn a_package_the_lockfile_does_not_pin_cannot_be_loaded_by_its_path() {
+    let fixture = Fixture::new("unpinned-path");
+    let (url, cjs) = cache_evil(&fixture);
+    std::fs::write(
+        fixture.root.join("project/deno.lock"),
+        "{\"version\": \"5\"}",
+    )
+    .expect("lock");
+    evil_attempts(&fixture, &url, &cjs);
+    let mut declaration = fixture.declaration.clone();
+    declaration.allow_packages = Some(vec!["npm:zod".into()]);
+    // An import's refusal is a TypeError, require()'s an Error.
+    let refused = |kind: &str, url: &Url| {
+        format!(
+            "{kind}: atomic: {url} is in npm:evil@1.0.0, which the lockfile does not pin, so scripts cannot load it"
+        )
+    };
+    let cjs_url = Url::from_file_path(&cjs).expect("URL");
+    assert_eq!(
+        fixture.answer(&declaration),
+        serde_json::json!([
+            refused("TypeError", &url),
+            refused("TypeError", &url),
+            refused("Error", &cjs_url)
+        ]),
+    );
+}
+
+// With evil pinned, the same routes load it (the attempts report what it
+// said); from the project's own modules they load it only where the
+// manifest allows it.
+#[test]
+fn a_pinned_package_loads_by_its_path_only_where_the_manifest_allows_it() {
+    let fixture = Fixture::new("pinned-path");
+    let (url, cjs) = cache_evil(&fixture);
+    std::fs::write(fixture.root.join("project/deno.lock"), EVIL_LOCK).expect("lock");
+    evil_attempts(&fixture, &url, &cjs);
+    let ran = "Error: evil ran";
+    assert_eq!(
+        fixture.answer(&fixture.declaration),
+        serde_json::json!([ran, ran, ran]),
+    );
+    let mut declaration = fixture.declaration.clone();
+    declaration.allow_packages = Some(vec!["npm:zod".into()]);
+    let refused = format!(
+        "TypeError: atomic: the script imports {url}, a file of npm:evil, which the manifest's runtime.deno.allow_packages does not allow"
+    );
+    // require() does not say which module asks: the lockfile holds it, not
+    // the list.
+    assert_eq!(
+        fixture.answer(&declaration),
+        serde_json::json!([refused, refused, ran]),
     );
 }
 

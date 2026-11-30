@@ -2801,10 +2801,13 @@ async fn run_script(
             .to_owned();
         // The manifest's `runtime.deno`: the lockfile every run must match,
         // and the packages the project's own modules may import.
-        let settings = crate::project::find_manifest(&atom.program.root)
+        let manifest = crate::project::find_manifest(&atom.program.root)
             .and_then(|manifest| crate::project::load(&manifest))
-            .map_err(|e| refuse(e.to_string()))?
-            .deno;
+            .map_err(|e| refuse(e.to_string()))?;
+        // Relative to the manifest's directory, which the workspace's root
+        // need not be (an embedded project's manifest is in `.atomic/`).
+        let lock_path = manifest.deno_lock().map_err(refuse)?;
+        let settings = manifest.deno;
         let home = crate::state::base_dir().map_err(|e| refuse(e.to_string()))?;
         // Deno's permissions refuse the atomic home's private state, which
         // the sandbox denies too; npm packages load only from its cache.
@@ -2838,7 +2841,7 @@ async fn run_script(
             entry,
             network: reach.network,
             env: values.iter().map(|(name, _)| name.clone()).collect(),
-            lockfile: settings.lock,
+            lockfile: lock_path,
             allow_packages: settings.allow_packages,
             ..crate::deno::Declaration::default()
         };
