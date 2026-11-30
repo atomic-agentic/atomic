@@ -506,6 +506,16 @@ fn check_env(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (Str
                         ),
                     );
                 }
+                if name == crate::codex::GIT_CONFIG_GLOBAL.0 {
+                    return refuse(
+                        &format!("/env/{name}"),
+                        &format!(
+                            "`{name}` cannot be declared: the person's global git configuration \
+                             is denied to commands, and a codex atom's commands get none, so an \
+                             atom cannot point git at one"
+                        ),
+                    );
+                }
                 if name == crate::codex::TURN_TMPDIR {
                     return refuse(
                         &format!("/env/{name}"),

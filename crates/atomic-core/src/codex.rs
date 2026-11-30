@@ -291,7 +291,7 @@ pub struct PrivateState {
     /// store, another atomic home's state, the person's own configuration,
     /// which can name a store with its password or an endpoint with its
     /// credential, and the well-known places in the home directory that
-    /// hold credentials ([`HOME_SECRETS`]). A path that does not exist when
+    /// hold credentials ([`home_secret_places`]). A path that does not exist when
     /// a command starts has nothing to deny, and is never created; one made
     /// while the command runs is denied to the commands that start after.
     /// Links among them are followed when the list is made, not later.
@@ -423,6 +423,65 @@ pub const HOME_SECRETS: &[&str] = &[
     "AppData/Roaming/Mozilla",
 ];
 
+/// Where developer tools keep a sign-in, a token or a key, on Linux and
+/// macOS alike: GitHub Copilot's, the Gemini CLI's, hub's, Yarn's, pip's
+/// (which may name an index with its password), Bundler's, doctl's,
+/// Wrangler's, Ollama's key and the 1Password CLI's. Denied with
+/// [`HOME_SECRETS`] (see [`home_secret_places`]).
+pub const TOOL_SECRETS: &[&str] = &[
+    ".config/github-copilot",
+    ".gemini",
+    ".config/hub",
+    ".yarnrc.yml",
+    ".config/pip/pip.conf",
+    ".pip/pip.conf",
+    "Library/Application Support/pip/pip.conf",
+    ".bundle/config",
+    ".config/doctl",
+    "Library/Application Support/doctl",
+    ".wrangler",
+    ".config/.wrangler",
+    "Library/Preferences/.wrangler",
+    ".ollama/id_ed25519",
+    ".config/op",
+    ".op",
+];
+
+/// git's own configuration in the home directory, which can hold a
+/// credential helper's setting, a token in a URL rewrite or an `http`
+/// header: `.gitconfig`, the `.gitconfig.local` many include, and
+/// `.config/git/config` (`.config/git/credentials` is in [`HOME_SECRETS`]);
+/// the global ignores and attributes beside them stay readable. Denied whole
+/// rather than handed on cleaned: atomic makes its own commits outside the
+/// sandbox, and commands are given
+/// `GIT_CONFIG_GLOBAL=/dev/null` ([`GIT_CONFIG_GLOBAL`]), so their git reads
+/// no global configuration rather than failing on a denied one. The files
+/// these include are denied too ([`git_include_files`]).
+pub const GIT_CONFIG: &[&str] = &[".gitconfig", ".gitconfig.local", ".config/git/config"];
+
+/// What a command's `GIT_CONFIG_GLOBAL` is set to: no global configuration
+/// at all, so git neither reads the person's denied one nor fails on it
+/// (macOS's sandbox refuses it with an error git does not pass over).
+pub const GIT_CONFIG_GLOBAL: (&str, &str) = ("GIT_CONFIG_GLOBAL", "/dev/null");
+
+/// [`GIT_CONFIG_GLOBAL`] as an environment entry.
+fn git_config_global() -> (String, String) {
+    (
+        GIT_CONFIG_GLOBAL.0.to_owned(),
+        GIT_CONFIG_GLOBAL.1.to_owned(),
+    )
+}
+
+/// Every place under a home directory that is denied: [`HOME_SECRETS`],
+/// [`TOOL_SECRETS`] and [`GIT_CONFIG`].
+pub fn home_secret_places() -> impl Iterator<Item = &'static str> {
+    HOME_SECRETS
+        .iter()
+        .chain(TOOL_SECRETS)
+        .chain(GIT_CONFIG)
+        .copied()
+}
+
 /// Variables that move a credential file or directory elsewhere, each with
 /// what of the place it names is denied: `""` for the place itself.
 const MOVED_SECRETS: &[(&str, &[&str])] = &[
@@ -452,6 +511,133 @@ const MOVED_SECRETS: &[(&str, &[&str])] = &[
     // `scripts/controls/systemd-credentials-var.row` switches this off.
     ("CREDENTIALS_DIRECTORY", &[""]),
 ];
+
+/// Variables that move one of [`TOOL_SECRETS`] or [`GIT_CONFIG`] elsewhere,
+/// with what in the place they name is denied (all of it for `""`).
+/// Each is read as [`TOOL_PATH`] says, so a relative or `~` value is
+/// denied where its tool would read it.
+const MOVED_TOOL_SECRETS: &[(&str, &[&str])] = &[
+    ("PIP_CONFIG_FILE", &[""]),
+    ("HUB_CONFIG", &[""]),
+    ("BUNDLE_USER_CONFIG", &[""]),
+    ("BUNDLE_USER_HOME", &["config"]),
+    ("OP_CONFIG_DIR", &[""]),
+    ("GIT_CONFIG_GLOBAL", &[""]),
+];
+
+/// The Kerberos credential caches that are files: the one `KRB5CCNAME`
+/// names (`FILE:<path>` or a bare path; `DIR:<dir>` and `DIR::<file>` name
+/// a collection, denied whole), and MIT Kerberos's default,
+/// `/tmp/krb5cc_<uid>`, whatever the variable says. A cache of another type
+/// (`KEYRING:`, `KCM:`, `API:`, `MEMORY:`) is no file and names nothing to
+/// deny. A relative path is resolved against atomic's working directory, as
+/// the library resolves it; when that is unknown, nothing runs.
+#[allow(unsafe_code)]
+fn kerberos_caches(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    here: &dyn Fn() -> std::io::Result<PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid only reads this process's user id.
+        let uid = unsafe { libc::getuid() };
+        out.push(PathBuf::from(format!("/tmp/krb5cc_{uid}")));
+        // Caches named with a random suffix, as `kinit -c` and sshd make.
+        out.extend(entries_named(Path::new("/tmp"), &format!("krb5cc_{uid}"))?);
+    }
+    let Some(value) = env("KRB5CCNAME").filter(|v| !v.is_empty()) else {
+        return Ok(out);
+    };
+    let value = utf8_cache_name(value)?;
+    let (kind, rest) = match value.split_once(':') {
+        Some((kind, rest)) if !kind.contains('/') => (kind, rest),
+        _ => ("FILE", value.as_str()),
+    };
+    let place = match kind {
+        "FILE" => PathBuf::from(rest),
+        "DIR" => match rest.strip_prefix(':') {
+            // One cache of a collection: it, and the collection's caches
+            // beside it (`tkt*` and its `primary`), not the whole
+            // directory, which may be one such as `/tmp`.
+            Some(file) => {
+                let file = relative_to_working_directory(PathBuf::from(file), here)?;
+                if let Some(dir) = file.parent() {
+                    out.extend(entries_named(dir, "tkt")?);
+                    out.push(dir.join("primary"));
+                }
+                file
+            }
+            None => PathBuf::from(rest),
+        },
+        _ => return Ok(out),
+    };
+    // `FILE:` with no path names nothing.
+    if place.as_os_str().is_empty() {
+        return Ok(out);
+    }
+    let place = relative_to_working_directory(place, here)?;
+    out.push(place);
+    Ok(out)
+}
+
+/// The entries of `dir` whose names start with `prefix`. A directory that is
+/// not there holds none; one that cannot be read refuses.
+fn entries_named(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>, String> {
+    let unlisted = |e: &std::io::Error| {
+        format!(
+            "cannot list {} for Kerberos credential caches ({e}), so they could not be denied to atoms' commands",
+            dir.display()
+        )
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unlisted(&e)),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| unlisted(&e))?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(prefix.as_bytes())
+        {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+/// `KRB5CCNAME`'s value as text, refused when it is not UTF-8: the
+/// library reads it as text, so a lossy reading could deny another place.
+fn utf8_cache_name(value: std::ffi::OsString) -> Result<String, String> {
+    value.into_string().map_err(|_| {
+        "KRB5CCNAME is not UTF-8, so the Kerberos credential cache it names could not be \
+         denied to atoms' commands"
+            .to_owned()
+    })
+}
+
+/// `place`, a Kerberos cache `KRB5CCNAME` names, as an absolute path: a
+/// relative one joined to the working directory, and refused when that is
+/// unknown.
+fn relative_to_working_directory(
+    place: PathBuf,
+    here: &dyn Fn() -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, String> {
+    if place.is_absolute() {
+        return Ok(place);
+    }
+    let dir = here().map_err(|e| {
+        format!(
+            "KRB5CCNAME names the Kerberos credential cache {} relative to the working \
+             directory, which is unknown ({e}), so it could not be denied to atoms' commands",
+            place.display()
+        )
+    })?;
+    Ok(dir.join(place))
+}
 
 /// Variables that move a credential file or directory elsewhere and are
 /// read as their tools read them, `~` and, for botocore, `$VAR` expanded,
@@ -938,6 +1124,18 @@ const AZ: Reading = Reading {
     every_home: false,
 };
 
+/// The tools whose variables [`MOVED_TOOL_SECRETS`] lists (pip, hub,
+/// Bundler, the 1Password CLI, git): as written, relative to the working
+/// directory when relative, and with `$VAR` and `~` expanded, under every
+/// home too, since they differ in which they expand and denying a place
+/// none reads costs nothing.
+const TOOL_PATH: Reading = Reading {
+    vars: true,
+    user: true,
+    as_written: true,
+    every_home: true,
+};
+
 /// google-auth, for where a certificate configuration is:
 /// `os.path.expanduser`.
 const GOOGLE_AUTH: Reading = Reading {
@@ -1153,6 +1351,161 @@ fn os_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
     }
 }
 
+// Git treats these bytes as whitespace when reading configuration. Other
+// whitespace characters can be part of an unquoted filename.
+const GIT_CONFIG_WHITESPACE: &[char] = &[' ', '\t', '\r'];
+
+/// The path an include's `path =` gives, read exactly or refused: a value
+/// quoted whole (`"..."`, with nothing after it but a comment), or one not
+/// quoted at all, which ends at a comment. A quote inside the value, or a
+/// value quoted only in part, is not read.
+fn include_path(value: &str) -> Result<&str, String> {
+    let unread = || format!("it includes {value}, which atomic does not read as git does");
+    match value.strip_prefix('"') {
+        Some(quoted) => {
+            let (path, after) = quoted.split_once('"').ok_or_else(unread)?;
+            let after = after.trim_start_matches(GIT_CONFIG_WHITESPACE);
+            if !(after.is_empty() || after.starts_with('#') || after.starts_with(';')) {
+                return Err(unread());
+            }
+            Ok(path)
+        }
+        None => {
+            let path = value
+                .split(['#', ';'])
+                .next()
+                .unwrap_or("")
+                .trim_matches(GIT_CONFIG_WHITESPACE);
+            if path.contains('"') {
+                return Err(unread());
+            }
+            Ok(path)
+        }
+    }
+}
+
+/// Whether git reads the include path `value` in a way atomic does not:
+/// another user's home (`~user/`) or git's own prefix (`%(prefix)/`).
+fn read_otherwise_by_git(value: &str) -> bool {
+    value.starts_with('~') || value.starts_with("%(")
+}
+
+/// Split after the section header, skipping brackets inside quoted subsection names.
+fn git_section_parts(header: &str) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    let mut chars = header.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' if quoted => {
+                chars.next()?;
+            }
+            '"' => quoted = !quoted,
+            ']' if !quoted => return Some((&header[..i], &header[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The files `configs`, git configuration files, include, through every
+/// `[include]` and `[includeIf ...]` section's `path`, and the files those
+/// include in turn: `~/` read under each of `homes`, a relative path from
+/// the including file's directory. A configuration that is not there names
+/// nothing; one that cannot be read, or that names a path atomic cannot
+/// read as git does (`~user/`, `%(prefix)/`), refuses.
+fn git_include_files(configs: &[PathBuf], homes: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut queue: std::collections::VecDeque<_> =
+        configs.iter().cloned().map(|c| (c, 0)).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    // Visit each file first at its shortest distance from any configuration root.
+    while let Some((config, depth)) = queue.pop_front() {
+        if !seen.insert(config.clone()) {
+            continue;
+        }
+        let refused = |why: String| {
+            format!(
+                "{} could not be read as a git configuration file ({why}), so a file it includes could not be denied to atoms' commands",
+                config.display()
+            )
+        };
+        if depth > 10 {
+            return Err(refused("git include depth exceeds 10".into()));
+        }
+        let Some(bytes) = read_config(&config).map_err(refused)? else {
+            continue;
+        };
+        let text = String::from_utf8(bytes).map_err(|_| refused("it is not UTF-8 text".into()))?;
+        let mut including = false;
+        for line in text.lines() {
+            // A byte-order mark is read by git in ways atomic does not
+            // follow, and may hide a section's header: refused anywhere.
+            if line.contains('\u{feff}') {
+                return Err(refused("it holds a byte-order mark".into()));
+            }
+            let written = line;
+            let mut line = line.trim_matches(GIT_CONFIG_WHITESPACE);
+            if let Some(header) = line.strip_prefix('[') {
+                let Some((section, rest)) = git_section_parts(header) else {
+                    return Err(refused("a section header has no closing `]`".into()));
+                };
+                let name: String = section
+                    .trim_start_matches(GIT_CONFIG_WHITESPACE)
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                including = name == "include" || name == "includeif";
+                // What follows the header on its line is a key of its own.
+                line = rest.trim_matches(GIT_CONFIG_WHITESPACE);
+                if line.is_empty() {
+                    continue;
+                }
+            }
+            if !including {
+                continue;
+            }
+            // In an include section, a backslash (an escape, or a line that
+            // goes on to the next) is not read as git reads it.
+            if written.contains('\\') {
+                return Err(refused(
+                    "an include section holds a backslash, which atomic does not read as git does"
+                        .into(),
+                ));
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if !key
+                .trim_matches(GIT_CONFIG_WHITESPACE)
+                .eq_ignore_ascii_case("path")
+            {
+                continue;
+            }
+            let value = include_path(value.trim_matches(GIT_CONFIG_WHITESPACE)).map_err(refused)?;
+            if value.is_empty() {
+                continue;
+            }
+            let files: Vec<PathBuf> = if let Some(rest) = value.strip_prefix("~/") {
+                homes.iter().map(|home| home.join(rest)).collect()
+            } else if read_otherwise_by_git(value) {
+                return Err(refused(format!(
+                    "it includes {value}, which atomic cannot read as git does"
+                )));
+            } else if Path::new(value).is_absolute() {
+                vec![PathBuf::from(value)]
+            } else {
+                vec![config.parent().unwrap_or(Path::new("/")).join(value)]
+            };
+            for file in files {
+                queue.push_back((file.clone(), depth + 1));
+                out.push(file);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The web identity token files the AWS configuration file at `config`
 /// names in any of its profiles, each with its projected volume where it is
 /// in one: one named relative to the working directory `here` gives, as an
@@ -1251,7 +1604,7 @@ pub fn real_homes(
 }
 
 /// Every credential place denied to atoms' commands, as `env` reads the
-/// variables: [`HOME_SECRETS`] under each of [`real_homes`], those under
+/// variables: [`home_secret_places`] under each of [`real_homes`], those under
 /// `.config/`, `.local/share/` and `.cache/` where the XDG variables move
 /// them too, and what the variables that move a credential name.
 pub fn home_secrets(
@@ -1262,7 +1615,7 @@ pub fn home_secrets(
     let mut out = Vec::new();
     let homes = real_homes(env, passwd)?;
     for home in &homes {
-        out.extend(HOME_SECRETS.iter().map(|p| home.join(p)));
+        out.extend(home_secret_places().map(|p| home.join(p)));
     }
     for (prefix, variable) in [
         (".config/", "XDG_CONFIG_HOME"),
@@ -1271,8 +1624,7 @@ pub fn home_secrets(
     ] {
         if let Some(moved) = absolute(variable) {
             out.extend(
-                HOME_SECRETS
-                    .iter()
+                home_secret_places()
                     .filter_map(|p| p.strip_prefix(prefix))
                     .map(|rest| moved.join(rest)),
             );
@@ -1289,6 +1641,37 @@ pub fn home_secrets(
             }));
         }
     }
+    // Each tool's variable read as the tool reads it, relative and `~`
+    // values included.
+    for (variable, inside) in MOVED_TOOL_SECRETS {
+        for place in expanded(env, variable, TOOL_PATH, &homes, &std::env::current_dir)? {
+            out.extend(inside.iter().map(|p| {
+                if p.is_empty() {
+                    place.clone()
+                } else {
+                    place.join(p)
+                }
+            }));
+        }
+    }
+    // The files git's global configurations include, which hold tokens as
+    // often as they do.
+    let mut git_configs: Vec<PathBuf> = homes
+        .iter()
+        .flat_map(|home| GIT_CONFIG.iter().map(move |file| home.join(file)))
+        .collect();
+    if let Some(moved) = absolute("XDG_CONFIG_HOME") {
+        git_configs.push(moved.join("git/config"));
+    }
+    git_configs.extend(expanded(
+        env,
+        "GIT_CONFIG_GLOBAL",
+        TOOL_PATH,
+        &homes,
+        &std::env::current_dir,
+    )?);
+    out.extend(git_include_files(&git_configs, &homes)?);
+    out.extend(kerberos_caches(env, &std::env::current_dir)?);
     // KUBECONFIG names a list of files.
     if let Some(list) = env("KUBECONFIG") {
         out.extend(std::env::split_paths(&list).filter(|p| p.is_absolute()));
@@ -3083,6 +3466,7 @@ pub(crate) fn command_environment(declared: &BTreeMap<String, String>) -> ShellE
             .map(|pattern| EnvironmentVariablePattern::new_case_insensitive(pattern))
             .collect(),
         r#set: std::iter::once(("HOME".to_owned(), SHELL_HOME.to_owned()))
+            .chain(std::iter::once(git_config_global()))
             .chain(
                 declared
                     .iter()
@@ -7355,6 +7739,356 @@ mod tests {
         );
     }
 
+    // Developer tools' credentials and git's own configuration, under every
+    // home, where XDG_CONFIG_HOME moves those under `.config/`, and where
+    // their tools' variables move them.
+    #[test]
+    fn tool_credentials_and_git_configuration_are_denied_wherever_they_are() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        let secrets = home_secrets(
+            &env(&[
+                ("HOME", "/home/dev"),
+                ("XDG_CONFIG_HOME", "/cfg"),
+                ("PIP_CONFIG_FILE", "/pip/pip.conf"),
+                ("HUB_CONFIG", "/hub/hub"),
+                ("BUNDLE_USER_CONFIG", "/bundle/config"),
+                ("BUNDLE_USER_HOME", "/bundle-home"),
+                ("OP_CONFIG_DIR", "~/op-moved"),
+                ("GIT_CONFIG_GLOBAL", "/git/global"),
+            ]),
+            None,
+        )
+        .expect("homes");
+        for path in [
+            "/home/dev/.config/github-copilot",
+            "/home/dev/.gemini",
+            "/home/dev/.config/hub",
+            "/home/dev/.yarnrc.yml",
+            "/home/dev/.config/pip/pip.conf",
+            "/home/dev/.pip/pip.conf",
+            "/home/dev/Library/Application Support/pip/pip.conf",
+            "/home/dev/.bundle/config",
+            "/home/dev/.config/doctl",
+            "/home/dev/Library/Application Support/doctl",
+            "/home/dev/.wrangler",
+            "/home/dev/.config/.wrangler",
+            "/home/dev/Library/Preferences/.wrangler",
+            "/home/dev/.ollama/id_ed25519",
+            "/home/dev/.config/op",
+            "/home/dev/.op",
+            "/cfg/github-copilot",
+            "/cfg/hub",
+            "/cfg/pip/pip.conf",
+            "/cfg/doctl",
+            "/cfg/.wrangler",
+            "/cfg/op",
+            "/pip/pip.conf",
+            "/hub/hub",
+            "/bundle/config",
+            "/bundle-home/config",
+            "/home/dev/op-moved",
+        ] {
+            assert!(
+                secrets.contains(&PathBuf::from(path)),
+                "{path} is not among the denied places"
+            );
+        }
+        for path in [
+            "/home/dev/.gitconfig",
+            "/home/dev/.gitconfig.local",
+            "/home/dev/.config/git/config",
+            "/cfg/git/config",
+            "/git/global",
+        ] {
+            assert!(
+                secrets.contains(&PathBuf::from(path)),
+                "{path} is not among the denied places"
+            );
+        }
+        // A relative value is denied where its tool reads it, from the
+        // working directory.
+        let secrets = home_secrets(
+            &env(&[("HOME", "/home/dev"), ("PIP_CONFIG_FILE", "conf/pip.conf")]),
+            None,
+        )
+        .expect("homes");
+        let here = std::env::current_dir().expect("working directory");
+        assert!(
+            secrets.contains(&here.join("conf/pip.conf")),
+            "a relative PIP_CONFIG_FILE is not among the denied places"
+        );
+    }
+
+    // The files git's global configurations include are denied: by `~/`,
+    // relative to the including file, and through a file included in turn;
+    // a path git reads in a way atomic does not, or a configuration that
+    // cannot be read, refuses.
+    #[test]
+    fn the_files_git_configurations_include_are_denied() {
+        let scratch = Scratch::new("git-includes");
+        let root = scratch.0.clone();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join("work")).expect("home");
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[user]\n\tname = dev\n[include]\n\tpath = ~/.gitconfig-tokens\n[includeIf \"gitdir:~/work/\"]\n\tpath = \"work/.gitconfig\" ; a comment\n",
+        )
+        .expect("config");
+        std::fs::write(
+            home.join("work/.gitconfig"),
+            "[include]\n\tpath = deeper\n[include] path = same-line\n[includeIf \"onbranch:main\"] path = \"same-line-if\" # a comment\n",
+        )
+        .expect("work");
+        std::fs::write(
+            home.join(".gitconfig.local"),
+            r#"[includeIf "onbranch:release-[ab]"] path = local-settings"#,
+        )
+        .expect("local configuration");
+        for (i, suffix) in ['\u{00a0}', '\u{000b}', '\u{000c}'].into_iter().enumerate() {
+            let config = root.join(format!("whitespace-{i}"));
+            std::fs::write(&config, format!("[include] path = settings{suffix}\n"))
+                .expect("write configuration");
+            let found = git_include_files(&[config], &[]).expect("filename preserved");
+            assert_eq!(found, [root.join(format!("settings{suffix}"))]);
+        }
+        let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+        let secrets = home_secrets(&env, None).expect("homes");
+        // The global ignores and attributes are not git configuration:
+        // they stay readable.
+        assert!(!secrets.contains(&home.join(".config/git")), "{secrets:?}");
+        for file in [
+            ".gitconfig-tokens",
+            "work/.gitconfig",
+            "work/deeper",
+            "work/same-line",
+            "local-settings",
+            "work/same-line-if",
+        ] {
+            assert!(
+                secrets.contains(&home.join(file)),
+                "{file} is not among the denied places"
+            );
+        }
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[include]\n\tpath = ~other/tokens\n",
+        )
+        .expect("config");
+        let error = home_secrets(&env, None).expect_err("refused");
+        assert!(
+            error.ends_with("could not be read as a git configuration file (it includes ~other/tokens, which atomic cannot read as git does), so a file it includes could not be denied to atoms' commands"),
+            "{error}"
+        );
+        // What atomic cannot read exactly as git does is refused, naming
+        // why, rather than read some other way.
+        let backslash =
+            "an include section holds a backslash, which atomic does not read as git does";
+        for (config, why) in [
+            ("[include]\n\tpath = a\\\n\tb\n", backslash),
+            ("[include]\n\tpath = \"a\\\"b\"\n", backslash),
+            (
+                "[include]\n\tpath = \"a\"b\n",
+                "it includes \"a\"b, which atomic does not read as git does",
+            ),
+            (
+                "[include]\n\tpath = a\"b\"\n",
+                "it includes a\"b\", which atomic does not read as git does",
+            ),
+            (
+                "\u{feff}[include]\n\tpath = a\n",
+                "it holds a byte-order mark",
+            ),
+            (
+                "[include\n\tpath = a\n",
+                "a section header has no closing `]`",
+            ),
+        ] {
+            std::fs::write(home.join(".gitconfig"), config).expect("config");
+            let error = home_secrets(&env, None).expect_err("refused");
+            assert!(error.contains(&format!("({why})")), "{config:?}: {error}");
+        }
+        // A configuration that is a link to itself cannot be read: refused,
+        // not passed over as missing.
+        std::fs::remove_file(home.join(".gitconfig")).expect("remove");
+        std::os::unix::fs::symlink(".gitconfig", home.join(".gitconfig")).expect("loop");
+        let error = home_secrets(&env, None).expect_err("refused");
+        assert!(
+            error.starts_with(&format!(
+                "{} could not be read as a git configuration file",
+                home.join(".gitconfig").display()
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn git_includes_use_the_shortest_distance_from_any_root() {
+        let scratch = Scratch::new("git-config-depth");
+        let root = &scratch.0;
+        for n in 0..12 {
+            std::fs::write(
+                root.join(n.to_string()),
+                format!("[include] path = {}\n", n + 1),
+            )
+            .expect("config");
+        }
+        let first = root.join("0");
+        let nearer = root.join("8");
+        let found = git_include_files(&[nearer, first.clone()], &[]).expect("two roots");
+        assert!(found.contains(&root.join("12")));
+        let error = git_include_files(&[first], &[]).expect_err("unread include tree");
+        assert!(error.contains("git include depth exceeds 10"), "{error}");
+    }
+
+    // Commands get no global git configuration: git reads none rather than
+    // failing on the person's denied one.
+    #[test]
+    fn commands_get_no_global_git_configuration() {
+        let policy = command_environment(&BTreeMap::new());
+        assert_eq!(
+            policy.r#set.get("GIT_CONFIG_GLOBAL").map(String::as_str),
+            Some("/dev/null")
+        );
+    }
+
+    // The Kerberos credential caches that are files: the one KRB5CCNAME
+    // names, as a file, a collection or one cache of a collection, and the
+    // default; a cache of another type names no file; a relative one is
+    // resolved against the working directory, and refused when that is
+    // unknown.
+    #[cfg(unix)]
+    #[test]
+    fn the_kerberos_caches_that_are_files_are_denied() {
+        let here = || Ok(PathBuf::from("/work"));
+        let lost = || Err(std::io::Error::other("gone"));
+        let caches = |value: &'static str| {
+            kerberos_caches(
+                &move |name: &str| (name == "KRB5CCNAME").then(|| value.into()),
+                &here,
+            )
+            .expect("caches")
+        };
+        // SAFETY: getuid only reads this process's user id.
+        #[allow(unsafe_code)]
+        let uid = unsafe { libc::getuid() };
+        let default = PathBuf::from(format!("/tmp/krb5cc_{uid}"));
+        // A cache with a random suffix beside the default is denied too.
+        let suffixed = PathBuf::from(format!("/tmp/krb5cc_{uid}_atomic{}", std::process::id()));
+        std::fs::write(&suffixed, "cache").expect("a suffixed cache");
+        let listed = caches("");
+        let _ = std::fs::remove_file(&suffixed);
+        assert!(listed.contains(&suffixed), "{listed:?}");
+        let mut defaults = vec![default.clone()];
+        defaults
+            .extend(entries_named(Path::new("/tmp"), &format!("krb5cc_{uid}")).expect("listed"));
+        assert_eq!(caches(""), defaults);
+        for (value, places) in [
+            ("FILE:/k/cache", &["/k/cache"][..]),
+            ("/k/bare", &["/k/bare"]),
+            ("DIR:/k/collection", &["/k/collection"]),
+            (
+                "DIR::/k/collection/tktabc",
+                &["/k/collection/primary", "/k/collection/tktabc"],
+            ),
+            ("FILE:relative/cache", &["/work/relative/cache"]),
+        ] {
+            let mut expected = defaults.clone();
+            expected.extend(places.iter().map(PathBuf::from));
+            assert_eq!(caches(value), expected, "{value}");
+        }
+        // One cache of a collection in a shared directory: the collection's
+        // caches there, not the directory.
+        let collection = Scratch::new("krb-collection");
+        let shared = collection.0.clone();
+        for name in ["tkt1", "tkt2", "other"] {
+            std::fs::write(shared.join(name), "cache").expect("cache");
+        }
+        let value = format!("DIR::{}", shared.join("tkt1").display());
+        let named = kerberos_caches(
+            &|name: &str| (name == "KRB5CCNAME").then(|| value.clone().into()),
+            &here,
+        )
+        .expect("caches");
+        for denied in ["tkt1", "tkt2", "primary"] {
+            assert!(named.contains(&shared.join(denied)), "{denied}: {named:?}");
+        }
+        assert!(!named.contains(&shared), "{named:?}");
+        assert!(!named.contains(&shared.join("other")), "{named:?}");
+        // A collection whose directory cannot be listed, here a file, refuses.
+        let not_a_dir = format!("DIR::{}", shared.join("other/tkt1").display());
+        let refused = kerberos_caches(
+            &|name: &str| (name == "KRB5CCNAME").then(|| not_a_dir.clone().into()),
+            &here,
+        )
+        .expect_err("refused");
+        assert!(
+            refused.starts_with(&format!(
+                "cannot list {} for Kerberos credential caches",
+                shared.join("other").display()
+            )),
+            "{refused}"
+        );
+        for value in [
+            "KEYRING:persistent:1000",
+            "KCM:",
+            "API:abc",
+            "MEMORY:x",
+            "FILE:",
+        ] {
+            assert_eq!(caches(value), defaults, "{value}");
+        }
+        let refused = kerberos_caches(
+            &|name: &str| (name == "KRB5CCNAME").then(|| "FILE:relative".into()),
+            &lost,
+        );
+        assert_eq!(
+            refused,
+            Err(
+                "KRB5CCNAME names the Kerberos credential cache relative relative to the working \
+                 directory, which is unknown (gone), so it could not be denied to atoms' commands"
+                    .to_owned()
+            )
+        );
+        // A name that is not UTF-8 cannot be read as the library reads it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let odd = kerberos_caches(
+                &|name: &str| {
+                    (name == "KRB5CCNAME")
+                        .then(|| std::ffi::OsString::from_vec(b"FILE:/k/\xff".to_vec()))
+                },
+                &here,
+            );
+            assert_eq!(
+                odd,
+                Err(
+                    "KRB5CCNAME is not UTF-8, so the Kerberos credential cache it names could not \
+                     be denied to atoms' commands"
+                        .to_owned()
+                )
+            );
+        }
+        // And home_secrets denies them.
+        let secrets = home_secrets(
+            &|name: &str| match name {
+                "HOME" => Some("/home/dev".into()),
+                "KRB5CCNAME" => Some("FILE:/k/named".into()),
+                _ => None,
+            },
+            None,
+        )
+        .expect("homes");
+        assert!(secrets.contains(&PathBuf::from("/k/named")), "{secrets:?}");
+        assert!(secrets.contains(&default), "{secrets:?}");
+    }
+
     #[test]
     fn the_credential_places_are_found_wherever_the_environment_moves_them() {
         let env = |vars: &'static [(&'static str, &'static str)]| {
@@ -10343,7 +11077,11 @@ mod tests {
         let env = codex_protocol::shell_environment::populate_env(around.clone(), &policy, None);
         let mut kept: Vec<&str> = env.keys().map(String::as_str).collect();
         kept.sort_unstable();
-        assert_eq!(kept, ["HOME", "LANG", "NOTE_DIR", "PATH"], "{env:?}");
+        assert_eq!(
+            kept,
+            ["GIT_CONFIG_GLOBAL", "HOME", "LANG", "NOTE_DIR", "PATH"],
+            "{env:?}"
+        );
         assert_eq!(env["HOME"], SHELL_HOME, "never the person's home");
         // The exclusions hold even for what the platform's core list might
         // one day include.
@@ -10360,6 +11098,7 @@ mod tests {
         ] {
             assert!(!env.contains_key(name), "{name}: {env:?}");
         }
+        assert_eq!(env["GIT_CONFIG_GLOBAL"], "/dev/null");
     }
 
     #[test]
@@ -11813,6 +12552,7 @@ mod tests {
             [
                 "ATOMIC_CACHE_DIR",
                 "CARGO_TARGET_DIR",
+                "GIT_CONFIG_GLOBAL",
                 "HOME",
                 "PATH",
                 "USER"
@@ -11821,6 +12561,7 @@ mod tests {
             "{env:?}"
         );
         assert_eq!(env["CARGO_TARGET_DIR"], "/cache/target");
+        assert_eq!(env["GIT_CONFIG_GLOBAL"], "/dev/null");
     }
 
     /// Should the inheritance ever widen, atomic's own variables still stay
@@ -11845,10 +12586,11 @@ mod tests {
         // inherited.
         assert_eq!(
             names,
-            ["HOME", "PATH", "SOME_TOOL_SETTING"].into(),
+            ["GIT_CONFIG_GLOBAL", "HOME", "PATH", "SOME_TOOL_SETTING"].into(),
             "{env:?}"
         );
         assert_eq!(env["HOME"], SHELL_HOME);
+        assert_eq!(env["GIT_CONFIG_GLOBAL"], "/dev/null");
     }
 
     #[test]

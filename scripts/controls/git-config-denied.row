@@ -1,0 +1,1 @@
+git-config-denied|crates/atomic-core/src/codex.rs|        .chain(GIT_CONFIG)|        .chain(&[] as &[&str]) // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test shell_env --test codex_exec -- an_atoms_shell_cannot_read_tool_credentials_git_configuration_or_a_kerberos_cache exec_commands_cannot_read_tool_credentials_git_configuration_or_a_kerberos_cache

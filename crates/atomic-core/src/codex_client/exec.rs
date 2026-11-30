@@ -25,7 +25,7 @@
 //!   commands ([`crate::codex::StateGuard::for_project`]): atomic's private
 //!   state, its credential store and context keys, the person's own atomic
 //!   configuration, another atomic home's state, and the places that hold
-//!   credentials and browser profiles ([`crate::codex::HOME_SECRETS`] and
+//!   credentials and browser profiles ([`crate::codex::home_secret_places`] and
 //!   the variables that move them). The Codex home is readable and never
 //!   writable.
 //! - **No network**, local sockets included.
@@ -630,6 +630,11 @@ impl Session {
                 set.insert(name.to_owned(), temp.to_owned());
             }
         }
+        // The person's global git configuration is denied: git reads none,
+        // rather than failing on it where the sandbox refuses it with an
+        // error git does not pass over (macOS).
+        let (git_name, git_value) = crate::codex::GIT_CONFIG_GLOBAL;
+        set.insert(git_name.to_owned(), git_value.to_owned());
         let excluded: Vec<String> = crate::codex::ATOMIC_OWN
             .iter()
             .chain(crate::codex::SHELL_EXCLUDES)

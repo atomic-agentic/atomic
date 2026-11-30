@@ -1195,6 +1195,76 @@ fn exec_commands_cannot_read_other_projects_scratch() {
     }
 }
 
+/// The session's commands cannot read developer tools' credentials, git's
+/// own configuration or the Kerberos credential cache KRB5CCNAME names.
+/// git still runs: with the person's global configuration denied it carries
+/// on without it, so neither its aliases nor its credential helper reach
+/// the session.
+// needs_sandbox
+#[cfg(feature = "sandbox-tests")]
+#[test]
+fn exec_commands_cannot_read_tool_credentials_git_configuration_or_a_kerberos_cache() {
+    support::require_sandbox();
+    let s = Scratch::new("tool-secrets");
+    let home = s.home();
+    let mut files = support::plant_places(&home, support::TOOL_SECRET_PLACES);
+    files.extend(support::plant_places(&home, support::GIT_CONFIG_PLACES));
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[alias]\n\tcanaryalias = !echo canary-place-alias\n[credential]\n\thelper = canary-place-helper\n",
+    )
+    .unwrap();
+    let cache = s.dir.join("kerberos/krb5cc_session");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, "canary-place kerberos\n").unwrap();
+    files.push(cache.clone());
+    let reads: String = files
+        .iter()
+        .map(|file| format!("cat '{}'; echo \"status=$?\";", file.display()))
+        .collect();
+    let cmd = format!(
+        "{reads} git config --global --get alias.canaryalias; echo alias=$?; \
+         git -C {work} status --short; echo git=$?; echo looked",
+        work = s.work().display()
+    );
+    let rt = runtime();
+    let model = rt
+        .block_on(FakeModel::start(vec![
+            Reply::Tool {
+                name: "exec_command".into(),
+                arguments: serde_json::json!({"cmd": cmd, "yield_time_ms": 20000}),
+            },
+            Reply::Text(ANSWER.into()),
+            Reply::Text("A title".into()),
+        ]))
+        .unwrap();
+    let mut command = s.atomic(&model.base_url(), &["exec", "Look around."]);
+    command.env("KRB5CCNAME", format!("FILE:{}", cache.display()));
+    let out = s.run(command);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let seen = tool_outputs(&model);
+    assert!(seen.contains("looked"), "the command ran: {seen}");
+    assert!(
+        !seen.contains("canary-place"),
+        "a denied place was read: {seen}"
+    );
+    assert_eq!(
+        seen.matches("status=1").count(),
+        files.len(),
+        "each read was refused: {seen}"
+    );
+    assert!(
+        !seen.contains("alias=0"),
+        "the person's alias was read: {seen}"
+    );
+    assert!(seen.contains("git=0"), "git runs without it: {seen}");
+}
+
 /// The session's commands cannot read what atomic denies every atom's
 /// commands: a credential place in the home directory, a browser profile,
 /// atomic's private state. Nor can they write outside the working

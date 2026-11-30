@@ -41,6 +41,7 @@ test change_request_example
 test change_review_helpers
 test codex_client
 test codex_exec
+test exec_git_config
 test catalog_checker
 test coding_tasks
 test command_environment
