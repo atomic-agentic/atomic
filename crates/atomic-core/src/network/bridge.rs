@@ -172,9 +172,10 @@ async fn serve(shared: Arc<Shared>, mut client: TcpStream, peer: SocketAddr) {
         return;
     };
     let mut frame = Vec::new();
-    if codex_network_proxy::write_attribution_frame(&mut frame, &shared.token).is_err()
-        || relay.write_all(&frame).await.is_err()
-    {
+    if codex_network_proxy::write_attribution_frame(&mut frame, &shared.token).is_err() {
+        return;
+    }
+    if relay.write_all(&frame).await.is_err() {
         return;
     }
     let _ = tokio::io::copy_bidirectional(&mut client, &mut relay).await;
