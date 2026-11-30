@@ -689,7 +689,13 @@ project's console, bare `atomic` names it and its URL, and, on a terminal,
 prints a link that opens that console once, and exits; otherwise it serves the
 console alone, at the default address or a free port, saying so and naming the
 process, with a link of its own. `atomic serve` itself is refused then, as
-below. Outside a project, bare `atomic` prints help.
+below. Outside a project, bare `atomic` prints help, except on a terminal
+where it opens Codex's terminal client (below): in a directory with no
+manifest it then serves that directory as it would a project, its state kept
+under the atomic home for the directory as `atomic exec`'s is, with no
+workflows to run, and opens the client there, whose session works in that
+directory under the permissions below. It writes nothing of its own into the
+directory.
 
 On Linux and macOS, when its standard input and standard output are both a
 terminal, bare `atomic` also opens Codex's terminal client, linked into atomic

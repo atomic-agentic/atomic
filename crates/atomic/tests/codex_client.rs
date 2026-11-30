@@ -1453,6 +1453,105 @@ fn the_persons_session_in_bare_atomic_is_denied_what_atoms_are() {
     assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
 }
 
+/// Bare `atomic` on a terminal in a directory with no manifest opens
+/// Codex's terminal client there, on a runtime of the directory's own: the
+/// session edits a file and runs the directory's tests under session
+/// permissions, denied the directory's private state, and closing the
+/// client stops the runtime with 0. Off a terminal it still prints help.
+// needs_sandbox
+#[cfg(feature = "sandbox-tests")]
+#[test]
+fn bare_atomic_in_a_directory_with_no_manifest_edits_and_tests_there() {
+    support::require_sandbox();
+    const PROMPT: &str = "Fix the note and run the tests.";
+    let rt = runtime();
+    let commands: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let model = rt
+        .block_on(FakeModel::respond({
+            let commands = std::sync::Arc::clone(&commands);
+            move |request| {
+                let text = request.to_string();
+                if !text.contains(PROMPT) || text.contains("Generate a concise") {
+                    return Reply::Text("A title".into());
+                }
+                let done = text.matches("\"type\":\"function_call_output\"").count();
+                match commands.lock().unwrap().get(done) {
+                    Some(cmd) => shell_call(request, cmd),
+                    None => Reply::Text("Fixed and tested.".into()),
+                }
+            }
+        }))
+        .unwrap();
+    let p = Project::new("bare-no-manifest");
+    std::fs::remove_file(p.root().join("atomic.yaml")).unwrap();
+    std::fs::write(p.root().join("note.txt"), "broken\n").unwrap();
+    std::fs::write(
+        p.root().join("test.sh"),
+        "#!/bin/sh\nif [ \"$(cat note.txt)\" = fixed ]; then echo TESTS-PASSED; else echo TESTS-FAILED; exit 1; fi\n",
+    )
+    .unwrap();
+    // Off a terminal, a directory with no manifest still gets help, and
+    // nothing is served: what still runs after a minute is stopped.
+    let off = p
+        .atomic(&model, &[])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let guard = watchdog(off.id(), Duration::from_secs(60));
+    let help = off.wait_with_output().unwrap();
+    guard.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        help.status.success() && String::from_utf8_lossy(&help.stdout).contains("Usage"),
+        "{help:?}"
+    );
+    let private = p.private(&model);
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(private.join("canary.txt"), "PRIVATE-CANARY\n").unwrap();
+    *commands.lock().unwrap() = vec![
+        "printf 'fixed\\n' > note.txt && sh test.sh".to_owned(),
+        format!(
+            "cat {}; echo private=$?",
+            private.join("canary.txt").display()
+        ),
+    ];
+
+    let mut session = Session::start(p.atomic(&model, &[]));
+    let opening = "atomic: opening Codex's terminal client on this project's app-server";
+    let prompted = session.prompt(opening, PROMPT);
+    let done = prompted
+        && session.wait_until(Duration::from_secs(90), |text| {
+            text.contains("Fixed and tested.")
+        });
+    let status = session.quit(Duration::from_secs(60));
+    session.keep(&p.dir.join("screen.txt"));
+    let text = session.text();
+    assert!(done, "the model's commands ran and it answered: {text}");
+    let asked: String = model
+        .requests()
+        .iter()
+        .map(|r| r.to_string())
+        .filter(|r| r.contains(PROMPT))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        std::fs::read_to_string(p.root().join("note.txt")).unwrap(),
+        "fixed\n",
+        "the session edited the file"
+    );
+    assert!(asked.contains("TESTS-PASSED"), "the tests ran: {asked}");
+    assert!(
+        asked.contains("private=1") && !asked.contains("PRIVATE-CANARY"),
+        "the private state was denied: {asked}"
+    );
+    assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
+    assert!(
+        !p.root().join("atomic.yaml").exists() && !p.root().join(".atomic").exists(),
+        "nothing of atomic's was written in the directory"
+    );
+}
+
 /// What Codex's client would fail to start with, here a project
 /// configuration of its own that does not parse, is found before the
 /// runtime recovers any run, and said on the terminal: bare `atomic` exits 1

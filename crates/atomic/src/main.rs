@@ -396,11 +396,25 @@ fn real_main() -> anyhow::Result<()> {
 }
 
 /// Bare `atomic` in a project is `atomic serve` with the console, and says
-/// so if another process is executing the project's runs. Outside a project,
-/// or where finding one fails, it stays bare, to print help or that failure.
+/// so if another process is executing the project's runs. In a directory
+/// with no manifest, on a terminal where Codex's terminal client opens, it
+/// serves that directory the same way, so the client's session works there.
+/// Anywhere else outside a project, or where finding one fails, it stays
+/// bare, to print help or that failure.
 fn bare_serves(mut cli: Cli) -> Cli {
-    if cli.command.is_none() && matches!(found_project(&cli), Ok(Some(_))) {
-        cli.command = Some(Command::Serve(runs::ServeArgs::bare()));
+    if cli.command.is_some() {
+        return cli;
+    }
+    match found_project(&cli) {
+        Ok(Some(_)) => cli.command = Some(Command::Serve(runs::ServeArgs::bare())),
+        // `scripts/controls/bare-directory-serves.row` and
+        // `scripts/controls/bare-directory-terminal.row` switch this off.
+        Ok(None) if client::wanted() => {
+            if let Ok(cwd) = std::env::current_dir() {
+                cli.command = Some(Command::Serve(runs::ServeArgs::bare_in(cwd)));
+            }
+        }
+        _ => {}
     }
     cli
 }
