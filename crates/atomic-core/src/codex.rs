@@ -5784,11 +5784,7 @@ where
         }
         None => None,
     };
-    // Kept, under a name for its step and run, so another client of the
-    // server lists and reads it; gone from the server once atomic stops
-    // listening to it.
-    config.ephemeral = false;
-    config.thread_unload_delay = std::time::Duration::ZERO;
+    app_server::kept_for_clients(&mut config);
     let mut thread = hosted
         .start_thread(
             config,
