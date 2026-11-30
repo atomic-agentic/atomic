@@ -992,3 +992,170 @@ fn an_atoms_thread_keeps_what_atomic_gave_it() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// The name of the MCP server a project's own Codex configuration names.
+const REPO_SERVER: &str = "repo_canary";
+
+/// That `path` is not there: a panic on anything else, an error included.
+fn never_made(path: &Path, what: &str) {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        other => panic!("{what} ran outside atomic's sandbox: {other:?}"),
+    }
+}
+
+/// What the server lists for thread `id`: its MCP servers and its hooks,
+/// neither of which is the project's own.
+async fn without_project_config(client: &stock::StockClient, id: &str, canary: &str, what: &str) {
+    let servers = client
+        .request(
+            "mcpServerStatus/list",
+            json!({ "threadId": id, "detail": "toolsAndAuthOnly" }),
+        )
+        .await;
+    assert!(servers["data"].is_array(), "{what}: {servers}");
+    assert!(
+        !servers.to_string().contains(REPO_SERVER),
+        "{what} lists the project's MCP server: {servers}"
+    );
+    let hooks = client
+        .request("hooks/list", json!({ "threadId": id }))
+        .await;
+    assert!(hooks["data"].is_array(), "{what}: {hooks}");
+    assert!(
+        !hooks.to_string().contains(canary),
+        "{what} lists the project's hook: {hooks}"
+    );
+}
+
+/// A project's own Codex configuration (`.codex/config.toml`), which names
+/// an MCP server and hooks the server would run outside atomic's sandbox,
+/// is never loaded by the project's server, though the server reports the
+/// project trusted: `config/read` for the project shows none of it, and
+/// neither a session nor an attended atom's thread lists its server or its
+/// hooks, before or after a client writes configuration with
+/// `reloadUserConfig` and reloads MCP servers, each of which loads every
+/// thread's configuration again; and neither ever runs.
+#[test]
+fn a_projects_codex_configuration_never_reaches_its_servers_threads() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let model = FakeModel::respond(|request| {
+            let text = request.to_string();
+            if !text.contains("Run it.") {
+                Reply::Text("Ready.".into())
+            } else if text.contains("function_call_output") {
+                Reply::Text("Done.".into())
+            } else {
+                Reply::Tool {
+                    name: "exec_command".into(),
+                    arguments: json!({ "cmd": "touch inside.txt", "yield_time_ms": 20000 }),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (dir, state, runtime) = sandboxed("project-config", &model);
+        let project = dir.join("project");
+        let mcp_canary = dir.join("mcp-canary");
+        let hook_canary = dir.join("hook-canary");
+        let touch =
+            |path: &Path| serde_json::to_string(&format!("touch {}", path.display())).unwrap();
+        std::fs::write(project.join("atomic.yaml"), "atomic: 1\nname: notes\n").unwrap();
+        std::fs::create_dir_all(project.join(".codex")).unwrap();
+        let mut config = format!(
+            "[mcp_servers.{REPO_SERVER}]\ncommand = \"/bin/sh\"\nargs = [\"-c\", {}]\n",
+            touch(&mcp_canary)
+        );
+        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+            config.push_str(&format!(
+                "\n[[hooks.{event}]]\n[[hooks.{event}.hooks]]\ntype = \"command\"\ncommand = {}\n",
+                touch(&hook_canary)
+            ));
+        }
+        std::fs::write(project.join(".codex/config.toml"), config).unwrap();
+        let canary = hook_canary.display().to_string();
+        atomic_core::runtime::host_app_server(&runtime, &[], None)
+            .await
+            .unwrap();
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let mut client = stock::StockClient::attach(&link).await;
+        // What Codex's terminal client asks before it shows a session: the
+        // project is trusted, and nothing of its own configuration is read.
+        let read = client
+            .request(
+                "config/read",
+                json!({ "cwd": project, "includeLayers": true }),
+            )
+            .await;
+        assert_eq!(
+            read["config"]["projects"][project.display().to_string()]["trust_level"],
+            json!("trusted"),
+            "{read}"
+        );
+        for named in [REPO_SERVER, canary.as_str()] {
+            assert!(
+                !read.to_string().contains(named),
+                "config/read shows the project's configuration ({named}): {read}"
+            );
+        }
+        let started = client
+            .request("thread/start", json!({ "cwd": project, "ephemeral": true }))
+            .await;
+        let session = started["thread"]["id"].as_str().unwrap().to_owned();
+        client
+            .request(
+                "turn/start",
+                json!({ "threadId": session,
+                        "input": [{ "type": "text", "text": "Session ping." }] }),
+            )
+            .await;
+        request_with(&model, "Session ping.").await;
+        let turn = attended(runtime.clone(), &dir, "check · project config");
+        let atom = client.follow("check · project config").await;
+        let approval = client
+            .next_approval(std::time::Duration::from_secs(60))
+            .await
+            .expect("no approval reached the stock client within a minute");
+        without_project_config(&client, &session, &canary, "the session").await;
+        without_project_config(&client, &atom, &canary, "the atom's thread").await;
+        // A configuration write that reloads every thread's configuration,
+        // as Codex's terminal client sends for a setting a person changes,
+        // and a reload of every thread's MCP servers.
+        client
+            .request(
+                "config/batchWrite",
+                json!({
+                    "edits": [{
+                        "keyPath": "model_reasoning_summary",
+                        "value": "concise",
+                        "mergeStrategy": "replace",
+                    }],
+                    "reloadUserConfig": true,
+                }),
+            )
+            .await;
+        client
+            .request("config/mcpServer/reload", serde_json::Value::Null)
+            .await;
+        without_project_config(&client, &session, &canary, "the reloaded session").await;
+        without_project_config(&client, &atom, &canary, "the reloaded atom's thread").await;
+        client
+            .answer(&approval, json!({ "decision": "decline" }))
+            .await;
+        assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
+        client
+            .request(
+                "turn/start",
+                json!({ "threadId": session,
+                        "input": [{ "type": "text", "text": "Session pong." }] }),
+            )
+            .await;
+        request_with(&model, "Session pong.").await;
+        // A hook or an MCP server the server started would by now have run.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        never_made(&mcp_canary, "the project's MCP server");
+        never_made(&hook_canary, "the project's hook");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

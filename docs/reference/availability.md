@@ -322,7 +322,11 @@ directories, the Codex home's files); such threads are refused on Windows and
 on a server an atom's turn started. The server reports the project's root
 trusted, and the directory below it that bare `atomic` opens its client in,
 so Codex's client asks no one whether to trust them; a stock `codex --remote`
-client started anywhere else in the project asks. Unlike an atom's thread,
+client started anywhere else in the project asks. That trust enables nothing:
+the server never loads a project's own Codex configuration (`.codex/`, with
+its MCP servers, hooks and command rules), for a thread or for `config/read`,
+nor when a client's configuration write or MCP reload loads its threads'
+configuration again. Unlike an atom's thread,
 such a session reads the repository's own instruction files as Codex does,
 within the project: in each directory from the project root down to its
 working directory, the first of `AGENTS.override.md` and `AGENTS.md` it holds, and
