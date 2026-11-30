@@ -37,6 +37,9 @@ export interface ReferenceHostOptions {
   path: string;
   /** The host clock, in milliseconds since the epoch. Tests inject a fake. Default `Date.now`. */
   now?: () => number;
+  /** SQLite WAL sync mode. Defaults to `normal`, which preserves commits across process crashes. */
+  synchronous?: "normal" | "full";
+  /** SQLite lock wait in milliseconds. Defaults to 5,000. Zero makes a single acquisition attempt. */
   busyTimeoutMs?: number;
   /** The tools effects can be dispatched to. A proposal naming a tool not listed here is refused. */
   tools?: EffectTool[];
@@ -71,8 +74,12 @@ export interface HostContext {
   /** Unique per `openReferenceHost` call, so a module can tell its own in-flight work from another process's. */
   readonly instance: string;
   now(): number;
-  /** Runs `op` in `BEGIN IMMEDIATE ... COMMIT`. A throw rolls back; a non-`HostError` becomes `unavailable`. */
-  write<T>(op: () => T): T;
+  /**
+   * Runs `op` in `BEGIN IMMEDIATE ... COMMIT`. A throw rolls back.
+   * Use `{ durable: true }` to commit at FULL before acting on the outside world (such as an effect's
+   * dispatch claim) or acknowledging an operator write (`answer`, `post`, operator `command`).
+   */
+  write<T>(op: () => T, options?: { durable?: boolean }): T;
   /** Runs `op` in a read transaction, so it sees one consistent snapshot. */
   read<T>(op: () => T): T;
   /** The journal's row. Rejects with `not-found` if there is none. */

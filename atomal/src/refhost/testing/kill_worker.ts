@@ -2,7 +2,7 @@ import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { type Epoch, HostError } from "../../host.ts";
-import { openReferenceHost } from "../sqlite_host.ts";
+import { openReferenceHost, WriteBusyError } from "../sqlite_host.ts";
 import { type Computation, makePlan, runAgent } from "./scripted_agent.ts";
 
 export const computationLog = (dir: string, worker: string) => `${dir}/${worker}.computations`;
@@ -69,9 +69,16 @@ export interface LoadResult {
   retries: number;
 }
 
-async function load(path: string, worker: string, journal: string, count: number, sharedEpoch?: Epoch) {
+async function load(
+  path: string,
+  worker: string,
+  journal: string,
+  count: number,
+  synchronous?: "full",
+  sharedEpoch?: Epoch,
+) {
   const dir = dirname(path);
-  const host = openReferenceHost({ path });
+  const host = openReferenceHost({ path, synchronous });
   try {
     let epoch = sharedEpoch;
     if (epoch === undefined) {
@@ -98,7 +105,7 @@ async function load(path: string, worker: string, journal: string, count: number
           });
           break;
         } catch (error) {
-          if (!(error instanceof HostError && error.code === "unavailable") || attempt === 19) throw error;
+          if (!(error instanceof WriteBusyError) || attempt === 19) throw error;
           result.retries++;
           await delay(3);
         }
@@ -207,12 +214,14 @@ export async function withWorkers(
 
 if (import.meta.main) {
   if (Deno.args[0] === "--load") {
-    const [, path, worker, journal, count, sharedEpoch] = Deno.args;
+    const [, path, worker, journal, count, mode, sharedEpoch] = Deno.args;
+    if (mode !== "default" && mode !== "full") throw new Error(`Invalid load sync mode: ${mode}`);
     await load(
       path,
       worker,
       journal,
       Number(count),
+      mode === "full" ? mode : undefined,
       sharedEpoch === undefined ? undefined : Number(sharedEpoch),
     );
   } else {

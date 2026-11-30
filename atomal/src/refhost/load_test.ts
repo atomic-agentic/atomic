@@ -1,6 +1,9 @@
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AppendEntry, JournalEntry, Key } from "../host.ts";
+import { HostError } from "../host.ts";
+import type { HostContext, HostModule } from "./context.ts";
 import { openReferenceHost } from "./sqlite_host.ts";
 import {
   fileExists,
@@ -13,12 +16,22 @@ import {
 } from "./testing/kill_worker.ts";
 
 const appendsPerWorker = 500;
+const fullAppendsPerWorker = 200;
+const bareCommits = 120;
 const minFourWorkerRate = 200;
+const minFullRateFraction = 0.5;
+const maxFullAppendMs = 2_000;
 const maxFullFoldMs = 2_000;
 const maxSnapshotEntries = 300;
 
-function verifyEntries(entries: JournalEntry[], journal: string, epoch: number, workers: string[]) {
-  assertEquals(entries.length, workers.length * appendsPerWorker, journal);
+function verifyEntries(
+  entries: JournalEntry[],
+  journal: string,
+  epoch: number,
+  workers: string[],
+  count: number,
+) {
+  assertEquals(entries.length, workers.length * count, journal);
   const nextByWorker = new Map(workers.map((worker) => [worker, 0]));
   let previous = 0;
   for (const entry of entries) {
@@ -27,7 +40,7 @@ function verifyEntries(entries: JournalEntry[], journal: string, epoch: number, 
     const worker = entry.key[1]?.name;
     const index = nextByWorker.get(worker);
     assert(
-      index !== undefined && index < appendsPerWorker,
+      index !== undefined && index < count,
       `Unexpected append from ${worker} at ${entry.seq}`,
     );
     assertEquals(entry, {
@@ -40,18 +53,40 @@ function verifyEntries(entries: JournalEntry[], journal: string, epoch: number, 
     });
     nextByWorker.set(worker, index + 1);
   }
-  assertEquals([...nextByWorker.values()], workers.map(() => appendsPerWorker));
+  assertEquals([...nextByWorker.values()], workers.map(() => count));
 }
 
 function percentile(sorted: number[], fraction: number): string {
   return sorted[Math.ceil(sorted.length * fraction) - 1].toFixed(3);
 }
 
-function measureAppends(processes: number, shared: boolean) {
+function measureBareFullRate(path: string): number {
+  const db = new DatabaseSync(path);
+  try {
+    assertEquals(db.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode, "wal");
+    db.exec("PRAGMA synchronous = FULL; CREATE TABLE writes (value INTEGER NOT NULL)");
+    assertEquals(db.prepare("PRAGMA synchronous").get()?.synchronous, 2);
+    const insert = db.prepare("INSERT INTO writes VALUES (?)");
+    const started = performance.now();
+    for (let index = 0; index < bareCommits; index++) {
+      db.exec("BEGIN IMMEDIATE");
+      insert.run(index);
+      db.exec("COMMIT");
+    }
+    const rate = (bareCommits * 1_000) / (performance.now() - started);
+    console.log(`disk sync mode=full count=${bareCommits} rate=${rate.toFixed(0)}/s`);
+    return rate;
+  } finally {
+    db.close();
+  }
+}
+
+function measureAppends(processes: number, shared: boolean, synchronous?: "full") {
   return withWorkers("append-load-", 120_000, async ({ dir, path, signal, spawn }) => {
     const workers = Array.from({ length: processes }, (_, index) => `writer-${index + 1}`);
     const journals = shared ? ["shared"] : workers;
-    const host = openReferenceHost({ path });
+    const count = synchronous === "full" ? fullAppendsPerWorker : appendsPerWorker;
+    const host = openReferenceHost({ path, synchronous });
     try {
       for (const journal of journals) await host.createBead({ journal, effects: {} });
       let sharedEpoch: number | undefined;
@@ -66,7 +101,8 @@ function measureAppends(processes: number, shared: boolean) {
           path,
           worker,
           shared ? journals[0] : worker,
-          String(appendsPerWorker),
+          String(count),
+          synchronous ?? "default",
           ...(sharedEpoch === undefined ? [] : [String(sharedEpoch)]),
         ])
       );
@@ -79,6 +115,7 @@ function measureAppends(processes: number, shared: boolean) {
         await delay(2, undefined, { signal });
       }
 
+      const bareRate = synchronous === "full" ? measureBareFullRate(`${dir}/bare.db`) : undefined;
       // All connections and claims are ready. Timing starts at the release of the writers.
       const started = performance.now();
       await Deno.writeTextFile(loadStart(dir), "");
@@ -90,7 +127,7 @@ function measureAppends(processes: number, shared: boolean) {
 
       const results = await Promise.all(workers.map(async (worker) => {
         const result = JSON.parse(await Deno.readTextFile(loadResult(dir, worker))) as LoadResult;
-        assertEquals(result.latencies.length, appendsPerWorker, worker);
+        assertEquals(result.latencies.length, count, worker);
         assert(result.latencies.every((latency) => Number.isFinite(latency) && latency >= 0), worker);
         assert(Number.isSafeInteger(result.retries) && result.retries >= 0, worker);
         return result;
@@ -98,44 +135,126 @@ function measureAppends(processes: number, shared: boolean) {
       const latencies = results.flatMap(({ latencies }) => latencies).sort((a, b) => a - b);
       const retries = results.reduce((sum, result) => sum + result.retries, 0);
       const rate = (latencies.length * 1_000) / elapsed;
+      const maxLatency = latencies[latencies.length - 1];
       console.log(
-        `appends processes=${processes} journals=${journals.length} count=${latencies.length} ` +
+        `appends mode=${synchronous ?? "default"} processes=${processes} ` +
+          `journals=${journals.length} count=${latencies.length} ` +
           `rate=${rate.toFixed(0)}/s p50=${percentile(latencies, 0.50)}ms p99=${
             percentile(latencies, 0.99)
           }ms ` +
-          `unavailableRetries=${retries}`,
+          `max=${maxLatency.toFixed(3)}ms unavailableRetries=${retries}`,
       );
       for (const journal of journals) {
         const fold = await host.fold({ journal, after: 0 });
         assertEquals(fold.epoch, sharedEpoch ?? 1, journal);
-        verifyEntries(fold.entries, journal, fold.epoch, shared ? workers : [journal]);
+        verifyEntries(fold.entries, journal, fold.epoch, shared ? workers : [journal], count);
       }
-      if (!shared && processes === 4) assert(rate >= minFourWorkerRate, `Four-worker append rate ${rate}/s`);
+      if (bareRate !== undefined) {
+        const minimum = bareRate * minFullRateFraction;
+        assert(rate >= minimum, `FULL append rate ${rate}/s is below ${minimum}/s`);
+        assert(maxLatency <= maxFullAppendMs, `Slowest FULL append took ${maxLatency} ms`);
+      } else if (!shared && processes === 4) {
+        assert(rate >= minFourWorkerRate, `Four-worker append rate ${rate}/s`);
+      }
     } finally {
       host.closeDatabase();
     }
   });
 }
 
-// The append measurements are held out of the default run for now. Every commit syncs the WAL to disk
-// (SQLite's default `synchronous` setting), so the whole file is limited to one disk sync per append and
-// four writers stay well under the floor below. They return once the host's durability settings change.
-const appendLoadIgnored = true;
-
 for (const processes of [1, 2, 4, 8]) {
   const limit = processes === 4 ? ` (≥ ${minFourWorkerRate}/s)` : "";
   Deno.test({
     name: `append load with ${processes} writer processes${limit}`,
-    ignore: appendLoadIgnored,
     fn: () => measureAppends(processes, false),
   });
 }
 
 Deno.test({
   name: "four writers sharing one journal and epoch record 2,000 unique, ordered appends",
-  ignore: appendLoadIgnored,
   fn: () => measureAppends(4, true),
 });
+
+Deno.test(
+  `FULL append load with 4 writers, ${fullAppendsPerWorker} appends each ` +
+    `(≥ ${
+      minFullRateFraction * 100
+    }% of bare FULL rate over ${bareCommits} commits, max ≤ ${maxFullAppendMs} ms)`,
+  () => measureAppends(4, false, "full"),
+);
+
+Deno.test("durable writes use FULL and restore NORMAL after commit and rollback", () =>
+  withWorkers("durable-append-", 15_000, async ({ path }) => {
+    let context: HostContext | undefined;
+    const observer: HostModule = {
+      name: "observe-sync",
+      open(ctx) {
+        context = ctx;
+        return { methods: {} };
+      },
+    };
+    const host = openReferenceHost({ path }, [observer]);
+    try {
+      assert(context);
+      const { db, write } = context;
+      const mode = () => db.prepare("PRAGMA synchronous").get()?.synchronous;
+      assertEquals(mode(), 1);
+
+      const modes: unknown[] = [];
+      db.function("record_sync_mode", () => {
+        modes.push(mode());
+        return null;
+      });
+      db.exec(`
+        CREATE TEMP TRIGGER observe_create AFTER INSERT ON journals
+          BEGIN SELECT record_sync_mode(); END;
+        CREATE TEMP TRIGGER observe_append AFTER INSERT ON entries
+          BEGIN SELECT record_sync_mode(); END;
+        CREATE TEMP TRIGGER observe_close AFTER UPDATE OF status ON journals
+          BEGIN SELECT record_sync_mode(); END;
+      `);
+      const journal = "durable";
+      await host.createBead({ journal, effects: {} });
+      assertEquals(mode(), 1);
+      const claim = await host.claim({ journal, worker: "holder", ttlMs: 60_000 });
+      assert(claim.status === "held", `Durability claim ${claim.status}`);
+      const { epoch } = claim;
+      await host.append({
+        journal,
+        epoch,
+        entries: [{ key: [{ name: journal }], kind: "state", payload: 1 }],
+      });
+
+      const refused = new HostError("invalid", "Refused durable fixture write");
+      const error = assertThrows(
+        () =>
+          write(() => {
+            assertEquals(mode(), 2);
+            db.exec("UPDATE journals SET epoch = 99");
+            throw refused;
+          }, { durable: true }),
+        HostError,
+        refused.message,
+      );
+      assert(error === refused, "The durable write must propagate the refusal");
+      assertEquals(mode(), 1);
+      assertEquals((await host.fold({ journal })).epoch, epoch);
+
+      await host.close({ journal, epoch, status: "done", result: null });
+      assertEquals(mode(), 1);
+      assertEquals(modes, [2, 1, 2], "Synchronous mode at create, append and close");
+    } finally {
+      host.closeDatabase();
+    }
+
+    const full = openReferenceHost({ path, synchronous: "full" }, [observer]);
+    try {
+      assert(context);
+      assertEquals(context.db.prepare("PRAGMA synchronous").get()?.synchronous, 2);
+    } finally {
+      full.closeDatabase();
+    }
+  }));
 
 Deno.test(`fold load for 1,000 turns (full < ${maxFullFoldMs} ms, snapshot tail ≤ ${maxSnapshotEntries} entries)`, () =>
   withWorkers("fold-load-", 45_000, async ({ path, signal }) => {
