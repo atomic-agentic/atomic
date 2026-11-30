@@ -49,7 +49,7 @@ Every field is optional.
 - **`model`** (`string`): A model name or a tier the project maps to a model. Omit it to take the project default. Tiers: `basic`, `fast`, `advanced`, `frontier`.
 - **`sandbox`** (`'read-only' | 'workspace-write'`): `read-only` (the default) or `workspace-write`. Only `codex` atoms touch files.
 - **`network`** (`false | {allow: string[]}`): Omit it or write `false`: this version runs atoms with no network, and refuses an allow list.
-- **`tools`** (`unknown`): Omit it: this version refuses atoms that declare tools.
+- **`tools`** (`unknown`): Only `{ atomic: [names] }`, for a `codex` atom: the turn is offered exactly the named atomic tools (`graph_ready`, `graph_show`, `graph_create`, `graph_close`, `graph_dep_add`, `graph_remember`, `workflow_status`, and `{ workflow_start: ['workflow'] }` to start the listed workflows once the step is accepted). Omit it and a step that claims a graph item in its own worktree gets the six graph tools, any other none. A step not given a listed tool fails; OpenAPI and MCP tools are refused.
 - **`trust`** (`'external' | 'team' | 'agent'`): Who the input comes from: `team`, `agent` or `external`. Omit it for team-curated input.
 - **`approvals`** (`unknown`): In-turn approvals for `codex` atoms: omit it (or write `unattended`) and the turn never asks; `attended` makes each command Codex's own rules do not allow wait for a person to approve it once, refuse it or cancel it from a Codex client attached to the project's app-server. An approved command still runs in the atom's sandbox; a file change made with Codex's patch tool is refused, so change files with commands. Linux only.
 - **`budget`** (`unknown`): Spending limits for one run. Omit it to inherit the finite project defaults.

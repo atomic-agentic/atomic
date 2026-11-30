@@ -1,0 +1,1 @@
+argument-area-whole-variable|crates/atomic-core/src/argument_area.rs|    if !left.is_empty() {|    if false && !left.is_empty() { // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- argument_area::tests::a_variable_left_whole_after_the_arguments_refuses

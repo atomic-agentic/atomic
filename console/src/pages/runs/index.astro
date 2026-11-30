@@ -1,9 +1,7 @@
 ---
 import Console from '../../layouts/Console.astro';
-import PageHeader from '../../components/PageHeader.astro';
-import RunList from '../../components/RunList.astro';
+import Runs from '../../components/react/Runs';
 ---
-<Console active="runs" title="Runs · Atomic">
-  <PageHeader title="Runs" />
-  <RunList />
+<Console active="runs" title="Runs · Atomic" live>
+  <Runs mode="runs" client:only="react" />
 </Console>

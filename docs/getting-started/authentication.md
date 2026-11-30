@@ -117,6 +117,14 @@ on everything it starts:
 Codex's sandbox and patch helpers, which atomic runs as itself, are left as
 they are.
 
+On macOS any process of your user, a command atomic confines among them, can
+read the argument area another process was started with, which holds that
+process's environment. So the first thing every atomic process does there,
+Codex's helpers included, is move its environment out of that area: it keeps
+its own copy, zeroes the strings in the area, reads the area back, and
+refuses to start if the area still holds any of it. Until then, from the
+moment the process starts, the strings are there.
+
 ## API keys
 
 Point atomic at an OpenAI-compatible Responses endpoint and name the variable
