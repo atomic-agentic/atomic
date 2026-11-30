@@ -4,7 +4,15 @@
 import { assert, assertEquals } from "@std/assert";
 import type { ReactNode } from "react";
 import { z } from "zod";
-import type { Host, JournalEntry, Json, ReadRequest, ReadResult, TurnPayload } from "../host.ts";
+import {
+  type Host,
+  HostError,
+  type JournalEntry,
+  type Json,
+  type ReadRequest,
+  type ReadResult,
+  type TurnPayload,
+} from "../host.ts";
 import { encodeKey } from "../keys.ts";
 import { type AgentOutput, CodexAgent, inputKey, threadKey, untilScope, useBudget } from "./codex_agent.tsx";
 import { Result } from "./elements.tsx";
@@ -320,6 +328,97 @@ for (const originalBudget of [120, undefined]) {
     } finally {
       recovered?.unmount();
       await recovered?.idle();
+      host.shutdown();
+    }
+  });
+}
+
+const turnReplyFailures = [
+  {
+    name: "a lost follow-up reply cannot overwrite a folded turn",
+    code: "unavailable",
+    published: true,
+  },
+  {
+    name: "a lost follow-up reply still fails without its matching turn",
+    code: "unavailable",
+    published: false,
+  },
+  {
+    name: "a stale-epoch refusal is surfaced for a folded turn",
+    code: "stale-epoch",
+    published: true,
+  },
+] as const;
+
+for (const { name, code, published } of turnReplyFailures) {
+  Deno.test(name, async () => {
+    const host = new CoderHost([
+      { status: "completed", output: "first edit", commit: "first" },
+      { status: "completed", output: "test fixed", commit: "passing" },
+    ]);
+    const uncaught: unknown[] = [];
+    const root = createRoot(host, journal, 1, {
+      watchMs: 5,
+      retry: false,
+      onUncaughtError: (error) => uncaught.push(error),
+    });
+    const key = turnKey(agent, 2);
+    const checkStarted = Promise.withResolvers<void>();
+    const releaseCheck = Promise.withResolvers<boolean>();
+    const refusal = new HostError(code, "fixture reply error");
+    let replyLost = false;
+    const turn = host.turn;
+    host.turn = async (request) => {
+      if (encodeKey(request.key) !== encodeKey(key)) return turn(request);
+      if (published) {
+        await turn(request);
+        await root.store.waitFor(key, "turn");
+        await checkStarted.promise;
+      } else {
+        host.record("turn", request);
+      }
+      replyLost = true;
+      throw refusal;
+    };
+    const until = () => {
+      const result = passes();
+      if (result !== true) return result;
+      return step("finish-check", () => {
+        checkStarted.resolve();
+        return releaseCheck.promise;
+      });
+    };
+    try {
+      root.render(<Harness counts={{ harness: 0, prompt: 0 }} maxTurns={3} until={until} />);
+      await waitFor(() => replyLost, "the failed follow-up reply");
+      assertEquals(root.store.first(key, "turn") !== undefined, published);
+      assertEquals(rootResult(host), undefined, "the completion check is still pending");
+      releaseCheck.resolve(true);
+      await waitFor(
+        () =>
+          rootResult(host) !== undefined || uncaught.length > 0 ||
+          host.journalEntries(journal).some((entry) => entry.kind === "error"),
+        "settlement or a recorded failure",
+      );
+      if (published && code === "unavailable") {
+        assertEquals(uncaught, []);
+        assertEquals(host.journalEntries(journal).filter((entry) => entry.kind === "error"), []);
+        assertEquals(rootResult(host), { status: "done", output: "test fixed", commit: "passing" });
+        const settlements = host.requests("append").flatMap(({ entries }) => entries)
+          .filter((entry) => entry.kind === "settle" && encodeKey(entry.key) === `${journal}/$settle`);
+        assertEquals(settlements.length, 1);
+        assertEquals(root.issues, []);
+      } else {
+        assertEquals(uncaught, [refusal]);
+        assertEquals(rootResult(host), undefined);
+      }
+      assertEquals(host.requests("turn").map((request) => request.key), [turnKey(agent, 1), key]);
+    } finally {
+      checkStarted.resolve();
+      releaseCheck.resolve(true);
+      root.unmount();
+      await root.idle();
       host.shutdown();
     }
   });

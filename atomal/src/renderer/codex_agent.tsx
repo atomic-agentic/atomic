@@ -24,16 +24,17 @@
 // with a recorded `cancel`, or a `pause` not followed by a `resume`, starts nothing either.
 
 import { createContext, createElement, type ReactNode, use, useLayoutEffect, useRef } from "react";
-import type {
-  AppendEntry,
-  CodexAgentSpec,
-  CommandPayload,
-  JournalEntry,
-  Json,
-  Key,
-  SettlePayload,
-  TurnPayload,
-  TurnRequest,
+import {
+  type AppendEntry,
+  type CodexAgentSpec,
+  type CommandPayload,
+  HostError,
+  type JournalEntry,
+  type Json,
+  type Key,
+  type SettlePayload,
+  type TurnPayload,
+  type TurnRequest,
 } from "../host.ts";
 import { encodeKey } from "../keys.ts";
 import { type AgentPlanState, planNext } from "./codex_turns.ts";
@@ -432,7 +433,16 @@ async function send(
     ...(reservation == null ? {} : { reserveTokens: reservation }),
   };
   // "parked": the bead's own cap was reached. Nothing in agent code acts on it; a person raises it.
-  await runtime.host.turn(request);
+  try {
+    await runtime.host.turn(request);
+  } catch (error) {
+    // A host result can be folded while the acknowledgement is still in flight.
+    if (
+      error instanceof HostError && error.code === "unavailable" &&
+      runtime.store.first(key, "turn") !== undefined
+    ) return;
+    throw error;
+  }
 }
 
 /** Parses the latest completed turn's final message with the agent's `<Output>` schema. */
