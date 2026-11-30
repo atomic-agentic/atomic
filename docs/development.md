@@ -1054,7 +1054,9 @@ writes HTML from a string. CI's Console job mounts only
 credential left in the checkout, and compares the result with git's diff
 drivers, text conversion and hooks off. It writes `crates/atomic/assets/console-manifest.json`, the
 hashes of every source and built file and the versions and licences of the
-npm packages the pages ship, which the SBOM lists, and copies those packages'
+npm packages the pages ship, which the SBOM lists (the build derives those
+packages from the modules and assets that end up in its output and fails,
+naming them, when they differ from the list in `console/tools/shipped.mjs`), and copies those packages'
 licence files to `crates/atomic/assets/console-licenses`, which release
 archives carry under `licenses/console/`. Dependencies are pinned to exact
 versions in `console/package.json` and locked in `console/package-lock.json`.
