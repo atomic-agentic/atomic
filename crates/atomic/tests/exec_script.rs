@@ -84,7 +84,11 @@ fn script_atom(project: &Path, name: &str, script: &str) {
 
 /// `atomic` with `args`, as a person runs it in `dir/project`, with an
 /// atomic home and a home of its own.
-fn atomic(dir: &Path, runner: &str, args: &[&str]) -> Output {
+fn atomic(dir: &Path, args: &[&str]) -> Output {
+    atomic_with_runner(dir, "local", args)
+}
+
+fn atomic_with_runner(dir: &Path, runner: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_atomic"))
         .args(args)
         .current_dir(dir.join("project"))
@@ -148,7 +152,7 @@ fn an_exec_script_runs_on_the_embedded_runtime_under_its_atom() {
     script_atom(&project, "outside", "../../outside.ts");
 
     for runner in ["local", "process"] {
-        let out = atomic(
+        let out = atomic_with_runner(
             &dir,
             runner,
             &["--json", "run", "probe", "--data", r#"{"n": 21}"#],
@@ -176,7 +180,7 @@ fn an_exec_script_runs_on_the_embedded_runtime_under_its_atom() {
             ),
             "{result}"
         );
-        let failed = atomic(&dir, runner, &["run", "probe", "--data", r#"{"n": 0}"#]);
+        let failed = atomic_with_runner(&dir, runner, &["run", "probe", "--data", r#"{"n": 0}"#]);
         assert!(!failed.status.success(), "{runner}: {}", text(&failed));
         assert!(
             String::from_utf8_lossy(&failed.stderr).contains("probe received zero"),
@@ -185,7 +189,7 @@ fn an_exec_script_runs_on_the_embedded_runtime_under_its_atom() {
         );
     }
 
-    let out = atomic(&dir, "local", &["run", "outside", "--data", r#"{"n": 21}"#]);
+    let out = atomic(&dir, &["run", "outside", "--data", r#"{"n": 21}"#]);
     assert!(!out.status.success(), "{}", text(&out));
     assert!(
         // Refused as the atom loads, before anything runs.
