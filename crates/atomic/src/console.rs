@@ -262,8 +262,6 @@ fn router(served: Served) -> Router {
         .route("/api/v0/", axum::routing::any(api))
         .route("/api/v0/{*rest}", axum::routing::any(api))
         .fallback(page)
-        // No request is read past what a decision takes.
-        .layer(axum::extract::DefaultBodyLimit::max(api::MAX_BODY))
         .layer(middleware::from_fn_with_state(served.clone(), guard))
         .layer(middleware::from_fn(secure))
         .with_state(served)
@@ -398,13 +396,10 @@ fn origin_is_ours(headers: &HeaderMap, bound: SocketAddr) -> bool {
 /// Everything under `/api/v0`: refused without an open session, and a
 /// `POST` refused unless it comes from the console's own origin with the
 /// session's CSRF token.
-async fn api(
-    State(served): State<Served>,
-    method: Method,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
+async fn api(State(served): State<Served>, request: Request) -> Response {
+    // The body stays unread until the request has passed every check.
+    let (parts, body) = request.into_parts();
+    let (method, uri, headers) = (parts.method, parts.uri, parts.headers);
     let headers = &headers;
     let Some(csrf) = served.sessions.csrf(headers) else {
         return no_session();
@@ -452,7 +447,7 @@ async fn api(
             Ok(_) => {
                 // Whether this process can decide, and if not why, so the
                 // page shows its controls disabled with the reason.
-                let decisions = match api::decisions(served.api.state()) {
+                let decisions = match served.api.decisions_lately() {
                     Ok(()) => serde_json::json!({"available": true}),
                     Err(why) => serde_json::json!({
                         "available": false,
@@ -468,6 +463,13 @@ async fn api(
                 let (status, document) = refused.answer();
                 json_response(status, &document)
             }
+        },
+        (true, "/api/v0/session/key") => match served.sessions.rotate(headers) {
+            // The page key the link's address carried, which a browser
+            // records in its history, is dead from now on: the page keeps
+            // this one, which never was in an address.
+            Some(key) => json_response(StatusCode::OK, &serde_json::json!({"key": key})),
+            None => no_session(),
         },
         (true, "/api/v0/session/close") => match served.sessions.close(headers) {
             Some(cleared) => (
@@ -489,12 +491,22 @@ async fn api(
             }
         },
         (true, _) => match api::decision_target(&path) {
-            Ok(Some(target)) => match served.api.decide(target, &body).await {
-                Ok(done) => json_response(StatusCode::OK, &done),
-                Err(refused) => {
-                    let (status, document) = refused.answer();
-                    json_response(status, &document)
-                }
+            Ok(Some(target)) => match axum::body::to_bytes(body, api::MAX_BODY).await {
+                Err(_) => api_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &Failure::new(
+                        "console.too_large",
+                        format!("a decision takes at most {} bytes", api::MAX_BODY),
+                        "send a shorter comment or answer",
+                    ),
+                ),
+                Ok(body) => match served.api.decide(target, &body).await {
+                    Ok(done) => json_response(StatusCode::OK, &done),
+                    Err(refused) => {
+                        let (status, document) = refused.answer();
+                        json_response(status, &document)
+                    }
+                },
             },
             Ok(None) => (
                 StatusCode::METHOD_NOT_ALLOWED,

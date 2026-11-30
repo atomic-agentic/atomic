@@ -1555,12 +1555,42 @@ impl Browser {
         );
         let doc: serde_json::Value = serde_json::from_slice(&session.body).expect("JSON");
         let csrf = doc["csrf"].as_str().expect("a CSRF token").to_owned();
-        Self {
+        // As the page does at once: the key the address carried, which the
+        // browser recorded with it, is exchanged for a new one, and opens
+        // nothing from then on.
+        let mut browser = Self {
             addr,
             cookie,
             key,
             csrf,
-        }
+        };
+        let [origin, site, csrf] = browser.own_page();
+        let rotated = browser.post(
+            "/api/v0/session/key",
+            &[
+                (origin.0, origin.1.as_str()),
+                (site.0, site.1.as_str()),
+                (csrf.0, csrf.1.as_str()),
+            ],
+        );
+        assert_eq!(
+            rotated.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&rotated.body)
+        );
+        assert_secure(&rotated, "/api/v0/session/key");
+        let doc: serde_json::Value = serde_json::from_slice(&rotated.body).expect("JSON");
+        let fresh = doc["key"].as_str().expect("a new page key").to_owned();
+        assert_ne!(fresh, browser.key);
+        let recorded = browser.get("/api/v0/session", &[]);
+        assert_eq!(
+            recorded.status, 401,
+            "the recorded page key still opened the session"
+        );
+        browser.key = fresh;
+        assert_eq!(browser.get("/api/v0/session", &[]).status, 200);
+        browser
     }
 
     fn host(&self) -> String {
@@ -2844,6 +2874,61 @@ fn the_console_decides_and_releases_as_the_cli_does() {
         serde_json::json!({"command_id": "console-1", "proposal": proposal}),
     );
     assert_eq!(status, 409, "{refused}");
+    // A decision that misses any of the page's own checks decides nothing:
+    // no CSRF token, no page key, another site, another origin.
+    let approve_other = format!("/api/v0/gates/{other}/approve");
+    let fair = serde_json::json!({"command_id": "console-9", "proposal": proposal});
+    let [origin, site, csrf] = browser.own_page();
+    let (origin, site, csrf) = (
+        (origin.0, origin.1.as_str()),
+        (site.0, site.1.as_str()),
+        (csrf.0, csrf.1.as_str()),
+    );
+    for (checks, status, kind) in [
+        (vec![origin, site], 403, "console.csrf"),
+        (
+            vec![origin, ("Sec-Fetch-Site", "same-site"), csrf],
+            403,
+            "console.cross_origin",
+        ),
+        (
+            vec![("Origin", "http://attacker.example"), site, csrf],
+            403,
+            "console.cross_origin",
+        ),
+    ] {
+        let response = browser.post_json(&approve_other, &checks, &fair);
+        assert_eq!(response.status, status, "{checks:?}");
+        assert_eq!(error_kind(&response), kind, "{checks:?}");
+    }
+    let keyless = Browser {
+        addr: browser.addr,
+        cookie: browser.cookie.clone(),
+        key: "0".repeat(64),
+        csrf: browser.csrf.clone(),
+    };
+    let response = keyless.post_json(&approve_other, &headers, &fair);
+    assert_eq!(response.status, 401);
+    assert_eq!(error_kind(&response), "console.no_session");
+    // Without the session, a body of any size is refused unread.
+    let response = keyless.post_json(
+        &approve_other,
+        &headers,
+        &serde_json::json!({"comment": "x".repeat(100 * 1024)}),
+    );
+    assert_eq!(
+        response.status, 401,
+        "a body was read before the session was checked"
+    );
+    assert_eq!(
+        listed_gate(&dir, &project, &other)["resolution"],
+        serde_json::Value::Null,
+        "a refused request decided the gate"
+    );
+    bare.wait_for(&format!(
+        "atomic: the console's operator decided gate {ship}: approve"
+    ));
+
     // The CLI's decision on the other gate is recorded alike.
     let cli = finished(as_operator(command(
         &dir,
@@ -2918,6 +3003,24 @@ fn the_console_decides_and_releases_as_the_cli_does() {
     assert_eq!(again["released"], released["released"]);
     let (status, refused) = post(&release, serde_json::json!({"command_id": "console-7"}));
     assert_eq!(status, 409, "{refused}");
+    // A release the command itself refuses is the request's fault: 400,
+    // worded for the page as for the CLI.
+    let (status, refused) = post(
+        &format!("/api/v0/parks/{cli_park}/release"),
+        serde_json::json!({"command_id": "console-10", "scope": "run:cli-park"}),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert!(
+        refused["error"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("`tokens`, `minutes`, `cost_usd`")),
+        "{refused}"
+    );
+    let (status, refused) = post(
+        "/api/v0/parks/no-such-run:1/release",
+        serde_json::json!({"command_id": "console-11"}),
+    );
+    assert_eq!(status, 404, "{refused}");
     let cli = finished(as_operator(command(
         &dir,
         &project,
@@ -2942,6 +3045,9 @@ fn the_console_decides_and_releases_as_the_cli_does() {
             .caps
     };
     assert_eq!(caps("run:console-park"), caps("run:cli-park"));
+    bare.wait_for(&format!(
+        "atomic: the console's operator released park {console_park} by local:{OPERATOR} (console-6)"
+    ));
     assert_eq!(caps("run:console-park").tokens, 5000);
     let went_on: String = runtime
         .block_on(async {

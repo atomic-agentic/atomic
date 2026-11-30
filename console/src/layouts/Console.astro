@@ -34,7 +34,7 @@ const { active, title, live = false } = Astro.props;
       // A link's redirect leaves the session's page key in the address:
       // keep it in this tab, and out of the address bar and history.
       import { adoptKey } from '../lib/session';
-      adoptKey();
+      void adoptKey();
     </script>
   </body>
 </html>

@@ -538,8 +538,13 @@ sets a session cookie (`HttpOnly`, `SameSite=Strict`, named
 64 random hex digits, in the fragment of the address, which a browser sends to
 no server. The page moves the key into the tab's session storage, which only
 pages of the console's own origin, its port included, can read, and takes it
-out of the address bar and history (`history.replaceState`); it sends it, in
-`X-Atomic-Key`, with every request to the API, and to no other address. So the
+out of the address bar (`history.replaceState`). The browser has already
+recorded the address, key and all, in its history, which `replaceState` does
+not change on disk or in a synced history; so the page at once exchanges that
+key for a new one, `POST /api/v0/session/key` (with the session's CSRF token,
+as every write), and the recorded key opens nothing from then on. The page
+sends its key, in `X-Atomic-Key`, with every request to the API, and to no
+other address. So the
 session lasts in that tab, and in a tab duplicated from it, but a new tab
 opened at the console's address has none: open a new link there. Opening the same link
 again, a link older than 10 minutes, or any token atomic did not make, gets
@@ -638,6 +643,14 @@ or eval reports: no `--json` command prints them today.
 
 #### Deciding in the console
 
+While it lasts, a console session is as good as the operator's credential:
+whoever holds its cookie and its page key can decide gates and release parks
+as the operator, from this process, until the session lapses or atomic stops.
+That is why the browser's profile and cache, where it can keep both, are
+among the places atoms' commands are denied (see
+[configuration](atom-files.md#configuration)): a browser not listed there, or
+a profile kept elsewhere, is not covered.
+
 On the Decisions screen the operator approves or rejects a gate, with a
 comment, answers a question, and releases a parked run, optionally raising
 its token cap. Each goes through the same code as `atomic gates approve`,
@@ -660,7 +673,13 @@ request sent twice decides once and answers with the same decision; a
 different decision under a used command id, or one on a gate already
 resolved or a park already released, gets 409. An answer that does not fit
 the question, an answer on an approval, an approval of a question, or a field
-the request does not take gets 400; a body larger than 80 KiB, 413. An answer
+the request does not take gets 400, and so does a release the command refuses
+(an allowance with no cap, a cap below zero, a park that names no allowance
+when a cap is given); a park that is not there, 404. A body larger than
+80 KiB gets 413, read only once the request has passed the session and write
+checks. The screen's panel stays on the item the person opened: one decided
+or expired meanwhile is said to be no longer waiting, with no controls, and
+the panel never moves to another by itself. An answer
 is 200 with `{"decided": <the decision>}`, or for a park
 `{"released": …, "command_id": …, "raised_nothing": …}`; a refusal is the
 command's error document.
@@ -668,7 +687,8 @@ command's error document.
 `GET /api/v0/session` also says whether this process can decide:
 `{"csrf": …, "decisions": {"available": true}}`, or `available: false` with a
 `reason`, where credentialed decisions are not kept (outside Linux) or no
-operator credential is enrolled here. Then the screen shows its controls
+operator credential is enrolled here; it is found again at most every 30
+seconds for the page, and afresh for each decision. Then the screen shows its controls
 disabled with that reason, and every decision request gets 403
 (`console.decisions_unavailable`) before anything is read.
 

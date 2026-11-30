@@ -1,0 +1,1 @@
+console-session-key-rotates|crates/atomic/src/console/session.rs|        open.get_mut(&session)?.key = key.clone();|        let _ = (&mut open, &session); // CONTROL_OFF|-p atomic-agentic --test console_cli -- serve_on_a_terminal_prints_a_link_that_opens_one_session_once

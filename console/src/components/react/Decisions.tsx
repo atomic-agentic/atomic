@@ -7,7 +7,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { Gate } from '../../lib/atomic.ts';
-import { choices, deadlineText, decisionView, resolutionText, valueText } from '../../lib/decision-view.ts';
+import { choices, deadlineText, decisionView, resolutionText, shown, valueText } from '../../lib/decision-view.ts';
 import type { Park, Waiting } from '../../lib/decision-view.ts';
 import { api } from '../../lib/session.ts';
 
@@ -272,6 +272,9 @@ function History({ gates }: { gates: Gate[] }) {
 export default function Decisions({ mode }: { mode: 'queue' | 'history' }) {
   const [loaded, setLoaded] = useState<Loaded>({ state: 'loading' });
   const [asked, setAsked] = useState(0);
+  // The item the panel first showed with no `?item=`, kept by its id: only
+  // the person's own pick moves the panel.
+  const pinned = useRef<string | null>(null);
   useEffect(() => {
     let live = true;
     const refresh = () => {
@@ -293,7 +296,9 @@ export default function Decisions({ mode }: { mode: 'queue' | 'history' }) {
   const view = decisionView(loaded.gates, loaded.parks);
   if (mode === 'history') return <History gates={view.history} />;
   const wanted = named();
-  const selected = view.waiting.find((item) => item.id === wanted) ?? view.waiting[0];
+  const panel = shown(view, wanted, pinned.current);
+  if (wanted === null && pinned.current === null && panel.state === 'item') pinned.current = panel.item.id;
+  const selected = panel.state === 'item' ? panel.item : null;
   return (
     <div className="decision-workspace" data-subpage={wanted !== null || undefined}>
       <section className="console-panel decision-queue" aria-label="Waiting decisions">
@@ -307,6 +312,11 @@ export default function Decisions({ mode }: { mode: 'queue' | 'history' }) {
         {view.waiting.length === 0 && <p className="empty-state">All caught up.</p>}
       </section>
       {selected && <Detail item={selected} at={loaded.at} deciding={loaded.deciding} done={() => setAsked((n) => n + 1)} />}
+      {panel.state === 'gone' && (
+        <section className="console-panel decision-detail" role="status" data-gone={panel.id}>
+          <p className="empty-state">This decision is no longer waiting: it was decided, here or elsewhere, or it expired. Nothing here decides another in its place. <a className="quiet-link" href="/decisions/history/">See the history</a> or pick one from the queue.</p>
+        </section>
+      )}
     </div>
   );
 }

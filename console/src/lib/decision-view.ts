@@ -107,3 +107,27 @@ export function choices(gate: Gate): unknown[] | null {
   }
   return null;
 }
+
+/** What the detail panel shows. */
+export type Shown =
+  | { state: 'item'; item: Waiting }
+  | { state: 'gone'; id: string }
+  | { state: 'nothing' };
+
+/**
+ * The item the detail panel shows: the one the address names (`?item=`), or
+ * else the one pinned when the screen first showed it, or else, the first
+ * time, the first that waits, which the caller then pins. One that no
+ * longer waits, decided or expired elsewhere, is said to be gone: the panel
+ * never moves to another item by itself, so a decision is always on what the
+ * person read.
+ */
+export function shown(view: DecisionView, named: string | null, pinned: string | null): Shown {
+  const wanted = named ?? pinned;
+  if (wanted !== null) {
+    const item = view.waiting.find((each) => each.id === wanted);
+    return item ? { state: 'item', item } : { state: 'gone', id: wanted };
+  }
+  const first = view.waiting[0];
+  return first ? { state: 'item', item: first } : { state: 'nothing' };
+}

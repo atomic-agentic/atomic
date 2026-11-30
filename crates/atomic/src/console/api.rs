@@ -42,6 +42,10 @@ use std::sync::{Arc, Mutex};
 pub struct Api {
     state: ProjectState,
     engine: EngineArgs,
+    /// Whether this process could decide, and when that was last found:
+    /// what the session's page polls, without reading the operator's
+    /// credential each time.
+    lately: Mutex<Option<(std::time::Instant, Result<(), String>)>>,
     /// The store, opened at the first request that needs it; one that cannot
     /// be opened is tried again at the next.
     store: Mutex<Option<Arc<Durare>>>,
@@ -181,13 +185,26 @@ impl Api {
         Self {
             state,
             engine,
+            lately: Mutex::new(None),
             store: Mutex::new(None),
         }
     }
 
-    /// The project whose records this API reads.
-    pub fn state(&self) -> &ProjectState {
-        &self.state
+    /// [`decisions`], as found within the last [`DECISIONS_LATELY`]: the
+    /// session's page polls it, and a keyring is not read on every poll. A
+    /// decision itself always finds it afresh.
+    pub fn decisions_lately(&self) -> Result<(), String> {
+        let Ok(mut lately) = self.lately.lock() else {
+            return decisions(&self.state);
+        };
+        if let Some((at, found)) = lately.as_ref()
+            && at.elapsed() < DECISIONS_LATELY
+        {
+            return found.clone();
+        }
+        let found = decisions(&self.state);
+        *lately = Some((std::time::Instant::now(), found.clone()));
+        found
     }
 
     /// The project's store, as `atomic runs show` opens it.
@@ -390,6 +407,10 @@ pub fn decision_target(path: &str) -> Result<Option<Target>, Refused> {
     }))
 }
 
+/// How long what [`decisions`] found is said again before it is found
+/// afresh, for the session's page.
+const DECISIONS_LATELY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The most a decision's body may take: an answer's bound, and room for the
 /// rest.
 pub const MAX_BODY: usize = crate::gates::MAX_ANSWER_BYTES + 16 * 1024;
@@ -422,6 +443,13 @@ impl Refused {
     fn decided(e: anyhow::Error) -> Self {
         use atomic_durable::gate::DecideError;
         use atomic_durable::release::ReleaseError;
+        if let Some(refused) = e.downcast_ref::<crate::parks::Refused>() {
+            let status = match refused {
+                crate::parks::Refused::NoSuchPark(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return Self::Command(status, e);
+        }
         let status = match (
             e.downcast_ref::<DecideError>(),
             e.downcast_ref::<ReleaseError>(),
@@ -500,6 +528,15 @@ impl Api {
             )
             .await
             .map_err(Refused::decided)?;
+            atomic_core::redact::Line::new()
+                .plain("atomic: the console's operator released park ")
+                .shown(&release.released.park.id)
+                .plain(" by ")
+                .shown(release.released.by.as_str())
+                .plain(" (")
+                .shown(&command_id)
+                .plain(")")
+                .log();
             return Ok(json!({
                 "released": release.released,
                 "command_id": command_id,

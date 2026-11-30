@@ -21,7 +21,9 @@
 //! The link redirects to `/#k=<page key>`, a fragment no browser sends to a
 //! server; the page keeps the key in the tab's session storage, which only
 //! the console's own origin can read, and every API request must carry it in
-//! [`KEY_HEADER`] beside the cookie.
+//! [`KEY_HEADER`] beside the cookie. A browser records the address, key and
+//! all, in its history, so the page exchanges that key at once for a new one
+//! ([`Sessions::rotate`]), and the recorded one opens nothing.
 //!
 //! What this does not keep out, said in the CLI reference: a browser can keep
 //! its cookies and session storage on disk, which on Linux atoms' commands are
@@ -365,6 +367,19 @@ impl Sessions {
         }
         found.last = Instant::now();
         Some(found.csrf.clone())
+    }
+
+    /// Give the open session `headers` carry, with its page key, a new page
+    /// key in place of that one, which opens nothing from now on. The page
+    /// asks for one as soon as it has taken the key out of the address the
+    /// link redirected to, since a browser records that address.
+    pub fn rotate(&self, headers: &axum::http::HeaderMap) -> Option<String> {
+        self.csrf(headers)?;
+        let session = self.presented(headers)?;
+        let key = fresh_token().ok()?;
+        let mut open = self.open.lock().ok()?;
+        open.get_mut(&session)?.key = key.clone();
+        Some(key)
     }
 
     /// End the open session `headers` carry, with its page key. Returns the

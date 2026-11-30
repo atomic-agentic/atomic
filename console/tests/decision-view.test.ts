@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { Gate } from '../src/lib/atomic.ts';
-import { choices, deadlineText, decisionView, resolutionText, valueText } from '../src/lib/decision-view.ts';
+import { choices, deadlineText, decisionView, resolutionText, shown, valueText } from '../src/lib/decision-view.ts';
 import type { Park } from '../src/lib/decision-view.ts';
 
 // The same file crates/atomic's tests read as `atomic gates list --json
@@ -58,4 +58,19 @@ test('a value is shown as text, markup and all', () => {
   assert.equal(valueText('<script>x</script>'), '<script>x</script>');
   assert.equal(valueText({ notes: '<b>bold</b>' }), '{\n  "notes": "<b>bold</b>"\n}');
   assert.equal(valueText(null), 'null');
+});
+
+test('the panel stays on what the person read, and says when it is gone', () => {
+  const view = decisionView(fixture.gates, fixture.parks);
+  // The first time, the first that waits, which the screen then pins.
+  const first = shown(view, null, null);
+  assert.ok(first.state === 'item' && first.item.id === 'run-1:ship');
+  // Decided or expired elsewhere: the next poll no longer lists it.
+  const later = decisionView(fixture.gates.filter((g) => g.id !== 'run-1:ship'), fixture.parks);
+  assert.deepEqual(shown(later, null, 'run-1:ship'), { state: 'gone', id: 'run-1:ship' });
+  // Named in the address, the same: never another item in its place.
+  assert.deepEqual(shown(later, 'run-1:ship', null), { state: 'gone', id: 'run-1:ship' });
+  const named = shown(view, 'run-2:tone', 'run-1:ship');
+  assert.ok(named.state === 'item' && named.item.id === 'run-2:tone');
+  assert.deepEqual(shown(decisionView([], []), null, null), { state: 'nothing' });
 });

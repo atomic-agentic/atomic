@@ -4,9 +4,12 @@
 // session's cookie and redirects to `/#k=<key>`: the page key, in a fragment
 // no browser sends to any server. The page moves it into this tab's session
 // storage, which only pages of the console's own origin, its port included,
-// can read, takes it out of the address and history, and sends it with every
-// request to the console's API, which refuses one without it. A server on
-// another port of 127.0.0.1 receives the cookie but never the key.
+// can read, takes it out of the address bar, and sends it with every request
+// to the console's API, which refuses one without it. A server on another
+// port of 127.0.0.1 receives the cookie but never the key. A browser records
+// the address in its history before the page can take the key out of it, so
+// the page at once exchanges that key for a new one, which never was in an
+// address, and the recorded one opens nothing from then on.
 
 const STORED = 'atomic.console.key';
 const KEY_HEADER = 'X-Atomic-Key';
@@ -23,19 +26,45 @@ export function ownApiPath(path: string): boolean {
   return /^\/api\/v0\/[A-Za-z0-9._~%/?=&+-]*$/.test(path) && !path.startsWith('//');
 }
 
-/**
- * Move a page key the address carries into session storage, and take it out
- * of the address bar and the tab's history. Without storage, nothing is kept.
- */
-export function adoptKey(): void {
-  const key = keyFromFragment(window.location.hash);
-  if (key === null) return;
+function store(key: string): void {
   try {
     window.sessionStorage.setItem(STORED, key);
   } catch {
     // Storage refused: the page has no key, and the API answers it nothing.
   }
+}
+
+let adopted: Promise<void> | null = null;
+
+/**
+ * Move a page key the address carries into session storage, take it out of
+ * the address bar, and exchange it at once for a new one, so the key the
+ * browser recorded with the address opens nothing. Every request to the API
+ * waits for this first. Without storage, nothing is kept.
+ */
+export function adoptKey(): Promise<void> {
+  if (adopted) return adopted;
+  const key = keyFromFragment(window.location.hash);
+  if (key === null) {
+    adopted = Promise.resolve();
+    return adopted;
+  }
+  store(key);
   window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  adopted = rotate(key).catch(() => {
+    // The old key still holds until it is exchanged; the next page asks again.
+  });
+  return adopted;
+}
+
+/** Exchange the page key `key` for a new one, and keep that. */
+async function rotate(key: string): Promise<void> {
+  const session = await send('/api/v0/session', key);
+  const csrf = (session.body as { csrf?: unknown } | null)?.csrf;
+  if (session.status !== 200 || typeof csrf !== 'string') return;
+  const rotated = await send('/api/v0/session/key', key, { body: {}, csrf });
+  const fresh = (rotated.body as { key?: unknown } | null)?.key;
+  if (rotated.status === 200 && typeof fresh === 'string' && /^[0-9a-f]{64}$/.test(fresh)) store(fresh);
 }
 
 function storedKey(): string | null {
@@ -58,10 +87,15 @@ export interface Answer {
  * sent, so the key never leaves for another host.
  */
 export async function api(path: string, write?: { body: unknown; csrf: string }): Promise<Answer> {
-  adoptKey();
   if (!ownApiPath(path)) throw new Error(`${path} is not the console's own API`);
+  await adoptKey();
   const key = storedKey();
   if (key === null) return { status: 401, body: { error: { kind: 'console.no_session' } } };
+  return send(path, key, write);
+}
+
+async function send(path: string, key: string, write?: { body: unknown; csrf: string }): Promise<Answer> {
+  if (!ownApiPath(path)) throw new Error(`${path} is not the console's own API`);
   const headers: Record<string, string> = { [KEY_HEADER]: key };
   if (write) {
     headers[CSRF_HEADER] = write.csrf;
