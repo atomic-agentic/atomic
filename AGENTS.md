@@ -137,6 +137,7 @@ scripts/dev.sh scripts/lock-check.sh v8-built   # each V8 version deps/v8.toml l
 scripts/dev.sh scripts/lock-check.sh kept-out   # no crate deps/kept-out.toml lists is in the build graph
 scripts/dev.sh scripts/lock-resolves.sh   # a fresh resolution keeps Codex's libsqlite3-sys
 scripts/dev.sh cargo deny --locked check bans licenses sources   # deny.toml
+scripts/dev.sh scripts/deny-targets-test.sh   # deny.toml checks every release target, Windows-only crates included
 scripts/dev.sh scripts/sbom.sh # the SBOM lists every fork at its pin
 ```
 

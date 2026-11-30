@@ -16,6 +16,7 @@
 - Guides
   - [Code and build apps](guides/coding-with-atomic.md)
   - [Watch, steer and approve agents](guides/controlling-agents.md)
+  - [Supervise runs in the local console](guides/local-console.md)
   - [Project structure](guides/project-structure.md)
   - [Set up VS Code](guides/vs-code.md)
   - [Write atoms with a coding agent](guides/coding-agents.md)
