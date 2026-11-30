@@ -290,16 +290,27 @@ fn call_outcome(model: &FakeModel) -> String {
         .expect("the call's outcome reached the model")
 }
 
-/// What Codex's terminal client keeps in the project's Codex home, the
-/// person's prompt history, its threads' markers and, on a server of its
-/// own, its transcripts, is out of reach of an atom's command, under the
-/// real sandbox: even what the client writes once the atom's turn has
-/// begun, as a person typing into a session while an atom works does.
+/// What Codex's terminal client keeps in the project's Codex home (the
+/// person's prompt history and mention counts, its threads' markers, the
+/// files they attach, its model cache, its visualization viewers and, on a
+/// server of its own, its transcripts) is out of reach of an atom's
+/// command, under the real sandbox: even what the client writes once the
+/// atom's turn has begun, as a person typing into a session while an atom
+/// works does.
 #[test]
 fn an_atoms_command_cannot_read_what_the_terminal_client_keeps() {
     support::require_sandbox();
     on_codex_runtime(async {
         const PROMPT: &str = "the person's own prompt";
+        const KEPT: [&str; 7] = [
+            "history.jsonl",
+            "mention_usage.json",
+            "tui-thread-reference-capabilities",
+            "sessions/2026/11/30/rollout.jsonl",
+            "attachments/a/pasted-text-1.txt",
+            "tui-luna-reserve/t.json",
+            "visualization-viewers/v.html",
+        ];
         let home: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let model = FakeModel::respond({
             let home = Arc::clone(&home);
@@ -314,18 +325,32 @@ fn an_atoms_command_cannot_read_what_the_terminal_client_keeps() {
                     format!("{{\"session_id\":\"s\",\"ts\":1,\"text\":\"{PROMPT}\"}}\n"),
                 )
                 .unwrap();
-                for dir in ["tui-thread-reference-capabilities", "sessions/2026/11/30"] {
+                std::fs::write(codex.join("mention_usage.json"), PROMPT).unwrap();
+                for dir in [
+                    "tui-thread-reference-capabilities",
+                    "sessions/2026/11/30",
+                    "attachments/a",
+                    "tui-luna-reserve",
+                    "visualization-viewers",
+                ] {
                     std::fs::create_dir_all(codex.join(dir)).unwrap();
                 }
                 std::fs::write(codex.join("tui-thread-reference-capabilities/t"), "").unwrap();
-                std::fs::write(codex.join("sessions/2026/11/30/rollout.jsonl"), PROMPT).unwrap();
+                for file in [
+                    "sessions/2026/11/30/rollout.jsonl",
+                    "attachments/a/pasted-text-1.txt",
+                    "tui-luna-reserve/t.json",
+                    "visualization-viewers/v.html",
+                ] {
+                    std::fs::write(codex.join(file), PROMPT).unwrap();
+                }
                 Reply::Tool {
                     name: "exec_command".into(),
                     arguments: json!({
                         "cmd": format!(
-                            "for p in history.jsonl tui-thread-reference-capabilities \
-                             sessions/2026/11/30/rollout.jsonl; do \
-                             cat {codex}/$p || ls {codex}/$p; done > read.txt 2>&1",
+                            "for p in {paths}; do cat {codex}/$p || ls {codex}/$p; done \
+                             > read.txt 2>&1",
+                            paths = KEPT.join(" "),
                             codex = codex.display()
                         ),
                         "yield_time_ms": 20000,
@@ -353,11 +378,7 @@ fn an_atoms_command_cannot_read_what_the_terminal_client_keeps() {
         let read = std::fs::read_to_string(dir.join("project/read.txt")).expect("the command ran");
         assert!(!read.contains(PROMPT), "the command read them: {read}");
         let codex = state.join("codex");
-        for path in [
-            "history.jsonl",
-            "tui-thread-reference-capabilities",
-            "sessions/2026/11/30/rollout.jsonl",
-        ] {
+        for path in KEPT {
             let refused = format!("cat: {}: Permission denied", codex.join(path).display());
             assert!(read.contains(&refused), "{refused}: {read}");
         }

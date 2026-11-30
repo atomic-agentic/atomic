@@ -14,14 +14,23 @@
 //! The client reads its configuration and sign-in from the Codex home
 //! [`crate::codex::dispatch`] pointed `CODEX_HOME` at, never the person's
 //! own, and keeps its state databases and logs in a private directory the
-//! caller names (`ProjectState::codex_records`). Its prompt history
-//! (`history.jsonl`, at most [`HISTORY_MAX_BYTES`]), a marker for each thread
-//! it opens (`tui-thread-reference-capabilities/`) and, on an app-server of
-//! its own, its session transcripts (`sessions/`) stay in that Codex home:
-//! Codex has no setting that moves them. Atoms' commands are denied them
-//! by name, whether or not they are there yet when an atom's thread starts.
-//! On atomic's app-server a session's transcript is kept in the server's
-//! memory, never on disk. Without a remote address it
+//! caller names (`ProjectState::codex_records`). Codex has no setting that
+//! moves the rest out of that Codex home: the prompt history
+//! (`history.jsonl`, capped at [`HISTORY_MAX_BYTES`] or the person's own
+//! cap, whichever is less), how often each mention was used
+//! (`mention_usage.json`, rewritten through a temporary file beside it), a
+//! marker for each thread it opens (`tui-thread-reference-capabilities/`), a
+//! cache of the model a thread returns to (`tui-luna-reserve/`), its
+//! visualization viewers (`visualization-viewers/`) and, on an app-server
+//! of its own, its session transcripts (`sessions/`) and the files a person
+//! attaches (`attachments/`). atomic makes each of them, empty and private,
+//! before any atom's thread starts, so that each is among the Codex home's
+//! entries atoms' commands are denied however late the client first writes
+//! it (see `crate::codex::CLIENT_FILES`). On atomic's app-server a
+//! session's transcript is kept in the server's memory, never on disk, and
+//! the attachments and feedback logs the client writes through the server
+//! go to the server's own home, which there is the project's private
+//! state. Without a remote address it
 //! never starts or attaches to Codex's shared background daemon. Its settings turn off the check of
 //! Codex's releases for an update and its plugins; a requirement the
 //! machine's managed Codex configuration sets still wins over them, as it
@@ -225,7 +234,7 @@ impl TerminalClient {
                 return Ok(Prepared::Said(0));
             }
         };
-        let cli = client_cli(parsed, endpoint.is_some(), &self.records)?;
+        let cli = client_cli(parsed, endpoint.is_some(), &self.records, &self.codex_home)?;
         // `scripts/controls/codex-client-private-records.row` switches this off.
         crate::state::private_dir(&self.records)
             .with_context(|| format!("make {} private", self.records.display()))?;
@@ -304,22 +313,50 @@ fn keep_panic_hook() {
 }
 
 /// The most the client's prompt history (`history.jsonl` in the Codex home)
-/// keeps, in bytes: the oldest prompts are dropped first beyond it.
+/// keeps, in bytes, unless a person set less: past it, Codex drops the
+/// oldest prompts down to four fifths of it, keeping the newest whatever its
+/// size.
 pub const HISTORY_MAX_BYTES: usize = 1024 * 1024;
+
+/// The cap a person set on the client's prompt history: by their last
+/// `-c history.max_bytes=` among `overrides`, else in the Codex home's
+/// `config.toml`. `None` when neither sets a positive one, which Codex reads
+/// as no cap, or what is set cannot be read: atomic's cap then holds alone.
+fn persons_history_cap(overrides: &[String], codex_home: &Path) -> Option<usize> {
+    let flagged = overrides.iter().rev().find_map(|o| {
+        let (key, value) = o.split_once('=')?;
+        (key.trim() == "history.max_bytes").then(|| value.trim().parse::<usize>().ok())
+    });
+    let set = match flagged {
+        Some(value) => value,
+        None => std::fs::read_to_string(codex_home.join("config.toml"))
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .and_then(|config| config.get("history")?.get("max_bytes")?.as_integer())
+            .and_then(|n| usize::try_from(n).ok()),
+    };
+    set.filter(|n| *n > 0)
+}
 
 /// The client's settings: the person's root `-c` overrides first, then the
 /// client's own, then atomic's, which come last and so win over both.
 ///
 /// atomic's are: what the client records goes in `records` (its state
 /// databases in it, its logs in `log/`) rather than the Codex home; its
-/// prompt history, which stays there, keeps [`HISTORY_MAX_BYTES`] at most; no check
+/// prompt history, which stays in `codex_home`, is capped at
+/// [`HISTORY_MAX_BYTES`] or the person's own cap there, whichever is less; no check
 /// of Codex's releases for an update; and no plugins, whose startup sync
 /// clones Codex's plugin repository into the Codex home. Without a remote
 /// address it never starts or attaches to Codex's shared background daemon,
 /// which would run this executable detached under arguments atomic does not
 /// take. (Codex refuses `--no-daemon` with a remote address, which starts no
 /// daemon.)
-fn client_cli(parsed: CommandLine, remote: bool, records: &Path) -> anyhow::Result<codex_tui::Cli> {
+fn client_cli(
+    parsed: CommandLine,
+    remote: bool,
+    records: &Path,
+    codex_home: &Path,
+) -> anyhow::Result<codex_tui::Cli> {
     let CommandLine {
         config_overrides,
         mut inner,
@@ -328,6 +365,9 @@ fn client_cli(parsed: CommandLine, remote: bool, records: &Path) -> anyhow::Resu
         .config_overrides
         .raw_overrides
         .splice(0..0, config_overrides.raw_overrides);
+    let persons = persons_history_cap(&inner.config_overrides.raw_overrides, codex_home);
+    // `scripts/controls/codex-client-history-persons-cap.row` switches this off.
+    let history_cap = persons.unwrap_or(HISTORY_MAX_BYTES).min(HISTORY_MAX_BYTES);
     let atomic = [
         // `scripts/controls/codex-client-sqlite-home.row` switches this off.
         format!("sqlite_home={}", toml_path(records)?),
@@ -336,7 +376,7 @@ fn client_cli(parsed: CommandLine, remote: bool, records: &Path) -> anyhow::Resu
         "check_for_update_on_startup=false".to_owned(),
         "features.plugins=false".to_owned(),
         // `scripts/controls/codex-client-history-bounded.row` switches this off.
-        format!("history.max_bytes={HISTORY_MAX_BYTES}"),
+        format!("history.max_bytes={history_cap}"),
     ];
     inner.config_overrides.raw_overrides.extend(atomic);
     // `scripts/controls/codex-client-no-daemon.row` switches this off.
@@ -387,6 +427,7 @@ mod tests {
             ]),
             false,
             records,
+            Path::new("/nonexistent"),
         )
         .expect("accepted");
         assert_eq!(
@@ -405,16 +446,61 @@ mod tests {
         assert!(cli.no_alt_screen);
     }
 
+    /// The client's prompt history keeps the smaller of atomic's cap and a
+    /// person's own, set with `-c` (the last one) or in the Codex home's
+    /// `config.toml`; a person's larger cap, no cap (0) or one that cannot
+    /// be read leaves atomic's.
+    #[test]
+    fn a_persons_smaller_history_cap_is_kept() {
+        let records = Path::new("/r");
+        let cap = |args: &[&str], home: &Path| {
+            client_cli(parse(args), false, records, home)
+                .expect("accepted")
+                .config_overrides
+                .raw_overrides
+                .last()
+                .cloned()
+                .expect("atomic's cap")
+        };
+        let none = Path::new("/nonexistent");
+        assert_eq!(cap(&[], none), "history.max_bytes=1048576");
+        assert_eq!(
+            cap(
+                &["-c", "history.max_bytes=9", "-c", "history.max_bytes=1000"],
+                none
+            ),
+            "history.max_bytes=1000"
+        );
+        for kept in ["0", "5000000", "lots"] {
+            let set = format!("history.max_bytes={kept}");
+            assert_eq!(
+                cap(&["-c", &set], none),
+                "history.max_bytes=1048576",
+                "{kept}"
+            );
+        }
+        let home = std::env::temp_dir().join(format!("atomic-history-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("a home");
+        std::fs::write(home.join("config.toml"), "[history]\nmax_bytes = 2000\n").expect("config");
+        assert_eq!(cap(&[], &home), "history.max_bytes=2000");
+        // The person's `-c` comes before their file, as Codex reads them.
+        assert_eq!(
+            cap(&["-c", "history.max_bytes=3000"], &home),
+            "history.max_bytes=3000"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn the_daemon_is_off_unless_attaching_to_a_remote_server() {
         let records = Path::new("/r");
         assert!(
-            client_cli(parse(&[]), false, records)
+            client_cli(parse(&[]), false, records, Path::new("/nonexistent"))
                 .expect("accepted")
                 .no_daemon
         );
         assert!(
-            !client_cli(parse(&[]), true, records)
+            !client_cli(parse(&[]), true, records, Path::new("/nonexistent"))
                 .expect("accepted")
                 .no_daemon
         );
@@ -422,7 +508,13 @@ mod tests {
 
     #[test]
     fn a_records_path_that_cannot_be_written_exactly_is_refused() {
-        let quoted = client_cli(parse(&[]), false, Path::new("/a \"b\" \\c")).expect("accepted");
+        let quoted = client_cli(
+            parse(&[]),
+            false,
+            Path::new("/a \"b\" \\c"),
+            Path::new("/nonexistent"),
+        )
+        .expect("accepted");
         assert_eq!(
             cli_override(&quoted, "sqlite_home"),
             "sqlite_home=\"/a \\\"b\\\" \\\\c\""
@@ -432,14 +524,21 @@ mod tests {
             ("/a\nb", "holds a control character"),
             ("/a\u{7f}b", "holds a control character"),
         ] {
-            let err = client_cli(parse(&[]), false, Path::new(path)).expect_err("refused");
+            let err = client_cli(
+                parse(&[]),
+                false,
+                Path::new(path),
+                Path::new("/nonexistent"),
+            )
+            .expect_err("refused");
             assert!(err.to_string().ends_with(why), "{path:?}: {err}");
         }
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
             let path = Path::new(std::ffi::OsStr::from_bytes(b"/a\xffb"));
-            let err = client_cli(parse(&[]), false, path).expect_err("refused");
+            let err = client_cli(parse(&[]), false, path, Path::new("/nonexistent"))
+                .expect_err("refused");
             assert!(err.to_string().ends_with("is not valid Unicode"), "{err}");
         }
     }

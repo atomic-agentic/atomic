@@ -1650,6 +1650,10 @@ fn denied_paths_with(
     writable: &[PathBuf],
     also: &[PathBuf],
 ) -> anyhow::Result<(Vec<PathBuf>, Vec<String>)> {
+    // Before the home's entries are listed, so that what Codex's terminal
+    // client keeps there is among them.
+    // `scripts/controls/client-records-made.row` switches this off.
+    make_client_records(codex_home)?;
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
     let given = writable;
     let mut roots: Vec<PathBuf> = writable.iter().map(|p| real(p)).collect();
@@ -1781,16 +1785,6 @@ fn denied_paths_with(
             own.push(entry);
         }
     }
-    // What Codex's terminal client keeps in the Codex home, which it may
-    // write only once this thread runs, as a person types into a session
-    // while an atom works: denied by name, there yet or not.
-    // `scripts/controls/client-records-denied.row` switches this off.
-    let unseen: Vec<PathBuf> = CLIENT_RECORDS
-        .iter()
-        .map(|name| codex_home.join(name))
-        .filter(|path| !own.contains(path))
-        .collect();
-    own.extend(unseen);
     for entry in own {
         if std::fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_symlink()) {
             all.extend(std::fs::canonicalize(&entry).ok());
@@ -1924,7 +1918,8 @@ fn denied_paths_with(
              denies besides the places themselves"
         )));
     }
-    for alias in aliases.iter().chain(home_aliases) {
+    // Codex's home first, then what is denied inside it.
+    for alias in home_aliases.iter().chain(aliases) {
         if let Some(needed) = covers(alias) {
             return Err(refuse(format!(
                 "{} is a second mount of a place denied to atoms' commands, and holds {}, which \
@@ -2824,16 +2819,103 @@ fn refuse_uncovered_store(
 /// widens.
 pub(crate) const ATOMIC_OWN: [&str; 3] = ["ATOMIC_*", "DBOS__*", "OTEL_*"];
 
-/// What Codex's terminal client writes in the Codex home, whose files are
-/// denied to atoms' commands: its prompt history, a marker for each thread
-/// it opens and, on an app-server of its own rather than atomic's, its
-/// threads' transcripts. A session on atomic's app-server keeps its
-/// transcript in that server's memory, never on disk.
-pub(crate) const CLIENT_RECORDS: [&str; 3] = [
-    "history.jsonl",
+/// The files Codex's terminal client writes in the Codex home: the prompts
+/// a person types and how often each `@` mention was used. Made, empty and
+/// private, before any atom's thread starts (see [`make_client_records`]).
+pub(crate) const CLIENT_FILES: [&str; 2] = ["history.jsonl", "mention_usage.json"];
+
+/// The directories Codex's terminal client writes in the Codex home: a
+/// marker for each thread it opens, a cache of the model a thread returns
+/// to, the viewers of its inline visualizations and, on an app-server of
+/// its own rather than atomic's, its threads' transcripts (`sessions`) and
+/// the files a person attaches or pastes and a plan they approve
+/// (`attachments`). On atomic's app-server a session keeps its transcript
+/// in the server's memory, never on disk, and the client writes its
+/// attachments, and stages its feedback logs (`tmp/tui-feedback-*`), in the
+/// server's own home, which there is the project's private state. Made,
+/// empty and private, before any atom's thread starts.
+pub(crate) const CLIENT_DIRS: [&str; 5] = [
     "tui-thread-reference-capabilities",
     "sessions",
+    "attachments",
+    "tui-luna-reserve",
+    "visualization-viewers",
 ];
+
+/// Make in `codex_home` what Codex's terminal client keeps there
+/// ([`CLIENT_FILES`] and [`CLIENT_DIRS`]), each empty and readable by this
+/// user alone, unless it is there already as what it should be: so every
+/// one is a place that exists when an atom's command starts, which the
+/// sandbox denies as it denies the rest of the home's entries, rather than
+/// one a client makes while the command runs, which it would not; and so
+/// no sandbox makes one of them the wrong kind, as Windows's makes a
+/// missing place it denies a directory. One there as something else (a
+/// link, a directory for a file, a file for a directory) or that cannot be
+/// made or examined refuses the thread.
+fn make_client_records(codex_home: &Path) -> anyhow::Result<()> {
+    let refuse = |why: String| anyhow::Error::new(DenyRefused(why));
+    // Whether `path` is there as it should be (`Ok(true)`) or not there at
+    // all (`Ok(false)`); anything else refuses.
+    let there = |path: &Path, dir: bool| -> anyhow::Result<bool> {
+        let wanted = if dir { "a directory" } else { "a file" };
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if (dir && meta.is_dir()) || (!dir && meta.is_file()) => Ok(true),
+            Ok(_) => Err(refuse(format!(
+                "{} is not {wanted}, as Codex's terminal client keeps it, so atomic cannot \
+                 deny it to atoms' commands as it should; remove it",
+                path.display()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(refuse(format!(
+                "cannot examine {}, which atoms' commands are denied: {e}",
+                path.display()
+            ))),
+        }
+    };
+    let kinds = CLIENT_FILES
+        .iter()
+        .map(|name| (name, false))
+        .chain(CLIENT_DIRS.iter().map(|name| (name, true)));
+    for (name, dir) in kinds {
+        let path = codex_home.join(name);
+        if there(&path, dir)? {
+            continue;
+        }
+        let made = if dir {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(&path)
+        } else {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options.open(&path).map(drop)
+        };
+        match made {
+            Ok(()) => {}
+            // Made by another at the same moment: it must be what it should.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !there(&path, dir)? {
+                    return Err(refuse(format!(
+                        "{} was made and is gone again; atomic cannot deny it to atoms' \
+                         commands",
+                        path.display()
+                    )));
+                }
+            }
+            Err(e) => {
+                return Err(refuse(format!(
+                    "cannot make {}, which atoms' commands are denied before Codex's terminal \
+                     client writes it: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The environment of every command a thread runs: the platform's core
 /// variables from this process (`PATH`, `USER` and the like), except any
@@ -9257,6 +9339,71 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Before the Codex home's entries are listed, what Codex's terminal
+    /// client keeps there is made, empty and private, each as the kind it
+    /// is, and what is there already as that kind is left as it is; one
+    /// there as another kind, or that cannot be made, refuses the list.
+    #[cfg(unix)]
+    #[test]
+    fn what_the_terminal_client_keeps_is_made_before_it_is_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("client-records");
+        let dir = scratch.0.clone();
+        let codex = dir.join("codex");
+        std::fs::create_dir_all(&codex).expect("dir");
+        std::fs::write(codex.join("history.jsonl"), "{\"text\":\"kept\"}\n").expect("history");
+        let private = PrivateState {
+            state_dir: dir.join("state"),
+            private: dir.join("private"),
+            also: Vec::new(),
+        };
+        let (denied, _) = denied_paths(&private, &codex, None, &[]).expect("denied");
+        for name in CLIENT_FILES.iter().chain(&CLIENT_DIRS) {
+            let path = codex.join(name);
+            assert!(denied.contains(&real_spelling(&path)), "{name}: {denied:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(codex.join("history.jsonl")).expect("history"),
+            "{\"text\":\"kept\"}\n",
+            "a history there already is kept"
+        );
+        for name in CLIENT_FILES {
+            let meta = std::fs::symlink_metadata(codex.join(name)).expect("made");
+            assert!(meta.is_file(), "{name}");
+        }
+        let made = std::fs::symlink_metadata(codex.join("mention_usage.json")).expect("made");
+        assert_eq!((made.len(), made.permissions().mode() & 0o777), (0, 0o600));
+        for name in CLIENT_DIRS {
+            let meta = std::fs::symlink_metadata(codex.join(name)).expect("made");
+            assert!(meta.is_dir(), "{name}");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700, "{name}");
+        }
+        let refused = |codex: &Path| {
+            denied_paths(&private, codex, None, &[])
+                .expect_err("refused")
+                .to_string()
+        };
+        // There as the wrong kind: a directory for a file, a link for a
+        // directory.
+        let wrong = dir.join("wrong-file");
+        std::fs::create_dir_all(wrong.join("history.jsonl")).expect("dir");
+        assert!(refused(&wrong).contains("history.jsonl is not a file"));
+        let linked = dir.join("linked");
+        std::fs::create_dir_all(&linked).expect("dir");
+        std::os::unix::fs::symlink(dir.join("elsewhere"), linked.join("sessions")).expect("link");
+        assert!(refused(&linked).contains("sessions is not a directory"));
+        // A home atomic may not write: nothing can be made there.
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).expect("dir");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("mode");
+        let message = refused(&locked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        assert!(
+            message.contains("cannot make") && message.contains("Permission denied"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn a_second_mount_that_cannot_be_denied_refuses_the_list() {
         let dir_scratch = Scratch::new("second-mounts");
@@ -9323,16 +9470,20 @@ mod tests {
             None,
             &[PathBuf::from("/w")],
         );
-        // Its first entry there: the terminal client's prompt history,
-        // which is denied by name.
         assert!(
-            message.contains("/w/a/b/history.jsonl is a second mount")
-                && message.contains("two or more levels"),
+            message.contains("/w/a/b is a second mount") && message.contains("two or more levels"),
             "{message}"
         );
-        // Too many second mounts of Codex's home alone: they count too.
+        // Too many second mounts of Codex's home alone: they count too. Each
+        // bind of the home is a second mount of each of its entries (what
+        // the terminal client keeps there, made empty) and of the home
+        // itself: enough binds that the entries' mounts alone stay within
+        // the cap, and only with the home's own do they cross it.
+        let entries = CLIENT_FILES.len() + CLIENT_DIRS.len();
+        let binds = MAX_LINK_TARGETS / entries;
+        assert!(entries * binds <= MAX_LINK_TARGETS && (entries + 1) * binds > MAX_LINK_TARGETS);
         let mut many = String::from("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n");
-        for i in 0..=MAX_LINK_TARGETS {
+        for i in 0..binds {
             many.push_str(&format!(
                 "{} 1 8:1 {} /h{i} rw - ext4 /dev/sda1 rw\n",
                 i + 2,
