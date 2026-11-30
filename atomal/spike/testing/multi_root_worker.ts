@@ -1,18 +1,39 @@
-// The spike's process for cases that need more than one root on the same host connection.
+// The spike's process for custom renderer workloads on the reference host.
 import { assert, assertEquals } from "@std/assert";
+import { setTimeout as delay } from "node:timers/promises";
 import { createElement } from "react";
 import type { Host, Json } from "../../src/host.ts";
 import { openReferenceHost } from "../../src/refhost/sqlite_host.ts";
+import { snapshotState } from "../../src/renderer/journal_store.ts";
 import { type AtomalRoot, openRoot } from "../../src/renderer/root.ts";
+import { settleKey } from "../../src/renderer/runtime.ts";
 import { Scope } from "../../src/renderer/scope.tsx";
 import { Progress, Waiting } from "../agents/live_liveness.tsx";
+import { LoadAgent } from "../agents/live_load.tsx";
 import { RecoveryAgent, TURNS } from "../agents/live_recovery.tsx";
 
-type WorkerArgs =
+type MultiRootArgs =
   | { mode: "beads"; db: string }
   | { mode: "recovery"; db: string; limitMs: number };
 
-export async function runMultiRootWorker(args: WorkerArgs, timeoutMs: number): Promise<void> {
+type LoadArgs = {
+  mode: "load";
+  db: string;
+  journal: string;
+  count: number;
+  ready: string;
+  start: string;
+  ttlMs: number;
+};
+
+interface LoadReport {
+  epoch: number;
+  latencies: number[];
+}
+
+type WorkerArgs = MultiRootArgs | LoadArgs;
+
+async function workerOutput(args: WorkerArgs, signal: AbortSignal): Promise<string> {
   const worker = new URL(import.meta.url).pathname;
   const config = new URL("../../deno.json", import.meta.url).pathname;
   const output = await new Deno.Command(Deno.execPath(), {
@@ -27,17 +48,39 @@ export async function runMultiRootWorker(args: WorkerArgs, timeoutMs: number): P
       JSON.stringify(args),
     ],
     env: { NODE_ENV: "production" },
-    signal: AbortSignal.timeout(timeoutMs),
+    signal,
     stdout: "piped",
     stderr: "piped",
   }).output();
   const decoder = new TextDecoder();
   const stdout = decoder.decode(output.stdout).trimEnd();
+  if (!output.success) {
+    if (stdout) console.log(stdout);
+    signal.throwIfAborted();
+    const name = args.mode === "load" ? args.journal : args.mode;
+    throw new Error(
+      `Renderer worker ${name} exited (${output.signal ?? output.code})\n${decoder.decode(output.stderr)}`,
+    );
+  }
+  return stdout;
+}
+
+export async function runMultiRootWorker(args: MultiRootArgs, timeoutMs: number): Promise<void> {
+  const stdout = await workerOutput(args, AbortSignal.timeout(timeoutMs));
   if (stdout) console.log(stdout);
-  assert(
-    output.success,
-    `Renderer worker exited (${output.signal ?? output.code})\n${decoder.decode(output.stderr)}`,
-  );
+}
+
+export async function runLoadWorker(args: Omit<LoadArgs, "mode">, signal: AbortSignal): Promise<LoadReport> {
+  return JSON.parse(await workerOutput({ mode: "load", ...args }, signal)) as LoadReport;
+}
+
+export async function barrierReady(path: string): Promise<boolean> {
+  try {
+    return (await Deno.stat(path)).isFile;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
 }
 
 type Open = (journal: string, epoch: number, host?: Host, watchMs?: number) => Promise<AtomalRoot>;
@@ -107,10 +150,9 @@ async function recoverHistory(host: Host, open: Open, limitMs: number): Promise<
   for (const mode of ["without snapshot", "with snapshot"]) {
     const upTo = mode === "with snapshot" ? turns[Math.floor(turns.length / 2)].seq : undefined;
     if (upTo !== undefined) {
-      // Keep a suffix so the fold must combine both sources. The host accepts opaque JSON
-      // state, so preserve the complete prefix, including its recorded reads and deliveries.
-      const prefix: Json = JSON.parse(JSON.stringify(entries.filter((entry) => entry.seq <= upTo)));
-      await host.snapshot({ journal, epoch, upTo, state: { entries: prefix } });
+      // Keep a suffix so the fold must combine both sources.
+      const state = snapshotState(writer.store, upTo) as unknown as Json;
+      await host.snapshot({ journal, epoch, upTo, state });
     }
     const reads: number[] = [];
     const start = performance.now();
@@ -137,6 +179,35 @@ async function recoverHistory(host: Host, open: Open, limitMs: number): Promise<
   }
 }
 
+async function renderLoad(host: Host, open: Open, args: LoadArgs): Promise<void> {
+  const { journal, count } = args;
+  const claim = await host.claim({ journal, worker: journal, ttlMs: args.ttlMs });
+  assert(claim.status === "held", `${journal}: expected a held claim, got ${claim.status}`);
+  const { epoch } = claim;
+  const latencies: number[] = [];
+  const root = await open(journal, epoch, {
+    ...host,
+    async append(req) {
+      const start = performance.now();
+      const result = await host.append(req);
+      const elapsed = performance.now() - start;
+      for (const { entry } of result.entries) {
+        if (entry.kind === "read" && entry.key.at(-1)?.name === "result") latencies.push(elapsed);
+      }
+      return result;
+    },
+  });
+  await Deno.writeTextFile(args.ready, "");
+  while (!await barrierReady(args.start)) await delay(2);
+
+  root.render(createElement(LoadAgent, { count }));
+  const settled = await root.store.waitFor(settleKey([{ name: journal }]), "settle");
+  assertEquals(settled.payload, { status: "done", output: count });
+  await root.idle();
+  await host.close({ journal, epoch, status: "done", result: count });
+  console.log(JSON.stringify({ epoch, latencies } satisfies LoadReport));
+}
+
 async function main(args: WorkerArgs): Promise<void> {
   const host = openReferenceHost({ path: args.db });
   const roots: AtomalRoot[] = [];
@@ -153,7 +224,11 @@ async function main(args: WorkerArgs): Promise<void> {
   try {
     await Promise.race([
       failure.promise,
-      args.mode === "beads" ? renderBeads(host, open) : recoverHistory(host, open, args.limitMs),
+      args.mode === "beads"
+        ? renderBeads(host, open)
+        : args.mode === "recovery"
+        ? recoverHistory(host, open, args.limitMs)
+        : renderLoad(host, open, args),
     ]);
   } finally {
     try {
