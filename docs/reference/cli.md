@@ -9,6 +9,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 | Command | Purpose | Planned stage |
 | --- | --- | --- |
 | `atomic` | In a project, `atomic serve` with the local console; elsewhere, print help. Later, open the interactive coding client with the console beside it | v0.3 console, built; v0.5 interactive CLI |
+| `atomic exec "<prompt>"` | Run Codex's non-interactive mode on one prompt in the working directory, under session permissions, with Codex's own flags, output (`--json` for its event stream) and exit codes. See [one prompt with Codex](#one-prompt-with-codex) | v0.3, built (Linux and macOS) |
 | `atomic init` | Create a manifest and starter definitions | v0.1, built |
 | `atomic run <name-or-file> --input <file.json>` | Run an atom or workflow with typed input, by its name or by the path to its file | v0.1 |
 | `atomic curl <name> -d '<json>'` | Send JSON to an atom or workflow on a running runtime and print the typed result | v0.5 |
@@ -309,6 +310,92 @@ operations and configuration, and regenerates the editor declarations; it never
 compares a diagram committed in a doc with its source. Until the exporters
 arrive, keeping a committed diagram current is yours to check. See
 [diagrams with Mermaid](../guides/diagrams.md) for examples of each output.
+
+## One prompt with Codex
+
+```sh
+atomic exec "Add a test for the parser"
+atomic exec --json "Summarise the change" > events.jsonl
+atomic exec --sandbox read-only "Explain the build"
+```
+
+`atomic exec` is Codex's own non-interactive mode (`codex exec`), linked into
+atomic unmodified: everything after `exec` is Codex's command line, so
+`--json` there is Codex's JSONL event stream, not atomic's `--json`. Give
+`exec` first; with one of atomic's own flags before it, atomic refuses
+(`exec.after_flags`). Its output and exit codes are Codex's; a flag or
+setting atomic refuses exits 2 with the reason on stderr. At Codex's pinned
+revision it runs Codex's app-server inside the command, not attached to a
+running atomic's. Windows is refused.
+
+It works in the directory it is run in, or `--cd`, with or without a project
+manifest; its state is the project's, or the directory's outside one. It runs
+under **session permissions**:
+
+- **Writes** go only to the working directory and a temporary directory of the
+  session's own, which its commands' `TMPDIR` names and which is removed when
+  the session ends (one left by a session Codex stopped early is swept by a
+  later atomic command in the project). Inside the working directory `.git`,
+  `.codex`, `.agents` and `.aws` are read-only.
+  `--sandbox read-only` writes nothing.
+- **Reads** reach everything else except what every atom's commands are
+  denied: atomic's private state, its credential store and checkpoint keys,
+  your own atomic configuration, another atomic home's state, and the places
+  in your home directory that hold credentials, shell startup files and
+  history, and browser profiles. Codex's home is readable and never writable.
+- **No network** for commands, local sockets included, and **no approvals**:
+  a command the sandbox refuses fails, and nothing escalates it.
+- **Environment**: `PATH`, `SHELL`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+  `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP` and `TMP` from yours, the last three
+  replaced in a writable session by its temporary directory; `TZ` and glibc's
+  other locale categories (`LC_COLLATE`, `LC_MESSAGES`, `LC_MONETARY`,
+  `LC_NUMERIC`, `LC_TIME`, `LC_ADDRESS`, `LC_IDENTIFICATION`,
+  `LC_MEASUREMENT`, `LC_NAME`, `LC_PAPER`, `LC_TELEPHONE`) and no other
+  `LC_*`; and Codex's own (`TERM=dumb`, `NO_COLOR`, its pagers and its
+  `CODEX_*` session variables). Never one whose name holds `KEY`, `SECRET` or
+  `TOKEN`, or matches `ATOMIC_*`, `OPENAI_*`, `CODEX_*` (Codex's own aside),
+  `AWS_*`, `*_API_KEY`, `PG*` or `DATABASE_URL`. A session whose endpoint key
+  is kept in one of the variables commands get (`ATOMIC_MODEL_API_KEY_ENV`)
+  is refused.
+
+The model is atomic's configured endpoint and model (`ATOMIC_MODEL_BASE_URL`,
+`ATOMIC_MODEL`, `ATOMIC_MODEL_API_KEY_ENV`, or what atomic detects), never a
+provider or sign-in of `~/.codex`; a ChatGPT sign-in is refused for now.
+Nothing of the session is saved, so there is nothing to resume or fork. Codex
+keeps its state databases and logs in the project's private records. Codex's
+update check, plugins, hooks, apps and connectors, browser and computer use,
+image generation, web search, memories, analytics, feedback and metrics export
+are off. Codex reads
+the working directory's own instructions (`AGENTS.md`) as it would in
+`codex exec`.
+
+Codex's flags taken as they are: the prompt (or `-` for stdin), `review`,
+`--json`, `-m`/`--model`, `-C`/`--cd`, `-i`/`--image`, `--output-schema`,
+`-o`/`--output-last-message`, `--color`, `--skip-git-repo-check`,
+`--ephemeral`, `--ignore-user-config`, `--ignore-rules`, `--strict-config`,
+`--thread-source`, `-s`/`--sandbox` `read-only` or `workspace-write`, and `-c`
+for `model`, `model_reasoning_effort`, `model_reasoning_summary`,
+`model_verbosity`, `hide_agent_reasoning` and `show_raw_agent_reasoning`.
+Refused, before anything starts: `--dangerously-bypass-approvals-and-sandbox`
+(`--yolo`), `--sandbox danger-full-access`, `--approve-for-me`, `--add-dir`,
+`--dangerously-bypass-hook-trust`, `--trust`, `--oss`, `--local-provider`,
+`-p`/`--profile`, `--worktree`, `--cyber-access-program`, `resume`, `fork`,
+and any other `-c` setting. Before the session starts, atomic also checks the
+configuration Codex resolves from every layer it reads, the machine's managed
+configuration included, and refuses one whose file access, network,
+approvals, command environment, model provider or proxy rules differ from the
+above, that turns on a feature Codex does not have on by default or one
+atomic turns off (hooks among them), that names an MCP server, a `notify`
+program or a telemetry exporter (each runs outside the sandbox), or that keeps
+Codex's databases or logs outside the private records. It refuses, too, when
+Codex would run the commands on another machine (`CODEX_EXEC_SERVER_URL`, or
+an `environments.toml` in Codex's home), when Codex's home holds a sign-in of
+its own (`auth.json`), when `--cd` names a directory outside the project (or,
+outside a project, outside the directory atomic exec was run in), and when
+`PATH` holds a relative entry or one inside the working directory or the
+session's temporary directory, as written or as its longest existing part
+resolves, since Codex runs `git` from `PATH` outside the
+sandbox.
 
 ## Serve and attach
 

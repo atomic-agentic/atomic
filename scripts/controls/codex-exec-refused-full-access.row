@@ -1,0 +1,1 @@
+codex-exec-refused-full-access|crates/atomic-core/src/codex_client/exec.rs|            Err("--sandbox danger-full-access is refused: it runs commands with no sandbox".into())|            Ok(crate::typed::Sandbox::WorkspaceWrite) // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- codex_client::exec::tests::exec_flags_that_weaken_session_permissions_are_refused
