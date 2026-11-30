@@ -6047,12 +6047,37 @@ mod tests {
                 .flush_rollout()
                 .await
                 .expect("flush completed turn");
+            let read = source
+                .request(
+                    "thread/read",
+                    json!({ "threadId": &source.id, "includeTurns": true }),
+                )
+                .await
+                .expect("read the completed turn's input identity");
+            let [completed] = read["thread"]["turns"]
+                .as_array()
+                .expect("source turns")
+                .as_slice()
+            else {
+                panic!("expected one completed source turn");
+            };
+            assert_eq!(completed["id"], turn);
+            let mut inputs = completed["items"]
+                .as_array()
+                .expect("source turn items")
+                .iter()
+                .filter(|item| item["type"] == "userMessage");
+            let input_id = inputs.next().expect("a source user message")["clientId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .expect("the source's exact client input ID");
+            assert!(inputs.next().is_none());
             std::fs::write(tree.path.join("tracked.txt"), "completed edit\n")
                 .expect("write the completed edit");
             let commit = worktrees
                 .commit(&tree, "Recorded turn", &crate::git::Signature::default())
                 .expect("completed turn commit");
-            let checkpoint = serde_json::to_vec(&(&source.id, &turn, &commit.commit))
+            let checkpoint = serde_json::to_vec(&(&source.id, &turn, input_id, &commit.commit))
                 .expect("encode the completed turn checkpoint");
             std::fs::write(root.join("checkpoint.json"), checkpoint).expect("record checkpoint");
 
@@ -6076,8 +6101,9 @@ mod tests {
         });
     }
 
-    /// A process kill leaves behind the completed turn and worktree checkpoint.
-    /// The test-only public fork validates stored history and working directory.
+    /// A process kill leaves behind the completed input and worktree checkpoint.
+    /// The new server reads the input cold before the test-only fork validates
+    /// stored history and the restored working directory.
     #[cfg(unix)]
     #[test]
     fn a_thread_is_forked_at_a_recorded_turn_after_a_process_kill() {
@@ -6164,7 +6190,7 @@ mod tests {
             assert_eq!(killed.signal(), Some(libc::SIGKILL));
 
             let bytes = std::fs::read(root.join("checkpoint.json")).expect("completed checkpoint");
-            let (source, turn, commit): (String, String, String) =
+            let (source, turn, input_id, commit): (String, String, String, String) =
                 serde_json::from_slice(&bytes).expect("decode completed checkpoint");
             let worktrees = fork_worktrees(&root);
             let path = worktrees.path("fork", "turn");
@@ -6211,6 +6237,28 @@ mod tests {
             let guest = Client::connect(&server.socket, Answers::Refuse)
                 .await
                 .expect("a separate public client");
+            let observed = server
+                .observe_turn(&source, &input_id)
+                .await
+                .expect("inspect the completed input on the fresh server")
+                .expect("the exact input survives the holder's death");
+            assert_eq!(observed.thread_id, source);
+            assert_eq!(observed.input_id, input_id);
+            assert_eq!(observed.turn_id, turn);
+            assert_eq!(observed.status, HostedTurnStatus::Completed);
+            let loaded = client
+                .request("thread/loaded/list", json!({}))
+                .await
+                .expect("list loaded threads after the cold observation");
+            assert!(
+                !loaded["data"]
+                    .as_array()
+                    .expect("loaded thread IDs")
+                    .contains(&json!(&source)),
+                "observing the saved input left its thread unloaded"
+            );
+            assert_eq!(model.calls(), 2, "cold observation did not call the model");
+
             let fork_request = fork_params(&source, &turn, Some(&tree.path));
             for (method, params) in [
                 ("thread/fork", fork_request.clone()),
