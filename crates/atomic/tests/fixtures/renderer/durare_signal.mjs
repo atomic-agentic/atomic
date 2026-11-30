@@ -2,7 +2,7 @@
 import React from "atomic-renderer:///npm/react.mjs";
 import { connectHostObjects } from "atomic-renderer:///atomal/src/channel/host_client.ts";
 import { Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
-import { signal } from "atomic-renderer:///atomal/src/renderer/reads.ts";
+import { signal, sleep } from "atomic-renderer:///atomal/src/renderer/reads.ts";
 import { openRoot } from "atomic-renderer:///atomal/src/renderer/root.ts";
 import { settleKey } from "atomic-renderer:///atomal/src/renderer/runtime.ts";
 import { Scope } from "atomic-renderer:///atomal/src/renderer/scope.tsx";
@@ -11,10 +11,16 @@ import { useAgentState } from "atomic-renderer:///atomal/src/renderer/state.ts";
 const channel = globalThis.__atomicChannel;
 const wireHost = connectHostObjects(channel);
 const subscribed = Promise.withResolvers();
+const timerScenario = process.env.DURARE_TIMER === "true";
 const host = {
   ...wireHost,
   async readSignals(params) {
     const reply = await wireHost.readSignals(params);
+    subscribed.resolve();
+    return reply;
+  },
+  async setTimer(params) {
+    const reply = await wireHost.setTimer(params);
     subscribed.resolve();
     return reply;
   },
@@ -29,27 +35,34 @@ function WaitForRelease() {
   return release === undefined ? null : h(Result, { value: release });
 }
 
+function WaitForTimer() {
+  sleep("wait", 600_000);
+  return h(Result, { value: "timer fired" });
+}
+
 function Fast() {
-  // Establish that subscription has completed before the sibling can settle.
-  // Fast still proceeds without receiving the release.
+  // The host acknowledges the durable wait before the sibling can settle.
   React.use(subscribed.promise);
   return h(Result, { value: "fast done" });
 }
 
 function Agent() {
   const [values, setValues] = useAgentState("values", {});
-  const onDone = (name) => (value) =>
-    setValues((prior) => ({ ...prior, [name]: value }));
+  const onDone = (name) => (value) => setValues((prior) => ({ ...prior, [name]: value }));
   return h(
     React.Fragment,
     null,
-    h(Scope, { name: "slow", onDone: onDone("slow") }, h(WaitForRelease)),
+    h(
+      Scope,
+      { name: "slow", onDone: onDone("slow") },
+      h(timerScenario ? WaitForTimer : WaitForRelease),
+    ),
     h(
       Scope,
       { name: "fast", onDone: onDone("fast") },
       h(Fast),
     ),
-    values.fast !== undefined && values.slow !== undefined
+    values.fast !== undefined && (timerScenario || values.slow !== undefined)
       ? h(Result, { value: values })
       : null,
   );
