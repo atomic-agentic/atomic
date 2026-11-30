@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use atomic_core::{
+    renderer_child::CHILD_ARG,
+    renderer_parent::{RendererTransport, Termination, spawn_prepared},
+};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Command, ExitStatus, Stdio};
+use std::io;
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
+use tokio::time::Instant;
 
-const ARG: &str = "__atomic-renderer";
 const REACT: &str = "atomic-renderer:///react.mjs";
 /// React 19.2.0, react-reconciler 0.33.0 and scheduler 0.27.0 bundled by `bundle.ts`.
 const REACT_SOURCE: &str = include_str!("react.mjs");
+const TIME_LIMIT: Duration = Duration::from_secs(120);
 
 pub(crate) struct Run {
     pub(crate) calls: Vec<Value>,
@@ -17,8 +22,7 @@ pub(crate) struct Run {
     pub(crate) stderr: String,
 }
 
-/// Starts the child with `modules` and the React bundle as its graph, answers
-/// each call with a result or a host error, and collects what it sends.
+/// The shared test boundary. Production must prepare its own confined command.
 pub(crate) fn run_graph(
     entry: &str,
     mut modules: serde_json::Map<String, Value>,
@@ -31,69 +35,92 @@ pub(crate) fn run_graph(
         "modules": modules,
         "env": env,
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_atomic"))
-        .arg(ARG)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_atomic"));
+    command
+        .arg(CHILD_ARG)
         .env_clear()
-        .current_dir(env!("CARGO_TARGET_TMPDIR"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the renderer child starts");
-    let mut stdin = child.stdin.take().expect("stdin");
-    let stdout = child.stdout.take().expect("stdout");
-    let mut stderr = child.stderr.take().expect("stderr");
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
-    let (done, finished) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+        .current_dir(env!("CARGO_TARGET_TMPDIR"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test transport runtime");
+    let (exchange, exit) = runtime.block_on(async move {
+        let deadline = Instant::now() + TIME_LIMIT;
+        let RendererTransport {
+            process,
+            mut writer,
+            mut reader,
+        } = spawn_prepared(command, &bootstrap, TIME_LIMIT)
+            .await
+            .expect("the renderer child accepts the bootstrap");
         let mut calls = Vec::new();
         let mut report = None;
-        // A child that fails to load the graph may exit before it reads
-        // the bootstrap, so a failed write is not an error here.
-        let _ = writeln!(stdin, "{bootstrap}").and_then(|()| stdin.flush());
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            let message: Value = serde_json::from_str(&line)
-                .unwrap_or_else(|e| panic!("the child sent a line that is not JSON ({e}): {line}"));
-            if let Some(found) = message.get("report") {
-                report = Some(found.clone());
-                break;
+        let exchange = async move {
+            while let Some(frame) = reader.receive().await? {
+                let message: Value = serde_json::from_str(&frame)?;
+                if let Some(found) = message.get("report") {
+                    report = Some(found.clone());
+                    break;
+                }
+
+                // Some fixture handlers block on a different, existing async runtime.
+                let handler = tokio::task::spawn_blocking(move || {
+                    let result = answer(&message);
+                    (answer, message, result)
+                });
+                let (returned, message, result) = tokio::time::timeout_at(deadline, handler)
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "renderer host handler timed out"))?
+                    .map_err(io::Error::other)?;
+                answer = returned;
+                let id = message["id"].clone();
+                let reply = match result {
+                    Ok(result) => json!({ "id": id, "result": result }),
+                    Err((code, reason)) => json!({
+                        "id": id,
+                        "error": { "code": code, "message": reason },
+                    }),
+                };
+                calls.push(message);
+                let sent = match writer.send(&reply).await {
+                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                        writer.send(&json!({
+                            "id": id,
+                            "error": { "code": "unavailable", "message": "renderer reply exceeds its byte limit" },
+                        })).await
+                    }
+                    other => other,
+                };
+                match sent {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                    Err(error) => return Err(error),
+                }
             }
-            let reply = match answer(&message) {
-                Ok(result) => json!({ "id": message["id"], "result": result }),
-                Err((code, reason)) => json!({
-                    "id": message["id"],
-                    "error": { "code": code, "message": reason },
-                }),
-            };
-            calls.push(message);
-            if writeln!(stdin, "{reply}")
-                .and_then(|()| stdin.flush())
-                .is_err()
-            {
-                break;
-            }
+            Ok((calls, report))
+        }.await;
+        if exchange.is_err() {
+            process.cancel();
         }
-        drop(stdin);
-        let _ = done.send((calls, report));
+        let exit = process.wait().await.expect("the renderer child is reaped");
+        (exchange, exit)
     });
-    let Ok((calls, report)) = finished.recv_timeout(Duration::from_secs(120)) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!(
-            "the renderer child did not finish: {}",
-            errors.join().unwrap_or_default()
-        );
-    };
-    let status = child.wait().expect("the renderer child exits");
+    // A timed-out fixture handler may still occupy a blocking thread. The child
+    // has been reaped, and dropping this runtime should not wait for that handler.
+    runtime.shutdown_background();
+    assert_ne!(
+        exit.termination,
+        Termination::TimedOut,
+        "the renderer child did not finish: {}",
+        exit.stderr,
+    );
+    let (calls, report) = exchange.unwrap_or_else(|error| {
+        panic!("renderer channel failed: {error}\n{}", exit.stderr);
+    });
     Run {
         calls,
         report,
-        status,
-        stderr: errors.join().unwrap_or_default(),
+        status: exit.status,
+        stderr: exit.stderr,
     }
 }

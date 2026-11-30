@@ -73,7 +73,7 @@ nix = { workspace = true }
 psl = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true, features = ["net", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["net", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
 atomic-schema = { workspace = true }
 atomic-exec = { workspace = true }
 codex-app-server = { workspace = true }

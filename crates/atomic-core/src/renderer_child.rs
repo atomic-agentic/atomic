@@ -46,7 +46,7 @@ const PRELUDE: &str = include_str!("renderer_child/prelude.js");
 const HEAP_LIMIT: usize = 512 * 1024 * 1024;
 
 /// The largest bootstrap line, in bytes.
-const BOOTSTRAP_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const BOOTSTRAP_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The largest message on the channel, in bytes, without its newline.
 pub const CHANNEL_MESSAGE_LIMIT: usize = 8 * 1024 * 1024;
