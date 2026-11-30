@@ -774,6 +774,115 @@ async fn all_refused(client: &stock::StockClient, thread: &str, cwd: &Path, outs
     }
 }
 
+/// Every human-only action: what `atomic-admin` serves, and what it will.
+const HUMAN_ONLY: &[&str] = &[
+    "gates_list",
+    "gate_approve",
+    "gate_reject",
+    "gate_decide",
+    "run_cancel",
+    "run_retry",
+    "run_fork",
+    "run_pause",
+    "atom_take_over",
+    "outcome_settle",
+    "effect_resend",
+    "policy_set",
+    "trust_raise",
+];
+
+/// Each tool `request` offers the model, as `(namespace, name)`: an MCP
+/// server's tools under its namespace, Codex's own under none.
+fn offered_tools(request: &serde_json::Value) -> Vec<(Option<String>, String)> {
+    let mut offered = Vec::new();
+    for tool in request["tools"].as_array().expect("a tool list") {
+        let name = tool["name"].as_str().expect("a tool name").to_owned();
+        match tool["tools"].as_array() {
+            Some(inner) if tool["type"] == "namespace" => {
+                for inner in inner {
+                    let inner = inner["name"].as_str().expect("a tool name").to_owned();
+                    offered.push((Some(name.clone()), inner));
+                }
+            }
+            _ => offered.push((None, name)),
+        }
+    }
+    offered
+}
+
+/// A session a stock client starts on atomic's server is offered no admin
+/// tool, under any namespace, nor atomic's own: its model request lists
+/// Codex's shell and none of what `atomic-admin` serves.
+#[test]
+fn a_sessions_model_is_offered_no_admin_tool() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        const PROMPT: &str = "Which tools are there?";
+        let model = FakeModel::respond(|_| Reply::Text("Ready.".into()))
+            .await
+            .unwrap();
+        let (dir, state, runtime) = sandboxed("session-tools", &model);
+        atomic_core::runtime::host_app_server(&runtime, &[])
+            .await
+            .unwrap();
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        let started = client
+            .request(
+                "thread/start",
+                json!({ "cwd": dir.join("project"), "ephemeral": true }),
+            )
+            .await;
+        let id = started["thread"]["id"].as_str().unwrap().to_owned();
+        client
+            .request(
+                "turn/start",
+                json!({ "threadId": id, "input": [{ "type": "text", "text": PROMPT }] }),
+            )
+            .await;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let request = loop {
+            let found = model
+                .requests()
+                .into_iter()
+                .find(|r| r.to_string().contains(PROMPT));
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "the session never asked the model"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        let offered = offered_tools(&request);
+        // The positive control: the list is the session's, with Codex's
+        // shell in it.
+        assert!(
+            offered.iter().any(|(_, name)| name == "exec_command"
+                || name == "shell_command"
+                || name == "shell"),
+            "no shell tool in {offered:?}"
+        );
+        let names: Vec<&str> = atomic_core::admin::TOOLS
+            .iter()
+            .map(|tool| tool.name)
+            .chain(HUMAN_ONLY.iter().copied())
+            .collect();
+        for (namespace, name) in &offered {
+            assert!(
+                !names.contains(&name.as_str()),
+                "{namespace:?} {name} is offered to a session's model"
+            );
+            assert!(
+                namespace.as_deref() != Some("mcp__atomic"),
+                "atomic's tools are offered to a session's model: {offered:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 /// A session a stock client starts keeps the sandbox, the approvals and
 /// the directory atomic gave it: a later request for full access, the
 /// network, another writable root, no approvals, Codex's automatic

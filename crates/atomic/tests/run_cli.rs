@@ -3652,6 +3652,119 @@ fn serve_started_after_a_kill_recovers_the_run_and_finishes_it() {
     });
 }
 
+/// A client attached to a supervised `atomic serve` exits while the serve
+/// runs a run's step, and the workflow carries on. The run is killed after
+/// its first model step; `atomic serve` recovers it, and the next step's
+/// model call is held. A stock Codex client attaches at the project's link,
+/// is answered there, and exits; only then is the held call answered, and
+/// the run finishes, the serve still running.
+// needs_sandbox
+#[cfg(any(not(target_os = "linux"), feature = "sandbox-tests"))]
+#[test]
+fn a_client_attached_to_serve_exits_and_the_workflow_carries_on() {
+    #[cfg(target_os = "linux")]
+    support::require_sandbox();
+    on_codex_runtime(async {
+        const SUMMARIZE: &str = "Write one line for the triage board";
+        let dir = scratch("serve-client");
+        let release = dir.join("release-summarize");
+        let model = FakeModel::respond({
+            let release = release.clone();
+            move |request| {
+                if request.to_string().contains(SUMMARIZE) {
+                    Reply::Gated {
+                        file: release.clone(),
+                        reply: Box::new(Reply::Text(SUMMARY.into())),
+                    }
+                } else {
+                    Reply::Text(RANK.into())
+                }
+            }
+        })
+        .await
+        .expect("fake model");
+        let project = project(&dir);
+        let state = state_dir(&dir, &project);
+        let env = model_env(&model.base_url());
+        let (d, p, e) = (dir.clone(), project.clone(), env.clone());
+        let out = tokio::task::spawn_blocking(move || {
+            atomic(
+                &d,
+                &p,
+                &["run", "triage", "--run-id", "attached-1", "--data", NOTE],
+                &with(&e, &[("ATOMIC_FAILPOINT", "pipeline:after:rank")]),
+                "",
+            )
+        })
+        .await
+        .expect("child");
+        assert!(
+            !out.status.success(),
+            "killed at the failpoint: {}",
+            text(&out)
+        );
+
+        let log = dir.join("serve.log");
+        let mut serve = Reaped(spawn(
+            &dir,
+            &project,
+            &["serve", "--no-console"],
+            &with(&env, &[]),
+            &log,
+        ));
+        let said = || std::fs::read_to_string(&log).unwrap_or_default();
+        let started = Instant::now();
+        while !model
+            .requests()
+            .iter()
+            .any(|r| r.to_string().contains(SUMMARIZE))
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "atomic serve never reached the held step: {}",
+                said()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // A client attaches to the serve's app-server, is answered, and
+        // exits while the step's model call is still held.
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        atomic_core::testing::stock::wait_for(&link).await;
+        let client = atomic_core::testing::stock::StockClient::attach(&link).await;
+        let listed = client.request("thread/list", json!({})).await;
+        assert!(listed["data"].is_array(), "the serve answered: {listed}");
+        drop(client);
+        let rt = project_store(&state).await;
+        assert_ne!(
+            rt.status("attached-1").await.expect("status"),
+            Some(RunStatus::Succeeded),
+            "the run finished before the client exited"
+        );
+
+        std::fs::write(&release, "").expect("release the held call");
+        while rt.status("attached-1").await.expect("status") != Some(RunStatus::Succeeded) {
+            assert!(
+                started.elapsed() < Duration::from_secs(240),
+                "the run did not carry on after the client exited: {}",
+                said()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            serve.try_wait().expect("serve").is_none(),
+            "atomic serve stopped: {}",
+            said()
+        );
+        terminate(&serve);
+        let status = tokio::task::spawn_blocking(move || wait_child(&mut serve, "serve"))
+            .await
+            .expect("child");
+        assert!(status.success(), "atomic serve stops cleanly: {status}");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 /// A copy of the atomic executable that differs from it by one byte, as a
 /// rebuild of the same source would.
 fn rebuilt(dir: &Path) -> PathBuf {

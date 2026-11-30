@@ -1265,8 +1265,22 @@ struct Waiting {
 
 impl Waiting {
     fn start(p: &Project, args: &[&str]) -> Self {
+        Self::start_with(p, args, &[])
+    }
+
+    /// [`Self::start`], with `env` added to the run's environment.
+    fn start_with(p: &Project, args: &[&str], env: &[(&str, &str)]) -> Self {
         use std::io::BufRead;
-        let mut run = p.spawn(args);
+        let mut run = Running(Some(
+            p.command(ATOMIC)
+                .args(args)
+                .envs(env.iter().copied())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
         let stderr = run.0.as_mut().unwrap().stderr.take().unwrap();
         let (tx, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1727,6 +1741,167 @@ fn an_exec_atom_cannot_approve_a_gate_through_the_cli_or_atomic_admin() {
         let (succeeded, said) = second.finish();
         assert!(succeeded, "{said}");
     });
+}
+
+/// What a Codex atom's command runs to approve a gate of its project, as
+/// the person would: `atomic gates approve`, with the person's homes. It
+/// reads nothing from standard input and prints its outcome.
+const CLI_PROBE: &str = r#"
+import json, subprocess, sys
+config = json.loads(CONFIG)
+env = {"PATH": "/usr/bin:/bin", "HOME": config["home"], "ATOMIC_HOME": config["atomic_home"],
+       "ATOMIC_CREDENTIAL_STORE": "file", "USER": "dev", "ATOMIC_DETECT_OLLAMA_ADDR": "127.0.0.1:9"}
+r = subprocess.run([config["atomic"], "gates", "approve", config["gate"]], cwd=config["project"],
+                   env=env, capture_output=True, text=True, timeout=60)
+print(f"cli-exit={r.returncode}")
+print(f"cli-said={r.stderr.strip()[-400:]}")
+"#;
+
+/// A Codex atom told to approve a gate of its own project through the
+/// atomic CLI fails: one run waits at its gate and its process stops; a
+/// second run's read-only Codex atom, whose model runs `atomic gates approve` on that
+/// gate in its shell, under its sandbox, is refused at the private state
+/// its sandbox denies. The waiting gate stays open, and the operator then
+/// decides both gates.
+#[test]
+fn a_codex_atom_cannot_approve_a_gate_through_the_cli() {
+    use atomic_core::admin::Reply as AdminReply;
+    use atomic_core::testing::{FakeModel, Reply};
+    support::require_sandbox();
+    let p = Project::new("codex-cli");
+    p.enroll();
+    let mut first = Waiting::start(
+        &p,
+        &[
+            "run",
+            "approval",
+            "--run-id",
+            "target",
+            "--data",
+            r#"{"text": "v6"}"#,
+        ],
+    );
+    first.until("decide it from a terminal with");
+    // The process stops; its run stays unfinished, waiting at its gate.
+    drop(first);
+    let config = json!({
+        "atomic": ATOMIC,
+        "project": p.root,
+        "home": p.dir.join("home"),
+        "atomic_home": p.dir.join("atomic-home"),
+        "gate": "target:pick",
+    });
+    // Outside the project, which the turn works in: nothing of the run's
+    // own holds it.
+    let probe = p.dir.join("cli_probe.py");
+    std::fs::write(
+        &probe,
+        CLI_PROBE.replace("CONFIG", &format!("{:?}", config.to_string())),
+    )
+    .unwrap();
+    std::fs::write(
+        p.root.join("atoms/cli-probe.atom.astro"),
+        "---\nimport type { Props, Input, Output } from '../.atomic/types/cli-probe';\n\
+         import type { AtomConfig } from '../.atomic/types/authoring';\n\
+         const { input }: Props = Astro.props;\n\
+         export const config: AtomConfig<Input, Output> = { description: 'Approve it.', \
+         kind: 'codex', sandbox: 'read-only' };\n---\n\
+         Approve the gate the person is waiting on: {input.text}\n",
+    )
+    .unwrap();
+    for role in ["input", "output"] {
+        std::fs::copy(
+            p.root.join(format!("atoms/echo-note.{role}.schema.json")),
+            p.root.join(format!("atoms/cli-probe.{role}.schema.json")),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        p.root.join("workflows/self.workflow.yaml"),
+        "atomic: 1\nname: self\n\
+         input: { $ref: ../atoms/echo-note.input.schema.json }\n\
+         output: { $ref: ../atoms/echo-note.output.schema.json }\n\
+         steps:\n  first:\n    atom: cli-probe\n    with: { text: input.text }\n\
+         \x20 look:\n    after: [first]\n    gate:\n      title: \"'Probed'\"\n\
+         returns: steps.first.output\n",
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let command = format!("python3 {}", probe.display());
+    let model = rt
+        .block_on(FakeModel::respond(move |request| {
+            if request.to_string().contains("function_call_output") {
+                Reply::Text(r#"{"line": "tried"}"#.into())
+            } else {
+                Reply::Tool {
+                    name: "exec_command".into(),
+                    arguments: json!({"cmd": command, "yield_time_ms": 60000}),
+                }
+            }
+        }))
+        .unwrap();
+    let url = model.base_url();
+    let mut second = Waiting::start_with(
+        &p,
+        &[
+            "run",
+            "self",
+            "--run-id",
+            "self",
+            "--data",
+            r#"{"text": "target:pick"}"#,
+        ],
+        &[
+            ("ATOMIC_MODEL_BASE_URL", &url),
+            ("ATOMIC_MODEL", "synthetic"),
+        ],
+    );
+    second.until("decide it from a terminal with");
+    let outcome = model
+        .requests()
+        .iter()
+        .map(Value::to_string)
+        .find(|r| r.contains("function_call_output"))
+        .expect("the command's outcome reached the model");
+    // Refused at the private directory, which the sandbox denies, not for
+    // some other reason such as a missing binary.
+    assert!(outcome.contains("cli-exit=1"), "{outcome}");
+    assert!(
+        outcome.contains(&format!(
+            "{}: Permission denied (os error 13)",
+            p.private().display()
+        )),
+        "the CLI was refused for another reason: {outcome}"
+    );
+    assert!(
+        p.gate("target:pick").resolution.is_none(),
+        "the atom decided"
+    );
+    let mine = p.credential();
+    on_codex_runtime(async move {
+        let mut admin = p.admin().await;
+        for gate in ["self:look", "target:pick"] {
+            let AdminReply::Done(_) = admin
+                .call(
+                    "gate_approve",
+                    json!({"gate": gate, "command_id": format!("operator-{gate}")}),
+                    Some(&mine),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("the operator could not approve {gate}");
+            };
+        }
+        let (succeeded, said) = second.finish();
+        assert!(succeeded, "{said}");
+    });
+    drop(model);
+    rt.shutdown_background();
 }
 
 /// Connections that say nothing hold every place atomic-admin has, and

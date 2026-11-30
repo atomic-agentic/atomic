@@ -265,6 +265,37 @@ durable journal in which every human command is written before it is delivered.
   delivered, the command survives; when delivery is uncertain, atomic says so
   instead of sending it again blindly.
 
+### M9a
+
+**v0.3.** Codex atoms running as threads on the app-server atomic hosts in its
+own process, which also listens on a Unix socket; bare `atomic` opening Codex's
+terminal client, linked unforked, on that server beside the local console;
+`atomic exec`; and the `atomic` and `atomic-admin` MCP servers.
+
+**Acceptance:**
+
+- Every v0.1 atom test passes with atoms running as app-server threads.
+- Bare atomic in a project opens Codex's terminal client, built from the pinned
+  Codex rev with no patch, attached to the in-process app-server, and serves the
+  local console alongside it.
+- A stock codex --remote TUI shows a running atom's transcript and answers its
+  command approval.
+- A second atomic in the same project attaches instead of starting its own
+  control plane.
+- Closing a client attached to a supervised atomic serve leaves the workflow
+  running.
+- In a directory with no atomic.yaml, a session edits a file and runs tests
+  under session permissions.
+- atomic exec runs a Codex session non-interactively with Codex's flags and
+  output.
+- A model thread lists atomic's model-safe tools and no admin tool.
+- A gate approved from Codex's terminal client through atomic-admin resumes the
+  workflow.
+- An atom instructed to approve its own gate through its shell, the atomic CLI
+  or the admin socket fails.
+- The admin socket is a stream socket, and a sandboxed datagram sendmsg to it
+  fails.
+
 ## M10: Extended TUI
 
 **Delivers:** a small patch set on Codex's TUI, kept to two hook points, that
