@@ -13,7 +13,7 @@ const tones = { Ready: 'blue', Claimed: 'amber', Blocked: 'red', Closed: 'green'
     <div class="record-stack"><strong>Pricing rules cleanup</strong><code>Epic cr-10 · 3 of 7 closed</code></div>
     <StatePill tone="blue">2 ready</StatePill>
     <StatePill tone="red">1 blocked</StatePill>
-    <a class="quiet-link" href="/runs/run-2ad1f6e0/">Open bound run <span aria-hidden="true">↗</span></a>
+    <a class="quiet-link" href="/runs/?run=run-2ad1f6e0">Open bound run <span aria-hidden="true">↗</span></a>
   </div>
   <RecordPicker initial="cr-13" class="graph-workspace">
     <section class="board graph-board" aria-label="Items by state">
@@ -38,7 +38,7 @@ const tones = { Ready: 'blue', Claimed: 'amber', Blocked: 'red', Closed: 'green'
               {criteria.map((criterion) => <div class="criterion"><span class="criterion-text">{criterion.text}</span><span class="criterion-result" data-state={criterion.state}>{criterion.state}</span></div>)}
             </div>
             <Disclosure title="Claim and close rule">
-              <a class="quiet-link" href="/runs/run-2ad1f6e0/">run-2ad1f6e0 · implement ↗</a>
+              <a class="quiet-link" href="/runs/?run=run-2ad1f6e0">run-2ad1f6e0 · implement ↗</a>
               <p class="card-description">Lease renews in 4m · epoch 2</p>
               <p class="card-description">Closes when the host verifies a commit on <code>refs/heads/main</code>.</p>
             </Disclosure>

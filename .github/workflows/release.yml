@@ -58,7 +58,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential pkg-config libcap-dev libssl-dev libdbus-1-dev
+            build-essential pkg-config libcap-dev libssl-dev libdbus-1-dev bubblewrap
 
       - name: Toolchain
         run: rustup show active-toolchain || rustup toolchain install
@@ -114,6 +114,23 @@ jobs:
       # Astro compiler and the helper isolate come from the binary alone.
       - name: Helper atoms render with an empty PATH
         run: python3 scripts/release-helper-smoke.py target/${{ matrix.target }}/release/atomic
+
+      # Codex's Linux sandbox runs commands under bubblewrap, which needs
+      # unprivileged user namespaces; Ubuntu restricts them through AppArmor
+      # by default.
+      - name: User namespaces for the sandbox (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # One atomic exec session runs a sandboxed command against a scripted
+      # model on loopback, and a flag session permissions refuse is refused.
+      - name: atomic exec answers a loopback model
+        run: python3 scripts/release-exec-smoke.py target/${{ matrix.target }}/release/atomic
+
+      # Bare atomic on a pseudo-terminal opens Codex's terminal client, which
+      # answers a typed prompt on a scripted model on loopback and closes.
+      - name: Codex's terminal client answers a loopback model
+        run: python3 scripts/release-client-smoke.py target/${{ matrix.target }}/release/atomic
 
       - name: Package
         run: scripts/release-package.sh ${{ matrix.target }}

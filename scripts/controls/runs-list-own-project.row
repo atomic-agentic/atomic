@@ -1,0 +1,1 @@
+runs-list-own-project|crates/atomic/src/show.rs|            if rt.own_run_record(&key.id).await?.is_some() {|            if rt.own_run_record(&key.id).await?.is_some() == rt.own_run_record(&key.id).await?.is_some() { // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_read_api_answers_what_each_json_command_prints_on_the_same_store

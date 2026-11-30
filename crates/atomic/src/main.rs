@@ -142,6 +142,9 @@ enum Runs {
     /// attempt ran each and which came from checkpoints, its input and
     /// output, its spend, its gates and its transcripts.
     Show(show::ShowArgs),
+    /// List the project's runs, the newest first: each run's workflow,
+    /// status and when it started.
+    List(show::ListArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -224,6 +227,16 @@ impl PromptArgs {
 }
 
 fn main() -> std::process::ExitCode {
+    // On macOS any process of atomic's user, a confined command among them,
+    // can read the environment atomic was started with from its argument
+    // area: before anything else, atomic moves it out of there, or stops.
+    #[cfg(target_os = "macos")]
+    if let Err(e) = environment_out_of_argument_area() {
+        atomic_core::redact::log(format!(
+            "error: keep atomic's environment from other processes: {e}"
+        ));
+        return std::process::ExitCode::FAILURE;
+    }
     // A panic's message can quote what it was handling: it is redacted like
     // every other line atomic writes.
     atomic_core::redact::install_panic_hook();
@@ -237,6 +250,15 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// Move the environment atomic was started with out of the argument area
+/// other processes read (see [`atomic_core::argument_area`]).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn environment_out_of_argument_area() -> Result<(), String> {
+    // SAFETY: the first thing `main` does, while the process has one thread.
+    unsafe { atomic_core::argument_area::scrub() }
 }
 
 /// Send the last spans, unless a signal says to stop at once.
@@ -578,6 +600,7 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
         Some(Command::Eval(args)) => evals::run(args, project, &paths, json).await,
         Some(Command::Runs(Runs::Resume(args))) => runs::resume(args, project, &paths, json).await,
         Some(Command::Runs(Runs::Show(args))) => show::show(args, project, json).await,
+        Some(Command::Runs(Runs::List(args))) => show::list(args, project, json).await,
         Some(Command::Serve(args)) => runs::serve(args, project, &paths).await,
         Some(Command::Runner) => Ok(()),
         // Taken before atomic's parser runs when it comes first; after one
@@ -888,12 +911,27 @@ fn check_with_profile(
         );
     }
     let mut warnings = Vec::new();
+    let mut workflow_names = std::collections::BTreeSet::new();
     for source in &files["workflows"] {
         let loaded = workflow::load(&source.path, &atoms, &mut registry)?;
+        workflow_names.insert(loaded.name.clone());
         for w in loaded.warnings {
             // Redacted here, so the JSON form is too, not only the log lines.
             let w = format!("{}: {w}", loaded.file.display());
             warnings.push(atomic_core::redact::text(&w).into_owned());
+        }
+    }
+    // Each workflow an atom may start is one of the project's.
+    for atom in atoms.values() {
+        for name in atom.startable_workflows() {
+            // `scripts/controls/check-workflow-start-exists.row` switches this off.
+            if !workflow_names.contains(&name) {
+                anyhow::bail!(
+                    "{}: `tools.atomic` lets the atom start the workflow `{name}`, which the \
+                     project does not have",
+                    atom.file.display()
+                );
+            }
         }
     }
     // Each OpenAPI toolset must give tools whose schemas compile.

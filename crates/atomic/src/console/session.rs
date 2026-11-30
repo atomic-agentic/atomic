@@ -212,6 +212,9 @@ impl Grants {
 struct Open {
     csrf: String,
     key: String,
+    /// Whether the page key the link's address carried, which a browser
+    /// records, has been exchanged for one that never was in an address.
+    rotated: bool,
     last: Instant,
 }
 
@@ -310,10 +313,15 @@ impl Sessions {
         );
         let last = Instant::now();
         let page_key = key.clone();
-        self.open
-            .lock()
-            .ok()?
-            .insert(digest(&session), Open { csrf, key, last });
+        self.open.lock().ok()?.insert(
+            digest(&session),
+            Open {
+                csrf,
+                key,
+                rotated: false,
+                last,
+            },
+        );
         Some(Opened {
             set_cookie: format!(
                 "{}={session}; HttpOnly; SameSite=Strict; Path=/",
@@ -345,15 +353,19 @@ impl Sessions {
         Some(Sha256::digest(found?).into())
     }
 
-    /// The CSRF token of the open session `headers` carry, if they carry
-    /// its cookie (see [`Self::presented`]) and, in [`KEY_HEADER`], its page
-    /// key, and it was used within its idle limit; using it starts that
-    /// limit again. Sessions that have lapsed go.
-    pub fn csrf(&self, headers: &axum::http::HeaderMap) -> Option<String> {
+    /// The open session in `open` that `headers` carry: its cookie (see
+    /// [`Self::presented`]) and, in [`KEY_HEADER`], its page key, used
+    /// within its idle limit, which this use starts again. Sessions that
+    /// have lapsed go. Called with the sessions' lock held, so what is
+    /// checked is what the caller then reads or changes.
+    fn checked<'a>(
+        &self,
+        open: &'a mut HashMap<Digest32, Open>,
+        headers: &axum::http::HeaderMap,
+    ) -> Option<&'a mut Open> {
         let session = self.presented(headers);
         let given = keyed(headers);
         let idle = self.lifetimes.idle;
-        let mut open = self.open.lock().ok()?;
         open.retain(|_, s| fresh(s.last, idle));
         let found = match session {
             Some(session) => open.get_mut(&session)?,
@@ -366,28 +378,48 @@ impl Sessions {
             return None;
         }
         found.last = Instant::now();
-        Some(found.csrf.clone())
+        Some(found)
+    }
+
+    /// The CSRF token of the open session `headers` carry (see
+    /// [`Self::checked`]), whether or not its page key has been exchanged
+    /// yet (see [`Self::rotated`]).
+    pub fn csrf(&self, headers: &axum::http::HeaderMap) -> Option<String> {
+        let mut open = self.open.lock().ok()?;
+        Some(self.checked(&mut open, headers)?.csrf.clone())
+    }
+
+    /// Whether the open session `headers` carry has exchanged the page key
+    /// the link's address carried for a new one. Until it has, the API
+    /// answers it only the session itself and that exchange.
+    pub fn rotated(&self, headers: &axum::http::HeaderMap) -> bool {
+        let Ok(mut open) = self.open.lock() else {
+            return false;
+        };
+        self.checked(&mut open, headers).is_some_and(|s| s.rotated)
     }
 
     /// Give the open session `headers` carry, with its page key, a new page
-    /// key in place of that one, which opens nothing from now on. The page
-    /// asks for one as soon as it has taken the key out of the address the
-    /// link redirected to, since a browser records that address.
+    /// key in place of that one, which opens nothing from now on: checked
+    /// and changed under one hold of the sessions' lock. The page asks for
+    /// one as soon as it has taken the key out of the address the link
+    /// redirected to, since a browser records that address.
     pub fn rotate(&self, headers: &axum::http::HeaderMap) -> Option<String> {
-        self.csrf(headers)?;
-        let session = self.presented(headers)?;
         let key = fresh_token().ok()?;
         let mut open = self.open.lock().ok()?;
-        open.get_mut(&session)?.key = key.clone();
+        let found = self.checked(&mut open, headers)?;
+        found.key = key.clone();
+        found.rotated = true;
         Some(key)
     }
 
     /// End the open session `headers` carry, with its page key. Returns the
     /// cookie that clears it in the browser.
     pub fn close(&self, headers: &axum::http::HeaderMap) -> Option<String> {
-        self.csrf(headers)?;
         let session = self.presented(headers)?;
-        self.open.lock().ok()?.remove(&session)?;
+        let mut open = self.open.lock().ok()?;
+        self.checked(&mut open, headers)?;
+        open.remove(&session)?;
         Some(format!(
             "{}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
             self.cookie

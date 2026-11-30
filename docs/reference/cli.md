@@ -17,6 +17,7 @@ Angle brackets below mean a value you supply, not literal shell syntax.
 | `atomic eval [<atom>…]` | Evaluate atoms against their cases, from cassettes unless `--live` or `--no-cassettes`; exits non-zero below an atom's threshold. `--case`, `--sample`/`--seed`, `--junit`, `--report`, `--revision`, `--allow-unscored`. See [eval cases](eval-cases.md#cases-golden-fixtures-and-recordings) | v0.1 |
 | `atomic config --explain` | Inspect resolved values, sources and detected defaults | v0.1, built |
 | `atomic runs show <run-id>` | Inspect saved results, metadata and run state | v0.1 |
+| `atomic runs list` | List the project's runs, the newest first, `--limit N` of them (1 to 1000, 100 by default) | v0.3, built |
 | `atomic runs resume <run-id>` | Continue the same unfinished local run in the foreground | v0.1 |
 | `atomic serve` | Run the local runtime, recover eligible unfinished runs and serve the local console on loopback (`--no-console`, `--console-addr`) | v0.1 local; console v0.3, built; team service v0.5 |
 
@@ -41,9 +42,12 @@ for gate deadlines, budgets and recovery limits.
 workflow, status, input and output; each attempt, which is each time the run
 executed, from its start or from its checkpoints; each recorded step with the
 attempt that ran it, so after a kill and a resume it shows which steps the
-resume found checkpointed and which it ran again; its model calls and tokens,
-counting what a Codex turn still running, or stopped before it settled, last
-recorded having reported; its gates; and what each published turn recorded,
+resume found checkpointed and which it ran again, and the model calls, tokens
+and dollars of that step's own calls, from the usage ledger, in every
+execution, so a step reused from its checkpoint made no call and adds nothing;
+the run's model calls and tokens, the sum of its steps', counting what a
+Codex turn still running, or stopped before it settled, last recorded having
+reported; its gates; and what each published turn recorded,
 the step's accepted candidate, whether its author or a repair round made it,
 and each of its reviewer's verdicts: the Codex thread that holds a Codex atom's
 transcript, or the provider's id for a lite atom's last response, since a lite
@@ -53,6 +57,13 @@ recorded turn. `--json` gives the same as one document, with each step's output
 and each recorded turn's atom kind. It reads the store alone, and runs
 nothing: it needs no model, does not take the project's execution lock, and
 answers while a run holds it.
+
+`atomic runs list` lists the project's own runs, the newest first, each with
+the fields `atomic runs show` starts its document with (`run`, `workflow`,
+`status`, `error`, `layout`, `executor`) and `started_at`, when its first
+execution started (`null` before it has one). On a store several projects
+share, another project's runs are not listed. It reads the store alone, as
+`atomic runs show` does.
 
 ## Choose what to run and what to send
 
@@ -529,7 +540,10 @@ made there, and need atomic-admin's human credential.
 it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see
 [opening the console](#opening-the-console)). Its [read API](#the-read-api)
 answers the project's records in the CLI's JSON. In **v0.3** its Decisions
-screen (`/decisions/`, `/decisions/history/`) shows the project's own gates,
+screen (`/decisions/`, `/decisions/history/`), its Overview (`/`) and its Runs
+screen (`/runs/`, and one run at `/runs/?run=<id>`, with its executions, its
+steps with what each step's calls used, its gates and its recorded turns)
+show the project's own records; the Decisions screen its gates,
 questions and parked runs, read from that API in the tab that opened a link:
 for each gate its proposal digest, evidence digests, approvers, tier, deadline
 and resolution, all as text. Its other pages still show sample records, marked
@@ -588,7 +602,10 @@ out of the address bar (`history.replaceState`). The browser has already
 recorded the address, key and all, in its history, which `replaceState` does
 not change on disk or in a synced history; so the page at once exchanges that
 key for a new one, `POST /api/v0/session/key` (with the session's CSRF token,
-as every write), and the recorded key opens nothing from then on. The page
+as every write), and the recorded key opens nothing from then on. Until that
+exchange, the key the address carried reads `GET /api/v0/session` and makes
+the exchange, and every other request with it gets 401; the page tries the
+exchange again before its next request if it failed. The page
 sends its key, in `X-Atomic-Key`, with every request to the API, and to no
 other address. So the
 session lasts in that tab, and in a tab duplicated from it, but a new tab
@@ -660,7 +677,8 @@ in the JSON the matching `--json` command prints, made by the same code:
 
 | Request | The same as |
 | --- | --- |
-| `/api/v0/runs/<run-id>` | `atomic runs show <run-id> --json`, each step's `started_at` and `completed_at` included |
+| `/api/v0/runs`, `?limit=<n>` | `atomic runs list --json`, `--limit <n>` |
+| `/api/v0/runs/<run-id>` | `atomic runs show <run-id> --json`, each step's `started_at`, `completed_at` and `usage` included |
 | `/api/v0/gates`, `?all=true` | `atomic gates list --json`, `--all` |
 | `/api/v0/parks` | `atomic parks list --json` |
 | `/api/v0/graph/ready`, `?limit=<n>` | `atomic graph ready --json`, `--limit <n>` |
@@ -684,8 +702,8 @@ can poll. The API reads the store as `atomic runs show` does: it takes no lock
 and runs nothing. `/api/v0` is the first version of the HTTP API that `atomic
 serve` gets for teams in v0.5, which adds to it.
 
-There is no endpoint yet for a list of runs, the project's atoms and workflows,
-or eval reports: no `--json` command prints them today.
+There is no endpoint yet for the project's atoms and workflows, or eval
+reports: no `--json` command prints them today.
 
 #### Deciding in the console
 
@@ -768,7 +786,9 @@ On Linux and macOS, when its standard input and standard output are both a
 terminal, bare `atomic` also opens Codex's terminal client, linked into atomic
 from Codex unforked, attached to the app-server at the project's link as
 `codex --remote unix://<state>/app-server.sock` would be. Anywhere else (piped,
-under a supervisor, on Windows) it serves as above, with no client.
+under a supervisor, on Windows) it serves as above, with no client; on a
+Windows console it first says `atomic: Codex's terminal client does not open
+on Windows yet; serving this project with no client`.
 
 - **All-in-one.** Holding the lock, it opens the client once the runtime runs,
   on its own server, and says `atomic: opening Codex's terminal client on

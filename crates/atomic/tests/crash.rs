@@ -528,6 +528,7 @@ async fn engine(scenario: Scenario, dir: &Path, base_url: &str) -> Durare {
                         BudgetSettings::default()
                     }),
                     context: None,
+                    runs: None,
                 },
             );
         }
