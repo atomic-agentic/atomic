@@ -1,1 +1,1 @@
-deno-allow-packages-run|crates/atomic-core/src/deno/child.rs|        if let Some(allowed) = &self.allow_packages|        if let Some(allowed) = None::<&Vec<String>> // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::the_project_imports_only_the_packages_the_manifest_allows
+deno-allow-packages-run|crates/atomic-core/src/deno/child.rs|        if let Some(allowed) = &self.allow_packages|        if let Some(allowed) = None::<&Vec<String>> // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::the_project_cannot_import_a_dependency_the_manifest_does_not_allow

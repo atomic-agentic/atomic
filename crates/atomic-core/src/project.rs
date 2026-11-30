@@ -457,7 +457,7 @@ fn deno_settings(
             "binary" => {
                 return Err(invalid(
                     &pointer,
-                    "`runtime.deno.binary` is not a setting: atomic runs scripts on the Deno runtime built into it, and calls no Deno binary".into(),
+                    "`runtime.deno.binary` is not a setting: atomic runs scripts on the Deno runtime built into it, and calls no Deno binary; remove the key".into(),
                 ));
             }
             key if LATER_DENO_SETTINGS.contains(&key) => {

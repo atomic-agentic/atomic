@@ -1429,11 +1429,13 @@ linked into it; no Deno executable is downloaded or called.
 - Repeating a create-only write returns the earlier result and overwrites
   nothing.
 - Locking refuses any release younger than `minimum_dependency_age`.
-- A package's install script runs only when the manifest names it.
+- A package's install script runs only when the manifest names it (v0.5;
+  until then none runs, and `install_scripts` is refused by name).
 - An import that `allow_packages` does not cover fails the load.
-- With `audit_permissions` set, the step's trace lists each host and variable
-  the code used.
-- `--effects preview` skips any step whose code declares a write.
+- With `audit_permissions` set (v0.5; refused by name until then), the
+  step's trace lists each host and variable the code used.
+- `--effects preview` skips any step whose code declares a write (v0.5,
+  with `--effects preview` itself).
 
 **Acceptance, the embedded runtime and its packages:**
 

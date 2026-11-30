@@ -229,8 +229,8 @@ binary. No Deno executable is downloaded, installed or called.
   crates, embedded in the same binary: atomic starts itself as a child
   process, with Deno's permissions built from the atom's declaration (see the
   table above), under the exec backend's OS sandbox. A backend that cannot
-  confine the child, as on a platform atomic has no sandbox for, refuses to
-  run it. There is one Deno version per atomic release, the one built in, so
+  confine it, as on macOS and Windows today, or whose sandbox does not deny
+  atomic's private state, refuses to run it. There is one Deno version per atomic release, the one built in, so
   two machines never disagree on it, and nothing a developer installed is
   used or disturbed.
 - **Packages.** `atomic runtimes lock` resolves the npm packages scripts
