@@ -33,7 +33,7 @@ run_cli a_client_attached_to_serve_exits_and_the_workflow_carries_on
 codex_client a_second_bare_atomic_opens_codexs_client_on_the_holders_app_server
 
 ## In a directory with no atomic.yaml, a session edits a file and runs tests under session permissions.
-pending: a session in a project runs under session permissions; bare atomic in a directory with no atomic.yaml is not built yet
+codex_client bare_atomic_in_a_directory_with_no_manifest_edits_and_tests_there
 codex_client the_persons_session_in_bare_atomic_is_denied_what_atoms_are
 
 ## atomic exec runs a Codex session non-interactively with Codex's flags and output.
