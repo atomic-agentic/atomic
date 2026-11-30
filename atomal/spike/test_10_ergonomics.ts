@@ -1,11 +1,15 @@
 import { assert, assertEquals } from "@std/assert";
-import { createElement, useLayoutEffect } from "react";
+import { createElement, Suspense, useLayoutEffect } from "react";
+import { Migration } from "../examples/migrate/migrate_temporal.tsx";
 import { assertAgentsLint, assertNoSuppressions } from "../lint/lint_agents.ts";
-import type { JournalEntry } from "../src/host.ts";
+import type { JournalEntry, Key } from "../src/host.ts";
+import { keyEquals } from "../src/keys.ts";
 import { openReferenceHost } from "../src/refhost/sqlite_host.ts";
 import { type ChaosRun, journalShape, runChaos } from "../src/renderer/chaos.tsx";
-import { openRoot } from "../src/renderer/root.ts";
+import { createRoot, openRoot } from "../src/renderer/root.ts";
 import { settleKey } from "../src/renderer/runtime.ts";
+import { ExampleHost } from "../src/renderer/testing/example_host.ts";
+import { FakeGit } from "../src/renderer/testing/fake_git.ts";
 import { Smoke } from "./agents/smoke.tsx";
 import { spike } from "./harness.ts";
 
@@ -34,16 +38,19 @@ async function examples(): Promise<string[]> {
   return await agentFiles("examples");
 }
 
+async function assertUnsuppressedLint(paths: string[]): Promise<void> {
+  for (const path of paths) {
+    assertNoSuppressions(path, await Deno.readTextFile(new URL(path, projectDir)));
+  }
+  await assertAgentsLint(paths);
+}
+
 spike(10, "all available agent files pass lint with no suppressions", async () => {
   const spikeFiles = (await agentFiles("spike/agents")).filter((path) =>
     !path.split("/").at(-1)!.startsWith("lint_")
   );
   assert(spikeFiles.length > 0, "expected at least one spike agent");
-  const paths = [...spikeFiles, ...await examples()].sort();
-  for (const path of paths) {
-    assertNoSuppressions(path, await Deno.readTextFile(new URL(path, projectDir)));
-  }
-  await assertAgentsLint(paths);
+  await assertUnsuppressedLint([...spikeFiles, ...await examples()].sort());
 });
 
 const journal = "ergonomics";
@@ -147,6 +154,187 @@ spike(
   },
 );
 
-spike(10, "run Examples 1 and 2 under chaos with unsuppressed lint", async () => {}, {
-  blocked: "Examples 1 and 2 are absent from this checkout",
+const migration = "migrate-temporal";
+const migrationScope = [{ name: migration }];
+const firstPackage = settleKey([...migrationScope, { name: "packages" }, { name: "@acme/time" }]);
+const migrationResult = settleKey(migrationScope);
+
+function steeredMigrationHost(pauseBilling = false): ExampleHost {
+  const timeFormat = "packages/time/src/format.ts";
+  const timeParse = "packages/time/src/parse.ts";
+  const billing = "packages/billing/src/invoice.ts";
+  const git = new FakeGit({
+    [timeFormat]:
+      'import moment from "moment";\nexport const format = (d) => moment(d).format("YYYY-MM-DD");\n',
+    [timeParse]: "import moment from 'moment';\nexport const parse = (s) => moment(s);\n",
+    [billing]: 'import moment from "moment";\nimport { format } from "@acme/time";\n' +
+      'export const due = (d) => format(moment(d).add(30, "days"));\n',
+    "packages/legacy/src/report.ts":
+      'import moment from "moment";\nexport const stamp = () => moment().unix();\n',
+  }, [
+    { name: "@acme/billing", path: "packages/billing", deps: ["@acme/time"] },
+    { name: "@acme/legacy", path: "packages/legacy", deps: [] },
+    { name: "@acme/time", path: "packages/time", deps: [] },
+  ]);
+  const started = new Set<string>();
+  return new ExampleHost({
+    git,
+    turns: {
+      "@acme/time": [
+        {
+          output: "Migrated format.ts; parse.ts is next.",
+          edits: { [timeFormat]: "export const format = (d) => Temporal.PlainDate.from(d).toString();\n" },
+          gate: "steered",
+        },
+        {
+          output: "Migrated parse.ts.",
+          edits: { [timeParse]: "export const parse = (s) => Temporal.PlainDate.from(s);\n" },
+        },
+      ],
+      "@acme/legacy": [{ output: "never finishes", gate: "never" }],
+      "@acme/billing": [{
+        output: "Migrated invoice.ts.",
+        edits: {
+          [billing]:
+            'import { format } from "@acme/time";\nexport const due = (d) => format(d.add({ days: 30 }));\n',
+        },
+        ...(pauseBilling ? { gate: "resume" } : {}),
+      }],
+    },
+    channels: { steer: ["operators"] },
+    onTurn(req, host) {
+      if (req.agent.worktree !== "@acme/time" && req.agent.worktree !== "@acme/legacy") return;
+      if (started.size === 2) return;
+      started.add(req.agent.worktree);
+      if (started.size === 2) {
+        host.post(
+          "steer",
+          { kind: "note", text: "Use Temporal.PlainDate for birthdays, not ZonedDateTime" },
+          "operators",
+        );
+        host.post("steer", { kind: "skip", pkg: "@acme/legacy" }, "operators");
+        host.open("steered");
+      }
+    },
+  });
+}
+
+function observeMigration() {
+  const rendersPerCommit: number[] = [];
+  let renders = 0;
+  function ObservedMigration() {
+    renders++;
+    useLayoutEffect(() => {
+      // StrictMode can replay this effect without another render.
+      if (renders === 0) return;
+      rendersPerCommit.push(renders);
+      renders = 0;
+    });
+    // Let the probe commit while the migration's first read suspends.
+    return createElement(Suspense, { fallback: null }, createElement(Migration));
+  }
+  return { element: createElement(ObservedMigration), rendersPerCommit };
+}
+
+function migrationSettle(host: ExampleHost, key: Key): JournalEntry | undefined {
+  return host.journalEntries(migration).find((entry) => entry.kind === "settle" && keyEquals(entry.key, key));
+}
+
+async function runMigrationUntil(host: ExampleHost, key: Key): Promise<void> {
+  const errors: unknown[] = [];
+  const root = createRoot(host, migration, 1, { watchMs: 5, onUncaughtError: (error) => errors.push(error) });
+  const observed = observeMigration();
+  try {
+    root.render(observed.element);
+    const deadline = performance.now() + 15_000;
+    while (
+      !migrationSettle(host, key) && errors.length === 0 && root.store.errors.length === 0 &&
+      root.issues.length === 0 && performance.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  } finally {
+    root.unmount();
+    await root.idle();
+  }
+  assertEquals([...errors, ...root.store.errors], []);
+  assertEquals(root.issues, []);
+  assert(migrationSettle(host, key), `migration did not settle ${JSON.stringify(key)} before the deadline`);
+  assertEquals(observed.rendersPerCommit, [1]);
+}
+
+spike(10, "Example 2 under chaos with unsuppressed lint", async () => {
+  const paths = (await agentFiles("examples/migrate")).sort();
+  assert(paths.length > 0, "expected migration example files");
+  await assertUnsuppressedLint(paths);
+
+  const plainHost = steeredMigrationHost();
+  let plain: string[];
+  try {
+    await runMigrationUntil(plainHost, migrationResult);
+    assertEquals(migrationSettle(plainHost, migrationResult)?.payload, {
+      status: "done",
+      output: {
+        migrated: ["@acme/billing", "@acme/time"],
+        skipped: ["@acme/legacy"],
+        failed: [],
+        blocked: [],
+      },
+    });
+    plain = journalShape(plainHost.journalEntries(migration));
+  } finally {
+    plainHost.shutdown();
+  }
+
+  const recoverySeed = 29;
+  for (const seed of [7, 13, 23, recoverySeed]) {
+    const recover = seed === recoverySeed;
+    const host = steeredMigrationHost(recover);
+    try {
+      if (recover) {
+        await runMigrationUntil(host, firstPackage);
+        assertEquals(host.sink.merged, ["@acme/time"], "only the first package merged before recovery");
+        assertEquals(
+          migrationSettle(host, migrationResult),
+          undefined,
+          "reopen before the migration settles",
+        );
+        host.open("resume");
+      }
+      const observed = observeMigration();
+      // runChaos opens a new root, folding the same host's journal before rendering.
+      const chaos = await runChaos({
+        host,
+        journal: migration,
+        epoch: 1,
+        element: observed.element,
+        seed,
+        suspendRate: 1,
+        remounts: 1,
+        remountEveryMs: 40,
+        settleMs: 6_000,
+      });
+      assertEquals(chaos.issues, []);
+      assert(chaos.remounts >= 1, `seed ${seed} must remount`);
+      assertEquals(
+        observed.rendersPerCommit,
+        Array.from({ length: chaos.remounts + 1 }, () => 2),
+        `seed ${seed} double-renders the probe on each mount`,
+      );
+      if (recover) assert(chaos.suspensions > 0, `seed ${seed} must suspend while replaying a recorded read`);
+      assertEquals(journalShape(chaos.entries), plain, `seed ${seed} must preserve the plain journal shape`);
+      assertEquals([...host.sink.deliveries.values()], [1, 1], `seed ${seed} delivers each merge once`);
+      console.log(
+        `Example 2 seed ${seed}${recover ? " (recovery)" : ""}, ` +
+          `probe double renders=${observed.rendersPerCommit.length}, remounts=${chaos.remounts}, ` +
+          `injected suspensions=${chaos.suspensions}`,
+      );
+    } finally {
+      host.shutdown();
+    }
+  }
+});
+
+spike(10, "Example 1 under chaos with unsuppressed lint", async () => {}, {
+  blocked: "Example 1 is not on this branch yet",
 });

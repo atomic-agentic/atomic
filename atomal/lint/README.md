@@ -3,6 +3,14 @@
 From `atomal/`, run `deno lint --config lint/agents.json spike/agents/smoke.tsx`. Pass agent paths explicitly.
 Renderer implementation files use React state internally and belong outside this invocation.
 
+- `atomal/rules-of-hooks` replaces Deno's React hook-order rule for agents. It checks direct calls named `use`
+  followed by an uppercase letter and members with those names on `React`, React default imports and namespace
+  imports. It checks calls outside components and custom hooks, within conditions, short-circuit expressions,
+  loops and try/catch/finally, and after earlier returns in the same function. Calls to `use()` itself are
+  exempt, including in conditions and loops. Components and hooks are recognized syntactically by name,
+  anonymous default exports and callbacks passed directly to `memo` or `forwardRef`. The rule does not resolve
+  shadowed names, aliases or computed member names beyond string literals. Its early-return check looks for
+  return statements rather than proving which paths execute.
 - `atomal/no-react-state` checks direct calls spelled `useState`, `useReducer`, or `useRef`, including named
   import aliases and calls through the `React` identifier or a default or namespace import from `"react"`. It
   matches names syntactically. It can flag a shadowed name and misses calls through assignments, destructuring
