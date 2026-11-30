@@ -13,8 +13,9 @@
 #    [patch.crates-io], marked as atomic's: sqlx-postgres from the same sqlx fork revision
 #    Codex uses for sqlx-core, because Codex patches only sqlx-core and sqlx-sqlite and a
 #    crates.io sqlx-postgres does not build against the patched core. It also adds
-#    deno_core and deno_v8 from third_party/deno, the releases carried onto the V8 Codex
-#    patches in (third_party/deno/README.md), so the build holds one V8.
+#    every crate third_party/deno/README.md pins, from third_party/deno: deno_core and
+#    deno_v8 carried onto the V8 Codex patches in, so the build holds one V8, and the
+#    trimmed deno_runtime with the Deno crates moved onto Codex's locked versions.
 # 2. rust-toolchain.toml names the toolchain Codex's rust-toolchain.toml names.
 # 3. deps/codex.toml records that same toolchain.
 # 4. Every git dependency on Codex uses the pinned repository and revision.
@@ -61,11 +62,16 @@ fetch() { # codex-rs relative path, destination
 fetch Cargo.toml "${WORK}/codex-Cargo.toml"
 fetch rust-toolchain.toml "${WORK}/codex-toolchain.toml"
 
+# The crates third_party/deno/README.md pins, in its table's order.
+deno_crates() {
+    sed -n 's/^| `\([a-z_0-9]*\)` | [0-9.]* | `[0-9a-f]\{64\}` |.*$/\1/p' "${ROOT}/third_party/deno/README.md" | tr '\n' ' '
+}
+
 # Every [patch...] section of Codex's manifest, verbatim, with trailing blank lines dropped
-# from each section and atomic's sqlx-postgres, deno_core and deno_v8 entries appended to
+# from each section and atomic's sqlx-postgres and third_party/deno entries appended to
 # [patch.crates-io].
 generate_block() {
-    awk -v begin="${BEGIN}" -v end="${END}" '
+    awk -v begin="${BEGIN}" -v end="${END}" -v deno_crates="$(deno_crates)" '
         function flush(   i) {
             if (header == "") return
             while (n > 0 && body[n] ~ /^[ \t]*$/) n--
@@ -76,14 +82,13 @@ generate_block() {
                 if (sqlx_core == "") { print "codex [patch.crates-io] has no sqlx-core entry" > "/dev/stderr"; exit 3 }
                 print "# atomic: the Postgres driver from the same sqlx fork revision as sqlx-core."
                 print sqlx_core
-                print "# atomic: deno_core and deno_v8 carried onto the v8 above (third_party/deno/README.md)."
-                print "deno_core = { path = \"third_party/deno/deno_core\" }"
-                print "deno_v8 = { path = \"third_party/deno/deno_v8\" }"
+                print "# atomic: the Deno crates carried onto the v8 above and onto the versions Codex locks (third_party/deno/README.md)."
+                for (i = 1; i <= ndeno; i++) print deno[i] " = { path = \"third_party/deno/" deno[i] "\" }"
             }
             printed = 1
             header = ""; n = 0
         }
-        BEGIN { print begin }
+        BEGIN { ndeno = split(deno_crates, deno, " "); print begin }
         /^\[/ {
             flush()
             if ($0 ~ /^\[patch[.]/) { header = $0; n = 0 }

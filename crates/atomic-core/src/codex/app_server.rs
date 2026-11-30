@@ -86,6 +86,10 @@ pub(super) const STOP_PATIENCE: Duration = Duration::from_secs(10);
 /// fails, and a correct answer is not spent again.
 pub(super) const STOP_PATIENCE_ANSWERED: Duration = Duration::from_secs(60);
 
+/// How long, once a thread has shut down, atomic waits for the server to
+/// pass on the rest of its events, up to the last one it sends.
+const STOP_EVENTS_PATIENCE: Duration = Duration::from_secs(1);
+
 /// Whether the hosted server writes logs of its own: its standard-error
 /// printer, its log database and its feedback buffer. It does not: what it
 /// would log is outside atomic's redaction and its `--json` output.
@@ -524,6 +528,29 @@ fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
     }
 }
 
+/// The feature Codex's terminal client names the hidden thread it starts to
+/// give a session a title.
+const TITLE_FEATURE: &str = "thread_title";
+
+/// Why that thread is refused: its turn would be a model call on the
+/// project's endpoint that no budget or usage record counts. The thread then
+/// has no name, and the client shows its first prompt in its place. The
+/// client asks again with every prompt while the thread has none, each time
+/// a `thread/start` refused before any model is called.
+pub const TITLE_REFUSED: &str = "atomic does not run Codex's title generation: its turn would be \
+     a model call that no budget or usage record of atomic's counts";
+
+/// The feature Codex's terminal client names the hidden thread it starts to
+/// recap a session, automatically (after a while away, then every few
+/// turns) or for `/recap`. At Codex's pinned revision nothing else starts a
+/// thread with it.
+const RECAP_FEATURE: &str = "system";
+
+/// Why that thread is refused, as [`TITLE_REFUSED`]'s is: the client then
+/// reports, for `/recap`, that it could not make one.
+pub const RECAP_REFUSED: &str = "atomic does not run Codex's session recaps: their turns would be \
+     model calls that no budget or usage record of atomic's counts";
+
 /// The configuration of a thread another client starts, built by atomic as
 /// it builds an atom's (see `converse_async`), every time one starts, from
 /// the same inputs: atomic decides the session's policy, and takes from the
@@ -543,8 +570,27 @@ fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
 ///   reasoning effort, service tier, personality, base and developer
 ///   instructions and whether it is ephemeral. A request naming a model
 ///   provider other than the project's endpoint is refused.
+/// - The hidden threads Codex's terminal client starts on its own, to title
+///   a session ([`TITLE_REFUSED`]) or recap it ([`RECAP_REFUSED`]), are
+///   refused, so those model calls are never made. This refuses the
+///   client's own calls; it is no budget for the person's turns, which are
+///   not metered.
 async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyhow::Result<Config> {
     use crate::typed::Sandbox;
+    let feature = match &params.thread_source {
+        Some(codex_app_server_protocol::ThreadSource::Feature(feature)) => feature.as_str(),
+        _ => "",
+    };
+    // `scripts/controls/session-title-refused.row` and
+    // `scripts/controls/session-title-call-made.row` switch this off.
+    if feature == TITLE_FEATURE {
+        bail!(TITLE_REFUSED);
+    }
+    // `scripts/controls/session-recap-refused.row` and
+    // `scripts/controls/session-recap-call-made.row` switch this off.
+    if feature == RECAP_FEATURE {
+        bail!(RECAP_REFUSED);
+    }
     if let Some(provider) = params.model_provider.as_deref()
         && provider != ENDPOINT_PROVIDER_ID
     {
@@ -1973,11 +2019,54 @@ impl HostedThread {
     /// within `patience`.
     pub(super) async fn stop(&mut self, patience: Duration) -> anyhow::Result<()> {
         self.stopped = true;
-        match tokio::time::timeout(patience, self.thread.shutdown_and_wait()).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(anyhow::Error::new(e).context("shut down the Codex thread")),
-            Err(_) => bail!("the Codex thread did not stop within {patience:?}"),
+        let stopped = tokio::time::timeout(patience, self.thread.shutdown_and_wait()).await;
+        stopped_within(stopped, patience)
+    }
+
+    /// [`HostedThread::stop`], handing `observe` every event the thread
+    /// sends until it has stopped. A turn atomic has given up on may still
+    /// be running, and a model call it completes before the shutdown takes
+    /// is said only in these events. They are read as the shutdown runs and,
+    /// once it is done, until the server passes on the thread's last one,
+    /// for at most [`STOP_EVENTS_PATIENCE`]. A thread that did not stop has
+    /// only what it had sent by then read.
+    pub(super) async fn stop_observing(
+        &mut self,
+        patience: Duration,
+        mut observe: impl FnMut(&EventMsg),
+    ) -> anyhow::Result<()> {
+        self.stopped = true;
+        let thread = Arc::clone(&self.thread);
+        let shutdown = tokio::time::timeout(patience, thread.shutdown_and_wait());
+        tokio::pin!(shutdown);
+        let mut last = false;
+        let stopped = loop {
+            tokio::select! {
+                biased;
+                Some(event) = self.events.recv() => {
+                    observe(&event.msg);
+                    last |= matches!(event.msg, EventMsg::ShutdownComplete);
+                }
+                stopped = &mut shutdown => break stopped,
+            }
+        };
+        let stopped = stopped_within(stopped, patience);
+        if stopped.is_ok() && !last {
+            let _ = tokio::time::timeout(STOP_EVENTS_PATIENCE, async {
+                while let Some(event) = self.events.recv().await {
+                    observe(&event.msg);
+                    if matches!(event.msg, EventMsg::ShutdownComplete) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        } else {
+            while let Ok(event) = self.events.try_recv() {
+                observe(&event.msg);
+            }
         }
+        stopped
     }
 
     /// Wait until the thread is idle, as `thread/read` reports it, so the
@@ -2148,6 +2237,18 @@ impl HostedThread {
             .await
             .map(|_| ())
             .context("interrupt the Codex turn")
+    }
+}
+
+/// How a thread's shutdown, given `patience`, ended.
+fn stopped_within(
+    stopped: Result<codex_core_api::CodexResult<()>, tokio::time::error::Elapsed>,
+    patience: Duration,
+) -> anyhow::Result<()> {
+    match stopped {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(anyhow::Error::new(e).context("shut down the Codex thread")),
+        Err(_) => bail!("the Codex thread did not stop within {patience:?}"),
     }
 }
 
@@ -2972,6 +3073,81 @@ mod tests {
             assert_eq!(model.calls(), 1, "calls when atomic returned");
             tokio::time::sleep(Duration::from_secs(6)).await;
             assert_eq!(model.calls(), 1, "a call made after atomic returned");
+        });
+    }
+
+    /// A turn whose interrupt landed before its input did runs on after
+    /// atomic gives up on it. Each model call it completes before its
+    /// thread has stopped is charged: here both of its calls complete while
+    /// nothing reads the thread's events, and the turn is settled with both.
+    #[test]
+    fn a_turn_running_on_after_its_cut_off_is_charged_each_call_it_completed() {
+        crate::testing::on_codex_runtime(async {
+            let home = scratch("charged-until-stopped");
+            let model = FakeModel::start(vec![
+                Reply::Tool {
+                    name: "graph_absent".into(),
+                    arguments: json!({}),
+                },
+                Reply::Text("pong".into()),
+            ])
+            .await
+            .expect("fake model");
+            let hosted = hosted(&home, &model).await;
+            let config = new_config(
+                &endpoint_of(&model),
+                &home,
+                &home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("a thread's configuration");
+            let mut thread = hosted
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("a thread");
+            // The cut-off's interrupt, with no turn yet to take, then the
+            // turn's input.
+            thread.interrupt().await.expect("interrupt");
+            thread
+                .start_turn(&TurnSpec {
+                    prompt: "ping".into(),
+                    ..TurnSpec::default()
+                })
+                .await
+                .expect("start the turn");
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while model.calls() < 2 {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the turn made {} calls",
+                    model.calls()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            thread
+                .await_idle(Duration::from_secs(30))
+                .await
+                .expect("the turn completes");
+            // What atomic saw of the turn before it gave up: nothing.
+            let mut progress = Progress::default();
+            stop_observing(&mut thread, &mut progress)
+                .await
+                .expect("the thread stops");
+            let both = Usage {
+                input_tokens: 2,
+                output_tokens: 2,
+            };
+            assert_eq!(
+                settled_as(&progress, (0, 0), true, true),
+                Some(Settled {
+                    outcome: Outcome::Reported(both),
+                    grown: both,
+                    totals: (2, 2, 4),
+                }),
+                "{progress:?}"
+            );
+            assert_eq!(model.calls(), 2);
         });
     }
 
@@ -3977,6 +4153,77 @@ mod tests {
                 })
                 .collect();
             assert!(denied.contains(&home), "{denied:?}");
+        });
+    }
+
+    /// The hidden threads Codex's terminal client starts to title or recap a
+    /// session are refused, so their model calls are never made; the
+    /// session's own threads, and side chats, start as before.
+    #[test]
+    fn the_clients_title_and_recap_threads_are_refused() {
+        crate::testing::on_codex_runtime(async {
+            let dir = scratch("session-title");
+            for sub in ["state/codex", "state/records", "private", "project"] {
+                std::fs::create_dir_all(dir.join(sub)).expect("a directory");
+            }
+            let dir = std::fs::canonicalize(&dir).expect("the scratch directory");
+            let plan = SessionPlan {
+                paths: CodexPaths::without_helpers(),
+                codex_home: dir.join("state/codex"),
+                records: Some(dir.join("state/records")),
+                endpoint: ModelEndpoint {
+                    base_url: "http://127.0.0.1:9/v1".into(),
+                    model: "synthetic".into(),
+                    api_key_env: None,
+                    sign_in: None,
+                },
+                guard: StateGuard::Deny(PrivateState {
+                    state_dir: dir.join("state"),
+                    private: dir.join("private"),
+                    also: Vec::new(),
+                }),
+                project: dir.join("project"),
+                denied: Vec::new(),
+                temps: Mutex::new(Vec::new()),
+            };
+            let titling = ThreadStartParams {
+                thread_source: Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "thread_title".into(),
+                )),
+                ..ThreadStartParams::default()
+            };
+            let refused = session_config(&plan, &titling)
+                .await
+                .expect_err("a title thread");
+            assert_eq!(format!("{refused:#}"), TITLE_REFUSED);
+            let recapping = ThreadStartParams {
+                thread_source: Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "system".into(),
+                )),
+                ..ThreadStartParams::default()
+            };
+            let refused = session_config(&plan, &recapping)
+                .await
+                .expect_err("a recap thread");
+            assert_eq!(format!("{refused:#}"), RECAP_REFUSED);
+            for source in [
+                None,
+                Some(codex_app_server_protocol::ThreadSource::User),
+                Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "other".into(),
+                )),
+                Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "tui_side_chat".into(),
+                )),
+            ] {
+                let session = ThreadStartParams {
+                    thread_source: source.clone(),
+                    ..ThreadStartParams::default()
+                };
+                session_config(&plan, &session)
+                    .await
+                    .unwrap_or_else(|e| panic!("{source:?}: {e:#}"));
+            }
         });
     }
 

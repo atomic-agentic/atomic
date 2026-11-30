@@ -1,0 +1,1 @@
+exec-run-confined-default|crates/atomic-exec/src/lib.rs|        Err(ExecError::unconfined(command))|        self.run(command) // CONTROL_OFF|-p atomic-agentic-exec --lib -- tests::a_command_that_runs_only_confined_never_runs_unconfined

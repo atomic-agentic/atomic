@@ -1100,6 +1100,14 @@ macro_rules! __extension_include_js_files_inner {
 }
 
 /// Given an optional `$dir`, generates a crate-relative root directory.
+///
+/// atomic: only a build that makes a startup snapshot reads extension
+/// sources from disk, and only it records where they are
+/// (`snapshot_sources`). Every other build records a path that names no
+/// file (it starts with a NUL, which no path may hold), so the binary holds
+/// no build-machine path and reads nothing from disk: its sources come from
+/// the snapshot and the snapshot build's residual table.
+#[cfg(feature = "snapshot_sources")]
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __extension_root_dir {
@@ -1108,6 +1116,19 @@ macro_rules! __extension_root_dir {
   };
   ($dir:expr_2021) => {
     concat!(env!("CARGO_MANIFEST_DIR"), "/", $dir)
+  };
+}
+
+/// See the `snapshot_sources` form above.
+#[cfg(not(feature = "snapshot_sources"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __extension_root_dir {
+  () => {
+    "\0atomic: not on disk"
+  };
+  ($dir:expr_2021) => {
+    concat!("\0atomic: not on disk/", $dir)
   };
 }
 
