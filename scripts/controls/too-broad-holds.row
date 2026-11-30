@@ -1,0 +1,1 @@
+too-broad-holds|crates/atomic-core/src/codex.rs|    if let Some(place) = holds {|    if let (Some(place), false) = (holds, true) { // CONTROL_OFF|-p atomic-agentic --test codex_exec --test codex_client -- exec_refuses_a_directory_too_broad_to_work_in bare_atomic_refuses_a_directory_too_broad_to_work_in
