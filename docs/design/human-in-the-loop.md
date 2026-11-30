@@ -34,9 +34,14 @@ fills, atomic makes it again and follows the thread on it once more
 loaded 30 seconds after it goes idle, so a turn that ends while atomic is away
 loses nothing. A read whose answer was lost is asked again. A `turn/start` is
 never sent twice: one that never left a closed connection is sent on the new
-one, and one whose answer was lost is found among the thread's turns by its
-input; if no such turn started, or another client's turn is all there is, the
-turn fails rather than be sent again.
+one, and one whose answer was lost is found among the thread's turns by the
+unguessable id atomic gave its input (`clientUserMessageId`); if no such turn
+started, or another client's turn is all there is, the turn fails rather than
+be sent again. Only reads and the thread's name are ever sent twice. On
+this connection atomic approves nothing (it leaves an attended thread's
+approvals to a person and refuses every other request the server makes of
+it) and decides no gate, and an atom's tools reach atomic through its own MCP
+server, so a connection made again repeats no effect.
 
 An approval inside a turn is Codex's own: the server sends it to every client
 following the thread and takes the first answer. An `attended` atom's thread

@@ -1616,17 +1616,14 @@ pub(super) fn kept_for_clients(config: &mut Config) {
     config.thread_unload_delay = UNFOLLOWED_GRACE;
 }
 
-/// Whether `turn`, as `thread/read` reports it, is one whose user input is
-/// `prompt`, as a `turn/start` atomic sent asks.
-fn asks(turn: &Value, prompt: &str) -> bool {
-    turn["items"].as_array().into_iter().flatten().any(|item| {
-        item["type"] == "userMessage"
-            && item["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|part| part["type"] == "text" && part["text"] == prompt)
-    })
+/// Whether `turn`, as `thread/read` reports it, is the one whose user input
+/// atomic sent under `input_id` (`clientUserMessageId`).
+fn asks(turn: &Value, input_id: &str) -> bool {
+    turn["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| item["type"] == "userMessage" && item["clientId"] == input_id)
 }
 
 /// A configuration waiting under its key for the `thread/start` that names
@@ -2012,9 +2009,13 @@ impl HostedThread {
 
     /// Start a turn; returns its id.
     pub(super) async fn start_turn(&self, spec: &TurnSpec) -> anyhow::Result<String> {
+        // An id for the turn's input that no other client can know: a turn
+        // whose answer is lost is found by it (see `started_unanswered`).
+        let input_id = thread_key()?;
         let mut params = json!({
             "threadId": self.id,
             "input": [{ "type": "text", "text": spec.prompt }],
+            "clientUserMessageId": input_id,
         });
         if let Some(schema) = &spec.output_schema {
             params["outputSchema"] = schema.clone();
@@ -2039,7 +2040,7 @@ impl HostedThread {
             // `scripts/controls/hosted-turn-resynced.row` switches this off.
             Err(e) if gone(&e) == Some(true) => {
                 self.reconnect(&mut client).await?;
-                self.started_unanswered(&client, &spec.prompt)
+                self.started_unanswered(&client, &input_id)
                     .await
                     .with_context(|| format!("{e:#}"))?
             }
@@ -2086,10 +2087,11 @@ impl HostedThread {
 
     /// The turn a `turn/start` whose answer was lost started, read from the
     /// server: the one turn of the thread atomic does not know whose input
-    /// is `prompt`. None within [`RESYNC_PATIENCE`] means it did not start,
-    /// and it is not sent again; more than one, or a new turn that is not
-    /// atomic's, is refused, never guessed at.
-    async fn started_unanswered(&self, client: &Client, prompt: &str) -> anyhow::Result<String> {
+    /// carries `input_id`, the id atomic gave it. None within
+    /// [`RESYNC_PATIENCE`] means it did not start, and it is not sent again;
+    /// more than one new turn, or one whose input is not that one, is
+    /// refused, never guessed at.
+    async fn started_unanswered(&self, client: &Client, input_id: &str) -> anyhow::Result<String> {
         let known = self.turns.lock().expect("thread turns").clone();
         let until = std::time::Instant::now() + RESYNC_PATIENCE;
         loop {
@@ -2118,7 +2120,7 @@ impl HostedThread {
                     "the turn was not seen to start within {RESYNC_PATIENCE:?}, and is not sent \
                      again"
                 ),
-                [turn] if asks(turn, prompt) => {
+                [turn] if asks(turn, input_id) => {
                     return turn["id"]
                         .as_str()
                         .map(str::to_owned)
@@ -3597,7 +3599,8 @@ mod tests {
     }
 
     /// A turn another client started is never taken for the one atomic sent
-    /// whose answer was lost: atomic finds no turn of its own and says so.
+    /// whose answer was lost, even with the same input: atomic finds no turn
+    /// under the id it gave its own, and says so.
     #[test]
     fn a_turn_atomic_did_not_send_is_not_taken_for_its_own() {
         crate::testing::on_codex_runtime(async {
@@ -3623,14 +3626,16 @@ mod tests {
                     "turn/start",
                     json!({
                         "threadId": thread.id,
-                        "input": [{ "type": "text", "text": "Someone else's." }],
+                        "input": [{ "type": "text", "text": "Do the step." }],
+                        "clientUserMessageId": "someone-elses",
                     }),
                 )
                 .await
                 .expect("another client's turn");
             assert_eq!(answer(&mut thread).await, "theirs");
             let client = thread.client.lock().await;
-            let found = thread.started_unanswered(&client, "atomic's own").await;
+            // The same input as atomic's would be, under an id that is not.
+            let found = thread.started_unanswered(&client, "atomics-own").await;
             let error = found.expect_err("another client's turn was taken for atomic's");
             assert!(
                 format!("{error:#}").contains("turn(s) atomic did not start"),
