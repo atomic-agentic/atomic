@@ -94,17 +94,87 @@ pub(super) struct Timeouts {
 
 impl Timeouts {
     /// [`CONNECT_TIMEOUT`], and the kernel's connect timeout as this
-    /// machine's `tcp_syn_retries` sets it.
+    /// machine sets it ([`kernel_connect_lifetime`]).
     pub(super) fn production() -> Self {
         Self {
             connect: CONNECT_TIMEOUT,
-            linger: connect_lifetime_in(std::path::Path::new("/proc/sys/net/ipv4/tcp_syn_retries")),
+            linger: kernel_connect_lifetime(),
         }
+    }
+}
+
+/// How long this machine's kernel keeps trying to connect: on Linux as its
+/// `tcp_syn_retries` sets it ([`connect_lifetime`]).
+#[cfg(not(target_os = "macos"))]
+pub(super) fn kernel_connect_lifetime() -> Duration {
+    connect_lifetime_in(std::path::Path::new("/proc/sys/net/ipv4/tcp_syn_retries"))
+}
+
+/// How long this machine's kernel keeps trying to connect: on macOS, which
+/// has no `/proc`, as its `net.inet.tcp.keepinit` sets it
+/// ([`keepinit_lifetime`]).
+#[cfg(target_os = "macos")]
+pub(super) fn kernel_connect_lifetime() -> Duration {
+    keepinit_lifetime(sysctl_int(c"net.inet.tcp.keepinit"))
+}
+
+/// The integer sysctl `name` holds, or `None` when it cannot be read for
+/// any reason: no such name, or a value that is not one C `int`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(super) fn sysctl_int(name: &std::ffi::CStr) -> Option<i64> {
+    let size = std::mem::size_of::<libc::c_int>();
+    // First its size, so a value of another type is refused rather than
+    // read in part.
+    let mut needed = 0;
+    // SAFETY: `name` is NUL-terminated; with no buffer, sysctlbyname only
+    // writes the value's size to `needed`.
+    let asked = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut needed,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if asked != 0 || needed != size {
+        return None;
+    }
+    let mut value: libc::c_int = 0;
+    let mut len = size;
+    // SAFETY: `value` is a `c_int` and `len` its size, so sysctlbyname
+    // writes at most that much into it.
+    let read = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut value).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (read == 0 && len == size).then_some(i64::from(value))
+}
+
+/// How long the macOS kernel keeps trying to connect with `keepinit`
+/// milliseconds, as `net.inet.tcp.keepinit` reads, and a few seconds'
+/// margin. Unreadable, zero or negative, the longest Linux allows
+/// ([`connect_lifetime`] of nothing): longer, never shorter.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn keepinit_lifetime(keepinit: Option<i64>) -> Duration {
+    match keepinit
+        .and_then(|ms| u64::try_from(ms).ok())
+        .filter(|ms| *ms > 0)
+    {
+        Some(ms) => Duration::from_millis(ms) + Duration::from_secs(3),
+        None => connect_lifetime(None),
     }
 }
 
 /// [`connect_lifetime`] for the retries `file` holds; any error reading it,
 /// not only its absence, counts as unreadable.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn connect_lifetime_in(file: &std::path::Path) -> Duration {
     connect_lifetime(std::fs::read_to_string(file).ok())
 }

@@ -11,15 +11,18 @@
 //! - this process holding them, with an unconfined command run through
 //!   `atomic runner`, which keeps them from what it starts.
 //!
+//! And `atomic run` started with them runs a Codex turn whose command holds
+//! none of them.
+//!
 //! atomic refuses to start, and so does its sandbox helper, where it cannot
-//! keep them from what it starts. (A turn's shell is `shell_env`'s.) Needs bubblewrap and unprivileged
-//! user namespaces, so it runs with the `sandbox-tests` feature; with the
+//! keep them from what it starts. Needs bubblewrap and unprivileged user
+//! namespaces, so it runs with the `sandbox-tests` feature; with the
 //! feature on, a sandbox that cannot start fails the test.
 //!
-//! On macOS the first two ways in, through atomic's own entry, are tested
-//! too: atomic marks what it was started with close-on-exec there. The
-//! tests of the Linux sandbox helper, and of a kernel without
-//! `close_range`, are Linux-only.
+//! On macOS the ways in through atomic's own entry, the exec atom's command
+//! and the turn's, are tested too, the turn under Seatbelt: atomic marks
+//! what it was started with close-on-exec there. The tests of the Linux
+//! sandbox helper, and of a kernel without `close_range`, are Linux-only.
 
 #![cfg(all(
     any(target_os = "linux", target_os = "macos"),
@@ -286,6 +289,137 @@ fn an_exec_atoms_command_holds_none_of_the_descriptors_atomic_was_started_with()
         assert_eq!(doc["output"]["fds"], "0,1,2", "{how}: {doc}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Write `look`, a read-only Codex atom, into `project`, with
+/// `tools/fds.py`, which prints the descriptors it holds as `fds=0,1,2`.
+fn write_turn_project(project: &Path) {
+    for sub in ["atoms", "tools"] {
+        std::fs::create_dir_all(project.join(sub)).expect("project");
+    }
+    std::fs::write(project.join("atomic.yaml"), "atomic: 1\nname: turn-fds\n").expect("manifest");
+    let printed = LIST.replace(
+        "json.dump({'fds': ','.join(str(fd) for fd in range(top) if is_open(fd))}, sys.stdout)",
+        "print('fds=' + ','.join(str(fd) for fd in range(top) if is_open(fd)))",
+    );
+    assert_ne!(printed, LIST, "the listing prints a line");
+    std::fs::write(project.join("tools/fds.py"), printed).expect("script");
+    std::fs::write(
+        project.join("atoms/look.atom.astro"),
+        "---\nimport type { Props, Input, Output } from '../.atomic/types/look';\n\
+         import type { AtomConfig } from '../.atomic/types/authoring';\n\
+         const { input }: Props = Astro.props;\n\
+         export const config: AtomConfig<Input, Output> = { description: 'Look around.', \
+         kind: 'codex', sandbox: 'read-only' };\n---\nLook around: {input.text}\n",
+    )
+    .expect("atom");
+    for (role, schema) in [
+        (
+            "input",
+            json!({"type": "object", "additionalProperties": false, "required": ["text"],
+                   "properties": {"text": {"type": "string"}}}),
+        ),
+        (
+            "output",
+            json!({"type": "object", "additionalProperties": false, "required": ["done"],
+                   "properties": {"done": {"type": "boolean"}}}),
+        ),
+    ] {
+        std::fs::write(
+            project.join(format!("atoms/look.{role}.schema.json")),
+            schema.to_string(),
+        )
+        .expect("schema");
+    }
+}
+
+/// `atomic run`, started with descriptors left open (a pipe, a file, a
+/// socket, one at 900), runs a Codex turn whose command holds none of
+/// them: the scripted model runs `tools/fds.py` in the turn's shell, which
+/// asks every descriptor number whether it is open. On macOS the turn runs
+/// under Seatbelt. Codex's launcher also closes, as far as it can, what a
+/// turn's command would inherit, so this holds without atomic's own
+/// marking too; it is here so that it stays true.
+#[test]
+fn a_turns_command_holds_none_of_the_descriptors_atomic_was_started_with() {
+    use atomic_core::testing::{FakeModel, Reply, on_codex_runtime};
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let dir = scratch("turn");
+        let project = dir.join("project");
+        write_turn_project(&project);
+        std::fs::create_dir_all(dir.join("home")).expect("home");
+        let script = project.join("tools/fds.py");
+        let model = FakeModel::start(vec![
+            Reply::Tool {
+                name: "exec_command".into(),
+                arguments: json!({
+                    "cmd": format!("python3 '{}'", script.display()),
+                    "yield_time_ms": 20000
+                }),
+            },
+            Reply::Text(r#"{"done": true}"#.into()),
+        ])
+        .await
+        .expect("scripted model");
+        let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_atomic"));
+        run.args(["run", "look", "--data", r#"{"text": "the descriptors"}"#])
+            .current_dir(&project)
+            .env("HOME", dir.join("home"))
+            .env("ATOMIC_HOME", dir.join("atomic-home"))
+            .env("ATOMIC_DETECT_OLLAMA_ADDR", "127.0.0.1:9")
+            .env("ATOMIC_MODEL_BASE_URL", model.base_url())
+            .env("ATOMIC_MODEL", "synthetic")
+            .stdin(std::process::Stdio::null());
+        for name in [
+            "CODEX_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "ATOMIC_DATABASE_URL",
+            "ATOMIC_EXECUTOR_ID",
+            "ATOMIC_RUNNER",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+        ] {
+            run.env_remove(name);
+        }
+        let planted = support::plant(&mut run, &dir.join("planted"));
+        let out = tokio::task::spawn_blocking(move || run.output())
+            .await
+            .expect("joined")
+            .expect("atomic runs");
+        drop(planted);
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let printed: String = model.requests()[1]["input"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "function_call_output")
+            .filter_map(|item| item["output"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fds: Vec<i32> = printed
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("fds="))
+            .unwrap_or_else(|| panic!("the turn's command printed no fds= line: {printed}"))
+            .split(',')
+            .map(|fd| fd.trim().parse().expect("a descriptor number"))
+            .collect();
+        // The listing is real: it finds the command's own output.
+        assert!(fds.contains(&1), "{fds:?}");
+        for left in support::PLANTED {
+            assert!(
+                !fds.contains(&left),
+                "the turn's command holds {left}: {fds:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
 }
 
 /// Start `command` where `close_range` answers `ENOSYS`, as on a kernel
