@@ -73,9 +73,6 @@ pub fn dispatch_embedded_child() {
     if arg.as_deref() == Some(crate::helper_runtime::CHILD_ARG.as_ref()) {
         std::process::exit(crate::helper_runtime::serve());
     }
-    if arg.as_deref() == Some(crate::renderer_child::CHILD_ARG.as_ref()) {
-        std::process::exit(crate::renderer_child::serve());
-    }
 }
 
 /// Serves one compiler call on stdin and stdout and returns the exit status:

@@ -66,6 +66,16 @@ struct Bootstrap {
     env: BTreeMap<String, String>,
 }
 
+/// Serves as a renderer child and exits, when the binary was started with
+/// [`CHILD_ARG`]. It lives apart from the compiler's dispatch, whose source is
+/// part of the compiler's build identity.
+pub fn dispatch() {
+    let arg = std::env::args_os().nth(1);
+    if arg.as_deref() == Some(CHILD_ARG.as_ref()) {
+        std::process::exit(serve());
+    }
+}
+
 /// Serves as a renderer child on stdin and stdout and returns the exit
 /// status: 0 when the entry and the work it started finish,
 /// [`crate::child_exit::HEAP`] or [`crate::child_exit::BUFFERS`] at its heap
