@@ -449,13 +449,15 @@ pub const TOOL_SECRETS: &[&str] = &[
 
 /// git's own configuration in the home directory, which can hold a
 /// credential helper's setting, a token in a URL rewrite or an `http`
-/// header: `.gitconfig`, the `.gitconfig.local` many include, and all of
-/// `.config/git`. Denied whole rather than handed on cleaned: atomic makes
-/// its own commits outside the sandbox, and commands are given
+/// header: `.gitconfig`, the `.gitconfig.local` many include, and
+/// `.config/git/config` (`.config/git/credentials` is in [`HOME_SECRETS`]);
+/// the global ignores and attributes beside them stay readable. Denied whole
+/// rather than handed on cleaned: atomic makes its own commits outside the
+/// sandbox, and commands are given
 /// `GIT_CONFIG_GLOBAL=/dev/null` ([`GIT_CONFIG_GLOBAL`]), so their git reads
 /// no global configuration rather than failing on a denied one. The files
 /// these include are denied too ([`git_include_files`]).
-pub const GIT_CONFIG: &[&str] = &[".gitconfig", ".gitconfig.local", ".config/git"];
+pub const GIT_CONFIG: &[&str] = &[".gitconfig", ".gitconfig.local", ".config/git/config"];
 
 /// What a command's `GIT_CONFIG_GLOBAL` is set to: no global configuration
 /// at all, so git neither reads the person's denied one nor fails on it
@@ -1349,24 +1351,43 @@ fn os_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
     }
 }
 
-/// The web identity token files the AWS configuration file at `config`
-/// names in any of its profiles, each with its projected volume where it is
-/// in one: one named relative to the working directory `here` gives, as an
-/// AWS SDK reads it, and one under `~/` in each of `homes` as well. A file
-/// that is not there names none; one that cannot be read whole as text is
-/// refused, naming it, so nothing runs.
-/// The files `configs`, git configuration files, include, through every
-/// `[include]` and `[includeIf ...]` section's `path`, and the files those
-/// include in turn: `~/` read under each of `homes`, a relative path from
-/// the including file's directory. A configuration that is not there names
-/// nothing; one that cannot be read, or that names a path atomic cannot
-/// read as git does (`~user/`, `%(prefix)/`), refuses.
+/// The path an include's `path =` gives, read exactly or refused: a value
+/// quoted whole (`"..."`, with nothing after it but a comment), or one not
+/// quoted at all, which ends at a comment. A quote inside the value, or a
+/// value quoted only in part, is not read.
+fn include_path(value: &str) -> Result<&str, String> {
+    let unread = || format!("it includes {value}, which atomic does not read as git does");
+    match value.strip_prefix('"') {
+        Some(quoted) => {
+            let (path, after) = quoted.split_once('"').ok_or_else(unread)?;
+            let after = after.trim_start();
+            if !(after.is_empty() || after.starts_with('#') || after.starts_with(';')) {
+                return Err(unread());
+            }
+            Ok(path)
+        }
+        None => {
+            let path = value.split(['#', ';']).next().unwrap_or("").trim();
+            if path.contains('"') {
+                return Err(unread());
+            }
+            Ok(path)
+        }
+    }
+}
+
 /// Whether git reads the include path `value` in a way atomic does not:
 /// another user's home (`~user/`) or git's own prefix (`%(prefix)/`).
 fn read_otherwise_by_git(value: &str) -> bool {
     value.starts_with('~') || value.starts_with("%(")
 }
 
+/// The files `configs`, git configuration files, include, through every
+/// `[include]` and `[includeIf ...]` section's `path`, and the files those
+/// include in turn: `~/` read under each of `homes`, a relative path from
+/// the including file's directory. A configuration that is not there names
+/// nothing; one that cannot be read, or that names a path atomic cannot
+/// read as git does (`~user/`, `%(prefix)/`), refuses.
 fn git_include_files(configs: &[PathBuf], homes: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut queue: Vec<(PathBuf, usize)> = configs.iter().map(|c| (c.clone(), 0)).collect();
     let mut seen = std::collections::BTreeSet::new();
@@ -1387,18 +1408,40 @@ fn git_include_files(configs: &[PathBuf], homes: &[PathBuf]) -> Result<Vec<PathB
         let text = String::from_utf8(bytes).map_err(|_| refused("it is not UTF-8 text".into()))?;
         let mut including = false;
         for line in text.lines() {
-            let line = line.trim();
+            // A byte-order mark is read by git in ways atomic does not
+            // follow, and may hide a section's header: refused anywhere.
+            if line.contains('\u{feff}') {
+                return Err(refused("it holds a byte-order mark".into()));
+            }
+            let written = line;
+            let mut line = line.trim();
             if let Some(header) = line.strip_prefix('[') {
-                let name: String = header
+                let Some((section, rest)) = header.split_once(']') else {
+                    return Err(refused("a section header has no closing `]`".into()));
+                };
+                let name: String = section
+                    .trim_start()
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
                     .collect::<String>()
                     .to_ascii_lowercase();
                 including = name == "include" || name == "includeif";
-                continue;
+                // What follows the header on its line is a key of its own.
+                line = rest.trim();
+                if line.is_empty() {
+                    continue;
+                }
             }
             if !including {
                 continue;
+            }
+            // In an include section, a backslash (an escape, or a line that
+            // goes on to the next) is not read as git reads it.
+            if written.contains('\\') {
+                return Err(refused(
+                    "an include section holds a backslash, which atomic does not read as git does"
+                        .into(),
+                ));
             }
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -1406,11 +1449,7 @@ fn git_include_files(configs: &[PathBuf], homes: &[PathBuf]) -> Result<Vec<PathB
             if !key.trim().eq_ignore_ascii_case("path") {
                 continue;
             }
-            let value = value.trim();
-            let value = match value.strip_prefix('"') {
-                Some(quoted) => quoted.split('"').next().unwrap_or(""),
-                None => value.split(['#', ';']).next().unwrap_or("").trim(),
-            };
+            let value = include_path(value.trim()).map_err(refused)?;
             if value.is_empty() {
                 continue;
             }
@@ -1434,6 +1473,12 @@ fn git_include_files(configs: &[PathBuf], homes: &[PathBuf]) -> Result<Vec<PathB
     Ok(out)
 }
 
+/// The web identity token files the AWS configuration file at `config`
+/// names in any of its profiles, each with its projected volume where it is
+/// in one: one named relative to the working directory `here` gives, as an
+/// AWS SDK reads it, and one under `~/` in each of `homes` as well. A file
+/// that is not there names none; one that cannot be read whole as text is
+/// refused, naming it, so nothing runs.
 fn aws_profile_token_files(
     config: &Path,
     homes: &[PathBuf],
@@ -7469,8 +7514,8 @@ mod tests {
         for path in [
             "/home/dev/.gitconfig",
             "/home/dev/.gitconfig.local",
-            "/home/dev/.config/git",
-            "/cfg/git",
+            "/home/dev/.config/git/config",
+            "/cfg/git/config",
             "/git/global",
         ] {
             assert!(
@@ -7507,10 +7552,23 @@ mod tests {
             "[user]\n\tname = dev\n[include]\n\tpath = ~/.gitconfig-tokens\n[includeIf \"gitdir:~/work/\"]\n\tpath = \"work/.gitconfig\" ; a comment\n",
         )
         .expect("config");
-        std::fs::write(home.join("work/.gitconfig"), "[include]\n\tpath = deeper\n").expect("work");
+        std::fs::write(
+            home.join("work/.gitconfig"),
+            "[include]\n\tpath = deeper\n[include] path = same-line\n[includeIf \"onbranch:main\"] path = \"same-line-if\" # a comment\n",
+        )
+        .expect("work");
         let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
         let secrets = home_secrets(&env, None).expect("homes");
-        for file in [".gitconfig-tokens", "work/.gitconfig", "work/deeper"] {
+        // The global ignores and attributes are not git configuration:
+        // they stay readable.
+        assert!(!secrets.contains(&home.join(".config/git")), "{secrets:?}");
+        for file in [
+            ".gitconfig-tokens",
+            "work/.gitconfig",
+            "work/deeper",
+            "work/same-line",
+            "work/same-line-if",
+        ] {
             assert!(
                 secrets.contains(&home.join(file)),
                 "{file} is not among the denied places"
@@ -7526,6 +7584,34 @@ mod tests {
             error.ends_with("could not be read as a git configuration file (it includes ~other/tokens, which atomic cannot read as git does), so a file it includes could not be denied to atoms' commands"),
             "{error}"
         );
+        // What atomic cannot read exactly as git does is refused, naming
+        // why, rather than read some other way.
+        let backslash =
+            "an include section holds a backslash, which atomic does not read as git does";
+        for (config, why) in [
+            ("[include]\n\tpath = a\\\n\tb\n", backslash),
+            ("[include]\n\tpath = \"a\\\"b\"\n", backslash),
+            (
+                "[include]\n\tpath = \"a\"b\n",
+                "it includes \"a\"b, which atomic does not read as git does",
+            ),
+            (
+                "[include]\n\tpath = a\"b\"\n",
+                "it includes a\"b\", which atomic does not read as git does",
+            ),
+            (
+                "\u{feff}[include]\n\tpath = a\n",
+                "it holds a byte-order mark",
+            ),
+            (
+                "[include\n\tpath = a\n",
+                "a section header has no closing `]`",
+            ),
+        ] {
+            std::fs::write(home.join(".gitconfig"), config).expect("config");
+            let error = home_secrets(&env, None).expect_err("refused");
+            assert!(error.contains(&format!("({why})")), "{config:?}: {error}");
+        }
         // A configuration that is a link to itself cannot be read: refused,
         // not passed over as missing.
         std::fs::remove_file(home.join(".gitconfig")).expect("remove");
@@ -10594,7 +10680,11 @@ mod tests {
         let env = codex_protocol::shell_environment::populate_env(around.clone(), &policy, None);
         let mut kept: Vec<&str> = env.keys().map(String::as_str).collect();
         kept.sort_unstable();
-        assert_eq!(kept, ["HOME", "LANG", "NOTE_DIR", "PATH"], "{env:?}");
+        assert_eq!(
+            kept,
+            ["GIT_CONFIG_GLOBAL", "HOME", "LANG", "NOTE_DIR", "PATH"],
+            "{env:?}"
+        );
         assert_eq!(env["HOME"], SHELL_HOME, "never the person's home");
         // The exclusions hold even for what the platform's core list might
         // one day include.
@@ -10611,6 +10701,7 @@ mod tests {
         ] {
             assert!(!env.contains_key(name), "{name}: {env:?}");
         }
+        assert_eq!(env["GIT_CONFIG_GLOBAL"], "/dev/null");
     }
 
     #[test]
@@ -12042,6 +12133,7 @@ mod tests {
             [
                 "ATOMIC_CACHE_DIR",
                 "CARGO_TARGET_DIR",
+                "GIT_CONFIG_GLOBAL",
                 "HOME",
                 "PATH",
                 "USER"
@@ -12050,6 +12142,7 @@ mod tests {
             "{env:?}"
         );
         assert_eq!(env["CARGO_TARGET_DIR"], "/cache/target");
+        assert_eq!(env["GIT_CONFIG_GLOBAL"], "/dev/null");
     }
 
     /// Should the inheritance ever widen, atomic's own variables still stay
@@ -12074,10 +12167,11 @@ mod tests {
         // inherited.
         assert_eq!(
             names,
-            ["HOME", "PATH", "SOME_TOOL_SETTING"].into(),
+            ["GIT_CONFIG_GLOBAL", "HOME", "PATH", "SOME_TOOL_SETTING"].into(),
             "{env:?}"
         );
         assert_eq!(env["HOME"], SHELL_HOME);
+        assert_eq!(env["GIT_CONFIG_GLOBAL"], "/dev/null");
     }
 
     #[test]

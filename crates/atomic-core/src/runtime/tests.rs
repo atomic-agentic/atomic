@@ -1446,6 +1446,14 @@ fn exec_declarations_are_checked_at_load() {
             "marks Codex's sandbox helper",
         ),
         (
+            "kind: 'codex', env: { GIT_CONFIG_GLOBAL: '/x/.gitconfig' }",
+            "`GIT_CONFIG_GLOBAL` cannot be declared",
+        ),
+        (
+            "kind: 'exec', exec: { command: ['x'] }, env: { GIT_CONFIG_GLOBAL: '/x/.gitconfig' }",
+            "`GIT_CONFIG_GLOBAL` cannot be declared",
+        ),
+        (
             "kind: 'codex', env: { ATOMIC_SANDBOX_PLACES: '[]' }",
             "carries the places its sandbox denies",
         ),

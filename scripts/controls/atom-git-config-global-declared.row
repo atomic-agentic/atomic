@@ -1,0 +1,1 @@
+atom-git-config-global-declared|crates/atomic-core/src/atom.rs|                if name == crate::codex::GIT_CONFIG_GLOBAL.0 {|                if name == "GIT_CONFIG_GLOBAL_OFF" { // CONTROL_OFF|-p atomic-agentic-core --lib -- runtime::tests::exec_declarations_are_checked_at_load

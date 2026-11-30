@@ -127,7 +127,7 @@ pub const TOOL_SECRET_PLACES: &[(&str, bool)] = &[
 pub const GIT_CONFIG_PLACES: &[(&str, bool)] = &[
     (".gitconfig", false),
     (".gitconfig.local", false),
-    (".config/git", true),
+    (".config/git/config", false),
 ];
 
 /// Plant a canary naming each of `places` under `home`, in the file or, for

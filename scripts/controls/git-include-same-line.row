@@ -1,0 +1,1 @@
+git-include-same-line|crates/atomic-core/src/codex.rs|                line = rest.trim();|                line = ""; // CONTROL_OFF|-p atomic-agentic-core --lib -- codex::tests::the_files_git_configurations_include_are_denied

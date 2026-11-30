@@ -515,11 +515,14 @@ denial is verified): `.config/github-copilot`, `.gemini`, `.config/hub`,
 where `PIP_CONFIG_FILE`, `HUB_CONFIG`, `BUNDLE_USER_CONFIG`,
 `BUNDLE_USER_HOME` and `OP_CONFIG_DIR` move them, read as each tool reads
 them (a relative or `~` value included); nor git's own configuration,
-`.gitconfig`, `.gitconfig.local`, all of `.config/git`, the file
+`.gitconfig`, `.gitconfig.local`, `.config/git/config`, the file
 `GIT_CONFIG_GLOBAL` names and every file these include, which can hold a
-credential helper's setting or a token in a URL rewrite: commands get
-`GIT_CONFIG_GLOBAL=/dev/null`, so their git reads no global configuration
-(atomic makes its own commits outside the sandbox); nor a Kerberos
+credential helper's setting or a token in a URL rewrite (git's global
+ignore and attributes files beside them stay readable): the commands of a
+codex atom and of an `atomic exec` session get `GIT_CONFIG_GLOBAL=/dev/null`,
+so their git reads no global configuration (atomic makes its own commits
+outside the sandbox), and no atom may declare `GIT_CONFIG_GLOBAL` in its
+`env`; nor a Kerberos
 credential cache that is a file: the one `KRB5CCNAME` names (`FILE:`,
 `DIR:`, a path, or for `DIR::` the collection's caches beside it, not their
 whole directory), and `/tmp/krb5cc_<uid>` with any suffix. A `KEYRING:` or
