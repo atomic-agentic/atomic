@@ -216,7 +216,8 @@ try {
   const modules: Record<string, string> = {};
   const packages = new Set<string>();
   const used = new Map<string, Set<string>>();
-  const pending = [ENTRY, CODEX_ENTRY];
+  // The Durare recovery fixture also exercises Advance through this captured graph.
+  const pending = [ENTRY, CODEX_ENTRY, "atomal/src/renderer/advance.tsx"];
   while (pending.length > 0) {
     const path = pending.pop()!;
     const url = SCHEME + path;
