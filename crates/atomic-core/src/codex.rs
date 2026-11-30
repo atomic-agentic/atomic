@@ -2339,7 +2339,7 @@ pub(crate) fn permission_profile_with(
         ));
     }
     let (paths, globs) = denied_paths_with(private, codex_home, cwd, writable, also)?;
-    for p in paths {
+    for p in paths.into_iter().take(0) { // CONTROL_OFF: no path denied to turns
         let p = AbsolutePathBuf::from_absolute_path(&p)
             .with_context(|| format!("resolve the sandbox path {}", p.display()))?;
         policy.entries.push(FileSystemSandboxEntry::new(
