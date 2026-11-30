@@ -1552,6 +1552,71 @@ fn bare_atomic_in_a_directory_with_no_manifest_edits_and_tests_there() {
     );
 }
 
+/// Bare `atomic` on a terminal outside any project refuses to work in a
+/// directory too broad for a session, before it makes any state for it: a
+/// filesystem root, the home directory, a link to it, a directory in the
+/// atomic home, and a credential place atomic denies.
+#[test]
+fn bare_atomic_refuses_a_directory_too_broad_to_work_in() {
+    let rt = runtime();
+    let model = rt
+        .block_on(FakeModel::respond(|_| Reply::Text(ANSWER.into())))
+        .unwrap();
+    let p = Project::new("bare-too-broad");
+    std::fs::remove_file(p.root().join("atomic.yaml")).unwrap();
+    let home = p.dir.join("home");
+    let link = p.dir.join("home-link");
+    std::os::unix::fs::symlink(&home, &link).unwrap();
+    let inside = p.dir.join("atomic-home/inside");
+    let ssh = home.join(".ssh");
+    for dir in [&inside, &ssh] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for (dir, why) in [
+        (PathBuf::from("/"), "it is a filesystem root".to_owned()),
+        (home.clone(), "it is your home directory".to_owned()),
+        (link.clone(), "it is your home directory".to_owned()),
+        (
+            inside.clone(),
+            format!(
+                "it is in the atomic home, {}, which holds atomic's own state",
+                p.dir.join("atomic-home").display()
+            ),
+        ),
+        (
+            ssh.clone(),
+            format!(
+                "it is in {}, which atomic denies every atom's commands",
+                ssh.display()
+            ),
+        ),
+    ] {
+        let mut command = p.atomic(&model, &[]);
+        command.current_dir(&dir);
+        let mut session = Session::start(command);
+        session.wait_until(Duration::from_secs(60), |_| false);
+        let text = session.text();
+        // The working directory is the one the link leads to, as the
+        // kernel resolves it.
+        let said = format!(
+            "{} is too broad to work in: {why}",
+            std::fs::canonicalize(&dir).unwrap().display()
+        );
+        assert!(text.contains(&said), "{said}: {text}");
+        assert!(text.contains("cd into a project directory"), "{text}");
+        assert!(
+            !text.contains("opening Codex's terminal client") && !text.contains("atomic serve:"),
+            "{text}"
+        );
+        assert_eq!(session.status.and_then(|s| s.code()), Some(1), "{text}");
+    }
+    assert!(
+        !p.dir.join("atomic-home/projects").exists(),
+        "no state was made for a refused directory"
+    );
+    assert_eq!(model.calls(), 0);
+}
+
 /// What Codex's client would fail to start with, here a project
 /// configuration of its own that does not parse, is found before the
 /// runtime recovers any run, and said on the terminal: bare `atomic` exits 1

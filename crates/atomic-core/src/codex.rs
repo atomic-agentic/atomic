@@ -1315,6 +1315,58 @@ impl StateGuard {
     }
 }
 
+/// Why `dir` is too broad for a session with no manifest to work in, or
+/// `None` when it is not: a session there may write it all, and its commands
+/// read everything in it they are not denied. Resolved first, so a link to
+/// one of these is refused as the place itself. Refused: a filesystem root,
+/// the home directory itself, the atomic home or anything inside it, and
+/// anything inside a place `guard` denies every atom's commands, such as a
+/// credential place in the home directory. A directory that cannot be
+/// resolved is an error.
+pub fn too_broad_to_work_in(dir: &Path, guard: &StateGuard) -> anyhow::Result<Option<String>> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let here = std::fs::canonicalize(dir).with_context(|| format!("resolve {}", dir.display()))?;
+    // `scripts/controls/too-broad-root.row` switches this off.
+    if here.parent().is_none() {
+        return Ok(Some("it is a filesystem root".into()));
+    }
+    let homes = [
+        std::env::var_os("HOME").map(PathBuf::from),
+        crate::state::passwd_home(),
+    ];
+    let is_home = homes
+        .iter()
+        .flatten()
+        .filter(|home| home.is_absolute())
+        .any(|home| real(home) == here);
+    // `scripts/controls/too-broad-home.row` switches this off.
+    if is_home {
+        return Ok(Some("it is your home directory".into()));
+    }
+    let atomic_home = real(&crate::state::base_dir()?);
+    // `scripts/controls/too-broad-atomic-home.row` switches this off.
+    if here.starts_with(&atomic_home) {
+        return Ok(Some(format!(
+            "it is in the atomic home, {}, which holds atomic's own state",
+            atomic_home.display()
+        )));
+    }
+    if let StateGuard::Deny(private) = guard {
+        let denied = std::iter::once(&private.private).chain(&private.also);
+        for place in denied {
+            let inside = here.starts_with(real(place)) || here.starts_with(place);
+            // `scripts/controls/too-broad-denied.row` switches this off.
+            if inside {
+                return Ok(Some(format!(
+                    "it is in {}, which atomic denies every atom's commands",
+                    place.display()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The person's `CODEX_HOME`, as the process was started with it, before
 /// [`dispatch`] points it at atomic's own.
 static PERSON_CODEX_HOME: std::sync::OnceLock<Option<std::ffi::OsString>> =

@@ -1,0 +1,1 @@
+bare-too-broad|crates/atomic/src/main.rs|        if let Err(refused) = too_broad::refuse(directory, "bare") {|        if let Err(refused) = Ok::<(), anyhow::Error>(()) { // CONTROL_OFF|-p atomic-agentic --test codex_client -- bare_atomic_refuses_a_directory_too_broad_to_work_in

@@ -739,6 +739,70 @@ fn exec_refuses_a_key_kept_in_a_variable_commands_get() {
 }
 
 /// A working directory that is a file refuses the session.
+/// Outside a project, `atomic exec` refuses to work in a directory too
+/// broad for a session, before it makes any state or calls the model: a
+/// filesystem root, the home directory, a link to it, a directory in the
+/// atomic home, and a credential place atomic denies.
+#[test]
+fn exec_refuses_a_directory_too_broad_to_work_in() {
+    let rt = runtime();
+    let model = rt.block_on(FakeModel::start(Vec::new())).unwrap();
+    let s = Scratch::new("too-broad");
+    let home = s.home();
+    let link = s.dir.join("home-link");
+    std::os::unix::fs::symlink(&home, &link).unwrap();
+    let atomic_home = s.dir.join("atomic-home/atomic/projects");
+    let ssh = home.join(".ssh");
+    for dir in [&atomic_home, &ssh] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for (dir, why) in [
+        (PathBuf::from("/"), "it is a filesystem root".to_owned()),
+        (home.clone(), "it is your home directory".to_owned()),
+        (link.clone(), "it is your home directory".to_owned()),
+        (
+            atomic_home.clone(),
+            format!(
+                "it is in the atomic home, {}, which holds atomic's own state",
+                std::fs::canonicalize(s.dir.join("atomic-home/atomic"))
+                    .unwrap()
+                    .display()
+            ),
+        ),
+        (
+            ssh.clone(),
+            format!(
+                "it is in {}, which atomic denies every atom's commands",
+                ssh.display()
+            ),
+        ),
+    ] {
+        let mut command = s.atomic(&model.base_url(), &["exec", "Look around."]);
+        command.current_dir(&dir);
+        let out = s.run(command);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{}: {stderr}", dir.display());
+        // The working directory is the one the link leads to, as the
+        // kernel resolves it.
+        let said = format!(
+            "{} is too broad to work in: {why}",
+            std::fs::canonicalize(&dir).unwrap().display()
+        );
+        assert!(stderr.contains(&said), "{said}: {stderr}");
+        assert!(stderr.contains("cd into a project directory"), "{stderr}");
+    }
+    assert_eq!(model.calls(), 0, "nothing reached the model");
+    let made: Vec<_> = std::fs::read_dir(&atomic_home)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        made,
+        Vec::<PathBuf>::new(),
+        "no state was made for a refused directory"
+    );
+}
+
 #[test]
 fn exec_refuses_a_working_directory_that_is_a_file() {
     let rt = runtime();

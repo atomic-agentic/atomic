@@ -1193,6 +1193,7 @@ pub async fn serve(
     // trying, rather than stopping serve or waiting for a restart.
     atomic_core::runtime::keep_trying_past_the_limit();
     let state = match &args.directory {
+        // Refused before this when too broad to work in (see `too_broad`).
         Some(directory) => ProjectState::resolve(directory)?,
         None => state(project)?,
     };

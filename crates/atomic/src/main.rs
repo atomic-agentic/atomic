@@ -11,7 +11,7 @@ use atomic_core::codex::{self, CodexPaths, ModelEndpoint};
 use atomic_core::project;
 use atomic_core::state::ProjectState;
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 mod admin;
@@ -35,6 +35,7 @@ mod show;
 mod shown;
 mod skills;
 mod target;
+mod too_broad;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -349,6 +350,19 @@ fn real_main() -> anyhow::Result<()> {
         failure::report(&refused, cli.json);
         std::process::exit(1);
     }
+    // Bare `atomic` in a directory with no manifest works there: refused,
+    // before any state is made for it, when it is too broad to work in.
+    if let Some(Command::Serve(runs::ServeArgs {
+        directory: Some(directory),
+        ..
+    })) = &cli.command
+    {
+        // `scripts/controls/bare-too-broad.row` switches this off.
+        if let Err(refused) = too_broad::refuse(directory, "bare") {
+            failure::report(&failure::analyze(&refused), cli.json);
+            std::process::exit(1);
+        }
+    }
     // Resolve and create the state directory before Codex starts, so its home
     // is never the user's own. Without one, nothing starts: there is no Codex
     // home to give it.
@@ -419,6 +433,22 @@ fn bare_serves(mut cli: Cli) -> Cli {
     cli
 }
 
+/// The project `cwd` is in, if there is one: `None` outside any project.
+fn found_project_in(cwd: &Path) -> anyhow::Result<Option<PathBuf>> {
+    match target::project_for(None, None, cwd) {
+        Ok(p) => Ok(Some(p.root().to_owned())),
+        Err(e)
+            if matches!(
+                e.downcast_ref::<project::ProjectError>(),
+                Some(project::ProjectError::NotFound(_))
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The project a command names or is run in, if there is one: `None` outside
 /// any project.
 fn found_project(cli: &Cli) -> anyhow::Result<Option<PathBuf>> {
@@ -469,7 +499,17 @@ fn state_root(cli: Option<&Cli>) -> anyhow::Result<PathBuf> {
 /// in the state of the project the working directory is in (or of the
 /// directory itself), exiting with its code.
 fn exec_session(args: Vec<std::ffi::OsString>) -> ! {
-    let state = state_root(None)
+    // Outside a project the session works in this directory, which must not
+    // be one too broad to give it.
+    let broad = std::env::current_dir()
+        .context("read the working directory")
+        .and_then(|cwd| match found_project_in(&cwd) {
+            // `scripts/controls/exec-too-broad.row` switches this off.
+            Ok(None) => too_broad::refuse(&cwd, "exec"),
+            _ => Ok(()),
+        });
+    let state = broad
+        .and_then(|()| state_root(None))
         .and_then(|root| ProjectState::resolve(&root).map_err(anyhow::Error::from))
         .and_then(|s| s.create().map(|()| s).map_err(anyhow::Error::from));
     let state = match state {
