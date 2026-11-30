@@ -11693,8 +11693,26 @@ mod tests {
             .confine_held(&command, &state)
             .expect("confined with its bridge");
         assert!(held.is_some(), "its bridge and proxy are held");
-        let env: std::collections::HashMap<_, _> = confined.env.iter().cloned().collect();
-        let proxy = env.get("HTTP_PROXY").expect("HTTP_PROXY").clone();
+        assert_eq!(confined.program, "/opt/atomic");
+        assert!(
+            confined.env.is_empty(),
+            "the launcher has no proxy environment"
+        );
+        assert_eq!(&confined.args[..2], [SEATBELT_LAUNCHER_ARG, "-p"]);
+        let split = confined
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("inner command");
+        let inner = &confined.args[split + 1..];
+        assert_eq!(&inner[..2], ["/usr/bin/env", "-i"]);
+        let (shell, assignments) = inner[2..].split_last().expect("shell");
+        assert!(shell.ends_with("/sh"), "{shell}");
+        let env: std::collections::HashMap<_, _> = assignments
+            .iter()
+            .map(|arg| arg.split_once('=').expect("environment assignment"))
+            .collect();
+        let proxy = env.get("HTTP_PROXY").expect("HTTP_PROXY");
         let port: u16 = proxy
             .strip_prefix("http://127.0.0.1:")
             .unwrap_or_else(|| panic!("the bridge on loopback: {proxy}"))
@@ -11704,8 +11722,7 @@ mod tests {
             !env.contains_key(codex_network_proxy::PROXY_ATTRIBUTION_TOKEN_ENV_KEY),
             "the command holds no token: {env:?}"
         );
-        assert_eq!(confined.program, "/usr/bin/sandbox-exec");
-        let policy = &confined.args[1];
+        let policy = &confined.args[2];
         assert!(
             policy.contains(&format!(
                 "(allow network-outbound (remote ip \"localhost:{port}\"))"
