@@ -558,7 +558,7 @@ and resolution, all as text. Its other pages still show sample records, marked
 
 | Flag | Effect |
 | --- | --- |
-| `--console-addr <127.0.0.1:port>` | Listen there instead; port `0` picks a free one. An address that is not loopback is refused (`console.addr_not_loopback`), and one another program holds stops `atomic serve` at once (`console.addr_in_use`), before it takes the execution lock |
+| `--console-addr <127.0.0.1:port>` | Listen there instead; port `0` picks a free one. An address that is not loopback is refused (`console.addr_not_loopback`), and one another program holds stops `atomic serve` at once (`console.addr_in_use`), before it takes the execution lock. On Linux, macOS and the BSDs a port another program listens on at a wildcard address (`*:<port>`, IPv4's or IPv6's) counts as held, so the console never takes that program's loopback traffic; a port only an earlier console's closed connections hold is free |
 | `--no-console` | Serve runs only; no console address is taken. It cannot be combined with `--console-addr` |
 
 Without `--console-addr`:

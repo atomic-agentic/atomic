@@ -73,6 +73,8 @@ getrandom = "0.3.4"
 libc = "0.2.186"
 # getifaddrs, at a version already in the lockfile.
 nix = { version = "0.29", features = ["net"] }
+# A socket bound without listening, at a version already in the lockfile.
+socket2 = "0.6.3"
 # The Public Suffix List, at the version Codex locks.
 psl = "2.1.184"
 # The filter that keeps a sandboxed command off the kernel keyrings; Codex's version.
