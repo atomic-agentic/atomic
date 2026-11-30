@@ -2,22 +2,14 @@
 
 //! Lifecycle eligibility for a renderer turn under the graph's live claim.
 
-use atomic_durable::{DurableError, Result, Tx};
-use serde::{Deserialize, Serialize};
+use atomic_durable::{DurableError, Result};
 use serde_json::{Value, json};
-
-use crate::{store::Lease, transactional_claim};
 
 const MAX_SEQUENCE: u64 = 9_007_199_254_740_991;
 
 /// Lifecycle state at the current position of the authoritative journal.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "status",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum TurnState {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TurnState {
     /// The scope permits turn admission.
     Ready,
     /// Admission must wait for the blocked scope to resume.
@@ -29,33 +21,16 @@ pub enum TurnState {
     Cancelled,
 }
 
-/// Validate the full graph lease and resolve lifecycle state at a turn's scope.
-/// The journal's owner calls this inside the transaction processing the turn
-/// request, with the canonical prefix at that request's ordered position.
-pub async fn turn_state(
-    tx: &mut Tx<'_, '_>,
-    lease: &Lease,
+pub(crate) fn fold_commands(
+    journal: &str,
     entries: &[Value],
     turn_key: &Value,
 ) -> Result<TurnState> {
-    transactional_claim::validate(tx, lease).await?;
-    fold_commands(&lease.item_id, entries, turn_key)
-}
-
-fn fold_commands(journal: &str, entries: &[Value], turn_key: &Value) -> Result<TurnState> {
     let invalid_key = || DurableError::Failed("invalid renderer turn key".into());
     let key = turn_key.as_array().ok_or_else(invalid_key)?;
     let (turn, scope) = key.split_last().ok_or_else(invalid_key)?;
     let root = json!({ "name": journal });
-    let turn_number = turn["id"].as_str().is_some_and(|id| {
-        id.parse::<u64>()
-            .is_ok_and(|number| (1..=MAX_SEQUENCE).contains(&number) && number.to_string() == id)
-    });
-    if turn["name"] != "$turn"
-        || !turn_number
-        || turn
-            .get("attempt")
-            .is_some_and(|attempt| attempt.as_u64() == Some(0))
+    if turn_position(turn).is_none()
         || scope.len() < 2
         || scope.first() != Some(&root)
         || key.iter().any(|segment| !valid_segment(segment))
@@ -99,6 +74,24 @@ fn fold_commands(journal: &str, entries: &[Value], turn_key: &Value) -> Result<T
         Some(command_seq) => TurnState::Paused { command_seq },
         None => TurnState::Ready,
     })
+}
+
+pub(crate) fn turn_position(segment: &Value) -> Option<(u64, u64)> {
+    if segment["name"] != "$turn" {
+        return None;
+    }
+    let id = segment["id"].as_str()?;
+    let number = id.parse::<u64>().ok()?;
+    if !(1..=MAX_SEQUENCE).contains(&number) || number.to_string() != id {
+        return None;
+    }
+    let attempt = match segment.get("attempt") {
+        None => 0,
+        Some(attempt) => attempt
+            .as_u64()
+            .filter(|attempt| (1..=MAX_SEQUENCE).contains(attempt))?,
+    };
+    Some((number, attempt))
 }
 
 fn valid_segment(segment: &Value) -> bool {

@@ -52,6 +52,11 @@ pub fn entry_fits_fold(entry: &Value, max_frame_bytes: usize) -> bool {
 }
 
 impl Projection {
+    /// The journal identity checked against every admitted entry.
+    pub fn journal(&self) -> &str {
+        &self.journal
+    }
+
     /// Decode admitted entries and checkpoint watermarks from this workflow's durable steps.
     pub fn from_steps(journal: &str, steps: &[StepRecord], append_operation: &str) -> Result<Self> {
         let mut projection = Self {
