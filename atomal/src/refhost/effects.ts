@@ -3,6 +3,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { canonicalJson, inputHash } from "../canonical.ts";
 import {
+  type EffectCap,
   type EffectStage,
   type EffectTool,
   HostError,
@@ -89,8 +90,69 @@ function proposed(status: "new" | "existing", effect: EffectRow): ProposeResult 
   };
 }
 
-function validLimit(value: number): boolean {
-  return Number.isSafeInteger(value) && value >= 0;
+function validLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function declaredCap(state: JournalState, name: string): EffectCap | undefined {
+  const declarations = state.bead.effects;
+  return Object.hasOwn(declarations, name) ? declarations[name] : undefined;
+}
+
+function inputAmount(input: Json, field: string): number | undefined {
+  if (input === null || typeof input !== "object" || Array.isArray(input) || !Object.hasOwn(input, field)) {
+    return;
+  }
+  const value = input[field];
+  if (validLimit(value)) return value;
+}
+
+type Total = NonNullable<EffectCap["total"]>;
+type Charge = { amount: number; total: Total } | { amount: null; reason?: string };
+
+function totalCharge(
+  total: Total | undefined,
+  input: Json,
+  subject: string | undefined,
+  now: number,
+): Charge {
+  if (total === undefined) return { amount: null };
+  if (
+    total === null || typeof total !== "object" || Array.isArray(total) || typeof total.field !== "string" ||
+    (total.approveAbove !== undefined && !validLimit(total.approveAbove))
+  ) return { amount: null, reason: "Invalid total approval threshold" };
+  const limit = total.perSubject;
+  if (limit !== undefined) {
+    if (
+      limit === null || typeof limit !== "object" || Array.isArray(limit) ||
+      !validLimit(limit.approveAbove) ||
+      !Number.isFinite(limit.windowMs) || limit.windowMs <= 0 || !Number.isFinite(now - limit.windowMs)
+    ) return { amount: null, reason: "Invalid perSubject total approval threshold" };
+    if (typeof subject !== "string") {
+      return { amount: null, reason: "Effect perSubject total requires a bead subject" };
+    }
+  }
+  const amount = inputAmount(input, total.field);
+  if (amount === undefined) {
+    return { amount: null, reason: `Effect total field must be a nonnegative safe integer: ${total.field}` };
+  }
+  return { amount, total };
+}
+
+function exceedsThreshold(
+  rows: Iterable<Record<string, unknown>>,
+  remaining: number,
+  field: string,
+): boolean {
+  if (remaining < 0) return true;
+  for (const { amount, input } of rows) {
+    // Different beads may declare different fields, or no total at all.
+    const previous = typeof input === "string" ? inputAmount(JSON.parse(input), field) : amount;
+    // Unquantified history requires approval. Subtract to avoid overflowing the safe integer range.
+    if (!validLimit(previous) || previous > remaining) return true;
+    remaining -= previous;
+  }
+  return false;
 }
 
 function sendFailure(error: unknown): string {
@@ -147,6 +209,7 @@ export const effectsModule: HostModule = {
       binding TEXT NOT NULL,
       input_hash TEXT NOT NULL,
       input TEXT NOT NULL,
+      amount INTEGER,
       operation_id TEXT NOT NULL UNIQUE,
       gate_id TEXT UNIQUE REFERENCES request_gates(gate_id),
       stage TEXT NOT NULL,
@@ -179,8 +242,8 @@ export const effectsModule: HostModule = {
     const listEffects = ctx.db.prepare("SELECT * FROM effect_requests WHERE journal = ? ORDER BY rowid");
     const insertEffect = ctx.db.prepare(`
       INSERT INTO effect_requests
-        (journal, key, scope, subject, tool_name, binding, input_hash, input, operation_id, stage)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed') RETURNING *
+        (journal, key, scope, subject, tool_name, binding, input_hash, input, amount, operation_id, stage)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'proposed') RETURNING *
     `);
     const getGate = ctx.db.prepare("SELECT * FROM request_gates WHERE gate_id = ?");
     const getAsk = ctx.db.prepare(
@@ -209,6 +272,13 @@ export const effectsModule: HostModule = {
     `);
     const countSubject = ctx.db.prepare(`
       SELECT count(*) AS total FROM effect_requests
+      WHERE subject = ? AND tool_name = ? AND intent_at IS NOT NULL AND intent_at > ?
+    `);
+    const beadAmounts = ctx.db.prepare(`
+      SELECT amount FROM effect_requests WHERE journal = ? AND tool_name = ? AND intent_at IS NOT NULL
+    `);
+    const subjectInputs = ctx.db.prepare(`
+      SELECT input FROM effect_requests
       WHERE subject = ? AND tool_name = ? AND intent_at IS NOT NULL AND intent_at > ?
     `);
     const intent = ctx.db.prepare(`
@@ -277,8 +347,7 @@ export const effectsModule: HostModule = {
 
     function refusal(state: JournalState, effect: EffectRow, now: number): string | undefined {
       const name = toolRef(effect).name;
-      const declarations = state.bead.effects;
-      const cap = Object.hasOwn(declarations, name) ? declarations[name] : undefined;
+      const cap = declaredCap(state, name);
       if (!cap || typeof cap !== "object" || Array.isArray(cap)) return `Effect is not declared: ${name}`;
       if (!tools.has(effect.tool_name)) return `Effect tool is unavailable: ${name}`;
       if (cap.max !== undefined) {
@@ -308,6 +377,25 @@ export const effectsModule: HostModule = {
         };
         if (total >= limit.max) return "Effect perSubject cap reached";
       }
+    }
+
+    function exceedsTotal(
+      effect: EffectRow,
+      charge: Extract<Charge, { amount: number }>,
+      subject: string | null,
+      now: number,
+    ): boolean {
+      const { amount, total } = charge;
+      const { approveAbove, field, perSubject } = total;
+      if (
+        approveAbove !== undefined &&
+        exceedsThreshold(beadAmounts.iterate(effect.journal, effect.tool_name), approveAbove - amount, field)
+      ) return true;
+      return perSubject !== undefined && exceedsThreshold(
+        subjectInputs.iterate(subject, effect.tool_name, now - perSubject.windowMs),
+        perSubject.approveAbove - amount,
+        field,
+      );
     }
 
     function startIntent(effect: EffectRow, epoch: number, now: number): EffectStage {
@@ -376,7 +464,7 @@ export const effectsModule: HostModule = {
           const shouldSend = tool !== undefined && (!recovery || tool.dedupesById);
           dispatch.run(shouldSend ? "dispatched" : effect.stage, ctx.instance, state.epoch, operationId);
           return { effect, epoch: state.epoch, tool, shouldSend };
-        });
+        }, { durable: true });
         if (!claimed) return;
         const { effect, epoch, tool, shouldSend } = claimed;
         // Start I/O immediately after committing the dispatch fence.
@@ -454,28 +542,36 @@ export const effectsModule: HostModule = {
               };
             }
 
-            const subject = state.bead.subject;
+            const subject = typeof state.bead.subject === "string" ? canonicalJson(state.bead.subject) : null;
+            const decodedTool = toolRef(match);
+            const decodedInput: Json = JSON.parse(storedInput);
+            const now = ctx.now();
+            const charge = totalCharge(
+              declaredCap(state, decodedTool.name)?.total,
+              decodedInput,
+              state.bead.subject,
+              now,
+            );
             const operationId = crypto.randomUUID();
             const effect = insertEffect.get(
               journal,
               storedKey,
               scope,
-              typeof subject === "string" ? canonicalJson(subject) : null,
+              subject,
               match.tool_name,
               match.binding,
               match.input_hash,
               storedInput,
+              charge.amount,
               operationId,
             ) as unknown as EffectRow;
-            const decodedTool = toolRef(effect);
             ctx.appendHostEntry(journal, {
               key: ctx.decodeKey(storedKey),
               kind: "proposal",
               payload: { tool: { ...decodedTool }, inputHash: effect.input_hash, operationId },
             });
 
-            const now = ctx.now();
-            let reason = refusal(state, effect, now);
+            let reason = refusal(state, effect, now) ?? (charge.amount === null ? charge.reason : undefined);
             if (reason === undefined && approvedBy !== undefined) {
               const ask = typeof approvedBy === "string"
                 ? getApproval.get(journal, approvedBy) as GateRow | undefined
@@ -509,6 +605,7 @@ export const effectsModule: HostModule = {
 
             function needsApproval(): boolean {
               if (approval === "always") return true;
+              if (charge.amount !== null && exceedsTotal(effect, charge, subject, now)) return true;
               const policy = ctx.options.policy;
               if (!policy) return false;
               try {
@@ -516,7 +613,7 @@ export const effectsModule: HostModule = {
                   journal,
                   key: ctx.decodeKey(storedKey),
                   tool: decodedTool,
-                  input: JSON.parse(storedInput),
+                  input: decodedInput,
                 }) !== "allow";
               } catch {
                 return true;
@@ -650,7 +747,7 @@ export const effectsModule: HostModule = {
             if (effect.stage === "held") return {};
             const stage = approvedEffect(effect, status);
             return { operationId: stage === "intent" ? effect.operation_id : undefined };
-          });
+          }, { durable: true });
           if (result.expired) throw new HostError("invalid", `Ask deadline has passed: ${gateId}`);
           startDispatch(result.operationId);
         },

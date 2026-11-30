@@ -296,6 +296,7 @@ export class FakeHost implements Host {
 
   hello = (req: Parameters<Host["hello"]>[0]) => this.unavailable("hello", req);
   snapshot = (req: Parameters<Host["snapshot"]>[0]) => this.unavailable("snapshot", req);
+  ready = (req: Parameters<Host["ready"]>[0]) => this.unavailable("ready", req);
   claim = (req: Parameters<Host["claim"]>[0]) => this.unavailable("claim", req);
   heartbeat = (req: Parameters<Host["heartbeat"]>[0]) => this.unavailable("heartbeat", req);
   close = (req: Parameters<Host["close"]>[0]) => this.unavailable("close", req);

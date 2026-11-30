@@ -82,7 +82,7 @@ export const signalsModule: HostModule = {
           if (!channels[channel].from.includes(from)) {
             throw new HostError("invalid", `Poster ${from} is not allowed on signal channel ${channel}`);
           }
-          ctx.write(() => post.run(channel, JSON.stringify(message)));
+          ctx.write(() => post.run(channel, JSON.stringify(message)), { durable: true });
         },
         async readSignals({ journal, epoch, key, channel }) {
           return ctx.write(() => {

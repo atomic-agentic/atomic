@@ -22,12 +22,16 @@ the database consistent after a system crash, although a system crash or
 power loss can discard recent NORMAL commits. Set `synchronous: "full"` to
 sync the WAL at each write commit.
 
-`createBead` and `close` use `write(op, { durable: true })`. The connection
-switches to FULL before the transaction and restores NORMAL after it ends
-if NORMAL was the connection's setting. A FULL write commit also persists
-the earlier committed history on the same file. Modules must request FULL
-before acting on the outside world or acknowledging an operator write.
-The signal and command handlers still need to opt in at those boundaries.
+With `write(op, { durable: true })`, a connection set to NORMAL switches to
+FULL before the transaction and restores NORMAL after it ends. A FULL write
+commit also persists the earlier committed history on the same file. Modules
+must request FULL before acting on the outside world or acknowledging an
+operator write.
+
+`createBead`, `close`, signal `post`, operator `command`, the effect
+module's dispatch claim and `answer` commit at FULL. Every other write
+(claims, heartbeats, journal appends, snapshots, timers, signal delivery,
+renderer commands, proposals, outcomes, holds and asks) commits at NORMAL.
 
 Write acquisition now polls with a short randomized delay up to the same
 five-second deadline. Only SQLite busy at `BEGIN IMMEDIATE` is retryable.

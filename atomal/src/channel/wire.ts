@@ -5,7 +5,7 @@
 // writes one `HostReply` line per call. stdout belongs to the channel, so nothing else may print
 // there: the child sends console output to stderr.
 
-import type { HostCall, HostReply } from "../host.ts";
+import type { Epoch, HostCall, HostReply, JournalId, Json, WorkerId } from "../host.ts";
 
 /** How one attempt at a forbidden operation ended. */
 export type Attempt =
@@ -47,25 +47,66 @@ export interface ChildMessage {
 
 export type FromChild = HostCall | ChildMessage;
 
+export interface RendererArgs {
+  journal: JournalId;
+  epoch: Epoch;
+  worker: WorkerId;
+  agentUrl: string;
+  agentExport: string;
+  props?: Record<string, Json>;
+}
+
+/** The renderer's final line, after its calls. */
+export interface RendererResult {
+  status: "done" | "failed";
+  output: Json;
+}
+
+export interface RendererMessage {
+  settled: RendererResult;
+}
+
+/** The preload supplies a literal import for the agent selected by the parent. */
+export const AGENT_LOADER = "__atomalAgentLoader";
+export type AgentLoader = { url: string; load(): Promise<Record<string, unknown>> };
+
 const encoder = new TextEncoder();
 
 /** One message as a line. */
-export function line(message: FromChild | HostReply): Uint8Array {
+export function line(message: FromChild | HostReply | RendererMessage): Uint8Array {
   return encoder.encode(`${JSON.stringify(message)}\n`);
 }
 
 /** The lines of a byte stream, without their newlines. A last line with no newline is kept. */
-export async function* lines(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+export async function* lines(
+  stream: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+): AsyncGenerator<string> {
   const decoder = new TextDecoder();
+  const reader = stream.getReader();
+  const cancel = () => reader.cancel().catch(() => {});
+  signal?.addEventListener("abort", cancel, { once: true });
   let pending = "";
-  for await (const chunk of stream) {
-    pending += decoder.decode(chunk, { stream: true });
-    let end;
-    while ((end = pending.indexOf("\n")) >= 0) {
-      yield pending.slice(0, end);
-      pending = pending.slice(end + 1);
+  let done = false;
+  try {
+    while (!signal?.aborted) {
+      const next = await reader.read();
+      if (next.done) {
+        done = true;
+        pending += decoder.decode();
+        if (pending !== "" && !signal?.aborted) yield pending;
+        return;
+      }
+      pending += decoder.decode(next.value, { stream: true });
+      let end;
+      while (!signal?.aborted && (end = pending.indexOf("\n")) >= 0) {
+        yield pending.slice(0, end);
+        pending = pending.slice(end + 1);
+      }
     }
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    if (!done) await cancel();
+    reader.releaseLock();
   }
-  pending += decoder.decode();
-  if (pending !== "") yield pending;
 }
