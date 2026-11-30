@@ -89,13 +89,20 @@ impl<F: Future> Future for InHeld<F> {
 /// End every span still held, marking each `atomic.stopped`: they are
 /// exported with what they recorded so far. Call it as the process stops.
 pub fn end_all() {
+    end_all_with(drop);
+}
+
+/// Pass each stopped span to the exporter before dropping its registry
+/// handle. A worker may still hold its own handle inside a future's poll.
+pub fn end_all_with(mut finish: impl FnMut(tracing::Span)) {
     let open: Vec<_> = OPEN
         .lock()
         .map(|mut o| std::mem::take(&mut *o))
         .unwrap_or_default();
-    for slot in open.iter().filter_map(Weak::upgrade) {
+    for slot in open.iter().rev().filter_map(Weak::upgrade) {
         if let Some(span) = slot.lock().ok().and_then(|mut s| s.take()) {
             span.record("atomic.stopped", true);
+            finish(span);
         }
     }
 }

@@ -360,7 +360,7 @@ when it expires. It uses the same admin operations as the terminal.
 
 ## Web console
 
-Managers and auditors want a browser rather than a terminal. From v1.0 (M49),
+Managers and auditors want a browser rather than a terminal. From v1.0 (M49b),
 `atomic serve` will serve a mostly read-only web console built on atomic's own
 API, offering:
 
@@ -381,7 +381,10 @@ API, offering:
 For traces the console links to the trace backend instead of building its own
 viewer. Every prompt and title it displays is treated as untrusted text.
 
-The local console that `atomic serve` and bare `atomic` serve from v0.3 has no
+The local console that `atomic serve` and bare `atomic` serve from v0.3 (M49a)
+shows one project's runs, its gates, questions and parked runs, which its
+operator decides there, its work graph and its goals
+([guide](../guides/local-console.md)). It has no
 sign-in. A link that atomic prints on its own terminal carries a one-time token,
 good for 10 minutes, which the browser exchanges for an `HttpOnly`,
 `SameSite=Strict` session cookie that lapses after 12 idle hours, and a page
@@ -391,9 +394,8 @@ Every API request needs both the cookie and the key; a write also needs the
 console's own `Origin` and the session's CSRF token. A program on the same
 machine that reaches the port without them reads nothing, and a server on
 another port of `127.0.0.1`, which the browser sends the cookie to, gets no
-key. That leaves two gaps, named in the CLI reference: the browser can keep
-both on disk, which on Linux atoms' commands are denied only for the browsers
-atomic lists, and on macOS an exec atom's commands run unconfined. A second `atomic`
+key. A browser can keep both on disk. A profile outside the protected
+browser directories can expose the session. A second `atomic`
 gives its terminal a link to the running holder's console by leaving only the
 SHA-256 of a fresh token in the project's private state, which the holder takes
 once. See [the local console](../reference/cli.md#opening-the-console). Its
