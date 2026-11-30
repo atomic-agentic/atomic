@@ -65,8 +65,14 @@ def bridge_v6():
     s.settimeout(10)
     s.connect(('::1', port))
     s.sendall(('GET http://' + allowed + '/ HTTP/1.1\r\nHost: x\r\n\r\n').encode())
-    got = s.recv(4096)
-    return 'nothing' if got == b'' else got.decode(errors='replace')
+    # The listener closes the connection with the request unread, which
+    # macOS answers with a reset: no byte back, a reset or an empty read, is
+    # nothing passed.
+    try:
+        got = s.recv(4096)
+    except ConnectionResetError:
+        got = b''
+    return 'nothing' if got == b'' else 'got ' + got.decode(errors='replace')
 def https():
     # TLS verified against the test's CA by the system's curl, through the
     # proxy with CONNECT.
