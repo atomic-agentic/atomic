@@ -863,14 +863,22 @@ Before the runtime recovers any run, atomic checks what the client starts
 with (its arguments and the configuration it loads), so that an error there
 is said before anything runs rather than ending the process once it does.
 
-Codex's client makes two calls of its own. As it starts it fetches an
-announcement from `raw.githubusercontent.com`, through the machine's proxy
-settings, which no setting turns off; with no network it waits at most two
-seconds and opens without one. Each new session would also ask the model for
-a title, on a hidden thread of its own: a second model call on the project's
-endpoint that no budget or usage record of atomic's counts, so atomic's
-server refuses that thread, no title call is made, and the session keeps its
-first prompt as its name; asked to rename it, the client suggests none.
+Codex's client makes calls of its own besides the person's turns:
+
+- As it starts it fetches an announcement from `raw.githubusercontent.com`,
+  through the machine's proxy settings, which no setting turns off; with no
+  network it waits at most two seconds and opens without one.
+- To give a session a title it would ask the model on a hidden thread of its
+  own. That turn would be a model call on the project's endpoint that no
+  budget or usage record of atomic's counts, so atomic's server refuses the
+  thread and no title call is made. The session then has no name, and the
+  client shows its first prompt in its place; asked to rename it, the client
+  suggests none. It asks again with each prompt while the session has no
+  name, each time refused before any model is called.
+- To recap a session, after a while away and then every few turns, or for
+  `/recap`, it would ask the model on another hidden thread. atomic's server
+  refuses that thread too, so no recap call is made, and `/recap` says it
+  could not make one.
 
 For a link to another process's console, bare `atomic` makes the token and
 writes only its SHA-256, with the holder's token for this taking of the lock,

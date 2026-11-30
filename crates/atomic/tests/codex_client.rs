@@ -1155,6 +1155,46 @@ fn a_session_makes_no_title_call() {
     assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
 }
 
+/// `/recap` in bare `atomic`'s terminal client makes no model call: atomic's
+/// server refuses the hidden thread Codex's client starts to recap the
+/// session, as it refuses the one for its title, so the client says it
+/// could not make one and the only model call is the session's turn.
+#[test]
+fn a_sessions_recap_makes_no_model_call() {
+    let rt = runtime();
+    let model = rt
+        .block_on(FakeModel::respond(|_| Reply::Text(ANSWER.into())))
+        .unwrap();
+    let p = Project::new("bare-no-recap");
+    let mut session = Session::start(p.atomic(&model, &[]));
+    let opening = "atomic: opening Codex's terminal client on this project's app-server";
+    let prompted = session.prompt(opening, "Say hello before the recap.");
+    let answered =
+        prompted && session.wait_until(Duration::from_secs(60), |text| text.contains(ANSWER));
+    let mut refused = false;
+    if answered {
+        std::thread::sleep(Duration::from_secs(1));
+        session.controller.write_all(b"/recap").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        session.controller.write_all(b"\r").unwrap();
+        refused = session.wait_until(Duration::from_secs(30), |text| {
+            text.contains("Could not generate a recap")
+        });
+    }
+    let status = session.quit(Duration::from_secs(60));
+    session.keep(&p.dir.join("screen.txt"));
+    let text = session.text();
+    assert!(answered, "the fake model's answer was drawn: {text}");
+    assert!(refused, "the client said it could not recap: {text}");
+    let requests: Vec<String> = model.requests().iter().map(|r| r.to_string()).collect();
+    assert_eq!(
+        model.calls(),
+        1,
+        "the session's turn is the only model call: {requests:?}"
+    );
+    assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
+}
+
 /// A second bare `atomic` on a terminal, while a supervised `atomic serve`
 /// runs the project, attaches: it opens Codex's terminal client on that
 /// serve's app-server, at the project's link, and the prompt typed there is

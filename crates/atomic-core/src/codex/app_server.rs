@@ -523,10 +523,23 @@ fn session_dir(project: &Path, asked: Option<&str>) -> PathBuf {
 const TITLE_FEATURE: &str = "thread_title";
 
 /// Why that thread is refused: its turn would be a model call on the
-/// project's endpoint that no budget or usage record counts. The client
-/// then keeps the session's first prompt as its name.
+/// project's endpoint that no budget or usage record counts. The thread then
+/// has no name, and the client shows its first prompt in its place. The
+/// client asks again with every prompt while the thread has none, each time
+/// a `thread/start` refused before any model is called.
 pub const TITLE_REFUSED: &str = "atomic does not run Codex's title generation: its turn would be \
      a model call that no budget or usage record of atomic's counts";
+
+/// The feature Codex's terminal client names the hidden thread it starts to
+/// recap a session, automatically (after a while away, then every few
+/// turns) or for `/recap`. At Codex's pinned revision nothing else starts a
+/// thread with it.
+const RECAP_FEATURE: &str = "system";
+
+/// Why that thread is refused, as [`TITLE_REFUSED`]'s is: the client then
+/// reports, for `/recap`, that it could not make one.
+pub const RECAP_REFUSED: &str = "atomic does not run Codex's session recaps: their turns would be \
+     model calls that no budget or usage record of atomic's counts";
 
 /// The configuration of a thread another client starts, built by atomic as
 /// it builds an atom's (see `converse_async`), every time one starts, from
@@ -547,18 +560,26 @@ pub const TITLE_REFUSED: &str = "atomic does not run Codex's title generation: i
 ///   reasoning effort, service tier, personality, base and developer
 ///   instructions and whether it is ephemeral. A request naming a model
 ///   provider other than the project's endpoint is refused.
-/// - The hidden thread Codex's terminal client starts to title a session
-///   is refused ([`TITLE_REFUSED`]), so that model call is never made.
+/// - The hidden threads Codex's terminal client starts on its own, to title
+///   a session ([`TITLE_REFUSED`]) or recap it ([`RECAP_REFUSED`]), are
+///   refused, so those model calls are never made. This refuses the
+///   client's own calls; it is no budget for the person's turns, which are
+///   not metered.
 async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyhow::Result<Config> {
     use crate::typed::Sandbox;
-    let titling = matches!(
-        &params.thread_source,
-        Some(codex_app_server_protocol::ThreadSource::Feature(feature)) if feature == TITLE_FEATURE
-    );
+    let feature = match &params.thread_source {
+        Some(codex_app_server_protocol::ThreadSource::Feature(feature)) => feature.as_str(),
+        _ => "",
+    };
     // `scripts/controls/session-title-refused.row` and
     // `scripts/controls/session-title-call-made.row` switch this off.
-    if titling {
+    if feature == TITLE_FEATURE {
         bail!(TITLE_REFUSED);
+    }
+    // `scripts/controls/session-recap-refused.row` and
+    // `scripts/controls/session-recap-call-made.row` switch this off.
+    if feature == RECAP_FEATURE {
+        bail!(RECAP_REFUSED);
     }
     if let Some(provider) = params.model_provider.as_deref()
         && provider != ENDPOINT_PROVIDER_ID
@@ -3496,11 +3517,11 @@ mod tests {
         });
     }
 
-    /// The hidden thread Codex's terminal client starts to title a session is
-    /// refused, so its model call is never made; the session's own threads
-    /// start as before.
+    /// The hidden threads Codex's terminal client starts to title or recap a
+    /// session are refused, so their model calls are never made; the
+    /// session's own threads, and side chats, start as before.
     #[test]
-    fn a_title_thread_is_refused() {
+    fn the_clients_title_and_recap_threads_are_refused() {
         crate::testing::on_codex_runtime(async {
             let dir = scratch("session-title");
             for sub in ["state/codex", "state/records", "private", "project"] {
@@ -3536,11 +3557,24 @@ mod tests {
                 .await
                 .expect_err("a title thread");
             assert_eq!(format!("{refused:#}"), TITLE_REFUSED);
+            let recapping = ThreadStartParams {
+                thread_source: Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "system".into(),
+                )),
+                ..ThreadStartParams::default()
+            };
+            let refused = session_config(&plan, &recapping)
+                .await
+                .expect_err("a recap thread");
+            assert_eq!(format!("{refused:#}"), RECAP_REFUSED);
             for source in [
                 None,
                 Some(codex_app_server_protocol::ThreadSource::User),
                 Some(codex_app_server_protocol::ThreadSource::Feature(
                     "other".into(),
+                )),
+                Some(codex_app_server_protocol::ThreadSource::Feature(
+                    "tui_side_chat".into(),
                 )),
             ] {
                 let session = ThreadStartParams {
