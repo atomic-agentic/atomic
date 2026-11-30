@@ -33,11 +33,12 @@ export const commandsModule: HostModule = {
     return {
       methods: {
         async command(req) {
+          const renderer = "epoch" in req;
           return ctx.write(() => {
             const { journal, key, command, reason } = req;
             const state = ctx.journal(journal);
             const payload = { command, ...(reason === undefined ? {} : { reason }) };
-            if ("epoch" in req) {
+            if (renderer) {
               ctx.checkEpoch(state, req.epoch);
               const storedKey = ctx.encodeKey(key, journal);
               const recorded = get.get(journal, storedKey, command) as RecordedCommand | undefined;
@@ -73,7 +74,7 @@ export const commandsModule: HostModule = {
               payload: { ...payload, from: req.from },
             });
             return { entry, existing: false };
-          });
+          }, { durable: !renderer });
         },
       },
     };
