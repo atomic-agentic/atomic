@@ -280,6 +280,38 @@ export interface ClaimRequest {
   ttlMs: number;
 }
 
+/**
+ * The beads a worker could run now: every open bead nobody holds or whose lease has run out, and
+ * every open bead `worker` itself holds, in one consistent read, ordered by journal id. A pool
+ * renders one `<Claim>` per bead listed. Being listed is not a claim: two workers can both see a
+ * bead, and only one `claim` holds it.
+ */
+export interface ReadyRequest {
+  worker: WorkerId;
+  filter?: {
+    /** Only beads created with one of these types. A bead with no type never matches. */
+    types?: string[];
+    /** Only beads whose journal id starts with this. */
+    prefix?: string;
+  };
+  /** Omitted or 0: answer at once. Otherwise wait up to this long for the list to be non-empty. */
+  waitMs?: number;
+}
+
+export interface ReadyBead {
+  journal: JournalId;
+  /** The bead's `CreateBeadRequest.type`, if it has one. */
+  type?: string;
+  /** True when `worker` holds the bead's claim and its lease has not run out. */
+  held: boolean;
+  /** Set when `held`. */
+  leaseUntil?: number;
+}
+
+export interface ReadyResult {
+  beads: ReadyBead[];
+}
+
 export type ClaimResult =
   /** Claimed, under a new epoch. Recovery and reclaim are the same act: fold, then render once. */
   | { status: "held"; epoch: Epoch; leaseUntil: number }
@@ -511,6 +543,7 @@ export interface Host {
   snapshot(req: SnapshotRequest): Promise<void>;
 
   // Claims
+  ready(req: ReadyRequest): Promise<ReadyResult>;
   claim(req: ClaimRequest): Promise<ClaimResult>;
   heartbeat(req: HeartbeatRequest): Promise<HeartbeatResult>;
   close(req: CloseRequest): Promise<void>;
@@ -585,6 +618,8 @@ export type HostReply =
 export interface CreateBeadRequest {
   journal: JournalId;
   effects: EffectDeclarations;
+  /** What kind of work the bead is, for `ready` filters (a pool that runs only some agents). */
+  type?: string;
   /** Set by the dispatcher from the verified trigger; used by `perSubject` caps. */
   subject?: string;
   /** The bead's own token cap. Omitted: none. */

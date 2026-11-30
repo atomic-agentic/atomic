@@ -120,6 +120,7 @@ function fence(host: Host, journal: JournalId, fenced: () => boolean): Host {
     append: (req) => host.append(req),
     fold: (req) => guard(() => host.fold(req)),
     snapshot: (req) => guard(() => host.snapshot(req)),
+    ready: (req) => guard(() => host.ready(req)),
     claim: (req) => guard(() => host.claim(req)),
     heartbeat: (req) => guard(() => host.heartbeat(req)),
     close: (req) => guard(() => host.close(req)),

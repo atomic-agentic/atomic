@@ -8,6 +8,7 @@ import {
   type JournalEntry,
   type Json,
   type Key,
+  type ReadyBead,
 } from "../host.ts";
 import { checkKey, decodeKey, encodeKey as encodeCanonicalKey, KeyError } from "../keys.ts";
 import type {
@@ -46,6 +47,7 @@ const allMethods = [
   "append",
   "fold",
   "snapshot",
+  "ready",
   "claim",
   "heartbeat",
   "close",
@@ -275,6 +277,9 @@ export function openReferenceHost(
     const claimJournal = db.prepare(
       "UPDATE journals SET epoch = ?, holder = ?, lease_until = ? WHERE id = ?",
     );
+    const listOpen = db.prepare(
+      "SELECT id, holder, lease_until, bead FROM journals WHERE status = 'open' ORDER BY id",
+    );
     const renewLease = db.prepare("UPDATE journals SET lease_until = ? WHERE id = ?");
     const closeJournal = db.prepare("UPDATE journals SET status = 'closed', close_result = ? WHERE id = ?");
     const getHead = db.prepare("SELECT COALESCE(MAX(seq), 0) AS head FROM entries WHERE journal = ?");
@@ -383,6 +388,36 @@ export function openReferenceHost(
           }
           insertJournal.run(req.journal, JSON.stringify(req));
         }, { durable: true });
+      },
+
+      async ready({ worker, filter, waitMs }) {
+        const deadline = performance.now() + (waitMs ?? 0);
+        while (true) {
+          const at = now();
+          const rows = listOpen.all() as unknown as {
+            id: string;
+            holder: string | null;
+            lease_until: number | null;
+            bead: string;
+          }[];
+          const beads: ReadyBead[] = [];
+          for (const row of rows) {
+            if (filter?.prefix !== undefined && !row.id.startsWith(filter.prefix)) continue;
+            const { type } = JSON.parse(row.bead) as CreateBeadRequest;
+            if (filter?.types !== undefined && (type === undefined || !filter.types.includes(type))) continue;
+            const live = row.holder !== null && row.lease_until !== null && row.lease_until > at;
+            if (live && row.holder !== worker) continue;
+            beads.push({
+              journal: row.id,
+              ...(type === undefined ? {} : { type }),
+              held: live,
+              ...(live ? { leaseUntil: row.lease_until! } : {}),
+            });
+          }
+          const remaining = deadline - performance.now();
+          if (beads.length > 0 || remaining <= 0) return { beads };
+          await delay(Math.min(25, remaining));
+        }
       },
 
       async claim({ journal, worker, ttlMs }) {

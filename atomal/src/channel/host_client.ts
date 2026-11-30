@@ -96,6 +96,7 @@ export function connectHost(
     async snapshot(req) {
       await snapshot(req);
     },
+    ready: method("ready"),
     claim: method("claim"),
     heartbeat: method("heartbeat"),
     async close(req) {

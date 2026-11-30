@@ -16,6 +16,7 @@ const rendererMethods = {
   append: true,
   fold: true,
   snapshot: true,
+  ready: false,
   claim: false,
   heartbeat: false,
   close: false,
