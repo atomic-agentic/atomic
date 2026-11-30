@@ -1905,7 +1905,10 @@ fn a_confined_script_writes_only_scratch_and_is_denied_its_state() {
         std::slice::from_ref(&other),
     )
     .expect("command");
-    assert_eq!(confined.writable, [fixture.declaration.scratch.clone()]);
+    assert_eq!(
+        confined.writable,
+        std::slice::from_ref(&fixture.declaration.scratch)
+    );
     assert_eq!(confined.denied, [other, fixture.declaration.state.clone()]);
     assert!(confined.network.is_empty());
     assert_eq!(confined.cwd, fixture.declaration.project);
