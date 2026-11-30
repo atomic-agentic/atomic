@@ -1,0 +1,1 @@
+scratch-earlier-attempts-removed|crates/atomic-exec/src/workspace.rs|        let aside = set_aside(scratch_root, &step, &open);|        let aside: Vec<PathBuf> = Vec::new(); // CONTROL_OFF|-p atomic-agentic-exec --lib -- tests::opening_an_attempt_removes_only_what_no_open_attempt_of_its_step_holds

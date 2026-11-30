@@ -114,6 +114,10 @@ const PARKING: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a stopping process gives running work to reach a checkpoint.
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
+/// How long each of Codex's app-servers this process hosts has to stop, its
+/// steps already done, before the process exits without waiting for it.
+const APP_SERVER_STOP: Duration = Duration::from_secs(5);
+
 /// How long bare `atomic` waits for the project's app-server to answer.
 const ATTACH_PATIENCE: Duration = Duration::from_secs(5);
 
@@ -1138,6 +1142,24 @@ async fn stop(signals: &mut Signals, who: &str, exit: Exit) -> ! {
             "{who}: settled {interrupted} model call(s) or command(s) that had not finished"
         );
     }
+    // The app-servers this process hosts stop now, their steps done, with
+    // every task they started, and their sockets and links go with them: a
+    // client attached to one is told it closed, and none is left to find a
+    // socket nothing answers at.
+    // `scripts/controls/serve-stops-app-server.row` switches this off.
+    let late = tokio::select! {
+        late = atomic_core::codex::stop_app_servers(APP_SERVER_STOP) => late,
+        again = signals.next() => {
+            atomic_core::log_line!("{who}: {again}: stopping now, without stopping Codex's app-server");
+            0
+        }
+    };
+    if late > 0 {
+        atomic_core::log_line!(
+            "{who}: {late} Codex app-server(s) did not stop within {} seconds",
+            APP_SERVER_STOP.as_secs()
+        );
+    }
     // Spans still open end and are sent; a collector that does not answer
     // holds this up until another signal or the flush's deadline, whichever
     // is first.
@@ -1150,9 +1172,20 @@ async fn stop(signals: &mut Signals, who: &str, exit: Exit) -> ! {
     }
     // Once more, for what started since, such as a model turn's command.
     atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("{who}: {what}"));
-    // Its socket goes with it: exiting drops nothing.
+    // Its socket goes with it: exiting drops nothing. Calls sent to it are
+    // answered first, unless another signal says to stop now.
     #[cfg(target_os = "linux")]
-    crate::admin::stop();
+    if forced.is_some() {
+        crate::admin::stop_now();
+    } else {
+        tokio::select! {
+            () = crate::admin::stop() => {}
+            again = signals.next() => {
+                atomic_core::log_line!("{who}: {again}: stopping now, without answering atomic-admin");
+                crate::admin::stop_now();
+            }
+        }
+    }
     // Exit here, not by returning: the runtime would wait for the blocked
     // threads of the stopped commands, which never return.
     std::process::exit(match exit {

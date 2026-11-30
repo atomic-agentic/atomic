@@ -228,8 +228,8 @@ machine with no OS keyring, such as a headless server or a container, atomic
 refuses with an error rather than store the secret elsewhere; to keep it in a
 directory readable by you only (`$ATOMIC_HOME/credentials`, or
 `~/.config/atomic/credentials`), opt in with `ATOMIC_CREDENTIAL_STORE=file`.
-Credentialed decisions are available on Linux only for now (see
-[availability](availability.md)).
+Credentialed decisions are available on Linux and macOS (see
+[availability](availability.md)); on macOS the keyring is the login keychain.
 
 While a process runs the project's work, `atomic gates approve`, `reject` and
 `answer` send the decision, with your credential, to the `atomic-admin`
@@ -238,6 +238,15 @@ and that process records it and wakes the run. The credential goes only to
 the process holding the project's execution lock; with no such process, or
 if the connection fails before the decision is sent, they decide in their
 own. Either way it is the same decision, under the same `--command-id`.
+A process that stops, because its last run finished or it was signalled
+once, still answers every decision sent to it on a connection it holds: it
+takes no new connection, serves the open ones while decisions keep coming,
+for at most three seconds, then answers one still being carried out that
+whether it was recorded is not known (read the gate before deciding again),
+and one sent after that, for up to two seconds more, that nothing was done.
+With no connection open it stops at once; a second signal stops it at once
+too, answering nothing more. `atomic gates` reads your credential before it
+connects, so a decision is sent as soon as it has a connection.
 
 From Codex's terminal client, in the session opened in the project, type
 `!atomic gates approve <gate-id>`: a `!` command runs as you, outside the
@@ -437,7 +446,10 @@ A stock Codex terminal client, or `codex exec --remote`, attached there lists
 the atoms' threads under `<step> · <run id>`, reads and follows their
 transcripts, and answers their approvals. Whoever takes the execution lock
 removes the link the previous holder left, and the link names that holder's
-server only while it runs. Another process that runs atoms without the lock,
+server only while it runs. A holder that stops on a signal, or as bare
+`atomic`'s client closes, removes the link, its server's socket and that
+server's own link as it stops, as described for the stop signals below; one that is killed
+leaves them, and the next holder removes the link. Another process that runs atoms without the lock,
 such as `atomic eval`, keeps its server under its own name,
 `app-server-<pid>-<n>.sock`, beside it.
 
@@ -542,7 +554,17 @@ it also prints a link that opens it, `http://127.0.0.1:7357/open/<token>` (see
 answers the project's records in the CLI's JSON. In **v0.3** its Decisions
 screen (`/decisions/`, `/decisions/history/`), its Overview (`/`) and its Runs
 screen (`/runs/`, and one run at `/runs/?run=<id>`, with its executions, its
-steps with what each step's calls used, its gates and its recorded turns)
+steps with what each step's calls used, its gates and its recorded turns) and
+its Timeline (`/timeline/?run=<id>`: the run's span, each step's and each
+turn's from its recorded start to its finish, each execution's start, and the
+steps a recovered execution reused from checkpoints, each drawn once, where
+the execution that ran it ran it; no link to a trace backend yet), its Work
+graph (`/graph/`: the items ready to claim, a search, and one item at
+`/graph/?item=<id>` with its body, acceptance criteria, its checks (its close
+policy and structured criteria), blockers, edges, handoffs and notes, and who
+holds its lease) and its Goals (`/goals/`, one goal
+at `/goals/?goal=<name>` with its limits left this period, its measure and
+last sample, its wakes, its work items and its feedback)
 show the project's own records; the Decisions screen its gates,
 questions and parked runs, read from that API in the tab that opened a link:
 for each gate its proposal digest, evidence digests, approvers, tier, deadline
@@ -683,6 +705,8 @@ in the JSON the matching `--json` command prints, made by the same code:
 | `/api/v0/parks` | `atomic parks list --json` |
 | `/api/v0/graph/ready`, `?limit=<n>` | `atomic graph ready --json`, `--limit <n>` |
 | `/api/v0/graph/items/<id>` | `atomic graph show <id> --json` |
+| `/api/v0/graph/items/<id>/criteria` | `atomic graph criteria show <id> --json` |
+| `/api/v0/graph/items/<id>/policy` | `atomic graph policy show <id> --json` |
 | `/api/v0/graph/search?q=<phrase>`, `&status=<status>`, `&limit=<n>` | `atomic graph search <phrase> --json`, `--status`, `--limit` |
 | `/api/v0/goals` | `atomic goals list --json` |
 | `/api/v0/goals/<name>` | `atomic goals show <name> --json` |
@@ -905,7 +929,11 @@ included, though not when atomic itself panics. A process that left atomic's
 descendants, as one that daemonizes outside its sandbox's process namespace
 does, is not found. Elsewhere than Linux, atomic kills each command's process
 group and exits without waiting, so a process that left the group may outlive
-it and its lock. Then it exits: `atomic serve` with status 1, `atomic run` and
+it and its lock. Before it exits, it stops the Codex app-servers it hosts (see
+[attach a Codex client](#attach-a-codex-client)), each with every task it
+started, giving each five seconds, and removes their sockets and the links to
+them, the project's `app-server.sock` among them; a client attached to one is
+disconnected, and a second signal exits without waiting for them. Then it exits: `atomic serve` with status 1, `atomic run` and
 `atomic runs resume` with status 130, leaving the run for `atomic runs resume`. Unfinished work stays recorded for the
 next `serve` or `runs resume`, and an interrupted command runs again only if it
 declares `effects.external` as `read-only` or `idempotent`; any other is parked
