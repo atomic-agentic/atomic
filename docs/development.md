@@ -574,6 +574,7 @@ scripts/dev.sh scripts/acceptance.py m42a # lists no Postgres or sandbox tests
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m12
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m39a
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m45
+ATOMIC_DEV_SANDBOX=on scripts/dev.sh scripts/acceptance.py m49a
 ```
 
 Each clause is written as the milestones state it, and a clause of several
