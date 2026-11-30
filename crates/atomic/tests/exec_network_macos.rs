@@ -64,13 +64,13 @@ def bridge_v6():
     s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
     s.settimeout(10)
     s.connect(('::1', port))
-    s.sendall(('GET http://' + allowed + '/ HTTP/1.1\r\nHost: x\r\n\r\n').encode())
     # The listener closes the connection with the request unread, which
-    # macOS answers with a reset: no byte back, a reset or an empty read, is
-    # nothing passed.
+    # macOS answers with a reset, before or after the request is sent: no
+    # byte back, a reset or an empty read, is nothing passed.
     try:
+        s.sendall(('GET http://' + allowed + '/ HTTP/1.1\r\nHost: x\r\n\r\n').encode())
         got = s.recv(4096)
-    except ConnectionResetError:
+    except (ConnectionResetError, BrokenPipeError):
         got = b''
     return 'nothing' if got == b'' else 'got ' + got.decode(errors='replace')
 def https():
