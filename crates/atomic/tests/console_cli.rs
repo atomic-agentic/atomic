@@ -2766,6 +2766,62 @@ fn the_console_finds_a_closed_item_by_its_handoff_and_its_state_filter_hides_it(
     drop(lock);
 }
 
+// Its fixture enrolls an operator, whose credential store only Linux opens.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_console_finds_a_closed_item_by_id_or_description_only_in_its_state() {
+    let dir = scratch("api-search-state");
+    let project = dir.join("project");
+    api_fixture(&dir, &project);
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(private_dir(&dir, &project).join("runtime.lock"))
+        .expect("the lock file");
+    lock.try_lock().expect("the execution lock");
+    let mut bare = Running::on_a_terminal(as_operator(command(&dir, &project, &[])));
+    let addr = bare.console("serving the console only, without executing runs, at http://");
+    let (_, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &link);
+
+    // The closed item by its exact id, whose excerpt is its description, and
+    // by a phrase only its description says, whose excerpt is the matching
+    // text with nothing added.
+    let hit = serde_json::json!({
+        "id": "bd-done",
+        "title": "Finished <b>work</b>",
+        "status": "closed",
+        "excerpt": "Closed body",
+    });
+    for (asked, args) in [
+        ("q=bd-done", vec!["graph", "search", "bd-done"]),
+        ("q=Closed+body", vec!["graph", "search", "Closed body"]),
+    ] {
+        for state in ["", "&status=closed"] {
+            let path = format!("/api/v0/graph/search?{asked}{state}");
+            let (status, _, found) = api_get(&browser, &path);
+            assert_eq!(status, 200, "{path}: {found}");
+            assert_eq!(found, serde_json::json!({"results": [hit]}), "{path}");
+        }
+        let (ok, printed) = cli_json(&dir, &project, &args);
+        assert!(ok, "{printed}");
+        assert_eq!(printed, serde_json::json!({"results": [hit]}), "{args:?}");
+        // Open only, neither finds it, in the console or the CLI.
+        let path = format!("/api/v0/graph/search?{asked}&status=open");
+        let (status, _, open) = api_get(&browser, &path);
+        assert_eq!(status, 200, "{path}: {open}");
+        assert_eq!(open, serde_json::json!({"results": []}), "{path}");
+        let mut args = args.clone();
+        args.extend(["--status", "open"]);
+        let (ok, printed) = cli_json(&dir, &project, &args);
+        assert!(ok, "{printed}");
+        assert_eq!(printed, open, "{args:?}");
+    }
+    bare.stop();
+    drop(lock);
+}
+
 /// `atomic serve` on a terminal with its console at a free port, and a
 /// browser holding the session its link opened.
 #[cfg(unix)]
