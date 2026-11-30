@@ -1351,6 +1351,10 @@ fn os_from_bytes(bytes: Vec<u8>) -> std::ffi::OsString {
     }
 }
 
+// Git treats these bytes as whitespace when reading configuration. Other
+// whitespace characters can be part of an unquoted filename.
+const GIT_CONFIG_WHITESPACE: &[char] = &[' ', '\t', '\r'];
+
 /// The path an include's `path =` gives, read exactly or refused: a value
 /// quoted whole (`"..."`, with nothing after it but a comment), or one not
 /// quoted at all, which ends at a comment. A quote inside the value, or a
@@ -1360,14 +1364,18 @@ fn include_path(value: &str) -> Result<&str, String> {
     match value.strip_prefix('"') {
         Some(quoted) => {
             let (path, after) = quoted.split_once('"').ok_or_else(unread)?;
-            let after = after.trim_start();
+            let after = after.trim_start_matches(GIT_CONFIG_WHITESPACE);
             if !(after.is_empty() || after.starts_with('#') || after.starts_with(';')) {
                 return Err(unread());
             }
             Ok(path)
         }
         None => {
-            let path = value.split(['#', ';']).next().unwrap_or("").trim();
+            let path = value
+                .split(['#', ';'])
+                .next()
+                .unwrap_or("")
+                .trim_matches(GIT_CONFIG_WHITESPACE);
             if path.contains('"') {
                 return Err(unread());
             }
@@ -1436,20 +1444,20 @@ fn git_include_files(configs: &[PathBuf], homes: &[PathBuf]) -> Result<Vec<PathB
                 return Err(refused("it holds a byte-order mark".into()));
             }
             let written = line;
-            let mut line = line.trim();
+            let mut line = line.trim_matches(GIT_CONFIG_WHITESPACE);
             if let Some(header) = line.strip_prefix('[') {
                 let Some((section, rest)) = git_section_parts(header) else {
                     return Err(refused("a section header has no closing `]`".into()));
                 };
                 let name: String = section
-                    .trim_start()
+                    .trim_start_matches(GIT_CONFIG_WHITESPACE)
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
                     .collect::<String>()
                     .to_ascii_lowercase();
                 including = name == "include" || name == "includeif";
                 // What follows the header on its line is a key of its own.
-                line = rest.trim();
+                line = rest.trim_matches(GIT_CONFIG_WHITESPACE);
                 if line.is_empty() {
                     continue;
                 }
@@ -1468,10 +1476,13 @@ fn git_include_files(configs: &[PathBuf], homes: &[PathBuf]) -> Result<Vec<PathB
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            if !key.trim().eq_ignore_ascii_case("path") {
+            if !key
+                .trim_matches(GIT_CONFIG_WHITESPACE)
+                .eq_ignore_ascii_case("path")
+            {
                 continue;
             }
-            let value = include_path(value.trim()).map_err(refused)?;
+            let value = include_path(value.trim_matches(GIT_CONFIG_WHITESPACE)).map_err(refused)?;
             if value.is_empty() {
                 continue;
             }
@@ -7703,6 +7714,13 @@ mod tests {
             r#"[includeIf "onbranch:release-[ab]"] path = local-settings"#,
         )
         .expect("local configuration");
+        for (i, suffix) in ['\u{00a0}', '\u{000b}', '\u{000c}'].into_iter().enumerate() {
+            let config = root.join(format!("whitespace-{i}"));
+            std::fs::write(&config, format!("[include] path = settings{suffix}\n"))
+                .expect("write configuration");
+            let found = git_include_files(&[config], &[]).expect("filename preserved");
+            assert_eq!(found, [root.join(format!("settings{suffix}"))]);
+        }
         let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
         let secrets = home_secrets(&env, None).expect("homes");
         // The global ignores and attributes are not git configuration:
