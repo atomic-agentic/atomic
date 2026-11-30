@@ -69,7 +69,7 @@ pub fn for_project(state: &ProjectState, model: Option<&str>) -> anyhow::Result<
 
 /// Where the person's session works: the directory atomic was started in,
 /// when it is in the project, else the project's root.
-fn session_dir(state: &ProjectState) -> PathBuf {
+pub fn session_dir(state: &ProjectState) -> PathBuf {
     let root = state.root();
     match std::env::current_dir().and_then(std::fs::canonicalize) {
         Ok(cwd) if cwd.starts_with(root) => cwd,

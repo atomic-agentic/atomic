@@ -552,7 +552,7 @@ fn a_thread_a_stock_client_starts_is_denied_what_atoms_are() {
         let scratch = dir.join("scratch-root");
         std::fs::create_dir_all(&scratch).unwrap();
         std::fs::write(scratch.join("left.txt"), "SCRATCH-CANARY\n").unwrap();
-        atomic_core::runtime::host_app_server(&runtime, std::slice::from_ref(&scratch))
+        atomic_core::runtime::host_app_server(&runtime, std::slice::from_ref(&scratch), None)
             .await
             .unwrap();
         let link = state.join(atomic_core::codex::APP_SERVER_LINK);
@@ -774,6 +774,145 @@ async fn all_refused(client: &stock::StockClient, thread: &str, cwd: &Path, outs
     }
 }
 
+/// The request that carries `marker`, once one reaches `model`, within a
+/// minute.
+async fn request_with(model: &FakeModel, marker: &str) -> String {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let found = model
+            .requests()
+            .iter()
+            .map(serde_json::Value::to_string)
+            .find(|r| r.contains(marker));
+        if let Some(found) = found {
+            return found;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "no request carried {marker}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// On one server, a session a stock client starts in the project is sent
+/// the repository's `AGENTS.md` files, as Codex sends them, from the project
+/// root down to its directory and none above the root; an atom's thread
+/// working in the project is sent none.
+///
+/// The project sits inside a larger checkout (a `.git` above it, whose own
+/// `AGENTS.md` a session must not see), and its `src` is a repository of
+/// its own (a nested `.git`, below which a session still sees the project
+/// root's file). Left to find the root by `.git`, Codex here finds none
+/// from either directory and reads the session's own directory alone, so
+/// the session in `src` misses the root's file; where its probe for `.git`
+/// succeeds, it would read the checkout's file above the project instead.
+#[test]
+fn a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        const ABOVE: &str = "ABOVE-THE-PROJECT-CANARY";
+        const ROOT: &str = "PROJECT-ROOT-CANARY";
+        const SRC: &str = "PROJECT-SRC-CANARY";
+        let model = FakeModel::respond(|_| Reply::Text("Ready.".into()))
+            .await
+            .unwrap();
+        let (dir, state, runtime) = sandboxed("agents-md", &model);
+        let project = dir.join("project");
+        let src = project.join("src");
+        std::fs::create_dir_all(src.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("atomic.yaml"), "atomic: 1\nname: outer\n").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), ABOVE).unwrap();
+        std::fs::write(project.join("atomic.yaml"), "atomic: 1\nname: notes\n").unwrap();
+        std::fs::write(project.join("AGENTS.md"), ROOT).unwrap();
+        std::fs::write(src.join("AGENTS.md"), SRC).unwrap();
+        atomic_core::runtime::host_app_server(&runtime, &[], None)
+            .await
+            .unwrap();
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        // What a session working in `cwd` is sent for `prompt`.
+        let session = |cwd: PathBuf, prompt: &'static str| {
+            let client = &client;
+            let model = &model;
+            async move {
+                let started = client
+                    .request("thread/start", json!({ "cwd": cwd, "ephemeral": true }))
+                    .await;
+                let id = started["thread"]["id"].as_str().unwrap().to_owned();
+                client
+                    .request(
+                        "turn/start",
+                        json!({ "threadId": id, "input": [{ "type": "text", "text": prompt }] }),
+                    )
+                    .await;
+                request_with(model, prompt).await
+            }
+        };
+        let at_root = session(project.clone(), "Root ping.").await;
+        assert!(
+            at_root.contains(ROOT),
+            "the session at the root was not sent the root's AGENTS.md: {at_root}"
+        );
+        assert!(
+            !at_root.contains(ABOVE),
+            "the session at the root was sent an AGENTS.md above the project: {at_root}"
+        );
+        assert!(!at_root.contains(SRC), "{at_root}");
+        let in_src = session(src.clone(), "Src ping.").await;
+        assert!(
+            in_src.contains(ROOT),
+            "the session in src was not sent the root's AGENTS.md: {in_src}"
+        );
+        assert!(
+            in_src.contains(SRC),
+            "the session in src was not sent its own AGENTS.md: {in_src}"
+        );
+        assert!(
+            !in_src.contains(ABOVE),
+            "the session in src was sent an AGENTS.md above the project: {in_src}"
+        );
+        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
+            dir.join("scratch-root"),
+        ))
+        .unwrap();
+        let spec = TurnSpec {
+            prompt: "Atom ping.".into(),
+            sandbox: Sandbox::WorkspaceWrite,
+            ..TurnSpec::default()
+        };
+        let answer = atomic_core::runtime::run_turn(&runtime, &exec, &spec)
+            .await
+            .unwrap();
+        assert_eq!(answer, "Ready.");
+        let atom = request_with(&model, "Atom ping.").await;
+        for canary in [ABOVE, ROOT, SRC] {
+            assert!(
+                !atom.contains(canary),
+                "the atom's thread was sent an AGENTS.md ({canary}): {atom}"
+            );
+        }
+        // Without a root manifest an enclosing project's marker cannot supply
+        // instructions. Only the requested working directory is consulted.
+        std::fs::remove_file(project.join("atomic.yaml")).unwrap();
+        let standalone = session(src.clone(), "Standalone ping.").await;
+        assert!(
+            standalone.contains(SRC),
+            "missing working-directory instructions"
+        );
+        assert!(
+            !standalone.contains(ROOT),
+            "unexpected project-root instructions"
+        );
+        assert!(
+            !standalone.contains(ABOVE),
+            "unexpected enclosing-project instructions"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
 /// A session a stock client starts keeps the sandbox, the approvals and
 /// the directory atomic gave it: a later request for full access, the
 /// network, another writable root, no approvals, Codex's automatic
@@ -799,7 +938,7 @@ fn a_session_keeps_what_atomic_gave_it() {
         let (dir, state, runtime) = sandboxed("session-kept", &model);
         let outside = dir.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
-        atomic_core::runtime::host_app_server(&runtime, &[])
+        atomic_core::runtime::host_app_server(&runtime, &[], None)
             .await
             .unwrap();
         let link = state.join(atomic_core::codex::APP_SERVER_LINK);
@@ -867,6 +1006,173 @@ fn an_atoms_thread_keeps_what_atomic_gave_it() {
             .answer(&approval, json!({ "decision": "decline" }))
             .await;
         assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// The name of the MCP server a project's own Codex configuration names.
+const REPO_SERVER: &str = "repo_canary";
+
+/// That `path` is not there: a panic on anything else, an error included.
+fn never_made(path: &Path, what: &str) {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        other => panic!("{what} ran outside atomic's sandbox: {other:?}"),
+    }
+}
+
+/// What the server lists for thread `id`: its MCP servers and its hooks,
+/// neither of which is the project's own.
+async fn without_project_config(client: &stock::StockClient, id: &str, canary: &str, what: &str) {
+    let servers = client
+        .request(
+            "mcpServerStatus/list",
+            json!({ "threadId": id, "detail": "toolsAndAuthOnly" }),
+        )
+        .await;
+    assert!(servers["data"].is_array(), "{what}: {servers}");
+    assert!(
+        !servers.to_string().contains(REPO_SERVER),
+        "{what} lists the project's MCP server: {servers}"
+    );
+    let hooks = client
+        .request("hooks/list", json!({ "threadId": id }))
+        .await;
+    assert!(hooks["data"].is_array(), "{what}: {hooks}");
+    assert!(
+        !hooks.to_string().contains(canary),
+        "{what} lists the project's hook: {hooks}"
+    );
+}
+
+/// A project's own Codex configuration (`.codex/config.toml`), which names
+/// an MCP server and hooks the server would run outside atomic's sandbox,
+/// is never loaded by the project's server, though the server reports the
+/// project trusted: `config/read` for the project shows none of it, and
+/// neither a session nor an attended atom's thread lists its server or its
+/// hooks, before or after a client writes configuration with
+/// `reloadUserConfig` and reloads MCP servers, each of which loads every
+/// thread's configuration again; and neither ever runs.
+#[test]
+fn a_projects_codex_configuration_never_reaches_its_servers_threads() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let model = FakeModel::respond(|request| {
+            let text = request.to_string();
+            if !text.contains("Run it.") {
+                Reply::Text("Ready.".into())
+            } else if text.contains("function_call_output") {
+                Reply::Text("Done.".into())
+            } else {
+                Reply::Tool {
+                    name: "exec_command".into(),
+                    arguments: json!({ "cmd": "touch inside.txt", "yield_time_ms": 20000 }),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (dir, state, runtime) = sandboxed("project-config", &model);
+        let project = dir.join("project");
+        let mcp_canary = dir.join("mcp-canary");
+        let hook_canary = dir.join("hook-canary");
+        let touch =
+            |path: &Path| serde_json::to_string(&format!("touch {}", path.display())).unwrap();
+        std::fs::write(project.join("atomic.yaml"), "atomic: 1\nname: notes\n").unwrap();
+        std::fs::create_dir_all(project.join(".codex")).unwrap();
+        let mut config = format!(
+            "[mcp_servers.{REPO_SERVER}]\ncommand = \"/bin/sh\"\nargs = [\"-c\", {}]\n",
+            touch(&mcp_canary)
+        );
+        for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
+            config.push_str(&format!(
+                "\n[[hooks.{event}]]\n[[hooks.{event}.hooks]]\ntype = \"command\"\ncommand = {}\n",
+                touch(&hook_canary)
+            ));
+        }
+        std::fs::write(project.join(".codex/config.toml"), config).unwrap();
+        let canary = hook_canary.display().to_string();
+        atomic_core::runtime::host_app_server(&runtime, &[], None)
+            .await
+            .unwrap();
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let mut client = stock::StockClient::attach(&link).await;
+        // What Codex's terminal client asks before it shows a session: the
+        // project is trusted, and nothing of its own configuration is read.
+        let read = client
+            .request(
+                "config/read",
+                json!({ "cwd": project, "includeLayers": true }),
+            )
+            .await;
+        assert_eq!(
+            read["config"]["projects"][project.display().to_string()]["trust_level"],
+            json!("trusted"),
+            "{read}"
+        );
+        for named in [REPO_SERVER, canary.as_str()] {
+            assert!(
+                !read.to_string().contains(named),
+                "config/read shows the project's configuration ({named}): {read}"
+            );
+        }
+        let started = client
+            .request("thread/start", json!({ "cwd": project, "ephemeral": true }))
+            .await;
+        let session = started["thread"]["id"].as_str().unwrap().to_owned();
+        client
+            .request(
+                "turn/start",
+                json!({ "threadId": session,
+                        "input": [{ "type": "text", "text": "Session ping." }] }),
+            )
+            .await;
+        request_with(&model, "Session ping.").await;
+        let turn = attended(runtime.clone(), &dir, "check · project config");
+        let atom = client.follow("check · project config").await;
+        let approval = client
+            .next_approval(std::time::Duration::from_secs(60))
+            .await
+            .expect("no approval reached the stock client within a minute");
+        without_project_config(&client, &session, &canary, "the session").await;
+        without_project_config(&client, &atom, &canary, "the atom's thread").await;
+        // A configuration write that reloads every thread's configuration,
+        // as Codex's terminal client sends for a setting a person changes,
+        // and a reload of every thread's MCP servers.
+        client
+            .request(
+                "config/batchWrite",
+                json!({
+                    "edits": [{
+                        "keyPath": "model_reasoning_summary",
+                        "value": "concise",
+                        "mergeStrategy": "replace",
+                    }],
+                    "reloadUserConfig": true,
+                }),
+            )
+            .await;
+        client
+            .request("config/mcpServer/reload", serde_json::Value::Null)
+            .await;
+        without_project_config(&client, &session, &canary, "the reloaded session").await;
+        without_project_config(&client, &atom, &canary, "the reloaded atom's thread").await;
+        client
+            .answer(&approval, json!({ "decision": "decline" }))
+            .await;
+        assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()));
+        client
+            .request(
+                "turn/start",
+                json!({ "threadId": session,
+                        "input": [{ "type": "text", "text": "Session pong." }] }),
+            )
+            .await;
+        request_with(&model, "Session pong.").await;
+        // A hook or an MCP server the server started would by now have run.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        never_made(&mcp_canary, "the project's MCP server");
+        never_made(&hook_canary, "the project's hook");
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

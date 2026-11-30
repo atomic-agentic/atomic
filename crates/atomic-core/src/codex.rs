@@ -5549,6 +5549,7 @@ pub async fn host_app_server(
     guard: &StateGuard,
     project: &Path,
     denied: &[PathBuf],
+    client_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
     if endpoint.sign_in.is_some() {
         crate::signin::protected()?;
@@ -5565,6 +5566,7 @@ pub async fn host_app_server(
         project: Some(project),
         denied,
         windows_sockets_in: windows_sockets_in(guard, codex_home),
+        client_dir,
     })
     .await
     .map(drop)
@@ -5812,6 +5814,7 @@ where
         project: None,
         denied: &spec.denied,
         windows_sockets_in: windows_sockets_in(guard, codex_home),
+        client_dir: None,
     })
     .await?;
     if endpoint.sign_in.is_some() && hosted.auth().auth().await.is_none() {
@@ -5995,22 +5998,7 @@ where
     }
 }
 
-/// Codex finds repository instructions on its own: it walks up from a
-/// thread's working directory to the project root and, in each directory on
-/// the way, reads the first file it finds named `AGENTS.override.md` or
-/// `AGENTS.md` (a configured fallback name next, and atomic configures
-/// none), sending their text to the model as user instructions. An
-/// atom's inputs are what its file declares, so no thread atomic starts gets
-/// any of that text: a checkout's or worktree's instruction files are
-/// untrusted input that nothing has pinned or recorded the provenance of. At
-/// the pinned rev Codex stops discovery on either of the two values below
-/// (`core/src/agents_md.rs`), so both are set: a zero-byte project-doc budget,
-/// and the project explicitly untrusted. Repository skills and the Codex
-/// home's own instruction file come to Codex by other routes and are switched
-/// off there: `new_config` sets `Feature::SkipHostSkillDiscovery`, which acts
-/// on the answer in [`ATOMIC_NEEDS_HOST_SKILLS`], and [`NoHostInstructions`]
-/// replaces Codex's host provider. With nothing read, a step's repair and
-/// resume turns see the same instructions as its first.
+/// The `skills` table that turns off the skills bundled with Codex.
 fn no_bundled_skills() -> codex_config::TomlValue {
     use codex_config::TomlValue;
     let table = |key: &str, value: TomlValue| {
@@ -6023,6 +6011,22 @@ fn no_bundled_skills() -> codex_config::TomlValue {
     table("bundled", table("enabled", TomlValue::Boolean(false)))
 }
 
+/// Codex finds repository instructions on its own: it walks up from a
+/// thread's working directory to the project root and, in each directory on
+/// the way, reads the first file it finds named `AGENTS.override.md` or
+/// `AGENTS.md` (a configured fallback name next, and atomic configures
+/// none), sending their text to the model as user instructions. An
+/// atom's inputs are what its file declares, so no atom's thread gets
+/// any of that text: a checkout's or worktree's instruction files are
+/// untrusted input that nothing has pinned or recorded the provenance of. At
+/// the pinned rev Codex stops discovery on either of the two values below
+/// (`core/src/agents_md.rs`), so both are set: a zero-byte project-doc budget,
+/// and the project explicitly untrusted. Repository skills and the Codex
+/// home's own instruction file come to Codex by other routes and are switched
+/// off there: `new_config` sets `Feature::SkipHostSkillDiscovery`, which acts
+/// on the answer in [`ATOMIC_NEEDS_HOST_SKILLS`], and [`NoHostInstructions`]
+/// replaces Codex's host provider. With nothing read, a step's repair and
+/// resume turns see the same instructions as its first.
 fn no_repository_instructions() -> (usize, Option<TrustLevel>) {
     (0, Some(TrustLevel::Untrusted))
 }

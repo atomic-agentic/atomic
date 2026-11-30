@@ -1,0 +1,1 @@
+session-instructions-bounded|crates/atomic-core/src/codex/app_server.rs|    let markers = session_root_markers(&plan.project);|    let markers = vec![".git".to_owned()]; // CONTROL_OFF: Codex's own marker, which finds a root without bound|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not

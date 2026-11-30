@@ -87,7 +87,14 @@ runtime down once its steps have stopped, which ends every task the server
 started, and removes the server's socket and the links to it. The server stops
 too when the runtime that started it ends. Atom threads carry the session source of
 Codex's terminal client, so its resume list shows them; Codex's memories and
-the skills bundled with Codex are off for them.
+the skills bundled with Codex are off for them. A thread another client starts
+without atomic's key, a person's session, atomic configures too, with the
+sandbox and denials of an atom's thread; it reads the repository's `AGENTS.md`
+files as Codex does, from the project root down and none above it, but the
+server's extensions and instructions provider are
+atom threads', so it has no skills, no instructions from a Codex home and none
+of Codex's usual extensions. Giving it those needs the server to answer per
+thread, a change to Codex itself.
 
 Hosting the app-server gives atomic what Codex's terminal client already relies
 on:

@@ -323,8 +323,31 @@ atomic as an atom's thread is, each time one starts: workspace-write in the
 project, no network, approvals asked of the person, and everything atoms'
 commands are denied denied (private state, credential places, scratch
 directories, the Codex home's files); such threads are refused on Windows and
-on a server an atom's turn started. `thread/fork`, and `thread/resume` of a
-thread that is not running, are refused there. Codex's client fetches an
+on a server an atom's turn started. The server reports the project's root
+trusted, and the directory below it that bare `atomic` opens its client in,
+so Codex's client asks no one whether to trust them; a stock `codex --remote`
+client started anywhere else in the project asks. That trust enables nothing:
+the server never loads a project's own Codex configuration (`.codex/`, with
+its MCP servers, hooks and command rules), for a thread or for `config/read`,
+nor when a client's configuration write or MCP reload loads its threads'
+configuration again. Unlike an atom's thread,
+such a session reads the repository's own instruction files as Codex does,
+within the project: in each directory from the project root down to its
+working directory, the first of `AGENTS.override.md` and `AGENTS.md` it holds, and
+none above the project root, whatever repository the project sits in. A
+directory on the way with an entry named `atomic.yaml` or `.atomic/atomic.yaml`
+starts the walk there. If atomic cannot find a regular manifest at the project
+root without following links, the session reads only its working directory's file. It still
+gets no skills (neither a repository's `.agents/skills` nor those bundled with
+Codex), no global instructions from a Codex home, none of the extensions
+Codex's own app-server installs (its skills catalog, goals, history notes, git
+attribution, automatic reviewer, memories, MCP plugins, web search and image
+generation among them), since the server's extensions are atom threads', and
+none of the Codex features atomic turns off for every thread: subagents,
+ChatGPT apps and connectors, plugins and tool suggestions, image generation,
+browser and computer use, realtime and in-app surfaces, remote control, web
+search and memories. `thread/fork`, and `thread/resume` of a
+thread that is not running, are refused by atomic's hosted app-server. Codex's client fetches an
 announcement as it starts. It would also ask the model for each session's
 title and for recaps of it; atomic's server refuses the hidden threads it
 starts for those, so neither model call is made. The server stops when its

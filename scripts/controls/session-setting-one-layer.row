@@ -1,0 +1,1 @@
+session-setting-one-layer|crates/atomic-core/src/codex/app_server.rs|    let [layer] = layers.as_slice() else {|    let Some(layer) = layers.first() else { // CONTROL_OFF: a configuration of another shape is added to|-p atomic-agentic-core --lib --features fake-model -- codex::app_server::tests::a_session_setting_goes_into_the_one_session_layer

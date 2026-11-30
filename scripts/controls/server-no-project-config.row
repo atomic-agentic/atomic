@@ -1,0 +1,1 @@
+server-no-project-config|crates/atomic-core/src/codex/app_server.rs|        ignore_project_config: true,|        ignore_project_config: false, // CONTROL_OFF: the server loads a trusted project's .codex configuration|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_projects_codex_configuration_never_reaches_its_servers_threads

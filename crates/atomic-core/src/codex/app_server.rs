@@ -472,6 +472,9 @@ pub(super) struct SessionPlan {
     denied: Vec<PathBuf>,
     /// Each session's own temporary directory, kept while the server runs.
     temps: Mutex<Vec<TurnTemp>>,
+    /// The directory below the project's root that bare `atomic` opens Codex's
+    /// terminal client in, reported trusted as the root is.
+    client_dir: Option<PathBuf>,
 }
 
 /// How a thread another client starts is configured.
@@ -511,7 +514,97 @@ fn sessions(plan: &ServerPlan<'_>) -> Sessions {
         project: project.to_owned(),
         denied: plan.denied.to_vec(),
         temps: Mutex::new(Vec::new()),
+        client_dir: plan
+            .client_dir
+            .and_then(|dir| client_dir_inside(project, dir)),
     }))
+}
+
+/// What lets a session read the repository's instruction files, where an
+/// atom's thread reads none ([`no_repository_instructions`]): Codex's own
+/// default budget, and the project's trust left unset, as Codex has it for a
+/// project its configuration does not name. Codex then reads, in each
+/// directory from the root it finds down to the session's directory, the
+/// first of `AGENTS.override.md` and `AGENTS.md` there; where that walk starts
+/// is [`session_root_markers`]'s. The person works in their own checkout,
+/// whose instructions are theirs.
+fn session_repository_instructions() -> (usize, Option<TrustLevel>) {
+    (
+        codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES,
+        None,
+    )
+}
+
+/// `stack`, the one session layer [`new_config`] builds, with `key` set to
+/// `value` in that layer, its requirements kept. Not a second layer beside
+/// it, which Codex's terminal client does not cope with: in atomic's tests
+/// it stayed loading, or would not quit. Any other shape of `stack` is an
+/// error, and the session is refused.
+fn with_session_setting(
+    stack: &ConfigLayerStack,
+    key: &str,
+    value: codex_config::TomlValue,
+) -> anyhow::Result<ConfigLayerStack> {
+    let layers: Vec<&codex_config::ConfigLayerEntry> = stack.layers_low_to_high().collect();
+    // `scripts/controls/session-setting-one-layer.row` switches this off.
+    let [layer] = layers.as_slice() else {
+        bail!(
+            "its configuration has {} layers, not the one session layer atomic builds",
+            layers.len()
+        );
+    };
+    if layer.name != codex_config::ConfigLayerSource::SessionFlags {
+        bail!("its configuration's one layer is not a session layer");
+    }
+    let mut config = layer.config.clone();
+    let codex_config::TomlValue::Table(table) = &mut config else {
+        bail!("its session layer is not a table");
+    };
+    table.insert(key.to_owned(), value);
+    Ok(ConfigLayerStack::new(
+        vec![codex_config::ConfigLayerEntry::new(
+            codex_config::ConfigLayerSource::SessionFlags,
+            config,
+        )],
+        stack.requirements().clone(),
+        stack.requirements_toml().clone(),
+    )?)
+}
+
+/// The manifest names a project root holds one of.
+const MANIFESTS: [&str; 2] = ["atomic.yaml", ".atomic/atomic.yaml"];
+
+/// What Codex starts its walk for instruction files at: the nearest directory
+/// at or above the session's that holds one of these names
+/// (`project_root_markers`; without them Codex looks for `.git`, without
+/// bound, so a project inside a larger checkout would read that checkout's
+/// files, and a session in a nested repository none of the project root's).
+/// atomic names its manifest, which the project root holds, so the walk
+/// starts there. A directory between with an entry by a manifest name starts
+/// it there instead. If atomic cannot establish a regular manifest at the
+/// root without following links, Codex reads the session's own directory alone.
+fn session_root_markers(project: &Path) -> Vec<String> {
+    let regular_manifest =
+        |name: &str| std::fs::symlink_metadata(project.join(name)).is_ok_and(|m| m.is_file());
+    let embedded_dir = std::fs::symlink_metadata(project.join(".atomic"));
+    let dedicated = regular_manifest(MANIFESTS[0]);
+    let embedded = embedded_dir.is_ok_and(|m| m.is_dir()) && regular_manifest(MANIFESTS[1]);
+    let has_manifest = dedicated || embedded;
+    if has_manifest {
+        MANIFESTS.iter().map(|name| (*name).to_owned()).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// `dir`, the directory bare `atomic` opens its client in, as the server
+/// reports it trusted: only a directory inside `project`, below its root, as
+/// a session's directory resolves it ([`session_dir`]); the root itself, one
+/// outside, or one that does not resolve, none.
+fn client_dir_inside(project: &Path, dir: &Path) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(project).ok()?;
+    let dir = session_dir(project, dir.to_str());
+    (dir != root && dir.starts_with(&root)).then_some(dir)
 }
 
 /// The directory a session works in: the one its `thread/start` names, when
@@ -570,6 +663,11 @@ pub const RECAP_REFUSED: &str = "atomic does not run Codex's session recaps: the
 ///   reasoning effort, service tier, personality, base and developer
 ///   instructions and whether it is ephemeral. A request naming a model
 ///   provider other than the project's endpoint is refused.
+/// - Unlike an atom's thread, it reads the repository's own instruction
+///   files as Codex does ([`session_repository_instructions`]). It still
+///   gets no skills, no instructions from a Codex home, none of Codex's
+///   usual extensions (the server's registry is atom threads') and none of
+///   the features atomic turns off for every thread ([`ATOMIC_OFF`]).
 /// - The hidden threads Codex's terminal client starts on its own, to title
 ///   a session ([`TITLE_REFUSED`]) or recap it ([`RECAP_REFUSED`]), are
 ///   refused, so those model calls are never made. This refuses the
@@ -635,6 +733,23 @@ async fn session_config(plan: &SessionPlan, params: &ThreadStartParams) -> anyho
         );
     }
     config.ephemeral = params.ephemeral.unwrap_or(false);
+    // `scripts/controls/session-repository-instructions.row` switches this off.
+    let (project_doc_max_bytes, project_trust) = session_repository_instructions();
+    config.project_doc_max_bytes = project_doc_max_bytes;
+    config.active_project.trust_level = project_trust;
+    // `scripts/controls/session-instructions-bounded.row` switches this off.
+    let markers = session_root_markers(&plan.project);
+    config.config_layer_stack = with_session_setting(
+        &config.config_layer_stack,
+        "project_root_markers",
+        codex_config::TomlValue::Array(
+            markers
+                .into_iter()
+                .map(codex_config::TomlValue::String)
+                .collect(),
+        ),
+    )
+    .context("bound the walk for instruction files to the project")?;
     let writable = vec![cwd.clone()];
     // `scripts/controls/session-denials.row` switches this off.
     let denying = &plan.guard;
@@ -1069,6 +1184,9 @@ impl AppServerHost for AtomHost {
         &'a self,
         params: &'a ThreadStartParams,
     ) -> futures_util::future::BoxFuture<'a, Option<Result<Config, String>>> {
+        // Only atomic's key makes a thread an atom's; without it, it is a
+        // session. `scripts/controls/thread-key-decides-session.row` switches
+        // this off.
         let key = params.config.as_ref().and_then(|c| c.get(THREAD_KEY));
         let waiting = key
             .and_then(Value::as_str)
@@ -1254,6 +1372,9 @@ pub(super) struct ServerPlan<'a> {
     /// state, the Codex home (see `windows_socket_dir`).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) windows_sockets_in: &'a Path,
+    /// The directory bare `atomic` opens Codex's terminal client in, when
+    /// this process does: reported trusted too, if inside the project.
+    pub(super) client_dir: Option<&'a Path>,
 }
 
 impl Hosted {
@@ -1447,8 +1568,8 @@ impl Hosted {
         };
         let mut server = tokio::spawn(codex_app_server::run_main_with_transport_options(
             plan.paths.0.clone(),
-            server_overrides(&host.config),
-            codex_config::LoaderOverrides::default(),
+            server_overrides(&host.config, trusted_project(&host.sessions)),
+            server_loader_overrides(),
             /*strict_config*/ false,
             /*default_analytics_enabled*/ false,
             transport,
@@ -1804,11 +1925,25 @@ async fn is_dead_codex_socket(_target: &Path) -> bool {
 /// host's configuration names it, which needs no OpenAI sign-in, rather than
 /// Codex's default provider, which does. A ChatGPT sign-in keeps Codex's
 /// provider, whose account the server's authentication holds.
-fn server_overrides(config: &Config) -> codex_utils_cli::CliConfigOverrides {
+///
+/// With `project`, the server also reports that project's root as trusted,
+/// and finds a directory's project by atomic's manifest when the root holds
+/// one. Codex's terminal client asks the server's own configuration
+/// (`config/read`) whether a session's folder is trusted, and otherwise asks
+/// the person, saves the answer with a configuration write and reloads every
+/// thread on the server from its files. Only the server's own configuration
+/// says so: every thread's is atomic's, built for it.
+fn server_overrides(
+    config: &Config,
+    project: Option<(&Path, Option<&Path>)>,
+) -> codex_utils_cli::CliConfigOverrides {
     let mut raw_overrides = vec![format!(
         "chatgpt_base_url={}",
         Value::String(config.chatgpt_base_url.clone())
     )];
+    if let Some((project, client_dir)) = project {
+        raw_overrides.extend(trust_overrides(project, client_dir));
+    }
     let provider = &config.model_provider;
     // `scripts/controls/hosted-server-provider.row` switches this off.
     if config.model_provider_id == ENDPOINT_PROVIDER_ID {
@@ -1831,6 +1966,73 @@ fn server_overrides(config: &Config) -> codex_utils_cli::CliConfigOverrides {
         ));
     }
     codex_utils_cli::CliConfigOverrides { raw_overrides }
+}
+
+/// How the server loads its own configuration: never with a project's
+/// layers. A directory's `.codex/` configuration names MCP servers, hooks and
+/// command rules the server would run outside atomic's sandbox, and the
+/// server enables it for a directory it reports trusted, as it reports a
+/// session's project ([`trust_overrides`]). It loads configuration again for
+/// a client's `config/read`, and for each loaded thread, an atom's as well as
+/// a session's, when a client writes configuration with `reloadUserConfig`
+/// or asks it to reload MCP servers (`config/mcpServer/reload`), so each of
+/// those would otherwise add the project's MCP servers and hooks to the
+/// thread. The trust it reports stays, so that Codex's terminal client asks
+/// no one to trust the folder; it enables nothing.
+fn server_loader_overrides() -> codex_config::LoaderOverrides {
+    codex_config::LoaderOverrides {
+        // `scripts/controls/server-no-project-config.row` switches this off.
+        ignore_project_config: true,
+        ..codex_config::LoaderOverrides::default()
+    }
+}
+
+/// The project whose root the server reports as trusted: a session's, on a
+/// server that builds sessions; none on one an atom's turn started, or one
+/// that refuses or derives them.
+fn trusted_project(sessions: &Sessions) -> Option<(&Path, Option<&Path>)> {
+    match sessions {
+        Sessions::Built(plan) => Some((plan.project.as_path(), plan.client_dir.as_deref())),
+        Sessions::Derived | Sessions::Refused(_) => None,
+    }
+}
+
+/// The server's settings that report `project`'s root, as a session's
+/// directory resolves it ([`session_dir`]), trusted, and `client_dir`, a
+/// directory below it bare `atomic` opens its client in: Codex's client
+/// attached to a server asks about its own directory exactly, not the
+/// project it is in. They are the whole `projects` table, since a key path
+/// cannot name a directory (it splits on `.`), and, where the root holds
+/// atomic's manifest, markers that make it the project of a directory below
+/// it ([`session_root_markers`]).
+fn trust_overrides(project: &Path, client_dir: Option<&Path>) -> Vec<String> {
+    use codex_config::TomlValue;
+    let root = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_owned());
+    let table = |key: String, value: TomlValue| {
+        let mut table = TomlValue::Table(Default::default());
+        if let TomlValue::Table(entries) = &mut table {
+            entries.insert(key, value);
+        }
+        table
+    };
+    let trusted = || {
+        table(
+            "trust_level".to_owned(),
+            TomlValue::String("trusted".into()),
+        )
+    };
+    let mut projects = table(root.display().to_string(), trusted());
+    // `scripts/controls/client-dir-trusted.row` switches this off.
+    if let (Some(dir), TomlValue::Table(entries)) = (client_dir, &mut projects) {
+        entries.insert(dir.display().to_string(), trusted());
+    }
+    let mut overrides = vec![format!("projects={projects}")];
+    let markers = session_root_markers(&root);
+    if !markers.is_empty() {
+        let markers = TomlValue::Array(markers.into_iter().map(TomlValue::String).collect());
+        overrides.push(format!("project_root_markers={markers}"));
+    }
+    overrides
 }
 
 /// Remove the link `link` if it still names `socket`: one that names
@@ -1887,6 +2089,7 @@ struct OwnedPlan {
     project: Option<PathBuf>,
     denied: Vec<PathBuf>,
     windows_sockets_in: PathBuf,
+    client_dir: Option<PathBuf>,
 }
 
 impl OwnedPlan {
@@ -1902,6 +2105,7 @@ impl OwnedPlan {
             project: plan.project.map(Path::to_owned),
             denied: plan.denied.to_vec(),
             windows_sockets_in: plan.windows_sockets_in.to_owned(),
+            client_dir: plan.client_dir.map(Path::to_owned),
         }
     }
 
@@ -1917,6 +2121,7 @@ impl OwnedPlan {
             project: self.project.as_deref(),
             denied: &self.denied,
             windows_sockets_in: &self.windows_sockets_in,
+            client_dir: self.client_dir.as_deref(),
         }
     }
 }
@@ -2612,6 +2817,7 @@ pub async fn person_shell_command(
         project: None,
         denied: &[],
         windows_sockets_in: home,
+        client_dir: None,
     })
     .await?;
     let mut config = new_config(&endpoint, home, cwd, CodexPaths::without_helpers().0).await?;
@@ -2788,6 +2994,7 @@ mod tests {
             project: None,
             denied: &[],
             windows_sockets_in: home,
+            client_dir: None,
         })
         .await
         .expect("a hosted app-server")
@@ -2822,6 +3029,7 @@ mod tests {
                 project: None,
                 denied: &[],
                 windows_sockets_in: &home,
+                client_dir: None,
             })
             .await;
             std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))
@@ -3920,6 +4128,7 @@ mod tests {
             instructions: Arc::new(NoHostInstructions),
             socket_dir: &dir.join("state"),
             windows_sockets_in: &dir.join("state"),
+            client_dir: None,
             guard: &guard,
             project: None,
             denied: &[],
@@ -3987,6 +4196,157 @@ mod tests {
         }
     }
 
+    /// A setting goes into the one session layer atomic builds, with its
+    /// requirements kept; a configuration of any other shape, here one with
+    /// a second session layer, is refused, not added to.
+    #[test]
+    fn a_session_setting_goes_into_the_one_session_layer() {
+        crate::testing::on_codex_runtime(async {
+            let dir = scratch("session-setting");
+            let endpoint = ModelEndpoint {
+                base_url: "http://127.0.0.1:9/v1".into(),
+                model: "synthetic".into(),
+                api_key_env: None,
+                sign_in: None,
+            };
+            let config = new_config(&endpoint, &dir, &dir, Arg0DispatchPaths::default())
+                .await
+                .expect("a configuration");
+            let stack = &config.config_layer_stack;
+            let set = with_session_setting(
+                stack,
+                "project_root_markers",
+                codex_config::TomlValue::Array(Vec::new()),
+            )
+            .expect("set");
+            let layers: Vec<_> = set.layers_low_to_high().collect();
+            assert_eq!(layers.len(), 1);
+            assert_eq!(
+                layers[0].config.get("project_root_markers"),
+                Some(&codex_config::TomlValue::Array(Vec::new()))
+            );
+            assert_eq!(
+                layers[0].config.get("chatgpt_base_url"),
+                stack
+                    .layers_low_to_high()
+                    .next()
+                    .and_then(|layer| layer.config.get("chatgpt_base_url")),
+                "the layer keeps what it held"
+            );
+            assert_eq!(set.requirements(), stack.requirements());
+            let two = stack
+                .clone()
+                .with_session_config(codex_config::TomlValue::Table(Default::default()))
+                .expect("a second layer");
+            let refused = with_session_setting(
+                &two,
+                "project_root_markers",
+                codex_config::TomlValue::Array(Vec::new()),
+            )
+            .expect_err("refused");
+            assert_eq!(
+                refused.to_string(),
+                "its configuration has 2 layers, not the one session layer atomic builds"
+            );
+        });
+    }
+
+    /// Codex's walk for a session's instruction files starts at atomic's
+    /// manifest, where the project root holds one, dedicated or embedded;
+    /// a root holding none, or one whose manifest atomic cannot tell is a
+    /// file (a directory by that name, a link to itself), names nothing, so
+    /// Codex reads the session's own directory alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_sessions_walk_for_instruction_files_starts_at_the_projects_manifest() {
+        let dir = scratch("session-markers");
+        let names = MANIFESTS.map(str::to_owned).to_vec();
+        let project = |tag: &str| {
+            let p = dir.join(tag);
+            std::fs::create_dir_all(p.join(".atomic")).expect("a project");
+            p
+        };
+        let dedicated = project("dedicated");
+        std::fs::write(dedicated.join("atomic.yaml"), "atomic: 1\n").expect("a manifest");
+        assert_eq!(session_root_markers(&dedicated), names);
+        let embedded = project("embedded");
+        std::fs::write(embedded.join(".atomic/atomic.yaml"), "atomic: 1\n").expect("a manifest");
+        assert_eq!(session_root_markers(&embedded), names);
+        assert_eq!(session_root_markers(&project("none")), Vec::<String>::new());
+        let named_dir = project("named-dir");
+        std::fs::create_dir(named_dir.join("atomic.yaml")).expect("a directory");
+        assert_eq!(session_root_markers(&named_dir), Vec::<String>::new());
+        let linked = project("linked");
+        std::os::unix::fs::symlink(dedicated.join("atomic.yaml"), linked.join("atomic.yaml"))
+            .expect("a linked manifest");
+        assert!(session_root_markers(&linked).is_empty());
+        let linked_dir = dir.join("linked-dir");
+        std::fs::create_dir(&linked_dir).expect("a project");
+        std::os::unix::fs::symlink(embedded.join(".atomic"), linked_dir.join(".atomic"))
+            .expect("a linked manifest directory");
+        assert!(session_root_markers(&linked_dir).is_empty());
+        let looped = project("looped");
+        std::os::unix::fs::symlink("atomic.yaml", looped.join("atomic.yaml")).expect("a link");
+        let err = std::fs::metadata(looped.join("atomic.yaml")).expect_err("a link loop");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        assert_eq!(session_root_markers(&looped), Vec::<String>::new());
+    }
+
+    /// The server reports a session's project root as trusted, by a path
+    /// with a dot and a space in it as well as any, and finds a directory's
+    /// project by atomic's manifest where the root holds one.
+    #[test]
+    fn the_server_reports_a_sessions_project_root_trusted() {
+        let dir = scratch("trusted-root");
+        let project = dir.join("a.b project");
+        std::fs::create_dir_all(&project).expect("a project");
+        let root = std::fs::canonicalize(&project).expect("the root");
+        let parsed = |project: &Path| {
+            codex_utils_cli::CliConfigOverrides {
+                raw_overrides: trust_overrides(project, None),
+            }
+            .parse_overrides()
+            .expect("overrides")
+        };
+        let trusted = json!({ root.display().to_string(): { "trust_level": "trusted" } });
+        let without = parsed(&project);
+        assert_eq!(without.len(), 1, "{without:?}");
+        assert_eq!(without[0].0, "projects");
+        assert_eq!(serde_json::to_value(&without[0].1).expect("json"), trusted);
+        std::fs::write(project.join("atomic.yaml"), "atomic: 1\n").expect("a manifest");
+        let with = parsed(&project);
+        assert_eq!(with.len(), 2, "{with:?}");
+        assert_eq!(serde_json::to_value(&with[0].1).expect("json"), trusted);
+        assert_eq!(with[1].0, "project_root_markers");
+        assert_eq!(
+            serde_json::to_value(&with[1].1).expect("json"),
+            json!(["atomic.yaml", ".atomic/atomic.yaml"])
+        );
+        // With the directory below the root bare atomic opens its client in,
+        // that one too, and nothing else.
+        std::fs::create_dir_all(project.join("src")).expect("a directory");
+        let inside = client_dir_inside(&project, &project.join("src")).expect("inside");
+        assert_eq!(inside, root.join("src"));
+        let both = codex_utils_cli::CliConfigOverrides {
+            raw_overrides: trust_overrides(&project, Some(&inside)),
+        }
+        .parse_overrides()
+        .expect("overrides");
+        assert_eq!(
+            serde_json::to_value(&both[0].1).expect("json"),
+            json!({
+                root.display().to_string(): { "trust_level": "trusted" },
+                root.join("src").display().to_string(): { "trust_level": "trusted" },
+            })
+        );
+        // The root itself, a directory outside the project, and one that
+        // does not resolve add nothing.
+        std::fs::create_dir_all(dir.join("outside")).expect("a directory");
+        for dir in [project.clone(), dir.join("outside"), project.join("gone")] {
+            assert_eq!(client_dir_inside(&project, &dir), None, "{}", dir.display());
+        }
+    }
+
     /// A session's configuration, as atomic builds it for a thread another
     /// client starts: workspace-write in the directory asked for inside the
     /// project, no network, approvals asked of the person, what atoms'
@@ -4029,6 +4389,7 @@ mod tests {
                 project: dir.join("project"),
                 denied: Vec::new(),
                 temps: Mutex::new(Vec::new()),
+                client_dir: None,
             };
             let asked: ThreadStartParams = serde_json::from_value(json!({
                 "cwd": dir.join("project/src"),
@@ -4038,6 +4399,13 @@ mod tests {
             }))
             .expect("params");
             let config = session_config(&plan, &asked).await.expect("a session");
+            // It reads the repository's instruction files, as Codex does,
+            // where an atom's thread reads none.
+            assert_eq!(
+                config.project_doc_max_bytes,
+                codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES
+            );
+            assert_eq!(config.active_project.trust_level, None);
             assert_eq!(config.cwd.as_path(), dir.join("project/src").as_path());
             assert_eq!(config.model.as_deref(), Some("synthetic"));
             assert_eq!(
@@ -4136,6 +4504,7 @@ mod tests {
                 project: dir.join("project"),
                 denied: vec![home.clone()],
                 temps: Mutex::new(Vec::new()),
+                client_dir: None,
             };
             let asked: ThreadStartParams = serde_json::from_value(json!({})).expect("params");
             let config = session_config(&plan, &asked).await.expect("a session");
@@ -4183,6 +4552,7 @@ mod tests {
                     also: Vec::new(),
                 }),
                 project: dir.join("project"),
+                client_dir: None,
                 denied: Vec::new(),
                 temps: Mutex::new(Vec::new()),
             };

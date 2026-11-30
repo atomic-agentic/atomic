@@ -1267,7 +1267,13 @@ fn turn_tmpdir(workspace: &Workspace, spec: &mut TurnSpec, linux: bool) -> Resul
 /// starts there works in the runtime's directory, the project's, its
 /// commands denied `denied` (the project's scratch roots) with all atoms'
 /// commands are denied.
-pub async fn host_app_server(runtime: &CodexRuntime, denied: &[PathBuf]) -> anyhow::Result<()> {
+/// `client_dir`, the directory bare `atomic` opens Codex's terminal client in
+/// when this process does, is reported trusted as the project's root is.
+pub async fn host_app_server(
+    runtime: &CodexRuntime,
+    denied: &[PathBuf],
+    client_dir: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
     codex::host_app_server(
         &runtime.paths,
         &runtime.codex_home,
@@ -1275,6 +1281,7 @@ pub async fn host_app_server(runtime: &CodexRuntime, denied: &[PathBuf]) -> anyh
         &runtime.guard,
         &runtime.cwd,
         denied,
+        client_dir,
     )
     .await
 }

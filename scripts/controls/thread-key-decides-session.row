@@ -1,0 +1,1 @@
+thread-key-decides-session|crates/atomic-core/src/codex/app_server.rs|c.get(THREAD_KEY));|c.get(THREAD_KEY)).and(None::<&Value>); // CONTROL_OFF: every thread is configured as a session|-p atomic-agentic --features sandbox-tests --test app_server_socket -- a_session_reads_the_repositorys_agents_md_and_an_atoms_thread_does_not
