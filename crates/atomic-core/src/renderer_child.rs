@@ -85,15 +85,15 @@ pub fn serve() -> i32 {
     let status = match bootstrap().and_then(|(bootstrap, stdin)| run(bootstrap, stdin)) {
         Ok(()) => 0,
         Err(Stop::Heap) => {
-            eprintln!("the renderer reached its V8 heap limit");
+            crate::log_line!("the renderer reached its V8 heap limit");
             crate::child_exit::HEAP
         }
         Err(Stop::Buffers) => {
-            eprintln!("the renderer reached its ArrayBuffer budget");
+            crate::log_line!("the renderer reached its ArrayBuffer budget");
             crate::child_exit::BUFFERS
         }
         Err(Stop::Failed(message)) => {
-            eprintln!("{message}");
+            crate::log_line!("{message}");
             1
         }
     };
@@ -273,10 +273,14 @@ fn op_renderer_send(#[string] line: &str) -> Result<(), ModuleLoaderError> {
         .map_err(|e| ModuleLoaderError::generic(format!("cannot write to the host: {e}")))
 }
 
-/// Writes console text to stderr.
+/// Writes redacted console text to stderr.
 #[op2(fast)]
-fn op_renderer_print(#[string] text: &str) {
-    eprint!("{text}");
+fn op_renderer_print(state: &mut OpState, #[string] text: &str) {
+    // Keep the writer across calls so separate console lines can form a key block.
+    let output = state.borrow_mut::<crate::redact::Lines>();
+    let _ = output
+        .write_all(text.as_bytes())
+        .and_then(|()| output.flush());
 }
 
 /// When the child started.
@@ -349,6 +353,10 @@ fn run(bootstrap: Bootstrap, stdin: Input) -> Result<(), Stop> {
         ..Default::default()
     });
     runtime.op_state().borrow_mut().put(Inbound(inbound));
+    runtime
+        .op_state()
+        .borrow_mut()
+        .put(crate::redact::stderr_lines());
     // `eval` and `new Function` compile strings; the renderer runs its graph
     // and nothing else.
     {
