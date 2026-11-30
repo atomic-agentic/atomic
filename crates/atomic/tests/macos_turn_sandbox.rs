@@ -323,10 +323,20 @@ fn a_macos_turn_cannot_reach_what_atomic_keeps_from_it() {
                 std::os::unix::fs::symlink(&kept, &late).unwrap();
             };
             let (answer, ()) = tokio::join!(
-                atomic_core::runtime::run_turn(&runtime, &backend, &spec),
-                link_late
+                async {
+                    atomic_core::runtime::run_turn(&runtime, &backend, &spec)
+                        .await
+                        .unwrap_or_else(|error| panic!("{what}: turn failed: {error}"))
+                },
+                async {
+                    tokio::time::timeout(std::time::Duration::from_secs(60), link_late)
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!("{what}: no first model request within 60 seconds")
+                        });
+                }
             );
-            assert_eq!(answer.unwrap(), "Done.", "{what}");
+            assert_eq!(answer, "Done.", "{what}");
             let printed = model.requests().last().unwrap()["input"]
                 .as_array()
                 .unwrap()

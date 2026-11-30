@@ -1,0 +1,36 @@
+{
+  "reports": [
+    {
+      "id": "2000-7-0-0", "eval": "2000-7-0", "at": 2000, "atom": "note", "revision": "r2", "source": "recorded",
+      "passed": false, "pass_rate": 0.5, "threshold": 0.8,
+      "report": {
+        "atom": "note", "revision": "r2",
+        "cases": [
+          { "id": "evals/note/cases.jsonl:1", "passed": true, "failures": [], "output": { "ticket": "BUG-1" } },
+          { "id": "evals/note/cases.jsonl:2", "passed": false, "failures": ["output.ticket.startsWith('FEAT') did not hold"], "output": { "ticket": "<img src=x onerror=alert(1)>" } }
+        ],
+        "pass_rate": 0.5, "threshold": 0.8, "scorers": [], "not_scored": [], "passed": false,
+        "failures": ["pass rate 0.500 is below the threshold 0.800"]
+      }
+    },
+    {
+      "id": "1500-6-0-1", "eval": "1500-6-0", "at": 1500, "atom": "graded", "revision": null, "source": "live",
+      "passed": true, "pass_rate": 1, "threshold": 1,
+      "report": {
+        "atom": "graded", "revision": null,
+        "cases": [{ "id": "evals/graded/cases.jsonl:1", "passed": true, "failures": [], "output": { "ticket": "PERF-3" } }],
+        "pass_rate": 1, "threshold": 1, "scorers": [], "not_scored": [], "passed": true, "failures": []
+      }
+    },
+    {
+      "id": "1000-5-0-0", "eval": "1000-5-0", "at": 1000, "atom": "note", "revision": "r1", "source": "live",
+      "passed": true, "pass_rate": 1, "threshold": 0.8,
+      "report": {
+        "atom": "note", "revision": "r1",
+        "cases": [{ "id": "evals/note/cases.jsonl:1", "passed": true, "failures": [], "output": { "ticket": "BUG-1" } }],
+        "pass_rate": 1, "threshold": 0.8, "scorers": [], "not_scored": [], "passed": true, "failures": []
+      }
+    }
+  ],
+  "unreadable": []
+}

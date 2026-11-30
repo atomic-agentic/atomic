@@ -1,0 +1,1 @@
+exec-run-confined-local|crates/atomic-exec/src/lib.rs|        self.verified_confinement(command)?;|        let _ = self.verified_confinement(command); // CONTROL_OFF|-p atomic-agentic-exec --lib -- tests::a_command_that_runs_only_confined_never_runs_unconfined

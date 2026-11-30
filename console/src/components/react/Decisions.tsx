@@ -15,7 +15,7 @@ import { api } from '../../lib/session.ts';
 const POLL = 5000;
 
 /** Whether this console can decide, and if not why, as its session says. */
-interface Deciding {
+export interface Deciding {
   csrf: string;
   available: boolean;
   reason: string | null;
@@ -214,7 +214,8 @@ function Actions({ item, deciding, done }: ActionsProps) {
   );
 }
 
-function Detail({ item, at, deciding, done }: { item: Waiting; at: number; deciding: Deciding; done: () => void }) {
+/** One waiting decision, with the controls that decide it. */
+export function Detail({ item, at, deciding, done }: { item: Waiting; at: number; deciding: Deciding; done: () => void }) {
   const tone = item.kind === 'question' ? 'blue' : 'amber';
   const label = item.kind === 'approval' ? 'Approval' : item.kind === 'question' ? 'Question' : 'Parked run';
   return (
@@ -255,7 +256,8 @@ function Detail({ item, at, deciding, done }: { item: Waiting; at: number; decid
   );
 }
 
-function History({ gates }: { gates: Gate[] }) {
+/** The resolved gates, the newest first. */
+export function History({ gates }: { gates: Gate[] }) {
   return (
     <section className="console-panel" aria-label="Decision history">
       {gates.length === 0 && <p className="empty-state">Nothing has been decided yet.</p>}
@@ -265,6 +267,22 @@ function History({ gates }: { gates: Gate[] }) {
           <span className="mono-secondary">{resolutionText(gate.resolution)}</span>
         </div>
       ))}
+    </section>
+  );
+}
+
+/** What waits for a person, `selected` marked. */
+export function WaitingList({ waiting, selected }: { waiting: Waiting[]; selected: string | null }) {
+  return (
+    <section className="console-panel decision-queue" aria-label="Waiting decisions">
+      <div className="panel-bar"><h2>Waiting</h2><span className="panel-count">{waiting.length}</span></div>
+      {waiting.map((item) => (
+        <a className="decision-row record-link" key={item.id} href={itemHref(item.id)} data-waiting={item.id} aria-current={selected === item.id ? 'page' : undefined}>
+          <span className="record-stack"><strong>{item.title}</strong><small>{item.kind === 'park' ? 'Parked run' : item.kind === 'question' ? 'Question' : 'Approval'} · {item.run}</small></span>
+          <span className="record-arrow" aria-hidden="true">›</span>
+        </a>
+      ))}
+      {waiting.length === 0 && <p className="empty-state">All caught up.</p>}
     </section>
   );
 }
@@ -301,16 +319,7 @@ export default function Decisions({ mode }: { mode: 'queue' | 'history' }) {
   const selected = panel.state === 'item' ? panel.item : null;
   return (
     <div className="decision-workspace" data-subpage={wanted !== null || undefined}>
-      <section className="console-panel decision-queue" aria-label="Waiting decisions">
-        <div className="panel-bar"><h2>Waiting</h2><span className="panel-count">{view.waiting.length}</span></div>
-        {view.waiting.map((item) => (
-          <a className="decision-row record-link" key={item.id} href={itemHref(item.id)} data-waiting={item.id} aria-current={selected?.id === item.id ? 'page' : undefined}>
-            <span className="record-stack"><strong>{item.title}</strong><small>{item.kind === 'park' ? 'Parked run' : item.kind === 'question' ? 'Question' : 'Approval'} · {item.run}</small></span>
-            <span className="record-arrow" aria-hidden="true">›</span>
-          </a>
-        ))}
-        {view.waiting.length === 0 && <p className="empty-state">All caught up.</p>}
-      </section>
+      <WaitingList waiting={view.waiting} selected={selected?.id ?? null} />
       {selected && <Detail item={selected} at={loaded.at} deciding={loaded.deciding} done={() => setAsked((n) => n + 1)} />}
       {panel.state === 'gone' && (
         <section className="console-panel decision-detail" role="status" data-gone={panel.id}>

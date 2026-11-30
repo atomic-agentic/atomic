@@ -1,0 +1,1 @@
+deno-project-import|crates/atomic-core/src/deno/child.rs|        if !path.starts_with(&self.project) {|        if false { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::an_absolute_import_outside_the_project_is_refused
