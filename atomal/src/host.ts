@@ -15,7 +15,7 @@
 //    shutting down.
 //
 // Who writes the journal. The renderer appends only what it computed itself: read results, state
-// sets, callback deliveries, settlements, boundary errors and admissions. Everything that arrives
+// sets, callback deliveries, settlements, boundary errors, admissions and scope retirements. Everything that arrives
 // from outside (a proposal and its outcome, an ask and its answer, a fired timer, signal messages, a
 // command, a Codex turn) is appended by the host, in the same transaction as the host's own record of
 // it. The renderer learns about host-written entries by calling `fold` with `after` and `waitMs`.
@@ -113,7 +113,7 @@ export type EffectDeclarations = Record<string, EffectCap>;
  * | `delivery`  | `DeliveryPayload`, with answers | one per `answers`; a repeat returns the first     |
  * | `settle`    | `SettlePayload`                 | one per key; a repeat returns the first entry     |
  * | `error`     | `ErrorPayload`                  | one per key; a repeat returns the first entry     |
- * | `admission` | `AdmissionPayload`              | one per key; a repeat returns the first entry     |
+ * | `admission` | `AdmissionPayload` or `RetirementPayload` | one per key; a repeat returns the first entry |
  *
  * "A repeat returns the first entry" means the append succeeds with `existing: true` and the entry
  * that was recorded first, whose payload may differ from the one just sent. The caller must use the
@@ -170,6 +170,11 @@ export interface ErrorPayload {
 /** A `<Parallel>` admitting one child. The key's last segment names the child. */
 export interface AdmissionPayload {
   child: string;
+}
+
+/** A finished scope left the committed tree. Its attempt cannot be mounted again after recovery. */
+export interface RetirementPayload {
+  retired: true;
 }
 
 /** Host-written: an `<Effect>` was proposed. */

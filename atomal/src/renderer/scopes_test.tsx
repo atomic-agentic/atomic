@@ -269,6 +269,64 @@ Deno.test("a scope settles from its settle entry, delivers onDone once, and then
   assertEquals(uncaught, []);
   root.unmount();
   await root.idle();
+  assertEquals(keysOf(host, "admission"), [], "root teardown does not retire a settled scope");
+  const recovered = await openRoot(host, "j", 1, options(uncaught));
+  recovered.render(tree);
+  await settle(recovered);
+  assertEquals(renders, before, "the recovered scope stays hidden");
+  assertEquals(outputs, [{ n: 1 }], "the recovered scope does not deliver its callback twice");
+  assertEquals(uncaught, []);
+  recovered.unmount();
+  await recovered.idle();
+});
+
+Deno.test("a scope removed by an application commit retires even if the root then stops", async () => {
+  const host = new FakeHost();
+  const root = createRoot(host, "j", 1);
+  root.render(
+    <Scope name="work" onDone={() => {}}>
+      <Result value="done" />
+    </Scope>,
+  );
+  await settle(root);
+  const removed = Promise.withResolvers<void>();
+  root.render(null, removed.resolve);
+  await removed.promise;
+  root.unmount();
+  await root.idle();
+  assertEquals(keysOf(host, "admission"), ["work/$retired"]);
+});
+
+Deno.test("an old epoch cannot retire a scope after the new claimant takes over", async () => {
+  const host = new FakeHost();
+  const uncaught: unknown[] = [];
+  const root = createRoot(host, "j", 1, options(uncaught));
+  const tree = (
+    <Scope name="work" onDone={() => {}}>
+      <Result value="done" />
+    </Scope>
+  );
+  root.render(tree);
+  await settle(root);
+  assertEquals(keysOf(host, "settle"), ["work/$settle"]);
+
+  host.setEpoch("j", 2);
+  root.render(null);
+  await settle(root);
+  assertEquals(keysOf(host, "admission"), []);
+  const [issue] = root.issues;
+  assert(issue?.kind === "failed");
+  assertEquals([issue.method, issue.key, issue.code], ["append", k("work", "$retired"), "stale-epoch"]);
+  root.unmount();
+  await root.idle();
+
+  const recovered = await openRoot(host, "j", 2, options(uncaught));
+  recovered.render(tree);
+  await settle(recovered);
+  assertEquals(uncaught, []);
+  assertEquals(keysOf(host, "settle"), ["work/$settle"]);
+  recovered.unmount();
+  await recovered.idle();
 });
 
 Deno.test("a scope without onDone passes its result up to the enclosing scope, up to the journal itself", async () => {
