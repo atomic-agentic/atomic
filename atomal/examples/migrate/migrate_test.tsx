@@ -3,7 +3,7 @@
 // the final journal, and the same run under chaos.
 
 import { assert, assertEquals } from "@std/assert";
-import { Profiler, type ReactNode } from "react";
+import { Profiler } from "react";
 import type { JournalEntry, Json, TurnPayload, TurnRequest } from "../../src/host.ts";
 import { encodeKey } from "../../src/keys.ts";
 import { journalShape, runChaos } from "../../src/renderer/chaos.tsx";
