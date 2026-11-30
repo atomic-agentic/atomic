@@ -793,9 +793,11 @@ impl ProjectState {
             }
         };
         Ok(ExecutionLock {
-            _file: file,
+            file,
             owner,
             token,
+            #[cfg(unix)]
+            owner_pid: std::process::id(),
         })
     }
 }
@@ -887,9 +889,24 @@ fn running(pid: &str) -> bool {
 /// exits.
 #[derive(Debug)]
 pub struct ExecutionLock {
-    _file: std::fs::File,
+    file: std::fs::File,
     owner: String,
     token: Option<String>,
+    #[cfg(unix)]
+    owner_pid: u32,
+}
+
+impl Drop for ExecutionLock {
+    fn drop(&mut self) {
+        // Closing this descriptor alone can leave the lock held by a child
+        // that forked concurrently and has not reached exec yet. Only the
+        // acquiring process may unlock that shared open file description.
+        #[cfg(unix)]
+        if self.owner_pid != std::process::id() {
+            return;
+        }
+        let _ = self.file.unlock();
+    }
 }
 
 /// Who took the execution lock, as it wrote beside it.
@@ -3115,6 +3132,10 @@ mod tests {
         std::fs::create_dir_all(state.console_record_file().join("inside")).expect("a directory");
         let held = state.lock_execution("atomic run").expect("taken");
         assert!(held.token().is_some());
+        // A concurrently forked child can keep the open file description
+        // alive until exec. Model that interval without relying on a race.
+        #[cfg(unix)]
+        let inherited = held.file.try_clone().expect("inherited descriptor");
         drop(held);
         // And words beside the lock that cannot be written: a directory
         // where they go, which a rename cannot replace nor a removal remove.
@@ -3131,7 +3152,32 @@ mod tests {
             "the partial words were left"
         );
         drop(held);
+        #[cfg(unix)]
+        drop(inherited);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_an_inherited_guard_preserves_the_owners_lock() {
+        let (dir, state) = lock_scratch("inherited-guard");
+        let held = state.lock_execution("atomic run").expect("taken");
+        // A fork copies the guard and its descriptor; after the fork the
+        // stored owner PID differs from the child's PID.
+        let inherited = ExecutionLock {
+            file: held.file.try_clone().expect("inherited descriptor"),
+            owner: held.owner.clone(),
+            token: held.token.clone(),
+            owner_pid: 0,
+        };
+        drop(inherited);
+        assert!(matches!(
+            state.lock_execution("atomic serve"),
+            Err(LockError::Held { .. })
+        ));
+        drop(held);
+        drop(state.lock_execution("atomic serve").expect("released"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The holder's words beside the lock are read first, as they must be
