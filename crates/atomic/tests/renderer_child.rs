@@ -483,74 +483,226 @@ fn assert_completed_codex_fixture(run: &Run) {
     );
 }
 
-/// Store the finished fixture journal in Durare, close its writer, and
-/// reconstruct it from the reopened database's committed checkpoints.
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
-async fn checkpoint_finished_codex_fixture(
-    database: &std::path::Path,
-    entries: Vec<Value>,
-) -> atomic_durable::renderer_journal::Projection {
+mod hosted_journal {
+    use super::{CODEX_FIXTURE_JOURNAL, Value, json};
+    use atomic_core::renderer_child::CHANNEL_MESSAGE_LIMIT;
     use atomic_durable::{
-        DurableRuntime, Durare, WorkflowContext,
-        renderer_journal::{Projection, SNAPSHOT_OPERATION},
+        DurableError, DurableRuntime, Durare, StepInfo, StepRecord, WorkflowContext,
+        renderer_journal::{Projection, SNAPSHOT_OPERATION, entry_fits_fold},
+        usage::Ledger,
     };
+    use atomic_graph::{
+        renderer_admission::advance_journal_head,
+        sqlite::SqliteStore,
+        store::{Actor, Draft, GraphStore, Lease},
+        transactional_claim,
+    };
+    use serde::{Deserialize, Serialize};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
 
     const APPEND: &str = "renderer-append";
-    let mut writer = Durare::sqlite(database)
-        .await
-        .expect("open the Durare journal");
-    writer.register(
-        CODEX_FIXTURE_JOURNAL,
-        |ctx, entries: Vec<Value>| async move {
-            let up_to = entries.last().expect("finished journal")["seq"]
-                .as_u64()
-                .expect("settled head sequence");
-            ctx.step(APPEND, |_| async move {
-                let entries: Vec<_> = entries
-                    .into_iter()
-                    .map(|entry| json!({"entry": entry, "existing": false}))
-                    .collect();
-                Ok(json!({"entries": entries}))
-            })
-            .await?;
-            ctx.step(SNAPSHOT_OPERATION, |_| async move {
-                Ok(json!({"snapshot_up_to": up_to}))
-            })
-            .await?;
-            Ok(())
-        },
-    );
-    writer.launch().await.expect("launch the journal writer");
-    writer
-        .start(
-            CODEX_FIXTURE_JOURNAL,
-            CODEX_FIXTURE_JOURNAL,
-            entries.clone(),
-        )
-        .await
-        .expect("start the checkpoint workflow");
-    writer
-        .result::<()>(CODEX_FIXTURE_JOURNAL)
-        .await
-        .expect("checkpoint the finished journal");
-    writer
-        .shutdown(Duration::from_secs(3))
-        .await
-        .expect("shut down the checkpoint writer");
-    drop(writer);
+    const APPEND_TOPIC: &str = "renderer-fixture-append";
+    const WAIT: Duration = Duration::from_secs(30);
 
-    let reader = Durare::sqlite(database)
+    #[derive(Clone, Deserialize, Serialize)]
+    struct Append {
+        receipt: String,
+        lease: Lease,
+        previous: u64,
+        entries: Vec<Value>,
+    }
+
+    async fn write(ctx: impl WorkflowContext) -> atomic_durable::Result<()> {
+        loop {
+            let request = ctx
+                .recv::<Append>(APPEND_TOPIC, WAIT)
+                .await?
+                .ok_or_else(|| {
+                    DurableError::Failed("timed out waiting for fixture journal append".into())
+                })?;
+            let run = ctx.workflow_id().to_owned();
+            let lease = request.lease.clone();
+            let complete = request.entries.last().is_some_and(|entry| {
+                entry["kind"] == "settle"
+                    && entry["key"] == json!([{"name": run}, {"name": "$settle"}])
+            });
+            let head = ctx
+                .transaction(APPEND, move |mut tx| {
+                    let request = request.clone();
+                    let run = run.clone();
+                    Box::pin(async move {
+                        let Append {
+                            receipt,
+                            lease,
+                            previous,
+                            entries,
+                        } = request;
+                        let mut head = previous;
+                        for entry in &entries {
+                            head += 1;
+                            if entry["journal"] != run
+                                || entry["epoch"] != lease.epoch
+                                || entry["seq"] != head
+                                || !entry_fits_fold(entry, CHANNEL_MESSAGE_LIMIT)
+                            {
+                                return Err(DurableError::Failed(
+                                    "invalid fixture journal entry".into(),
+                                ));
+                            }
+                        }
+                        advance_journal_head(&mut tx, &lease, &run, previous, head).await?;
+                        let entries: Vec<_> = entries
+                            .into_iter()
+                            .map(|entry| json!({"entry": entry, "existing": false}))
+                            .collect();
+                        Ok(json!({"receipt": receipt, "entries": entries, "head": head}))
+                    })
+                })
+                .await?;
+            if complete {
+                let up_to = head["head"].as_u64().expect("settled fixture head");
+                ctx.transaction(SNAPSHOT_OPERATION, move |mut tx| {
+                    let lease = lease.clone();
+                    Box::pin(async move {
+                        transactional_claim::validate(&mut tx, &lease).await?;
+                        Ok(json!({"snapshot_up_to": up_to}))
+                    })
+                })
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    pub(super) async fn start(database: &Path) -> (Arc<Durare>, Lease) {
+        let graph = SqliteStore::open(database, SystemTime::now).expect("fixture graph store");
+        graph
+            .create_item(
+                Actor::agent("fixture"),
+                "create".into(),
+                Draft::new(CODEX_FIXTURE_JOURNAL, "Hosted renderer fixture"),
+            )
+            .await
+            .expect("create the fixture bead");
+        let lease = graph
+            .claim(
+                Actor::agent("fixture"),
+                "fixture".into(),
+                CODEX_FIXTURE_JOURNAL.into(),
+                Duration::from_secs(120),
+            )
+            .await
+            .expect("claim the fixture bead")
+            .expect("bead lease");
+        let mut runtime = Durare::sqlite(database)
+            .await
+            .expect("open the Durare journal");
+        runtime.register(CODEX_FIXTURE_JOURNAL, |ctx, ()| write(ctx));
+        runtime.launch().await.expect("launch the journal writer");
+        runtime
+            .start(CODEX_FIXTURE_JOURNAL, CODEX_FIXTURE_JOURNAL, ())
+            .await
+            .expect("start the fixture workflow");
+        (Arc::new(runtime), lease)
+    }
+
+    pub(super) async fn project(runtime: &Durare) -> (Projection, Vec<StepRecord>) {
+        let steps = runtime
+            .steps(CODEX_FIXTURE_JOURNAL)
+            .await
+            .expect("read journal steps");
+        let projection = Projection::from_steps(CODEX_FIXTURE_JOURNAL, &steps, APPEND)
+            .expect("project the committed renderer journal");
+        (projection, steps)
+    }
+
+    pub(super) fn first_turn_step(steps: &[StepRecord]) -> StepInfo {
+        let input_key = json!([{"name": CODEX_FIXTURE_JOURNAL}, {"name": "coder"}, {"name": "$input", "id": "1"}]);
+        let step = steps
+            .iter()
+            .find(|step| {
+                step.name == APPEND
+                    && step.output.as_ref().is_some_and(|output| {
+                        output["entries"].as_array().is_some_and(|entries| {
+                            entries
+                                .iter()
+                                .any(|record| record["entry"]["key"] == input_key)
+                        })
+                    })
+            })
+            .expect("the native renderer committed its first input before turn admission");
+        StepInfo {
+            workflow_id: CODEX_FIXTURE_JOURNAL.into(),
+            step_id: step.step_id,
+        }
+    }
+
+    pub(super) async fn append(
+        runtime: &Durare,
+        lease: &Lease,
+        call: &Value,
+        previous: u64,
+        entries: Vec<Value>,
+    ) -> Value {
+        let receipt = call["id"].to_string();
+        runtime
+            .send(
+                CODEX_FIXTURE_JOURNAL,
+                APPEND_TOPIC,
+                Append {
+                    receipt: receipt.clone(),
+                    lease: lease.clone(),
+                    previous,
+                    entries,
+                },
+                &receipt,
+            )
+            .await
+            .expect("submit the renderer journal append");
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let (_, steps) = project(runtime).await;
+                if let Some(output) = steps
+                    .into_iter()
+                    .filter(|step| step.name == APPEND)
+                    .filter_map(|step| step.output)
+                    .find(|reply| reply["receipt"] == receipt)
+                {
+                    return json!({"entries": output["entries"]});
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
         .await
-        .expect("reopen the Durare journal");
-    let steps = reader
-        .steps(CODEX_FIXTURE_JOURNAL)
-        .await
-        .expect("read committed journal checkpoints");
-    let projection = Projection::from_steps(CODEX_FIXTURE_JOURNAL, &steps, APPEND)
-        .expect("project the reopened journal");
-    assert_eq!(projection.entries(), entries.as_slice());
-    assert_eq!(projection.snapshot_up_to(), Some(projection.head()));
-    projection
+        .expect("the host-fenced Durare append was committed")
+    }
+
+    pub(super) async fn reopen_finished(
+        runtime: Arc<Durare>,
+        database: &Path,
+    ) -> (Projection, Ledger) {
+        runtime
+            .result::<()>(CODEX_FIXTURE_JOURNAL)
+            .await
+            .expect("complete the checkpoint workflow");
+        let (before, _) = project(&runtime).await;
+        assert_eq!(before.snapshot_up_to(), Some(before.head()));
+        runtime
+            .shutdown(Duration::from_secs(3))
+            .await
+            .expect("shut down the checkpoint writer");
+        drop(runtime);
+        let reader = Durare::sqlite(database)
+            .await
+            .expect("reopen the Durare journal");
+        let (after, _) = project(&reader).await;
+        assert_eq!(before.entries(), after.entries());
+        assert_eq!(after.snapshot_up_to(), Some(after.head()));
+        (after, reader.ledger())
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
@@ -585,14 +737,18 @@ fn replay_finished_codex_fixture(projection: atomic_durable::renderer_journal::P
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[test]
 fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
+    use atomic_app::metering::RunBudget;
     use atomic_core::Sandbox;
+    use atomic_core::budget::{Budget, BudgetSettings, CallBound};
     use atomic_core::codex::{CodexPaths, ModelEndpoint, StateGuard, TurnSpec};
+    use atomic_core::renderer_child::CHANNEL_MESSAGE_LIMIT;
     use atomic_core::runtime::{Artifacts, CodexRuntime, run_turn};
     use atomic_core::testing::{FakeModel, Reply, on_codex_runtime};
-    use atomic_core::usage::Metering;
+    use atomic_durable::{DurableRuntime, renderer_journal::FoldPage};
     use atomic_exec::{Backend, LocalBackend};
+    use atomic_graph::renderer_admission::{DispatchState, TurnAuthority};
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     struct Scratch(PathBuf);
     impl Drop for Scratch {
@@ -621,68 +777,133 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
             .expect("scripted local model endpoint");
         let backend = Backend::connect(LocalBackend::in_dir(root.join("scratch")))
             .expect("isolated execution backend");
-        let runtime = CodexRuntime {
-            paths: CodexPaths::with_helpers(PathBuf::from(env!("CARGO_BIN_EXE_atomic")), helper),
-            codex_home: root.join("codex-home"),
-            cwd: root.join("workspace"),
-            endpoint: ModelEndpoint {
-                base_url: model.base_url(),
-                model: "gpt-5".into(),
-                api_key_env: None,
-                sign_in: None,
-            },
-            defaults: Default::default(),
-            artifacts: Artifacts::none(),
-            meter: Metering::none(),
-            guard: StateGuard::NoProjectState,
-            caches: None,
-        };
+        let database = root.join("journal.sqlite");
+        let (journal, lease) = hosted_journal::start(&database).await;
+        assert_eq!(lease.epoch, 1, "the captured fixture starts at epoch one");
+        let budget = RunBudget::new(
+            journal.ledger(),
+            Arc::new(BudgetSettings {
+                call: CallBound {
+                    input_tokens: 128,
+                    output_tokens: 128,
+                    minutes: 1.0,
+                },
+                ..BudgetSettings::default()
+            }),
+            &Budget::default(),
+            &["gpt-5"],
+        )
+        .expect("host-owned turn budgets");
+        let atom = budget
+            .atom(&Budget::default(), "gpt-5")
+            .expect("host-owned coder caps");
         let handle = tokio::runtime::Handle::current();
-        let host = Arc::new(Mutex::new(ScriptedHost::default()));
-        let recorder = host.clone();
+        let recorder = journal.clone();
+        let codex_root = root.clone();
+        let base_url = model.base_url();
         let run = tokio::task::spawn_blocking(move || {
             run_codex_fixture(move |call| {
-                let mut host = recorder.lock().expect("lock the fixture journal");
-                if call["method"] != "turn" {
-                    return host.answer(call);
-                }
+                let method = call["method"].as_str();
                 let params = &call["params"];
-                assert!(
-                    host.entries.iter().all(|entry| entry["kind"] != "turn"),
-                    "a duplicate renderer request must not send a second model call"
-                );
-                assert_eq!(params["agent"]["sandbox"], "read-only");
-                let spec = TurnSpec {
-                    developer_instructions: Some(
-                        params["agent"]["instructions"]
-                            .as_str()
-                            .expect("renderer instructions")
-                            .to_owned(),
-                    ),
-                    prompt: params["input"].as_str().expect("renderer input").to_owned(),
-                    sandbox: Sandbox::ReadOnly,
-                    ..TurnSpec::default()
+                if method == Some("hello") {
+                    return Ok(json!({"protocol": 1, "host": "durare-hosted-test"}));
+                }
+                assert_eq!(params["journal"], lease.item_id);
+                let (projection, steps) = handle.block_on(hosted_journal::project(&recorder));
+                let before = projection.head();
+                if method == Some("fold") {
+                    if let Some(wait_ms) = params["waitMs"].as_u64() {
+                        std::thread::sleep(Duration::from_millis(wait_ms.min(5)));
+                    }
+                    let page = serde_json::from_value::<FoldPage>(params["page"].clone())
+                        .map_err(|_| "hosted fixture requires a paged fold")?;
+                    return projection.fold(lease.epoch, params["after"].as_u64(), Some(page), CHANNEL_MESSAGE_LIMIT)
+                        .map_err(|(_, reason)| reason);
+                }
+                assert_eq!(params["epoch"], lease.epoch);
+
+                // Reuse the scripted fixture's synthetic entry shape. Its view comes
+                // entirely from committed history, and replies are read after Durare commits.
+                let mut host = ScriptedHost { entries: projection.entries().to_vec() };
+                let existing_entries = host.entries.len();
+                let turn = match method {
+                    Some("append") => {
+                        host.answer(call)?;
+                        false
+                    }
+                    Some("turn") => {
+                        assert!(host.entries.iter().all(|entry| entry["kind"] != "turn"));
+                        assert_eq!(params["agent"]["sandbox"], "read-only");
+                        let step = hosted_journal::first_turn_step(&steps);
+                        let authority = TurnAuthority::new(
+                            lease.clone(),
+                            step.workflow_id.clone(),
+                            projection,
+                            params.clone(),
+                        ).expect("bind the turn to the live journal and graph lease");
+                        assert_eq!(handle.block_on(authority.dispatch_state(recorder.as_ref()))
+                            .expect("read pre-turn dispatch state"), None);
+                        let (meter, admitted) =
+                            budget.renderer_meter(&step, &atom, authority.clone(), recorder.clone());
+                        let runtime = CodexRuntime {
+                            paths: CodexPaths::with_helpers(PathBuf::from(env!("CARGO_BIN_EXE_atomic")), helper.clone()),
+                            codex_home: codex_root.join("codex-home"),
+                            cwd: codex_root.join("workspace"),
+                            endpoint: ModelEndpoint {
+                                base_url: base_url.clone(),
+                                model: "gpt-5".into(),
+                                api_key_env: None,
+                                sign_in: None,
+                            },
+                            defaults: Default::default(),
+                            artifacts: Artifacts::none(),
+                            meter,
+                            guard: StateGuard::NoProjectState,
+                            caches: None,
+                        };
+                        let spec = TurnSpec {
+                            developer_instructions: Some(params["agent"]["instructions"].as_str()
+                                .expect("renderer instructions").to_owned()),
+                            prompt: params["input"].as_str().expect("renderer input").to_owned(),
+                            sandbox: Sandbox::ReadOnly,
+                            ..TurnSpec::default()
+                        };
+                        let backend = backend.clone();
+                        // The hosted Codex turn runs on the dedicated runtime's large stacks.
+                        let task = handle.spawn(async move { run_turn(&runtime, &backend, &spec).await });
+                        let result = handle.block_on(task).expect("join the hosted Codex turn");
+                        assert_eq!(admitted.decline(), None);
+                        let output = result.expect("actual metered Codex turn");
+                        assert_eq!(output, CODEX_FIXTURE_REPLY);
+                        let dispatch = handle.block_on(authority.dispatch_state(recorder.as_ref()))
+                            .expect("read the durable hosted dispatch marker");
+                        let Some(DispatchState::MayHaveSent { attempt: 1, thread_id, input_id }) = dispatch else {
+                            panic!("the hosted turn did not fence its first submission: {dispatch:?}");
+                        };
+                        assert!(!thread_id.is_empty() && !input_id.is_empty());
+                        let attempts = handle.block_on(recorder.ledger().attempts(CODEX_FIXTURE_JOURNAL))
+                            .expect("read the hosted usage ticket");
+                        let [attempt] = attempts.as_slice() else {
+                            panic!("expected exactly one hosted attempt: {attempts:#?}");
+                        };
+                        let (input, output_tokens) = attempt.usage.expect("recorded provider usage");
+                        host.complete_fixture_turn(params, &output)?;
+                        host.entries.last_mut().expect("the hosted turn entry")["payload"]["usage"] =
+                            json!({"inputTokens": input, "outputTokens": output_tokens});
+                        true
+                    }
+                    _ => return Err("the hosted fixture does not serve this method"),
                 };
-                let runtime = runtime.clone();
-                let backend = backend.clone();
-                // Codex runs on the dedicated runtime's large worker stacks.
-                // The wire thread only waits for the result.
-                let task = handle.spawn(async move { run_turn(&runtime, &backend, &spec).await });
-                let answer = handle
-                    .block_on(task)
-                    .expect("join the hosted Codex turn")
-                    .expect("actual Codex turn");
-                assert_eq!(answer, CODEX_FIXTURE_REPLY);
-                host.complete_fixture_turn(params, &answer)
+                let entries = host.entries.split_off(existing_entries);
+                let reply = handle.block_on(hosted_journal::append(&recorder, &lease, call, before, entries));
+                if turn { Ok(json!({"status": "started"})) } else { Ok(reply) }
             })
         })
         .await
         .expect("join renderer host");
         assert_completed_codex_fixture(&run);
 
-        let entries = std::mem::take(&mut host.lock().expect("lock the finished journal").entries);
-        let projection =
-            checkpoint_finished_codex_fixture(&root.join("journal.sqlite"), entries).await;
+        let (projection, ledger) = hosted_journal::reopen_finished(journal, &database).await;
         let replay = tokio::task::spawn_blocking(move || replay_finished_codex_fixture(projection))
             .await
             .expect("join the replay renderer");
@@ -704,6 +925,21 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
         let mut expected = run.report.expect("first renderer report");
         expected["callbacks"] = json!(0);
         assert_eq!(replay.report, Some(expected), "{shown}");
+
+        let attempts = ledger
+            .attempts(CODEX_FIXTURE_JOURNAL)
+            .await
+            .expect("read settled usage");
+        let [attempt] = attempts.as_slice() else {
+            panic!("one hosted attempt must survive completed replay: {attempts:#?}");
+        };
+        assert!(attempt.request.starts_with("renderer-turn:"), "{attempt:?}");
+        assert_eq!(attempt.model, "gpt-5");
+        assert_eq!(attempt.attempt, 1);
+        assert_eq!(attempt.state, "settled");
+        assert_eq!(attempt.reserved.tokens, 256);
+        assert_eq!(attempt.usage, Some((1, 1)));
+        assert_eq!(attempt.charged.tokens, 2);
 
         let requests = model.requests();
         let [request] = requests.as_slice() else {

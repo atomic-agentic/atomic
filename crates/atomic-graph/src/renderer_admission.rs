@@ -3,10 +3,11 @@
 //! Graph-fenced admission of frozen renderer turns through the existing usage ledger.
 
 use atomic_durable::{
-    DurableError, Param, Result, Tx,
+    DurableError, DurableRuntime, Param, Result, Tx,
     renderer_journal::Projection,
     usage::{GuardedAdmission, Ledger, Request},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{ops::ControlFlow, sync::Arc};
@@ -18,6 +19,46 @@ use crate::{
 };
 
 const TURN_REQUEST: &str = "renderer-turn";
+
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum DispatchMarker {
+    Reserved {
+        acquisition: String,
+    },
+    MayHaveSent {
+        acquisition: String,
+        attempt: i64,
+        thread_id: String,
+        input_id: String,
+    },
+    ClosedBeforeSend {
+        attempt: i64,
+    },
+}
+
+/// Durable evidence a recovering holder can use before taking action on a turn.
+#[derive(Debug, Eq, PartialEq)]
+pub enum DispatchState {
+    /// The reservation exists, and no transport handoff was authorized yet.
+    Reserved,
+    /// A handoff was authorized. Reconcile this identity with the hosted transcript.
+    MayHaveSent {
+        /// The attempt in the existing ledger.
+        attempt: i64,
+        /// The thread targeted by the submission.
+        thread_id: String,
+        /// The opaque client message identity submitted to that thread.
+        input_id: String,
+    },
+    /// Dispatch was closed first. The identified attempt can finish its idempotent release.
+    ClosedBeforeSend {
+        /// The recorded, unused ledger attempt.
+        attempt: i64,
+    },
+    /// The record lacks trustworthy handoff evidence, including older marker formats.
+    Unknown,
+}
 
 /// Advance the authority fence in the same transaction as a Durare append checkpoint.
 /// The row holds only the committed cursor. Entries stay in the Durare journal.
@@ -65,10 +106,11 @@ pub enum TurnDecline {
 }
 
 /// The host's current view of a single logical renderer turn attempt.
+#[derive(Clone)]
 pub struct TurnAuthority {
     lease: Lease,
     run: String,
-    projection: Projection,
+    projection: Arc<Projection>,
     params: Value,
 }
 
@@ -84,7 +126,7 @@ impl TurnAuthority {
         Ok(Self {
             lease,
             run,
-            projection,
+            projection: Arc::new(projection),
             params,
         })
     }
@@ -104,6 +146,64 @@ impl TurnAuthority {
                 "renderer turn does not match its usage scope or model",
             ));
         }
+        let id = self.request_id()?;
+        request.id = id.clone();
+        let authority = Arc::new(self);
+        ledger
+            .admit_guarded(request, move |tx| {
+                let (authority, id) = (authority.clone(), id.clone());
+                Box::pin(async move { authority.check(tx, &id).await })
+            })
+            .await
+    }
+
+    /// Read the durable dispatch evidence under the current lease. This observation alone
+    /// does not authorize releasing a reservation or sending another turn.
+    pub async fn dispatch_state(
+        &self,
+        runtime: &impl DurableRuntime,
+    ) -> Result<Option<DispatchState>> {
+        let request = self.request_id()?;
+        let lease = self.lease.clone();
+        runtime
+            .read_transaction(move |mut tx| {
+                let (request, lease) = (request.clone(), lease.clone());
+                Box::pin(async move {
+                    transactional_claim::validate(&mut tx, &lease).await?;
+                    let Some(row) = tx
+                        .query_opt(
+                            "SELECT value FROM atomic_graph_requests WHERE request_id=? AND kind=?",
+                            &[text(&request), text(TURN_REQUEST)],
+                        )
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some(match serde_json::from_str(&row.text("value")?) {
+                        Ok(DispatchMarker::Reserved { .. }) => DispatchState::Reserved,
+                        Ok(DispatchMarker::MayHaveSent {
+                            attempt,
+                            thread_id,
+                            input_id,
+                            ..
+                        }) if attempt > 0 && !thread_id.is_empty() && !input_id.is_empty() => {
+                            DispatchState::MayHaveSent {
+                                attempt,
+                                thread_id,
+                                input_id,
+                            }
+                        }
+                        Ok(DispatchMarker::ClosedBeforeSend { attempt }) if attempt > 0 => {
+                            DispatchState::ClosedBeforeSend { attempt }
+                        }
+                        _ => DispatchState::Unknown,
+                    }))
+                })
+            })
+            .await
+    }
+
+    fn request_id(&self) -> Result<String> {
         let segments = self.params["key"]
             .as_array()
             .ok_or_else(|| invalid("missing renderer turn key"))?;
@@ -120,18 +220,131 @@ impl TurnAuthority {
             .collect();
         let key = serde_json::to_string(&(&self.run, &self.lease.item_id, key))
             .map_err(|error| invalid(error.to_string()))?;
-        let id = format!("{TURN_REQUEST}:{key}");
-        request.id = id.clone();
-        let authority = Arc::new(self);
-        ledger
-            .admit_guarded(request, move |tx| {
-                let (authority, id) = (authority.clone(), id.clone());
-                Box::pin(async move { authority.check(tx, &id).await })
-            })
-            .await
+        Ok(format!("{TURN_REQUEST}:{key}"))
     }
 
-    async fn check(&self, tx: &mut Tx<'_, '_>, id: &str) -> Result<ControlFlow<TurnDecline>> {
+    /// Close dispatch before releasing the exact unused ticket. Repeating after a crash
+    /// between the two transactions finishes the same release. A marker that could have
+    /// sent input is left for hosted transcript reconciliation.
+    pub async fn release_undispatched(
+        &self,
+        runtime: &impl DurableRuntime,
+        request: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        if self.request_id()? != request || attempt <= 0 {
+            return Err(invalid("renderer release does not match its reservation"));
+        }
+        let authority = self.clone();
+        let owned_request = request.to_owned();
+        let unused = runtime.control_transaction(move |mut tx| {
+            let (authority, request) = (authority.clone(), owned_request.clone());
+            Box::pin(async move {
+                transactional_claim::validate_for_write(&mut tx, &authority.lease).await?;
+                let Some(row) = tx.query_opt(
+                    "SELECT value FROM atomic_graph_requests WHERE request_id=? AND kind=?",
+                    &[text(&request), text(TURN_REQUEST)],
+                ).await? else { return Ok(false); };
+                let before = row.text("value")?;
+                match serde_json::from_str::<DispatchMarker>(&before) {
+                    Ok(DispatchMarker::ClosedBeforeSend { attempt: closed }) => return Ok(closed == attempt),
+                    Ok(DispatchMarker::Reserved { .. }) => (),
+                    _ => return Ok(false),
+                }
+                if !Ledger::lock_releasable_reservation(&mut tx, &authority.run, &request, attempt).await? {
+                    return Ok(false);
+                }
+                let after = serde_json::to_string(&DispatchMarker::ClosedBeforeSend { attempt })
+                    .map_err(|error| invalid(error.to_string()))?;
+                let changed = tx.execute(
+                    "UPDATE atomic_graph_requests SET value=? WHERE request_id=? AND kind=? AND value=?",
+                    &[text(&after), text(&request), text(TURN_REQUEST), text(&before)],
+                ).await?;
+                if changed != 1 {
+                    return Err(invalid("renderer turn dispatch reservation changed"));
+                }
+                Ok(true)
+            })
+        }).await?;
+        if unused {
+            runtime.ledger().release(request, attempt).await?;
+        }
+        Ok(unused)
+    }
+
+    /// Persist the exact hosted turn identity before handing it to transport.
+    /// A possible submission remains fenced even if the process dies before its reply.
+    /// Only the same live sender may retry a call the transport proved it never sent.
+    /// A typed decline leaves the handoff untouched and lets the caller refold or wait.
+    pub async fn begin_dispatch(
+        &self,
+        runtime: &impl DurableRuntime,
+        request: &str,
+        attempt: i64,
+        thread_id: &str,
+        input_id: &str,
+        known_unsent_retry: bool,
+    ) -> Result<Option<TurnDecline>> {
+        if self.request_id()? != request
+            || attempt <= 0
+            || thread_id.is_empty()
+            || input_id.is_empty()
+        {
+            return Err(invalid(
+                "renderer turn dispatch does not match its reservation",
+            ));
+        }
+        let authority = self.clone();
+        let (request, thread_id, input_id) = (
+            request.to_owned(),
+            thread_id.to_owned(),
+            input_id.to_owned(),
+        );
+        runtime.control_transaction(move |mut tx| {
+            let (authority, request, thread_id, input_id) =
+                (authority.clone(), request.clone(), thread_id.clone(), input_id.clone());
+            Box::pin(async move {
+                match authority.current_state(&mut tx).await? {
+                    None => return Ok(Some(TurnDecline::Refold)),
+                    Some(TurnState::Paused { command_seq }) => return Ok(Some(TurnDecline::Paused(command_seq))),
+                    Some(TurnState::Cancelled) => return Ok(Some(TurnDecline::Cancelled)),
+                    Some(TurnState::Ready) => (),
+                }
+                let row = tx.query_opt(
+                    "SELECT value FROM atomic_graph_requests WHERE request_id=? AND kind=?",
+                    &[text(&request), text(TURN_REQUEST)],
+                ).await?.ok_or_else(|| invalid("no reserved renderer turn dispatch"))?;
+                let before = row.text("value")?;
+                let marker: DispatchMarker = serde_json::from_str(&before)
+                    .map_err(|_| invalid("renderer turn has an unknown dispatch state"))?;
+                let acquisition = authority.lease.acquisition.clone();
+                let after = DispatchMarker::MayHaveSent { acquisition: acquisition.clone(), attempt, thread_id, input_id };
+                if (known_unsent_retry && marker != after)
+                    || (!known_unsent_retry && marker != (DispatchMarker::Reserved { acquisition }))
+                {
+                    return Err(invalid("renderer turn already crossed or lost its dispatch reservation"));
+                }
+                let reservation_live = Ledger::lock_active_reservation(&mut tx, &authority.run, &request, attempt).await?;
+                if !reservation_live {
+                    return Err(invalid("renderer turn has no live dispatch reservation"));
+                }
+                if known_unsent_retry {
+                    return Ok(None);
+                }
+                let after = serde_json::to_string(&after).map_err(|error| invalid(error.to_string()))?;
+                let changed = tx.execute(
+                    "UPDATE atomic_graph_requests SET value=? WHERE request_id=? AND kind=? AND value=?",
+                    &[text(&after), text(&request), text(TURN_REQUEST), text(&before)],
+                ).await?;
+                if changed != 1 {
+                    return Err(invalid("renderer turn dispatch reservation changed"));
+                }
+                Ok(None)
+            })
+        }).await
+    }
+
+    async fn current_state(&self, tx: &mut Tx<'_, '_>) -> Result<Option<TurnState>> {
         transactional_claim::validate_for_write(tx, &self.lease).await?;
         let head = tx
             .query_opt(
@@ -141,26 +354,35 @@ impl TurnAuthority {
             .await?;
         let head = head.map(|row| row.int("head")).transpose()?;
         if head.and_then(|head| u64::try_from(head).ok()) != Some(self.projection.head()) {
-            return Ok(ControlFlow::Break(TurnDecline::Refold));
+            return Ok(None);
+        }
+        Ok(Some(renderer_lifecycle::fold_commands(
+            &self.lease.item_id,
+            self.projection.entries(),
+            &self.params["key"],
+        )?))
+    }
+
+    async fn check(&self, tx: &mut Tx<'_, '_>, id: &str) -> Result<ControlFlow<TurnDecline>> {
+        match self.current_state(tx).await? {
+            None => return Ok(ControlFlow::Break(TurnDecline::Refold)),
+            Some(TurnState::Ready) => (),
+            Some(TurnState::Paused { command_seq }) => {
+                return Ok(ControlFlow::Break(TurnDecline::Paused(command_seq)));
+            }
+            Some(TurnState::Cancelled) => return Ok(ControlFlow::Break(TurnDecline::Cancelled)),
         }
         let key = &self.params["key"];
         let entries = self.projection.entries();
-        match renderer_lifecycle::fold_commands(&self.lease.item_id, entries, key)? {
-            TurnState::Ready => (),
-            TurnState::Paused { command_seq } => {
-                return Ok(ControlFlow::Break(TurnDecline::Paused(command_seq)));
-            }
-            TurnState::Cancelled => return Ok(ControlFlow::Break(TurnDecline::Cancelled)),
-        }
         if entries
             .iter()
             .any(|entry| entry["kind"] == "turn" && &entry["key"] == key)
         {
             return Ok(ControlFlow::Break(TurnDecline::Existing));
         }
-        if let Some(previous) = tx
+        let previous = if let Some(previous) = tx
             .query_opt(
-                "SELECT kind FROM atomic_graph_requests WHERE request_id=?",
+                "SELECT kind,value FROM atomic_graph_requests WHERE request_id=?",
                 &[text(id)],
             )
             .await?
@@ -168,14 +390,41 @@ impl TurnAuthority {
             if previous.text("kind")? != TURN_REQUEST {
                 return Err(invalid("renderer turn request ID is occupied"));
             }
-            return Ok(ControlFlow::Break(TurnDecline::Existing));
-        }
+            let before = previous.text("value")?;
+            let Ok(DispatchMarker::ClosedBeforeSend { attempt }) = serde_json::from_str(&before)
+            else {
+                return Ok(ControlFlow::Break(TurnDecline::Existing));
+            };
+            if !Ledger::lock_released_reservation(tx, &self.run, id, attempt).await? {
+                return Ok(ControlFlow::Break(TurnDecline::Existing));
+            }
+            Some(before)
+        } else {
+            None
+        };
         check_frozen_request(entries, &self.params)?;
-        tx.execute(
-            "INSERT INTO atomic_graph_requests (request_id,kind,value) VALUES (?,?,?)",
-            &[text(id), text(TURN_REQUEST), text(&self.lease.acquisition)],
-        )
-        .await?;
+        let marker = serde_json::to_string(&DispatchMarker::Reserved {
+            acquisition: self.lease.acquisition.clone(),
+        })
+        .map_err(|error| invalid(error.to_string()))?;
+        match previous {
+            None => {
+                tx.execute(
+                    "INSERT INTO atomic_graph_requests (request_id,kind,value) VALUES (?,?,?)",
+                    &[text(id), text(TURN_REQUEST), text(&marker)],
+                )
+                .await?;
+            }
+            Some(before) => {
+                let changed = tx.execute(
+                    "UPDATE atomic_graph_requests SET value=? WHERE request_id=? AND kind=? AND value=?",
+                    &[text(&marker), text(id), text(TURN_REQUEST), text(&before)],
+                ).await?;
+                if changed != 1 {
+                    return Err(invalid("renderer turn dispatch reservation changed"));
+                }
+            }
+        }
         Ok(ControlFlow::Continue(()))
     }
 }

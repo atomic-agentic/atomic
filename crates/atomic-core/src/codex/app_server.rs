@@ -2125,7 +2125,18 @@ impl HostedThread {
     }
 
     /// Start a turn; returns its id.
+    #[cfg(test)]
     pub(super) async fn start_turn(&self, spec: &TurnSpec) -> anyhow::Result<String> {
+        self.start_turn_metered(spec, &Metering::none(), None).await
+    }
+
+    /// Start a turn on this thread, using its caller's admitted ticket for the send.
+    pub(super) async fn start_turn_metered(
+        &self,
+        spec: &TurnSpec,
+        meter: &Metering,
+        ticket: Option<&Ticket>,
+    ) -> anyhow::Result<String> {
         // An id for the turn's input that no other client can know: a turn
         // whose answer is lost is found by it (see `started_unanswered`).
         let input_id = thread_key()?;
@@ -2138,6 +2149,9 @@ impl HostedThread {
             params["outputSchema"] = schema.clone();
         }
         let mut client = self.client.lock().await;
+        // `scripts/controls/hosted-renderer-turn-handoff.row` switches off this authorization.
+        let handoff = meter.before_turn_dispatch(ticket, &self.id, &input_id, false);
+        handoff.await?;
         let mut started = client.request("turn/start", params.clone()).await;
         // Never sent, on a connection that had closed: sent, once, on a new
         // one.
@@ -2146,6 +2160,9 @@ impl HostedThread {
         {
             // `scripts/controls/hosted-turn-sent-anew.row` switches this off.
             self.reconnect(&mut client).await?;
+            meter
+                .before_turn_dispatch(ticket, &self.id, &input_id, true)
+                .await?;
             started = client.request("turn/start", params).await;
         }
         let id = match started {
