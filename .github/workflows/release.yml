@@ -127,6 +127,11 @@ jobs:
       - name: atomic exec answers a loopback model
         run: python3 scripts/release-exec-smoke.py target/${{ matrix.target }}/release/atomic
 
+      # Bare atomic on a pseudo-terminal opens Codex's terminal client, which
+      # answers a typed prompt on a scripted model on loopback and closes.
+      - name: Codex's terminal client answers a loopback model
+        run: python3 scripts/release-client-smoke.py target/${{ matrix.target }}/release/atomic
+
       - name: Package
         run: scripts/release-package.sh ${{ matrix.target }}
 

@@ -240,6 +240,8 @@ def main():
         subprocess.run([sys.executable, ROOT / "scripts/release-helper-smoke.py", exe], check=True, timeout=900)
         # atomic exec refuses on Windows with its reason, reaching no model.
         subprocess.run([sys.executable, ROOT / "scripts/release-exec-smoke.py", exe], check=True, timeout=900)
+        # Bare atomic on a console says Codex's terminal client does not open, and serves.
+        subprocess.run([sys.executable, ROOT / "scripts/release-client-smoke.py", exe], check=True, timeout=900)
         # Reuse the project to cover Codex's already-provisioned helper cache.
         for _ in range(2):
             coding_turn(exe, project, dest / "repository", state, env)

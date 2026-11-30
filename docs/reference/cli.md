@@ -695,7 +695,9 @@ On Linux and macOS, when its standard input and standard output are both a
 terminal, bare `atomic` also opens Codex's terminal client, linked into atomic
 from Codex unforked, attached to the app-server at the project's link as
 `codex --remote unix://<state>/app-server.sock` would be. Anywhere else (piped,
-under a supervisor, on Windows) it serves as above, with no client.
+under a supervisor, on Windows) it serves as above, with no client; on a
+Windows console it first says `atomic: Codex's terminal client does not open
+on Windows yet; serving this project with no client`.
 
 - **All-in-one.** Holding the lock, it opens the client once the runtime runs,
   on its own server, and says `atomic: opening Codex's terminal client on

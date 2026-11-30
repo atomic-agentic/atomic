@@ -828,7 +828,13 @@ A release starts from a tag `v<version>` whose version equals the
    directory, and the session must exit 0 with the model's answer;
    `--dangerously-bypass-approvals-and-sandbox` must exit 2 before any request
    reaches the model. On Windows, where `atomic exec` does not run yet, it must
-   refuse with that reason and reach no model;
+   refuse with that reason and reach no model. Bare `atomic` then opens Codex's
+   terminal client in a scratch project (`scripts/release-client-smoke.py`): on
+   Linux and macOS, on a pseudo-terminal, the client must draw its composer,
+   send a typed prompt to the project's model on the same kind of endpoint,
+   draw the answer and close on Ctrl-C twice, with atomic exiting 0; on a
+   Windows console, where the client does not open yet, atomic must say so and
+   serve with no client;
 2. packages each binary with `LICENSE`, `NOTICE` and
    `THIRD-PARTY-NOTICES.md` into a deterministic archive. Windows uses a ZIP
    containing `atomic.exe` and the three sandbox helpers built from the Codex pin.
@@ -860,6 +866,7 @@ To package a build locally:
 scripts/dev.sh cargo build --release --locked -p atomic-agentic --target x86_64-unknown-linux-gnu
 scripts/dev.sh python3 scripts/release-helper-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-exec-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
+ATOMIC_DEV_SANDBOX=on scripts/dev.sh python3 scripts/release-client-smoke.py target/x86_64-unknown-linux-gnu/release/atomic
 scripts/dev.sh scripts/release-package.sh x86_64-unknown-linux-gnu   # writes target/dist/
 ```
 
