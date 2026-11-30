@@ -233,9 +233,12 @@ fn plan(
         }
         first_apple = Some(first_apple.map_or(offset, |f| f.min(offset)));
     }
-    let end = first_apple.ok_or_else(|| {
-        "cannot locate the end of the original environment in atomic's argument area".to_owned()
-    })?;
+    let Some(end) = first_apple else {
+        return Err(
+            "cannot locate the end of the original environment in atomic's argument area"
+                .to_owned(),
+        );
+    };
     // Every string of the environment in the area ends by `env_end`, at or
     // before `end`.
     let mut moved = Vec::new();
