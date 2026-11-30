@@ -265,6 +265,7 @@ fn the_workflow_runs_and_a_helper_validator_asks_for_one_repair() {
                 trial_denied: Vec::new(),
                 budgets: Arc::default(),
                 context: None,
+                runs: None,
             },
         );
         rt.launch().await.expect("launch");

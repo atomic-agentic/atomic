@@ -1,0 +1,1 @@
+bare-client-all-in-one|crates/atomic/src/runs.rs|    let client = match (terminal, hosted) {|    let client = match (false, hosted) { // CONTROL_OFF: the lock's holder opens no client|-p atomic-agentic --test codex_client -- bare_atomic_on_a_terminal_opens_codexs_client_on_its_own_app_server

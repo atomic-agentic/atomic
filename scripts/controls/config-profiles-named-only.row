@@ -1,0 +1,1 @@
+config-profiles-named-only|crates/atomic/src/settings.rs|        if config::valid_profile_name(name) {|        if !name.is_empty() { // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_read_api_answers_what_each_json_command_prints_on_the_same_store

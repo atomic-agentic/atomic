@@ -172,7 +172,9 @@ pub enum GraphCriteriaCommand {
     Clear { id: String },
 }
 
-fn policy_json(id: &str, policy: Option<&ItemClosePolicy>) -> serde_json::Value {
+/// What `atomic graph policy show <id> --json` prints, and the console's
+/// API answers.
+pub(crate) fn policy_json(id: &str, policy: Option<&ItemClosePolicy>) -> serde_json::Value {
     json!({
         "item_id": id,
         "policy": policy.map(|policy| json!({
@@ -245,17 +247,26 @@ fn print_criteria(
     record: Option<&atomic_graph::store::ItemCriteria>,
     as_json: bool,
 ) -> anyhow::Result<()> {
-    let value = json!({
-        "item_id": id,
-        "criteria": record.map_or(&[][..], |record| record.criteria.as_slice()),
-        "set_by": record.map(|record| record.set_by.as_str()),
-    });
+    let value = criteria_json(id, record);
     if as_json {
         println!("{}", serde_json::to_string(&value)?);
     } else {
         println!("{}", serde_json::to_string_pretty(&value)?);
     }
     Ok(())
+}
+
+/// What `atomic graph criteria show <id> --json` prints, and the console's
+/// API answers.
+pub(crate) fn criteria_json(
+    id: &str,
+    record: Option<&atomic_graph::store::ItemCriteria>,
+) -> serde_json::Value {
+    json!({
+        "item_id": id,
+        "criteria": record.map_or(&[][..], |record| record.criteria.as_slice()),
+        "set_by": record.map(|record| record.set_by.as_str()),
+    })
 }
 
 fn edge_kind(name: &str) -> anyhow::Result<EdgeKind> {
@@ -507,6 +518,15 @@ pub(crate) fn search_is_valid(query: &str, status: Option<&str>, limit: usize) -
         None => true,
     };
     phrase && known && (1..=100).contains(&limit)
+}
+
+/// Refused, as `atomic graph show` refuses it, unless item `id` is in the
+/// graph: what an item's criteria and close policy are read for.
+pub(crate) async fn require_item(store: &SqliteStore, id: &str) -> anyhow::Result<()> {
+    if show_document(store, id).await?.is_none() {
+        return Err(not_found(id));
+    }
+    Ok(())
 }
 
 /// The error of an item `id` that is not in the graph.
@@ -952,7 +972,10 @@ pub async fn run(command: GraphCommand, state: &ProjectState, as_json: bool) -> 
                         .await?;
                     id
                 }
-                GraphPolicyCommand::Show { id } => id,
+                GraphPolicyCommand::Show { id } => {
+                    require_item(&store, &id).await?;
+                    id
+                }
                 GraphPolicyCommand::Clear { id } => {
                     store
                         .set_item_close_policy(actor, id.clone(), Vec::new(), None)
@@ -970,7 +993,10 @@ pub async fn run(command: GraphCommand, state: &ProjectState, as_json: bool) -> 
                     store.set_item_criteria(actor, id.clone(), criteria).await?;
                     id
                 }
-                GraphCriteriaCommand::Show { id } => id,
+                GraphCriteriaCommand::Show { id } => {
+                    require_item(&store, &id).await?;
+                    id
+                }
                 GraphCriteriaCommand::Clear { id } => {
                     store
                         .set_item_criteria(actor, id.clone(), Vec::new())

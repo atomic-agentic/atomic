@@ -27,7 +27,7 @@ use std::time::Duration;
 
 /// What the command tries, each reported as what it got or the error.
 const PROBE: &str = r#"import json, os, socket, sys, urllib.request
-allowed, other, path, admin = sys.argv[1:]
+allowed, other, path, admin, daemon = sys.argv[1:]
 def attempt(f):
     try:
         return f()
@@ -51,6 +51,14 @@ def unix():
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(path)
     return 'connected'
+def daemon_lookup():
+    os.stat(daemon)
+    return 'seen'
+def daemon_socket():
+    os.chdir(os.path.dirname(daemon))
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(os.path.basename(daemon))
+    return 'connected'
 def datagram():
     # To atomic-admin's stream socket, named through its open directory.
     fd = os.open(admin, os.O_PATH | os.O_DIRECTORY)
@@ -65,6 +73,8 @@ json.dump({
     'direct_other': attempt(direct(other)),
     'unix': attempt(unix),
     'datagram': attempt(datagram),
+    'daemon_lookup': attempt(daemon_lookup),
+    'daemon_socket': attempt(daemon_socket),
 }, sys.stdout)
 "#;
 
@@ -196,6 +206,9 @@ fn a_confined_command_reaches_only_the_hosts_it_is_given() {
     // exact error shows.
     let _reached = std::os::unix::net::UnixStream::connect(&socket).expect("the socket answers");
     let allowed_host = allowed.split(':').next().expect("host").to_owned();
+    // A socket where Codex keeps its app-servers', in the directory its
+    // sandbox hides from every command, network or none.
+    let daemon = support::codex_daemon_socket("exec-network");
     // atomic-admin's own stream socket, where the command can see it.
     let admin = dir.join("admin");
     std::fs::create_dir_all(&admin).expect("admin");
@@ -222,6 +235,7 @@ fn a_confined_command_reaches_only_the_hosts_it_is_given() {
                 other.clone(),
                 socket.display().to_string(),
                 admin.display().to_string(),
+                daemon.path().display().to_string(),
             ],
             cwd: scratch.clone(),
             env: vec![
@@ -266,6 +280,16 @@ fn a_confined_command_reaches_only_the_hosts_it_is_given() {
     // With hosts its network goes through the proxy, and it may make no Unix
     // socket at all: a datagram to atomic-admin never leaves it.
     assert_eq!(given["datagram"], SOCKET_REFUSED, "{given}");
+    // With a network, Codex's socket directory is hidden all the same: the
+    // socket cannot be looked up and its directory cannot be entered.
+    let hidden = |path: &Path| {
+        format!(
+            "PermissionError: [Errno 13] Permission denied: '{}'",
+            path.display()
+        )
+    };
+    assert_eq!(given["daemon_lookup"], hidden(daemon.path()), "{given}");
+    assert_eq!(given["daemon_socket"], hidden(daemon.dir()), "{given}");
 
     // A command naming an address the test did not allow, or any host
     // atomic's policy refuses, does not start.
@@ -286,6 +310,8 @@ fn a_confined_command_reaches_only_the_hosts_it_is_given() {
         assert!(refused(&none[probe]), "{probe}: {none}");
     }
     assert_eq!(none["unix"], SOCKET_REFUSED, "{none}");
+    assert_eq!(none["daemon_lookup"], hidden(daemon.path()), "{none}");
+    assert_eq!(none["daemon_socket"], hidden(daemon.dir()), "{none}");
     // With none, it may send a datagram, and the kernel refuses one to a
     // stream socket.
     assert_eq!(

@@ -1,0 +1,1 @@
+bridge-token-first|crates/atomic-core/src/network/bridge.rs|    if relay.write_all(&frame).await.is_err() {|    if std::hint::black_box(false) { // CONTROL_OFF: the relay is sent no token|-p atomic-agentic-core --lib -- network::bridge::tests::a_connection_of_the_commands_group_reaches_the_relay_with_its_token_first

@@ -1,0 +1,1 @@
+too-broad-before-guard|crates/atomic/src/too_broad.rs|        atomic_core::codex::too_broad_to_work_in(dir, &StateGuard::NoProjectState, no_manifest)?;|        (dir.to_path_buf(), None::<String>); // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_a_directory_holding_an_atomic_home_through_a_link

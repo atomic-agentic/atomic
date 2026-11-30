@@ -1,0 +1,1 @@
+workflow-start-pinned|crates/atomic/src/pipeline.rs|        let Some(prepared) = prepare_one(&name)? else {|        let Some(prepared) = prepare_one(&name)?.or(Some(pipeline.clone())) else { // CONTROL_OFF|-p atomic-agentic --test pipeline -- workflows_to_start_are_pinned_and_never_nest

@@ -1,0 +1,1 @@
+eval-reports-private-mode|crates/atomic/src/eval_reports.rs|    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);|    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644); // CONTROL_OFF|-p atomic-agentic --test eval_cli -- each_evals_reports_are_kept_privately_and_listed_newest_first

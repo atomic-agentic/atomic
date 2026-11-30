@@ -1,0 +1,1 @@
+atom-tools-model-safe|crates/atomic-core/src/atom.rs|            if !crate::codex::MODEL_SAFE_TOOLS.contains(&name) {|            if false { // CONTROL_OFF|-p atomic-agentic-core --lib --features fake-model -- atom::tests::tools_blocks_atomic_does_not_offer_fail_naming_the_entry
