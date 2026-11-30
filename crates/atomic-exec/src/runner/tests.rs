@@ -14,6 +14,7 @@ fn command(program: &str, args: &[&str], stdin: &[u8]) -> Command {
         output_limit: 1024,
         cpu_seconds: None,
         data_bytes: None,
+        supervise_worker: false,
         writable: Vec::new(),
         read_only: Vec::new(),
         network: Vec::new(),

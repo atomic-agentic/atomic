@@ -9,8 +9,10 @@
 # what must change before it can be removed.
 
 [graph]
-# The targets atomic is released for.
-targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+# The targets atomic is released for: every one scripts/release-package.sh
+# packages and release.yml builds, so a crate built for one alone, such as
+# Windows' sandbox helpers, has its licence, bans and sources checked too.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 all-features = false
 no-default-features = false
 

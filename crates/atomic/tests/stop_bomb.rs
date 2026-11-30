@@ -113,6 +113,7 @@ fn stopping_ends_a_fork_bomb_and_its_namespace() {
                 stderr: 1024,
                 cpu_seconds: None,
                 data_bytes: None,
+                supervise_worker: false,
             },
         )
     });

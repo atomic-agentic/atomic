@@ -971,8 +971,9 @@ fn finished(code: Option<i32>, stdout: Vec<u8>, stderr: &[u8]) -> Result<Finishe
 /// the request come from the one declaration, checked first, and name each
 /// place where its links lead, as Deno's permissions do.
 ///
-/// The child limits its own memory, CPU time and open files, as it does
-/// however it is started, so the command asks the backend for none of them;
+/// The child limits its CPU time and open files. On macOS the backend holds
+/// the memory budget and supervises the child's lifetime; elsewhere the
+/// child applies its memory limit itself. As for an ordinary exec command,
 /// a child stopped at its CPU limit is reported as stopped by a signal.
 ///
 /// Inside the sandbox only `fetch` has a route, through the proxy (Deno's
@@ -1006,6 +1007,9 @@ pub fn confined(
         stdin: stdin.to_vec(),
         time_limit,
         output_limit: STDOUT_LIMIT,
+        #[cfg(target_os = "macos")]
+        data_bytes: Some(memory_limit(HEAP_LIMIT)),
+        supervise_worker: cfg!(target_os = "macos"),
         writable: vec![checked.scratch],
         network,
         denied,

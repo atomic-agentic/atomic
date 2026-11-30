@@ -80,6 +80,7 @@ fn stopping_ends_every_descendant_a_command_started_before_it_returns() {
                 stderr: 1024,
                 cpu_seconds: None,
                 data_bytes: None,
+                supervise_worker: false,
             },
         )
     });
