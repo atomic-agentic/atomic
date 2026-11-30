@@ -3358,7 +3358,7 @@ fn the_console_decides_and_releases_as_the_cli_does() {
     });
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 #[test]
 fn the_console_shows_decisions_unavailable_where_credentials_are_not_kept() {
     let dir = scratch("no-decide");
@@ -3389,7 +3389,7 @@ fn the_console_shows_decisions_unavailable_where_credentials_are_not_kept() {
     serve.stop();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_console_without_an_enrolled_operator_decides_nothing() {
     let dir = scratch("unenrolled");
