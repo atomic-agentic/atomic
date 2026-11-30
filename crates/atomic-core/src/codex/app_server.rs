@@ -6029,6 +6029,10 @@ mod tests {
                 sign_in: None,
             };
             let home = root.join("codex");
+            // Codex creates its control-lock directory under an existing home.
+            codex_uds::prepare_private_socket_directory(&home)
+                .await
+                .expect("create the holder's private Codex home");
             ON_DISK
                 .lock()
                 .expect("homes kept on disk")
