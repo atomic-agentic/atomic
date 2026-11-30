@@ -545,7 +545,11 @@ fn serve_serves_the_console_with_its_security_headers() {
     assert_secure(&page, "/");
     let html = String::from_utf8_lossy(&page.body);
     assert!(html.contains("<title>Overview · Atomic</title>"), "{html}");
-    assert!(html.contains("Sample data"), "{html}");
+    // The Overview shows the project's own records; a page not yet moved
+    // onto them says it shows samples.
+    assert!(!html.contains("Sample data"), "{html}");
+    let sample = get(addr, "/graph/");
+    assert!(String::from_utf8_lossy(&sample.body).contains("Sample data"));
     assert!(!html.contains("href=\"/fleet/\""), "{html}");
 
     let script = a_script_of(&page);
@@ -815,6 +819,14 @@ fn bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere() {
     let html = String::from_utf8_lossy(&page.body);
     assert!(!html.contains("Sample data"), "{html}");
     assert!(html.contains("client=\"only\""), "{html}");
+    // So do the Overview and the Runs screens.
+    for path in ["/", "/runs/"] {
+        let page = get(addr, path);
+        assert_eq!(page.status, 200, "{path}");
+        let html = String::from_utf8_lossy(&page.body);
+        assert!(!html.contains("Sample data"), "{path}: {html}");
+        assert!(html.contains("client=\"only\""), "{path}: {html}");
+    }
     bare.stop();
 }
 

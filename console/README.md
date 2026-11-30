@@ -2,7 +2,8 @@
 
 The local web console `atomic serve` serves on loopback: an Astro static site
 with React islands, built ahead of time and embedded in the atomic binary.
-The Decisions screen shows the project's own gates, questions and parked runs,
+The Overview and Runs screens show the project's own runs, and the Decisions
+screen its gates, questions and parked runs,
 read in the browser from the console's API with the tab's session, and decides
 them there through the API where the console can (see the CLI reference,
 "Deciding in the console"); every other
@@ -29,8 +30,8 @@ you work on them.
 
 | Screen | Route | Interaction |
 | --- | --- | --- |
-| Overview | `/` | Open a waiting decision or recent run |
-| Runs | `/runs/`, `/runs/<run>/` | Inspect steps, execution history and recorded turns; follow a run's decision or trace |
+| Overview | `/` | Open a waiting decision or recent run, from the project's own records |
+| Runs | `/runs/`, `/runs/?run=<id>` | Inspect a run's executions, its steps with each step's usage, its gates and recorded turns, from the project's own records |
 | Decisions | `/decisions/`, `/decisions/?item=<id>` | Review what waits, one approval, question or parked run at a time; `/decisions/history/` lists resolved gates |
 | Work graph | `/graph/` | Select an item to inspect blockers, checks and handoffs |
 | Goals | `/goals/` | Inspect the trend, wakes, work items, feedback and limits |
@@ -39,7 +40,10 @@ you work on them.
 | Configuration | `/config/` | Switch profiles, search settings and expand the source explanation |
 | Traces | `/traces/`, `/traces/<trace>/` | Select a trace and span; follow the link back to its run |
 
-The islands are `Decisions` and `ProfileSelect` in `src/components/react/`.
+The islands are `Runs`, `Decisions` and `ProfileSelect` in
+`src/components/react/`; `src/lib/runs-view.ts` turns what the API answers
+into the Runs screens' rows, and `tests/fixtures/run.json` holds a run in the
+shape `atomic runs show --json` prints.
 `src/lib/session.ts` keeps the tab's page key and asks the API with it;
 `src/lib/decision-view.ts` turns what the API answers into the Decisions
 screen's queue and history, and `tests/fixtures/decisions.json` holds records

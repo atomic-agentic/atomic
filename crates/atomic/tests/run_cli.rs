@@ -7657,6 +7657,33 @@ fn runs_show_says_which_steps_came_from_checkpoints_and_which_attempt_ran_them()
             assert_eq!(json!(sum), doc["usage"][total], "{total}: {doc}");
         }
 
+        // The console's Runs screen reads documents of this shape; its
+        // tests' record (console/tests/fixtures/run.json) has every field a
+        // real one has, and no other.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../console/tests/fixtures/run.json"))
+                .expect("the console's run record");
+        let keys = |v: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = v
+                .as_object()
+                .unwrap_or_else(|| panic!("not an object: {v}"))
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        };
+        for (real, theirs) in [
+            (&doc, &fixture),
+            (&doc["attempts"][0], &fixture["attempts"][0]),
+            (&doc["steps"][0], &fixture["steps"][0]),
+            (&doc["steps"][0]["usage"], &fixture["steps"][0]["usage"]),
+            (&doc["usage"], &fixture["usage"]),
+            (&doc["threads"][0], &fixture["threads"][0]),
+        ] {
+            assert_eq!(keys(real), keys(theirs), "{real}");
+        }
+
         // The same for a person.
         let out = atomic(&dir, &project, &["runs", "show", "shown-1"], &[], "");
         assert!(out.status.success(), "{}", text(&out));
