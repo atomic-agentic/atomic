@@ -1,1 +1,0 @@
-install-archive-sha512|crates/atomic-core/src/deno/lock.rs|                algorithm: "sha512",|                algorithm: _, // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::an_archive_install_needs_the_lockfiles_sha512_integrity

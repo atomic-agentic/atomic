@@ -1,0 +1,1 @@
+deno-lockfile-allowed|crates/atomic-core/src/deno.rs|            check_lockfile_allowed(&lockfile, allow)?;|            let _ = (&lockfile, allow); // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::the_project_imports_only_the_packages_the_manifest_allows
