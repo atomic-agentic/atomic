@@ -2613,6 +2613,17 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         serde_json::from_str(include_str!("../../../console/tests/fixtures/config.json"))
             .expect("the console's configuration records");
     let (_, _, definitions) = api_get(&browser, "/api/v0/definitions");
+    // What an author wrote is answered redacted, as the CLI prints it.
+    for secret in [COMMAND_TOKEN, STEP_PASSWORD] {
+        assert!(
+            !definitions.to_string().contains(secret),
+            "/api/v0/definitions answers {secret}: {definitions}"
+        );
+    }
+    assert!(
+        definitions.to_string().contains("notes.example.test"),
+        "{definitions}"
+    );
     let (_, _, configured) = api_get(&browser, "/api/v0/config?profile=ci");
     let exec_atom = |doc: &serde_json::Value| {
         doc["atoms"]
@@ -2788,6 +2799,29 @@ fn the_read_api_answers_what_each_json_command_prints_on_the_same_store() {
         let response = request_with(addr, "GET", path, &[("Host", &host)]);
         assert_eq!(response.status, 401, "{path}");
         assert_eq!(error_kind(&response), "console.no_session", "{path}");
+    }
+
+    // A store that cannot say whether an item is there is the process's
+    // error, not a missing item: its criteria and policy answer 500.
+    let database = private_dir(&dir, &project).join("atomic.db");
+    tokio::runtime::Runtime::new()
+        .expect("a runtime")
+        .block_on(async {
+            let db = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
+                .await
+                .expect("the store");
+            sqlx::query("ALTER TABLE atomic_graph_notes RENAME TO atomic_graph_notes_gone")
+                .execute(&db)
+                .await
+                .expect("a table taken away");
+            db.close().await;
+        });
+    for path in [
+        "/api/v0/graph/items/bd-blocked/criteria",
+        "/api/v0/graph/items/bd-blocked/policy",
+    ] {
+        let (status, _, answered) = api_get(&browser, path);
+        assert_eq!(status, 500, "{path}: {answered}");
     }
     bare.stop();
     drop(lock);
@@ -3482,22 +3516,34 @@ fn write_definitions(project: &Path) {
         project.join("atoms/send-note.atom.astro"),
         format!(
             "---\nexport const config = {{ description: 'Send the note.', kind: 'exec', exec: \
-             {{ command: ['python3', 'tools/send.py'] }}, env: {{ NOTE_TOKEN: '{DEFINED_VALUE}' }} \
-             }};\n---\n"
+             {{ command: ['python3', 'tools/send.py', '--token', '{COMMAND_TOKEN}'] }}, env: \
+             {{ NOTE_TOKEN: '{DEFINED_VALUE}' }} }};\n---\n"
         ),
     )
     .expect("an exec atom");
+    // A step that passes a URL with a password in it, as written.
     std::fs::write(
         project.join("workflows/triage.workflow.yaml"),
-        "atomic: 1\ninput:\n  $ref: ../atoms/classify-note.input.schema.yaml\noutput:\n  $ref: \
-         ../atoms/classify-note.output.schema.yaml\nsteps:\n  classify:\n    atom: classify-note\n    \
-         with:\n      text: input.text\nreturns: steps.classify.output\n",
+        format!(
+            "atomic: 1\ninput:\n  $ref: ../atoms/classify-note.input.schema.yaml\noutput:\n  $ref: \
+             ../atoms/classify-note.output.schema.yaml\nsteps:\n  classify:\n    atom: classify-note\n    \
+             with:\n      text: \"input.text + ' https://bot:{STEP_PASSWORD}@notes.example.test/'\"\n\
+             returns: steps.classify.output\n"
+        ),
     )
     .expect("a workflow");
 }
 
 /// The value `send-note` sets `NOTE_TOKEN` to, which no listing shows.
 const DEFINED_VALUE: &str = "value-set-in-the-atom-file";
+
+/// A token `send-note`'s command passes as an argument, which every listing
+/// redacts.
+const COMMAND_TOKEN: &str = concat!("ghp_", "definitionscommandtoken0123456789ab");
+
+/// The password in a URL the `triage` workflow's step passes, which every
+/// listing redacts.
+const STEP_PASSWORD: &str = "definitionssteppassword";
 
 /// Every file under `dir`, with what it holds.
 fn tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
@@ -3545,9 +3591,17 @@ fn definitions_lists_the_projects_atoms_and_workflows_and_writes_nothing() {
     let exec = &doc["atoms"][1];
     assert_eq!(exec["name"], "send-note", "{doc}");
     assert_eq!(exec["kind"], "exec", "{doc}");
+    let argv = exec["permissions"]["command"]
+        .as_array()
+        .expect("a command");
+    assert_eq!(argv.len(), 4, "{doc}");
     assert_eq!(
-        exec["permissions"]["command"],
-        serde_json::json!(["python3", "tools/send.py"]),
+        argv[..3],
+        [
+            serde_json::json!("python3"),
+            serde_json::json!("tools/send.py"),
+            serde_json::json!("--token")
+        ],
         "{doc}"
     );
     assert_eq!(
@@ -3565,6 +3619,12 @@ fn definitions_lists_the_projects_atoms_and_workflows_and_writes_nothing() {
             !shown.contains(DEFINED_VALUE),
             "{what}: a variable's value was listed: {shown}"
         );
+        for secret in [COMMAND_TOKEN, STEP_PASSWORD] {
+            assert!(
+                !shown.contains(secret),
+                "{what}: {secret} was listed: {shown}"
+            );
+        }
     }
     let workflow = &doc["workflows"][0];
     assert_eq!(workflow["name"], "triage", "{doc}");

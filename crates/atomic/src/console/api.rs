@@ -106,6 +106,18 @@ impl Refused {
     }
 }
 
+/// Refused with 404, as the item's own page is, unless item `id` is in the
+/// graph; a store that fails to say is the process's error, 500.
+async fn known_item(store: &atomic_graph::sqlite::SqliteStore, id: &str) -> Result<(), Refused> {
+    match crate::graph::show_document(store, id).await? {
+        Some(_) => Ok(()),
+        None => Err(Refused::Command(
+            StatusCode::NOT_FOUND,
+            crate::graph::not_found(id),
+        )),
+    }
+}
+
 impl From<anyhow::Error> for Refused {
     fn from(e: anyhow::Error) -> Self {
         Self::Command(StatusCode::INTERNAL_SERVER_ERROR, e)
@@ -304,9 +316,7 @@ impl Api {
                 none(query)?;
                 use atomic_graph::store::GraphStore;
                 let store = crate::graph::inspection_store(&self.state).await?;
-                crate::graph::require_item(&store, id)
-                    .await
-                    .map_err(|e| Refused::Command(StatusCode::NOT_FOUND, e))?;
+                known_item(&store, id).await?;
                 let record = store.item_criteria(id).await.map_err(anyhow::Error::from)?;
                 Ok(crate::graph::criteria_json(id, record.as_ref()))
             }
@@ -314,9 +324,7 @@ impl Api {
                 none(query)?;
                 use atomic_graph::store::GraphStore;
                 let store = crate::graph::inspection_store(&self.state).await?;
-                crate::graph::require_item(&store, id)
-                    .await
-                    .map_err(|e| Refused::Command(StatusCode::NOT_FOUND, e))?;
+                known_item(&store, id).await?;
                 let policy = store
                     .item_close_policy(id)
                     .await

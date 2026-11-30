@@ -3,8 +3,8 @@
 //! `atomic definitions`: the project's atoms and workflows, loaded as
 //! `atomic check` loads them, frontmatter interpreted and schemas compiled,
 //! but with nothing written: no editor declaration, no snapshot, no state.
-//! No module executes. What `--json` prints is what the console's read API
-//! answers at `/api/v0/definitions`.
+//! No module executes. What `--json` prints, redacted, is what the console's
+//! read API answers at `/api/v0/definitions`.
 
 use anyhow::Context;
 use atomic_core::{atom, collections, project, workflow};
@@ -85,7 +85,12 @@ pub(crate) fn listed(root: &Path) -> anyhow::Result<Value> {
             })
         })
         .collect();
-    Ok(json!({"atoms": atoms, "workflows": workflows}))
+    let mut doc = json!({"atoms": atoms, "workflows": workflows});
+    // What an author wrote can hold a secret: a token in a command's
+    // arguments, a password in a URL a step passes. Redacted, as everything
+    // atomic prints, before the CLI prints it or the API answers it.
+    atomic_core::redact::value(&mut doc);
+    Ok(doc)
 }
 
 /// `atomic definitions`.
