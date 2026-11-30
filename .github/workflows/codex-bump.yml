@@ -204,6 +204,14 @@ jobs:
           scripts/forks-check.sh
           scripts/lock-check.sh
 
+      - name: Pin SQLite-capable bd for the M5 differential test
+        run: |
+          bd_bin="$(scripts/bd-sqlite-pin.sh "${RUNNER_TEMP}/atomic-bd-sqlite")"
+          echo "ATOMIC_TEST_BD_SQLITE_BIN=${bd_bin}" >>"${GITHUB_ENV}"
+      - name: Pin modern bd for the M5 memory JSONL test
+        run: |
+          bd_bin="$(scripts/bd-memory-pin.sh "${RUNNER_TEMP}/atomic-bd-memory")"
+          echo "ATOMIC_TEST_BD_MEMORY_BIN=${bd_bin}" >>"${GITHUB_ENV}"
       - name: Milestone suites
         run: scripts/milestone-tests.sh
 
