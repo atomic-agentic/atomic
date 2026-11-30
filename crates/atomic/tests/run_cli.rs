@@ -3665,7 +3665,7 @@ fn serve_started_after_a_kill_recovers_the_run_and_finishes_it() {
 /// thread, and closes its connection while the call is held; only then is
 /// the call answered, and the run finishes, the serve still running.
 // needs_sandbox
-#[cfg(any(not(target_os = "linux"), feature = "sandbox-tests"))]
+#[cfg(all(unix, any(not(target_os = "linux"), feature = "sandbox-tests")))]
 #[test]
 fn a_client_attached_to_serve_exits_and_the_workflow_carries_on() {
     #[cfg(target_os = "linux")]
