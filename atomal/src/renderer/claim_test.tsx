@@ -7,7 +7,7 @@ import { type Host, HostError, type Json } from "../host.ts";
 import { openReferenceHost, type ReferenceHost } from "../refhost/sqlite_host.ts";
 import { withHost } from "../refhost/testing/fixture.ts";
 import { Claim, claimPhase } from "./claim.tsx";
-import { Result } from "./elements.tsx";
+import { Ask, Result } from "./elements.tsx";
 import { step } from "./reads.ts";
 import { type AtomalRoot, createRoot } from "./root.ts";
 import { currentRuntime, settleKey } from "./runtime.ts";
@@ -130,6 +130,37 @@ Deno.test("a reclaimed claim commits the recovered tree before closing a recorde
     assertEquals(f.entries(journal), ["settle bead-1/$settle @1"]);
   } finally {
     prior.closeDatabase();
+    await f.close();
+  }
+});
+
+Deno.test("a settled claim holds detached requests before closing the journal", async () => {
+  const f = await fixture(["bead-1"]);
+  try {
+    const events: string[] = [];
+    const watched: Host = {
+      ...f.host,
+      async hold(req) {
+        const result = await f.host.hold(req);
+        if (req.held) events.push(result.stage);
+        return result;
+      },
+      close(req) {
+        events.push("closed");
+        return f.host.close(req);
+      },
+    };
+    f.mount(
+      <Claim bead="bead-1" ttl="1s">
+        <Ask name="review" question="Review the result?" />
+        <Result value="recorded" />
+      </Claim>,
+      watched,
+    );
+
+    await until("the claim to close", () => has(f.events, "claim-closed", "bead-1"));
+    assertEquals(events, ["held", "closed"]);
+  } finally {
     await f.close();
   }
 });

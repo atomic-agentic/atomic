@@ -377,7 +377,6 @@ class ClaimSession {
     if (this.phase !== "held") return;
     this.phase = "closing";
     const output = (entry.payload as unknown as SettlePayload).output;
-    await this.#root?.idle();
     await this.#close("done", output);
   }
 
@@ -389,12 +388,13 @@ class ClaimSession {
       return this.#lose(error.code === "stale-epoch" ? error.message : `host failure: ${error.message}`);
     }
     this.phase = "closing";
-    await this.#root?.idle();
     await this.#close("failed", { ...errorPayload(error) });
   }
 
   async #close(status: "done" | "failed", result: Json): Promise<void> {
     const { host, bead } = this.config;
+    // Unmount queues holds for detached requests while the claim still permits them.
+    await this.#unmount()?.idle();
     for (let attempt = 0;; attempt++) {
       if (this.phase !== "closing") return;
       try {
@@ -430,9 +430,14 @@ class ClaimSession {
     this.phase = phase;
     this.#fenced = true;
     this.#wakeAll();
+    this.#unmount();
+  }
+
+  #unmount(): AtomalRoot | undefined {
     const root = this.#root;
     this.#root = undefined;
     root?.unmount();
+    return root;
   }
 }
 
