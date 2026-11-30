@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Drive two fresh native React renderers through the same Durare journal.
 //! The first Durare worker dies after committing a read, settlement, or delivery and before host acknowledgement.
-//! A separate scenario keeps a durable signal receive open while a sibling commits.
+//! Other scenarios keep a durable signal receive or timer pending while a sibling commits.
 //! A checkpointed Codex anchor also survives a worker loss and a graph reclaim.
 
 #![cfg(unix)]
@@ -55,6 +55,10 @@ const SIGNAL_RUN: &str = "renderer-release-wait";
 const SUBSCRIBE: &str = "renderer-subscribe";
 const SUBSCRIBED: &str = "renderer-subscribed";
 const RELEASE: &str = "renderer-release";
+const TIMER_RUN: &str = "renderer-timer-wait";
+const ARM_TIMER: &str = "renderer-arm-timer";
+const TEN_MINUTES_MS: i64 = 600_000;
+const TIMER_SIBLING_LIMIT_MS: i64 = 10_000;
 const WAIT: Duration = Duration::from_secs(30);
 const LEASE_TTL: Duration = Duration::from_secs(30);
 const LOAD_TURNS: usize = 1_000;
@@ -144,7 +148,15 @@ enum Scenario {
     Recover,
     RecoverLoad,
     Signal,
+    Timer,
     Codex(Worktrees, PathBuf),
+}
+
+#[derive(Serialize, Deserialize)]
+enum JournalWait {
+    None,
+    Signal,
+    Timer,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -226,11 +238,11 @@ impl Worker {
                 },
             )
             .env(
-                "ATOMIC_TEST_RENDERER_SIGNAL",
-                if matches!(scenario, Scenario::Signal) {
-                    "1"
-                } else {
-                    "0"
+                "ATOMIC_TEST_RENDERER_WAIT",
+                match scenario {
+                    Scenario::Signal => "signal",
+                    Scenario::Timer => "timer",
+                    _ => "none",
                 },
             )
             .env_remove(LOAD_WRITER_ENV)
@@ -381,10 +393,40 @@ async fn wait_for_signal(ctx: impl WorkflowContext) -> Result<SignalDelivery, Du
     Ok(SignalDelivery { key, message })
 }
 
-async fn journal(ctx: impl WorkflowContext, signal: bool) -> Result<Vec<Value>, DurableError> {
-    if signal {
-        ctx.start_child_as::<(), SignalDelivery>(SIGNAL_RUN, SIGNAL_RUN, ())
-            .await?;
+async fn wait_for_timer(ctx: impl WorkflowContext) -> Result<(), DurableError> {
+    let duration_ms = ctx
+        .recv::<u64>(ARM_TIMER, WAIT)
+        .await?
+        .ok_or_else(|| DurableError::Failed("no timer arm request".into()))?;
+    ctx.sleep(Duration::from_millis(duration_ms)).await
+}
+
+async fn timer_checkpoint(runtime: &Durare) -> Option<StepRecord> {
+    runtime
+        .steps(TIMER_RUN)
+        .await
+        .expect("timer wait checkpoints")
+        .into_iter()
+        .find(|step| {
+            step.name == "DBOS.sleep"
+                && step
+                    .started_at
+                    .zip(step.completed_at)
+                    .is_some_and(|(armed, wake)| wake - armed == TEN_MINUTES_MS)
+        })
+}
+
+async fn journal(ctx: impl WorkflowContext, wait: JournalWait) -> Result<Vec<Value>, DurableError> {
+    match wait {
+        JournalWait::None => {}
+        JournalWait::Signal => {
+            ctx.start_child_as::<(), SignalDelivery>(SIGNAL_RUN, SIGNAL_RUN, ())
+                .await?;
+        }
+        JournalWait::Timer => {
+            ctx.start_child_as::<(), ()>(TIMER_RUN, TIMER_RUN, ())
+                .await?;
+        }
     }
     let mut journal = Vec::new();
     let done = json!([{"name": ctx.workflow_id()}, {"name": "$settle"}]);
@@ -532,10 +574,11 @@ async fn render(
         .expect("captured modules")
         .clone();
     let signal = matches!(scenario, Scenario::Signal);
+    let timer = matches!(scenario, Scenario::Timer);
     let recover = matches!(scenario, Scenario::Recover);
     let recover_load = matches!(scenario, Scenario::RecoverLoad);
     let (entry, source, codex) = match scenario {
-        Scenario::Signal => (
+        Scenario::Signal | Scenario::Timer => (
             SIGNAL_ENTRY,
             include_str!("fixtures/renderer/durare_signal.mjs"),
             None,
@@ -558,6 +601,7 @@ async fn render(
             "NODE_ENV": "production",
             "EPOCH": lease.epoch.to_string(),
             "RECOVER": recover.to_string(),
+            "DURARE_TIMER": timer.to_string(),
             "LOAD_TURNS": if recover_load { LOAD_TURNS } else { 0 }.to_string(),
             "LOAD_RECOVERY_LIMIT_MS": LOAD_RECOVERY_LIMIT_MS.to_string(),
         });
@@ -634,6 +678,25 @@ async fn render(
                         })
                         .await;
                         Ok(json!({"recorded": null}))
+                    }
+                    Some("setTimer") if timer => {
+                        assert_eq!(params["journal"], RUN);
+                        assert_eq!(params["epoch"], lease.epoch);
+                        assert_eq!(params["durationMs"], TEN_MINUTES_MS);
+                        assert_eq!(
+                            params["key"],
+                            json!([{"name": RUN}, {"name": "slow"}, {"name": "wait"}])
+                        );
+                        wait_for(async || {
+                            runtime.status(TIMER_RUN).await.expect("timer workflow started")
+                        })
+                        .await;
+                        runtime
+                            .send(TIMER_RUN, ARM_TIMER, &params["durationMs"], "arm")
+                            .await
+                            .expect("arm the renderer's timer");
+                        let armed = wait_for(async || timer_checkpoint(&runtime).await).await;
+                        Ok(json!({"status": "new", "fireAt": armed.completed_at.expect("timer deadline")}))
                     }
                     Some("turn") if codex.is_some() => {
                         let (worktrees, old_checkout) = codex.as_ref().expect("Codex fixture");
@@ -1601,6 +1664,85 @@ async fn renderer_sibling_settles_while_a_durare_signal_receive_waits() {
     let sequence = |entry: &Value| entry["seq"].as_u64().expect("journal sequence");
     assert!(sequence(&fast) < sequence(signal) && sequence(signal) < sequence(slow));
     assert_eq!(signal["payload"]["messages"], json!(["slow released"]));
+}
+
+#[tokio::test]
+async fn renderer_sibling_settles_while_a_ten_minute_durare_sleep_waits() {
+    let (scratch, graph, _, runtime) = setup().await;
+    let lease = claim(&graph, "timer-fixture").await;
+    let worker = Worker::start(&scratch.0, Scenario::Timer, false);
+    running(&runtime).await;
+    let run = render(runtime.clone(), lease, Scenario::Timer, None).await;
+    let observed = report(run);
+    assert_worker_finished(worker.output().await);
+    assert_eq!(observed["errors"], json!([]), "{observed}");
+    assert_eq!(observed["storeErrors"], json!([]), "{observed}");
+    assert_eq!(
+        observed["settled"],
+        json!({"status": "done", "output": {"fast": "fast done"}}),
+        "{observed}"
+    );
+
+    let timer = timer_checkpoint(&runtime)
+        .await
+        .expect("durable ten-minute timer");
+    assert_eq!(timer.error, None);
+    assert!(timer.output.is_some(), "the wake deadline was recorded");
+    let armed_at = timer.started_at.expect("timer arm time");
+    let fire_at = timer.completed_at.expect("timer wake deadline");
+    let steps = runtime.steps(RUN).await.expect("journal checkpoints");
+    let (committed_at, fast) = steps
+        .iter()
+        .filter(|step| step.name == ADMIT)
+        .find_map(|step| {
+            let output = step
+                .output
+                .as_ref()
+                .expect("journal append checkpoint output");
+            let reply: Admission =
+                serde_json::from_value(output.clone()).expect("recorded admission");
+            reply
+                .into_entries()
+                .find(|entry| settle_for("fast", entry))
+                .map(|entry| (step.completed_at.expect("fast commit time"), entry))
+        })
+        .expect("durable fast settlement");
+    assert!(armed_at <= committed_at && committed_at < fire_at);
+    let delay_ms = committed_at - armed_at;
+    assert!(
+        delay_ms <= TIMER_SIBLING_LIMIT_MS,
+        "fast settlement took {delay_ms} ms after arming"
+    );
+    let durable = durable_projection(&runtime).await;
+    let [fast_settle, fast_delivery, root_settle] = durable.entries() else {
+        panic!(
+            "expected only the fast settlement, delivery and root settlement: {:?}",
+            durable.entries()
+        );
+    };
+    assert_eq!(fast_settle, &fast);
+    assert_eq!(
+        fast_settle["payload"],
+        json!({"status": "done", "output": "fast done"})
+    );
+    assert_eq!(fast_delivery["kind"], "delivery");
+    assert_eq!(fast_delivery["key"], fast_settle["key"]);
+    assert_eq!(fast_delivery["answers"], fast_settle["seq"]);
+    assert_eq!(root_settle["kind"], "settle");
+    assert_eq!(
+        root_settle["key"],
+        json!([{"name": RUN}, {"name": "$settle"}])
+    );
+    assert_eq!(root_settle["payload"], observed["settled"]);
+    assert_eq!(
+        runtime.status(RUN).await.expect("root status"),
+        Some(RunStatus::Succeeded)
+    );
+    // The worker drains and aborts the pending child after the root finishes.
+    assert_eq!(
+        runtime.status(TIMER_RUN).await.expect("timer status"),
+        Some(RunStatus::Pending)
+    );
 }
 
 fn codex_key(name: &str, turn: &str) -> Value {
@@ -2607,7 +2749,15 @@ async fn renderer_checkpoint_worker() {
         std::env::var_os("ATOMIC_TEST_RENDERER_RECOVERY_DIR").expect("recovery directory"),
     );
     let recover = std::env::var("ATOMIC_TEST_RENDERER_RECOVER").expect("worker role") == "1";
-    let signal = std::env::var("ATOMIC_TEST_RENDERER_SIGNAL").expect("worker scenario") == "1";
+    let wait = match std::env::var("ATOMIC_TEST_RENDERER_WAIT")
+        .expect("worker wait scenario")
+        .as_str()
+    {
+        "none" => JournalWait::None,
+        "signal" => JournalWait::Signal,
+        "timer" => JournalWait::Timer,
+        value => panic!("unknown worker wait scenario {value}"),
+    };
     let load: Option<LoadWriter> = std::env::var(LOAD_WRITER_ENV)
         .ok()
         .map(|config| serde_json::from_str(&config).expect("load writer configuration"));
@@ -2638,11 +2788,12 @@ async fn renderer_checkpoint_worker() {
         };
         runtime.register(RUN, journal);
         runtime.register(SIGNAL_RUN, |ctx, (): ()| wait_for_signal(ctx));
+        runtime.register(TIMER_RUN, |ctx, (): ()| wait_for_timer(ctx));
         runtime.launch().await.expect("launch runtime");
         if recover {
             assert_eq!(runtime.recover().await.expect("recover bead"), 1);
         } else {
-            runtime.start(RUN, &run, signal).await.expect("start bead");
+            runtime.start(RUN, &run, wait).await.expect("start bead");
         }
         if let Some(config) = load {
             append_load_results(&runtime, &path, config).await;

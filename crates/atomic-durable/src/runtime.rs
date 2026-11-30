@@ -561,6 +561,10 @@ pub trait WorkflowContext: Clone + Send + Sync + 'static {
         T: Send + 'static,
         F: for<'t, 'c> Fn(Tx<'t, 'c>) -> TxFuture<'t, T> + Send + Sync + 'static;
 
+    /// Wait until the durable deadline set on the first execution of this
+    /// operation. Replay waits only for the time that remains.
+    fn sleep(&self, duration: Duration) -> impl Future<Output = Result<()>> + Send;
+
     /// Wait up to `timeout` for the oldest message sent to this workflow on
     /// `topic` (see [`DurableRuntime::send`]) and take it. The message taken,
     /// or `None` for a timeout, is recorded as this operation's output, so a
@@ -1002,6 +1006,12 @@ impl WorkflowContext for DurareContext {
         F: for<'t, 'c> Fn(Tx<'t, 'c>) -> TxFuture<'t, T> + Send + Sync + 'static,
     {
         self.reads.control_transaction(body).await
+    }
+
+    fn sleep(&self, duration: Duration) -> impl Future<Output = Result<()>> + Send {
+        let pending = self.engine.sleep(duration);
+        let lost = self.lost.clone();
+        async move { lost.keep(pending.await.map_err(from_durare)) }
     }
 
     fn recv<T>(
