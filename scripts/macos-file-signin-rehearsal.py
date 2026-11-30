@@ -37,7 +37,10 @@ with tempfile.TemporaryDirectory(prefix="atomic synthetic login ", dir=Path.home
     home = scratch / "home"
     home.mkdir()
     state = scratch / "atomic-state"
-    env = {"HOME":str(home), "ATOMIC_HOME":str(state), "XDG_CONFIG_HOME":str(scratch/"config"),
+    # Security.framework loads its user preferences from the runner account.
+    # All Atomic/Codex files still live beneath this unique fixture root.
+    env = {"HOME":str(Path.home()), "ATOMIC_HOME":str(state), "CODEX_HOME":str(home/"codex"),
+           "XDG_CONFIG_HOME":str(scratch/"config"), "XDG_DATA_HOME":str(scratch/"data"),
            "PATH":"/usr/bin:/bin:/usr/sbin:/sbin", "ATOMIC_CREDENTIAL_STORE":"file",
            "ATOMIC_DETECT_OLLAMA_ADDR":"127.0.0.1:9","NO_PROXY":"127.0.0.1,localhost"}
     project = scratch / "project"
@@ -52,7 +55,7 @@ with tempfile.TemporaryDirectory(prefix="atomic synthetic login ", dir=Path.home
     app, = [c for c in json.loads(sbom.read_bytes())["metadata"]["component"]["components"]
             if c["name"]=="atomic" and c["type"]=="application"]
     assert {"alg":"SHA-256","content":hashlib.sha256(binary.read_bytes()).hexdigest()} in app["hashes"]
-    keychain = scratch / "synthetic-only.keychain-db"
+    keychain = Path.home()/"Library/Keychains"/f"atomic-synthetic-{secrets.token_hex(10)}.keychain-db"
     def security(*args):
         return subprocess.run(["/usr/bin/security", *args], env=env, capture_output=True,
                               text=True, check=True, timeout=30).stdout
