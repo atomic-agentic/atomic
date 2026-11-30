@@ -108,6 +108,7 @@ fn a_sandboxed_command_cannot_connect_to_the_app_server_socket() {
                 private: state.join("private"),
                 also: Vec::new(),
             }),
+            sessions: None,
         };
         let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
             dir.join("scratch-root"),
@@ -234,6 +235,7 @@ fn sandboxed(
             private: state.join("private"),
             also: Vec::new(),
         }),
+        sessions: None,
     };
     atomic_core::codex::advertise_app_server(&state);
     (dir, state, runtime)
@@ -669,12 +671,18 @@ fn a_session_on_a_server_an_atoms_turn_started_is_built_as_on_serve() {
     on_codex_runtime(async {
         let commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let model = reader_of(Arc::clone(&commands)).await;
-        let (dir, state, runtime) = sandboxed("turn-first", &model);
+        let (dir, state, mut runtime) = sandboxed("turn-first", &model);
         std::fs::write(state.join("private/canary.txt"), "PRIVATE-CANARY\n").unwrap();
         std::fs::write(dir.join("project/notes.txt"), "PROJECT-READABLE\n").unwrap();
         let scratch = dir.join("scratch-root");
         std::fs::create_dir_all(&scratch).unwrap();
         std::fs::write(scratch.join("left.txt"), "SCRATCH-CANARY\n").unwrap();
+        // As `atomic run` builds its runtime: sessions in the project's
+        // root, denied the project's scratch.
+        runtime.sessions = Some(atomic_core::runtime::SessionRoot {
+            root: dir.join("project"),
+            denied: vec![scratch.clone()],
+        });
         // The atom's turn starts the server; nothing has hosted it before.
         let exec = atomic_exec::Backend::connect(
             atomic_exec::LocalBackend::in_dir(scratch.clone())
@@ -721,6 +729,69 @@ fn a_session_on_a_server_an_atoms_turn_started_is_built_as_on_serve() {
         assert!(outcomes.contains("PROJECT-READABLE"), "{outcomes}");
         assert!(!outcomes.contains("PRIVATE-CANARY"), "{outcomes}");
         assert!(!outcomes.contains("SCRATCH-CANARY"), "{outcomes}");
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A read-only Codex atom that reports it is done.
+struct Report;
+
+impl atomic_core::Atom for Report {
+    type In = serde_json::Value;
+    type Out = serde_json::Value;
+    const NAME: &'static str = "report";
+    fn input_schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    fn output_schema(&self) -> serde_json::Value {
+        json!({"type": "object", "additionalProperties": false, "required": ["done"],
+               "properties": {"done": {"type": "boolean"}}})
+    }
+    fn instructions(&self) -> std::borrow::Cow<'static, str> {
+        "Report.".into()
+    }
+}
+
+/// A project's server that a worktree step's atom started first, its turn
+/// running in the run's worktree rather than the project's root, builds a
+/// session a stock client starts there in the project's root, never in
+/// that worktree, which atomic commits as the atom's work.
+#[test]
+fn a_session_on_a_server_a_worktree_step_started_works_in_the_project() {
+    support::require_sandbox();
+    on_codex_runtime(async {
+        let model = FakeModel::respond(|_| Reply::Text(r#"{"done": true}"#.into()))
+            .await
+            .unwrap();
+        let (dir, state, mut runtime) = sandboxed("worktree-first", &model);
+        let tree = state.join("worktrees/run-1-step");
+        std::fs::create_dir_all(&tree).unwrap();
+        // As the pipeline runs a worktree step: the turn in the worktree,
+        // sessions in the project's root.
+        runtime.cwd = tree.clone();
+        runtime.sessions = Some(atomic_core::runtime::SessionRoot {
+            root: dir.join("project"),
+            denied: Vec::new(),
+        });
+        let exec = atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(
+            dir.join("scratch-root"),
+        ))
+        .unwrap();
+        let (out, _) = atomic_core::runtime::run_codex_atom(&Report, &json!({}), &runtime, &exec)
+            .await
+            .unwrap();
+        assert_eq!(out, json!({"done": true}));
+        let link = state.join(atomic_core::codex::APP_SERVER_LINK);
+        let client = stock::StockClient::attach(&link).await;
+        let started = client
+            .try_request("thread/start", json!({ "ephemeral": true }))
+            .await
+            .unwrap_or_else(|refused| panic!("the session was refused: {refused}"));
+        assert_eq!(
+            Path::new(started["cwd"].as_str().expect("its directory")),
+            dir.join("project"),
+            "the session works in the project's root, not the step's worktree: {started}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

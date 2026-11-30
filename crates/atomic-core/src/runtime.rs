@@ -201,6 +201,34 @@ pub struct CodexRuntime {
     /// under `workspace-write`.
     /// `None` outside worktree steps.
     pub caches: Option<crate::worktree::Caches>,
+    /// Where a session another client starts on the app-server this
+    /// runtime's turns start works, and what it is denied besides what
+    /// atoms' commands are: the project's root and its scratch, never a
+    /// step's worktree (which [`CodexRuntime::cwd`] may be). `None` refuses
+    /// such sessions.
+    pub sessions: Option<SessionRoot>,
+}
+
+/// The project a session works in, and the scratch roots of every backend
+/// of it, which its commands are denied as atoms' workspaces deny them.
+#[derive(Clone, Debug)]
+pub struct SessionRoot {
+    /// The project's root.
+    pub root: PathBuf,
+    /// The project's scratch roots.
+    pub denied: Vec<PathBuf>,
+}
+
+impl SessionRoot {
+    /// The project's root.
+    pub fn root_dir(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// The project's scratch roots.
+    pub fn scratch(&self) -> &[PathBuf] {
+        &self.denied
+    }
 }
 
 /// The runtimes atoms run on, one for each kind of atom that calls a model,
@@ -1013,7 +1041,8 @@ async fn run_contract(
                     &rt.endpoint,
                     &rt.meter,
                     &rt.guard,
-                    Some(&rt.cwd),
+                    // `scripts/controls/contract-session-root.row` switches this off.
+                    rt.sessions.as_ref(),
                     &spec,
                     next,
                 )
@@ -1311,7 +1340,7 @@ pub async fn run_turn(
             &runtime.endpoint,
             &runtime.meter,
             &runtime.guard,
-            Some(&runtime.cwd),
+            runtime.sessions.as_ref(),
             &spec,
             |_| std::future::ready(None),
         )

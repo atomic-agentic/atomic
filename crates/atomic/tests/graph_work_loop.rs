@@ -605,6 +605,7 @@ async fn engine_at_with_endpoint(
                 artifacts: Artifacts::none(),
                 meter: atomic_core::usage::Metering::none(),
                 caches: None,
+                sessions: None,
             },
             lite: LiteRuntime::new(endpoint, AtomConfig::default()),
             backend: atomic_core::testing::denying_nothing(Default::default()),

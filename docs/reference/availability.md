@@ -315,8 +315,9 @@ without atomic's key, the person's own session among them, is configured by
 atomic as an atom's thread is, each time one starts: workspace-write in the
 project, no network, approvals asked of the person, and everything atoms'
 commands are denied denied (private state, credential places, scratch
-directories, the Codex home's files), on whichever started the project's
-server first, `atomic serve`, bare `atomic` or an atom's turn; such threads are
+directories, the Codex home's files), in the project's root,
+whichever started the project's server first, `atomic serve`, bare `atomic` or
+an atom's turn (one in a step's worktree included); such threads are
 refused on Windows. `thread/fork`, and `thread/resume` of a
 thread that is not running, are refused there. Codex's client fetches an
 announcement as it starts and asks the model for each session's title; the

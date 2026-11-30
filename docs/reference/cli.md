@@ -456,7 +456,9 @@ afresh each time one starts, from the same inputs; atomic decides its policy,
 whatever sandbox or approvals the request asks for:
 
 - it works in the directory the request names when that resolves to a
-  directory inside the project, and otherwise in the project's root;
+  directory inside the project, and otherwise in the project's root (one
+  atomic cannot resolve for a reason other than its not being there, or a
+  project root it cannot resolve, refuses the thread);
 - its commands run sandboxed with workspace-write on that directory and on a
   temporary directory of its own, with no network (no socket opens), and
   cannot read what atoms' commands cannot: every project's private state under
@@ -488,7 +490,10 @@ whatever sandbox or approvals the request asks for:
 
 Such threads are refused on Windows. On any other, the server a project's
 process hosts builds them so, whichever started it first: `atomic serve` or
-bare `atomic`, or an atom's turn, as under `atomic run`. `thread/fork` of any thread, and
+bare `atomic`, or an atom's turn, as under `atomic run`, even one that runs in
+a step's worktree. The project's root, and the scratch every backend of the
+project uses, are always the project's, never the turn's own directory.
+`thread/fork` of any thread, and
 `thread/resume` of a thread that is not running, are refused on atomic's
 server: both would build the thread's configuration from Codex's own files
 rather than atomic's. Following a running thread with `thread/resume` works as

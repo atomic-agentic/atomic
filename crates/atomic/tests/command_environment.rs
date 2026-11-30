@@ -267,6 +267,7 @@ async fn codex_turn(sandbox: atomic_core::Sandbox) {
         // sandbox helper is there to leak.
         guard: atomic_core::codex::StateGuard::deny_state_dir(&state).expect("guard"),
         caches: None,
+        sessions: None,
     };
     let backend =
         atomic_exec::Backend::connect(atomic_exec::LocalBackend::in_dir(scratch_root.clone()))
