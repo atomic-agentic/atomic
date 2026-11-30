@@ -350,15 +350,32 @@ fn real_main() -> anyhow::Result<()> {
         failure::report(&refused, cli.json);
         std::process::exit(1);
     }
-    // Bare `atomic` in a directory with no manifest works there: refused,
-    // before any state is made for it, when it is too broad to work in.
-    if let Some(Command::Serve(runs::ServeArgs {
-        directory: Some(directory),
-        ..
-    })) = &cli.command
-    {
-        // `scripts/controls/bare-too-broad.row` switches this off.
-        if let Err(refused) = too_broad::refuse(directory, "bare") {
+    // Bare `atomic` works in the project, or in a directory with no
+    // manifest: refused, before any state is made for it, when that is too
+    // broad to work in, and otherwise given the directory as resolved.
+    let mut cli = cli;
+    let broad = match &cli.command {
+        Some(Command::Serve(runs::ServeArgs {
+            bare: true,
+            directory: Some(directory),
+            ..
+        })) => {
+            // `scripts/controls/bare-too-broad.row` switches this off.
+            too_broad::refuse(directory, "bare", true).map(Some)
+        }
+        Some(Command::Serve(runs::ServeArgs { bare: true, .. })) => state_root(Some(&cli))
+            .and_then(bare_project_root)
+            .map(|_| None),
+        _ => Ok(None),
+    };
+    match broad {
+        Ok(Some(resolved)) => {
+            if let Some(Command::Serve(args)) = &mut cli.command {
+                args.directory = Some(resolved);
+            }
+        }
+        Ok(None) => {}
+        Err(refused) => {
             failure::report(&failure::analyze(&refused), cli.json);
             std::process::exit(1);
         }
@@ -433,6 +450,13 @@ fn bare_serves(mut cli: Cli) -> Cli {
     cli
 }
 
+/// Bare `atomic` in the project at `root`: refused when that is in the
+/// atomic home, such as an atom's worktree.
+fn bare_project_root(root: PathBuf) -> anyhow::Result<PathBuf> {
+    // `scripts/controls/bare-in-atomic-home.row` switches this off.
+    too_broad::refuse(&root, "bare", false)
+}
+
 /// The project `cwd` is in, if there is one: `None` outside any project.
 fn found_project_in(cwd: &Path) -> anyhow::Result<Option<PathBuf>> {
     match target::project_for(None, None, cwd) {
@@ -471,6 +495,15 @@ fn found_project(cli: &Cli) -> anyhow::Result<Option<PathBuf>> {
 /// The project root a command's state belongs to: the project it works on,
 /// or, outside any project, the working directory.
 fn state_root(cli: Option<&Cli>) -> anyhow::Result<PathBuf> {
+    // Bare `atomic` in a directory with no manifest: that directory, as
+    // it was resolved when it was checked.
+    if let Some(Command::Serve(runs::ServeArgs {
+        directory: Some(directory),
+        ..
+    })) = cli.and_then(|c| c.command.as_ref())
+    {
+        return Ok(directory.clone());
+    }
     let cwd = std::env::current_dir().context("read the working directory")?;
     let flag = cli.and_then(|c| c.project.as_deref());
     let target = match cli.and_then(|c| c.command.as_ref()) {
@@ -499,17 +532,21 @@ fn state_root(cli: Option<&Cli>) -> anyhow::Result<PathBuf> {
 /// in the state of the project the working directory is in (or of the
 /// directory itself), exiting with its code.
 fn exec_session(args: Vec<std::ffi::OsString>) -> ! {
-    // Outside a project the session works in this directory, which must not
-    // be one too broad to give it.
-    let broad = std::env::current_dir()
+    // The session's state is the project's, or outside one the
+    // directory's, which must not be too broad to give it: resolved once,
+    // here, and checked before any state is made.
+    let root = std::env::current_dir()
         .context("read the working directory")
-        .and_then(|cwd| match found_project_in(&cwd) {
+        .and_then(|cwd| match found_project_in(&cwd)? {
             // `scripts/controls/exec-too-broad.row` switches this off.
-            Ok(None) => too_broad::refuse(&cwd, "exec"),
-            _ => Ok(()),
+            None => too_broad::refuse(&cwd, "exec", true),
+            Some(root) => {
+                // `scripts/controls/exec-in-atomic-home.row` switches this off.
+                too_broad::refuse(&root, "exec", false)?;
+                Ok(root)
+            }
         });
-    let state = broad
-        .and_then(|()| state_root(None))
+    let state = root
         .and_then(|root| ProjectState::resolve(&root).map_err(anyhow::Error::from))
         .and_then(|s| s.create().map(|()| s).map_err(anyhow::Error::from));
     let state = match state {
@@ -558,6 +595,7 @@ async fn exec_run(
         records: state.codex_records(),
         endpoint,
         guard,
+        denied: state.denied_scratch(),
         root: state.root().to_owned(),
     }
     .run(paths)

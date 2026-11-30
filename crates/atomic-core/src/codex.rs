@@ -1315,56 +1315,84 @@ impl StateGuard {
     }
 }
 
-/// Why `dir` is too broad for a session with no manifest to work in, or
-/// `None` when it is not: a session there may write it all, and its commands
-/// read everything in it they are not denied. Resolved first, so a link to
-/// one of these is refused as the place itself. Refused: a filesystem root,
-/// the home directory itself, the atomic home or anything inside it, and
-/// anything inside a place `guard` denies every atom's commands, such as a
-/// credential place in the home directory. A directory that cannot be
-/// resolved is an error.
-pub fn too_broad_to_work_in(dir: &Path, guard: &StateGuard) -> anyhow::Result<Option<String>> {
+/// Where a session would work, `dir` resolved, and why it may not work
+/// there, or `None` when it may. Resolved first, so a link to one of these
+/// is refused as the place itself, and the resolved directory is what the
+/// caller works in.
+///
+/// Every session is refused a directory in the atomic home, such as an
+/// atom's worktree under `<home>/projects/`. With `no_manifest`, a session
+/// working in a directory that is no project's, a directory is also refused
+/// that is a filesystem root, the home directory, one that holds the home
+/// directory, the atomic home or a place `guard` denies every atom's
+/// commands (such as `/home`, or the directory above `ATOMIC_HOME`), or one
+/// inside such a place (such as `~/.ssh`): a session there may write all of
+/// it, and its commands read whatever in it they are not denied. A
+/// directory that cannot be resolved is an error.
+pub fn too_broad_to_work_in(
+    dir: &Path,
+    guard: &StateGuard,
+    no_manifest: bool,
+) -> anyhow::Result<(PathBuf, Option<String>)> {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
     let here = std::fs::canonicalize(dir).with_context(|| format!("resolve {}", dir.display()))?;
-    // `scripts/controls/too-broad-root.row` switches this off.
-    if here.parent().is_none() {
-        return Ok(Some("it is a filesystem root".into()));
-    }
-    let homes = [
-        std::env::var_os("HOME").map(PathBuf::from),
-        crate::state::passwd_home(),
-    ];
-    let is_home = homes
-        .iter()
-        .flatten()
-        .filter(|home| home.is_absolute())
-        .any(|home| real(home) == here);
-    // `scripts/controls/too-broad-home.row` switches this off.
-    if is_home {
-        return Ok(Some("it is your home directory".into()));
-    }
     let atomic_home = real(&crate::state::base_dir()?);
+    let why = |why: String| Ok((here.clone(), Some(why)));
     // `scripts/controls/too-broad-atomic-home.row` switches this off.
     if here.starts_with(&atomic_home) {
-        return Ok(Some(format!(
+        return why(format!(
             "it is in the atomic home, {}, which holds atomic's own state",
             atomic_home.display()
-        )));
+        ));
     }
+    if !no_manifest {
+        return Ok((here, None));
+    }
+    // `scripts/controls/too-broad-root.row` switches this off.
+    if here.parent().is_none() {
+        return why("it is a filesystem root".into());
+    }
+    let homes: Vec<PathBuf> = [
+        std::env::var_os("HOME").map(PathBuf::from),
+        crate::state::passwd_home(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|home| home.is_absolute())
+    .map(|home| real(&home))
+    .collect();
+    let is_home = homes.contains(&here);
+    // `scripts/controls/too-broad-home.row` switches this off.
+    if is_home {
+        return why("it is your home directory".into());
+    }
+    let mut held = homes;
+    held.push(atomic_home);
+    let mut denied = Vec::new();
     if let StateGuard::Deny(private) = guard {
-        let denied = std::iter::once(&private.private).chain(&private.also);
-        for place in denied {
-            let inside = here.starts_with(real(place)) || here.starts_with(place);
-            // `scripts/controls/too-broad-denied.row` switches this off.
-            if inside {
-                return Ok(Some(format!(
-                    "it is in {}, which atomic denies every atom's commands",
-                    place.display()
-                )));
-            }
+        denied.push(private.private.clone());
+        denied.extend(private.also.iter().cloned());
+    }
+    for place in &denied {
+        let inside = here.starts_with(real(place)) || here.starts_with(place);
+        // `scripts/controls/too-broad-denied.row` switches this off.
+        if inside {
+            return why(format!(
+                "it is in {}, which atomic denies every atom's commands",
+                place.display()
+            ));
         }
     }
-    Ok(None)
+    held.extend(denied.iter().map(|place| real(place)));
+    let holds = held.iter().find(|place| place.starts_with(&here));
+    // `scripts/controls/too-broad-holds.row` switches this off.
+    if let Some(place) = holds {
+        return why(format!(
+            "it holds {}, which a session there could write",
+            place.display()
+        ));
+    }
+    Ok((here, None))
 }
 
 /// The person's `CODEX_HOME`, as the process was started with it, before
@@ -2552,7 +2580,10 @@ fn writes_more(
 /// every command of its turn. That fails closed, and is what supporting
 /// scratch or state directories moved elsewhere and linked back would have to
 /// settle -- by resolving them here, before they are denied.
-fn deny_also(profile: PermissionProfile, denied: &[PathBuf]) -> anyhow::Result<PermissionProfile> {
+pub(crate) fn deny_also(
+    profile: PermissionProfile,
+    denied: &[PathBuf],
+) -> anyhow::Result<PermissionProfile> {
     use codex_protocol::permissions::{
         FileSystemAccessMode, FileSystemPath, FileSystemSandboxEntry,
     };

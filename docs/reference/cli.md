@@ -330,8 +330,9 @@ running atomic's. Windows is refused.
 
 It works in the directory it is run in, or `--cd`, with or without a project
 manifest; its state is the project's, or the directory's outside one. Outside
-a project it refuses a directory too broad to work in (`exec.too_broad`), as
-bare `atomic` does (see [the local console](#the-local-console)). It runs
+a project it refuses a directory too broad to work in (`exec.too_broad`), and
+in one a project in the atomic home, as bare `atomic` does (see [the local
+console](#the-local-console)). It runs
 under **session permissions**:
 
 - **Writes** go only to the working directory and a temporary directory of the
@@ -342,7 +343,9 @@ under **session permissions**:
   `--sandbox read-only` writes nothing.
 - **Reads** reach everything else except what every atom's commands are
   denied: atomic's private state, its credential store and checkpoint keys,
-  your own atomic configuration, another atomic home's state, and the places
+  your own atomic configuration, another atomic home's state, the atomic
+  home's `scratch/`, where every project's atoms keep their scratch homes
+  and temporary directories, and the places
   in your home directory that hold credentials, shell startup files and
   history, and browser profiles. Codex's home is readable and never writable.
 - **No network** for commands, local sockets included, and **no approvals**:
@@ -773,8 +776,10 @@ directory under the permissions below. It writes nothing of its own into the
 directory. It refuses, before it makes any state, a directory too broad to
 work in (`bare.too_broad`), resolved first so a link to one is refused too: a
 filesystem root, your home directory itself, the atomic home or anything in
-it, and anything in a place atomic denies every atom's commands, such as
-`~/.ssh`.
+it, anything in a place atomic denies every atom's commands, such as
+`~/.ssh`, and a directory that holds your home, the atomic home or such a
+place, such as `/home`. In a project it refuses one in the atomic home, such
+as an atom's worktree, the same way.
 
 On Linux and macOS, when its standard input and standard output are both a
 terminal, bare `atomic` also opens Codex's terminal client, linked into atomic

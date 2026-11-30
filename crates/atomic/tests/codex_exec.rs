@@ -459,6 +459,7 @@ fn codex_exec_child() {
                 Some(dir) => atomic_core::codex::StateGuard::deny_state_dir(dir).unwrap(),
                 None => atomic_core::codex::StateGuard::NoProjectState,
             },
+            denied: Vec::new(),
             root: child.root,
         };
         let code = match exec.run(&paths).await {
@@ -739,6 +740,36 @@ fn exec_refuses_a_key_kept_in_a_variable_commands_get() {
 }
 
 /// A working directory that is a file refuses the session.
+/// `atomic exec` in a project that is in the atomic home, such as an atom's
+/// worktree, is refused before it makes any state or calls the model.
+#[test]
+fn exec_refuses_a_project_in_the_atomic_home() {
+    let rt = runtime();
+    let model = rt.block_on(FakeModel::start(Vec::new())).unwrap();
+    let s = Scratch::new("in-atomic-home");
+    let worktree = s.dir.join("atomic-home/atomic/projects/p/worktrees/a1");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join("atomic.yaml"), "atomic: 1\nname: notes\n").unwrap();
+    let mut command = s.atomic(&model.base_url(), &["exec", "Look around."]);
+    command.current_dir(&worktree);
+    let out = s.run(command);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let home = std::fs::canonicalize(s.dir.join("atomic-home/atomic")).unwrap();
+    let said = format!(
+        "{} is too broad to work in: it is in the atomic home, {}, which holds atomic's own state",
+        std::fs::canonicalize(&worktree).unwrap().display(),
+        home.display()
+    );
+    assert!(stderr.contains(&said), "{said}: {stderr}");
+    assert_eq!(model.calls(), 0, "nothing reached the model");
+    let made: Vec<_> = std::fs::read_dir(home.join("projects"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(made, ["p"], "no state was made for it");
+}
+
 /// Outside a project, `atomic exec` refuses to work in a directory too
 /// broad for a session, before it makes any state or calls the model: a
 /// filesystem root, the home directory, a link to it, a directory in the
@@ -774,6 +805,14 @@ fn exec_refuses_a_directory_too_broad_to_work_in() {
             format!(
                 "it is in {}, which atomic denies every atom's commands",
                 ssh.display()
+            ),
+        ),
+        // The directory above the home and the atomic home.
+        (
+            s.dir.clone(),
+            format!(
+                "it holds {}, which a session there could write",
+                std::fs::canonicalize(&home).unwrap().display()
             ),
         ),
     ] {
@@ -971,6 +1010,55 @@ fn exec_commands_get_a_narrow_environment_and_no_network() {
         0,
         "nothing reached loopback from the command"
     );
+}
+
+/// The session's commands cannot read the atomic home's `scratch/`, where
+/// every project's atoms keep their scratch homes and temporary
+/// directories, whether the session runs in a project or in a directory
+/// with no manifest.
+// needs_sandbox
+#[cfg(feature = "sandbox-tests")]
+#[test]
+fn exec_commands_cannot_read_other_projects_scratch() {
+    support::require_sandbox();
+    for (case, manifest) in [("no manifest", false), ("a project", true)] {
+        let s = Scratch::new(if manifest {
+            "scratch-project"
+        } else {
+            "scratch-bare"
+        });
+        if manifest {
+            std::fs::write(s.work().join("atomic.yaml"), "atomic: 1\nname: notes\n").unwrap();
+        }
+        let canary = s
+            .dir
+            .join("atomic-home/atomic/scratch/other-project/a1/home/canary.txt");
+        std::fs::create_dir_all(canary.parent().unwrap()).unwrap();
+        std::fs::write(&canary, "canary-scratch\n").unwrap();
+        let cmd = format!("cat {}; echo scratch=$?; echo looked", canary.display());
+        let rt = runtime();
+        let model = rt
+            .block_on(FakeModel::start(vec![
+                Reply::Tool {
+                    name: "exec_command".into(),
+                    arguments: serde_json::json!({"cmd": cmd, "yield_time_ms": 20000}),
+                },
+                Reply::Text(ANSWER.into()),
+                Reply::Text("A title".into()),
+            ]))
+            .unwrap();
+        let out = s.run(s.atomic(&model.base_url(), &["exec", "Look around."]));
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{case}: stdout: {stdout}\nstderr: {stderr}"
+        );
+        let seen = tool_outputs(&model);
+        assert!(seen.contains("looked"), "{case}: the command ran: {seen}");
+        assert!(!seen.contains("canary-scratch"), "{case}: {seen}");
+        assert!(seen.contains("scratch=1"), "{case}: {seen}");
+    }
 }
 
 /// The session's commands cannot read what atomic denies every atom's

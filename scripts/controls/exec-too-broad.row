@@ -1,1 +1,1 @@
-exec-too-broad|crates/atomic/src/main.rs|            Ok(None) => too_broad::refuse(&cwd, "exec"),|            Ok(None) => Ok(()), // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_a_directory_too_broad_to_work_in
+exec-too-broad|crates/atomic/src/main.rs|            None => too_broad::refuse(&cwd, "exec", true),|            None => Ok(cwd), // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_a_directory_too_broad_to_work_in

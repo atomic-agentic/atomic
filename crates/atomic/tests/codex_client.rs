@@ -1552,6 +1552,49 @@ fn bare_atomic_in_a_directory_with_no_manifest_edits_and_tests_there() {
     );
 }
 
+/// Bare `atomic` in a project that is in the atomic home, such as an atom's
+/// worktree, is refused before it makes any state for it, on a terminal or
+/// off one.
+#[test]
+fn bare_atomic_refuses_a_project_in_the_atomic_home() {
+    let rt = runtime();
+    let model = rt
+        .block_on(FakeModel::respond(|_| Reply::Text(ANSWER.into())))
+        .unwrap();
+    let p = Project::new("bare-in-atomic-home");
+    let worktree = p.dir.join("atomic-home/projects/p/worktrees/a1");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join("atomic.yaml"), "atomic: 1\nname: notes\n").unwrap();
+    let said = format!(
+        "{} is too broad to work in: it is in the atomic home, {}, which holds atomic's own state",
+        worktree.display(),
+        p.dir.join("atomic-home").display()
+    );
+    let mut command = p.atomic(&model, &[]);
+    command.current_dir(&worktree);
+    let mut session = Session::start(command);
+    session.wait_until(Duration::from_secs(60), |_| false);
+    let text = session.text();
+    assert!(text.contains(&said), "{said}: {text}");
+    assert_eq!(session.status.and_then(|s| s.code()), Some(1), "{text}");
+    let off = p
+        .atomic(&model, &[])
+        .current_dir(&worktree)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(off.status.code(), Some(1), "{off:?}");
+    assert!(
+        String::from_utf8_lossy(&off.stderr).contains(&said),
+        "{off:?}"
+    );
+    let made: Vec<_> = std::fs::read_dir(p.dir.join("atomic-home/projects"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(made, ["p"], "no state was made for it");
+}
+
 /// Bare `atomic` on a terminal outside any project refuses to work in a
 /// directory too broad for a session, before it makes any state for it: a
 /// filesystem root, the home directory, a link to it, a directory in the
@@ -1588,6 +1631,14 @@ fn bare_atomic_refuses_a_directory_too_broad_to_work_in() {
             format!(
                 "it is in {}, which atomic denies every atom's commands",
                 ssh.display()
+            ),
+        ),
+        // The directory above the home and the atomic home.
+        (
+            p.dir.clone(),
+            format!(
+                "it holds {}, which a session there could write",
+                home.display()
             ),
         ),
     ] {
