@@ -28,8 +28,10 @@ commit also persists the earlier committed history on the same file. Modules
 must request FULL before acting on the outside world or acknowledging an
 operator write.
 
-`createBead`, `close`, signal `post`, and operator `command` commit at FULL.
-The effect module's dispatch claim and `answer` will use the same setting.
+`createBead`, `close`, signal `post`, operator `command`, the effect
+module's dispatch claim and `answer` commit at FULL. Every other write
+(claims, heartbeats, journal appends, snapshots, timers, signal delivery,
+renderer commands, proposals, outcomes, holds and asks) commits at NORMAL.
 
 Write acquisition now polls with a short randomized delay up to the same
 five-second deadline. Only SQLite busy at `BEGIN IMMEDIATE` is retryable.
