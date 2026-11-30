@@ -214,6 +214,50 @@ fn nothing_is_exported_when_the_variables_turn_export_off() {
     }
 }
 
+/// A signal handler may flush on another thread while the workflow worker
+/// is still polling its gate. Both tracing spans are entered on that worker.
+#[tokio::test]
+async fn stopping_during_a_gate_poll_exports_before_the_poll_returns() {
+    use atomic_app::telemetry::{flush_blocking, gate_span, subscriber, workflow_span};
+    use atomic_core::spans::hold;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+
+    let memory = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(memory.clone())
+        .build();
+    let _subscriber = tracing::subscriber::set_default(subscriber(&provider));
+    hold(workflow_span("gated", "polling"))
+        .run(async {
+            hold(gate_span("check", "polling"))
+                .run(async {
+                    std::thread::spawn(flush_blocking).join().unwrap();
+                    let spans = memory.get_finished_spans().unwrap();
+                    assert_eq!(spans.len(), 2, "spans exported during the poll: {spans:?}");
+                    let workflow = spans
+                        .iter()
+                        .find(|s| s.name == "invoke_workflow gated")
+                        .unwrap();
+                    let gate = spans
+                        .iter()
+                        .find(|s| s.name == "atomic.gate check")
+                        .unwrap();
+                    assert_eq!(gate.parent_span_id, workflow.span_context.span_id());
+                    for span in spans {
+                        assert!(
+                            span.attributes.iter().any(|a| {
+                                a.key.as_str() == "atomic.stopped" && a.value == true.into()
+                            }),
+                            "{span:?}"
+                        );
+                    }
+                })
+                .await;
+        })
+        .await;
+    assert_eq!(memory.get_finished_spans().unwrap().len(), 2);
+}
+
 // needs_sandbox
 #[cfg(any(not(target_os = "linux"), feature = "sandbox-tests"))]
 #[test]
@@ -239,7 +283,7 @@ fn a_run_stopped_at_a_gate_ends_and_exports_its_spans() {
     let drained = wait_for_gate(&dir, &model.base_url(), &mut child);
     signal(&child, "TERM");
     let out = drained.wait(&mut child);
-    assert!(!out.status.success(), "{}", text(&out));
+    assert_eq!(out.status.code(), Some(130), "{}", text(&out));
     // The run has until its flush's deadline to send the last spans. If it
     // missed that, it says so on stderr, and that is what failed here: not a
     // span some collector never took.
