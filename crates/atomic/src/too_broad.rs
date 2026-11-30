@@ -16,8 +16,22 @@ use std::path::{Path, PathBuf};
 /// project's. The places denied are the user-wide ones every project's
 /// guard holds, whichever project.
 pub fn refuse(dir: &Path, kind: &str, no_manifest: bool) -> anyhow::Result<PathBuf> {
-    let guard = StateGuard::deny_state_dir(atomic_core::state::base_dir()?.join("projects"))?;
-    match atomic_core::codex::too_broad_to_work_in(dir, &guard, no_manifest)? {
+    // First with no guard, which makes nothing: a directory that is, or
+    // holds, the home or the atomic home is refused before the atomic home
+    // is made. Then with the guard, which makes the user-wide private
+    // places it denies, for the places themselves.
+    // `scripts/controls/too-broad-before-guard.row` switches this off.
+    let first =
+        atomic_core::codex::too_broad_to_work_in(dir, &StateGuard::NoProjectState, no_manifest)?;
+    let checked = match first {
+        (_, Some(_)) => first,
+        _ => {
+            let guard =
+                StateGuard::deny_state_dir(atomic_core::state::base_dir()?.join("projects"))?;
+            atomic_core::codex::too_broad_to_work_in(dir, &guard, no_manifest)?
+        }
+    };
+    match checked {
         (_, Some(why)) => Err(Failure::new(
             &format!("{kind}.too_broad"),
             format!("{} is too broad to work in: {why}", dir.display()),

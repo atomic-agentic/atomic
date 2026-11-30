@@ -1453,6 +1453,64 @@ fn the_persons_session_in_bare_atomic_is_denied_what_atoms_are() {
     assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
 }
 
+/// The atomic home's `scratch/`, not there when the person's session
+/// starts, is denied to the session's commands all the same: what an atom's
+/// workspace puts there while the session runs, its later commands cannot
+/// read.
+// needs_sandbox
+#[cfg(feature = "sandbox-tests")]
+#[test]
+fn a_session_cannot_read_scratch_made_while_it_runs() {
+    support::require_sandbox();
+    const PROMPT: &str = "Look at the scratch.";
+    let p = Project::new("bare-scratch-later");
+    let scratch = p.dir.join("atomic-home/scratch");
+    let canary = scratch.join("x/run/a1/canary.txt");
+    let read = format!("cat {}; echo scratch=$?", canary.display());
+    let planted = canary.clone();
+    let rt = runtime();
+    let model = rt
+        .block_on(FakeModel::respond(move |request| {
+            let text = request.to_string();
+            if !text.contains(PROMPT) || text.contains("Generate a concise") {
+                return Reply::Text("A title".into());
+            }
+            match text.matches("\"type\":\"function_call_output\"").count() {
+                0 => shell_call(request, "echo first"),
+                // Between its commands, as an atom's workspace would.
+                1 => {
+                    std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+                    std::fs::write(&planted, "SCRATCH-CANARY\n").unwrap();
+                    shell_call(request, &read)
+                }
+                _ => Reply::Text("Done looking.".into()),
+            }
+        }))
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&scratch);
+    let mut session = Session::start(p.atomic(&model, &[]));
+    let opening = "atomic: opening Codex's terminal client on this project's app-server";
+    let prompted = session.prompt(opening, PROMPT);
+    let done = prompted
+        && session.wait_until(Duration::from_secs(90), |text| {
+            text.contains("Done looking.")
+        });
+    let status = session.quit(Duration::from_secs(60));
+    session.keep(&p.dir.join("screen.txt"));
+    let text = session.text();
+    assert!(done, "the model's commands ran and it answered: {text}");
+    let asked: String = model
+        .requests()
+        .iter()
+        .map(|r| r.to_string())
+        .filter(|r| r.contains(PROMPT))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(asked.contains("scratch=1"), "the read was refused: {asked}");
+    assert!(!asked.contains("SCRATCH-CANARY"), "{asked}");
+    assert!(status.is_some_and(|s| s.success()), "{status:?}: {text}");
+}
+
 /// Bare `atomic` on a terminal in a directory with no manifest opens
 /// Codex's terminal client there, on a runtime of the directory's own: the
 /// session edits a file and runs the directory's tests under session

@@ -740,6 +740,36 @@ fn exec_refuses_a_key_kept_in_a_variable_commands_get() {
 }
 
 /// A working directory that is a file refuses the session.
+/// A directory that holds an atomic home not made yet, named through a
+/// link, is refused before the atomic home is made.
+#[test]
+fn exec_refuses_a_directory_holding_an_atomic_home_through_a_link() {
+    let rt = runtime();
+    let model = rt.block_on(FakeModel::start(Vec::new())).unwrap();
+    let s = Scratch::new("linked-atomic-home");
+    let real = s.dir.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, s.dir.join("link")).unwrap();
+    let mut command = s.atomic(&model.base_url(), &["exec", "Look around."]);
+    command
+        .env("ATOMIC_HOME", s.dir.join("link/atomic-home"))
+        .current_dir(&real);
+    let out = s.run(command);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let real = std::fs::canonicalize(&real).unwrap();
+    let said = format!(
+        "{} is too broad to work in: it holds {}, which a session there could write",
+        real.display(),
+        real.join("atomic-home").display()
+    );
+    assert!(stderr.contains(&said), "{said}: {stderr}");
+    assert!(
+        !real.join("atomic-home").exists(),
+        "the atomic home was not made"
+    );
+}
+
 /// `atomic exec` in a project that is in the atomic home, such as an atom's
 /// worktree, is refused before it makes any state or calls the model.
 #[test]
@@ -1010,6 +1040,62 @@ fn exec_commands_get_a_narrow_environment_and_no_network() {
         0,
         "nothing reached loopback from the command"
     );
+}
+
+/// The atomic home's `scratch/`, not there when the session starts, is
+/// denied all the same: the session makes it, so what an atom's workspace
+/// puts there while the session runs is denied to its later commands.
+// needs_sandbox
+#[cfg(feature = "sandbox-tests")]
+#[test]
+fn exec_commands_cannot_read_scratch_made_during_the_session() {
+    support::require_sandbox();
+    let s = Scratch::new("scratch-later");
+    let scratch = s.dir.join("atomic-home/atomic/scratch");
+    let _ = std::fs::remove_dir_all(&scratch);
+    let canary = scratch.join("x/run/a1/canary.txt");
+    let read = format!("cat {}; echo scratch=$?; echo looked", canary.display());
+    let planted = canary.clone();
+    let rt = runtime();
+    let model = rt
+        .block_on(FakeModel::respond(move |request| {
+            let text = request.to_string();
+            if text.contains("Generate a concise") {
+                return Reply::Text("A title".into());
+            }
+            match text.matches("\"type\":\"function_call_output\"").count() {
+                0 if text.contains("Look around.") => Reply::Tool {
+                    name: "exec_command".into(),
+                    arguments: serde_json::json!({"cmd": "echo first", "yield_time_ms": 20000}),
+                },
+                // Between its commands, as an atom's workspace would.
+                1 => {
+                    std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+                    std::fs::write(&planted, "canary-scratch\n").unwrap();
+                    Reply::Tool {
+                        name: "exec_command".into(),
+                        arguments: serde_json::json!({"cmd": read.clone(), "yield_time_ms": 20000}),
+                    }
+                }
+                2 => Reply::Text(ANSWER.into()),
+                _ => Reply::Text("A title".into()),
+            }
+        }))
+        .unwrap();
+    let out = s.run(s.atomic(&model.base_url(), &["exec", "Look around."]));
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let seen = tool_outputs(&model);
+    assert!(seen.contains("looked"), "the second command ran: {seen}");
+    assert!(!seen.contains("canary-scratch"), "{seen}");
+    assert!(seen.contains("scratch=1"), "{seen}");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&scratch).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "the session made the scratch home private");
 }
 
 /// The session's commands cannot read the atomic home's `scratch/`, where

@@ -1334,7 +1334,27 @@ pub fn too_broad_to_work_in(
     guard: &StateGuard,
     no_manifest: bool,
 ) -> anyhow::Result<(PathBuf, Option<String>)> {
-    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    // A place resolved as far as it exists, the rest of its path kept as it
+    // is: one not made yet is caught under a linked parent all the same.
+    let real = |p: &Path| {
+        let mut rest = Vec::new();
+        let mut existing = p;
+        loop {
+            if let Ok(resolved) = std::fs::canonicalize(existing) {
+                return rest
+                    .iter()
+                    .rev()
+                    .fold(resolved, |path, part| path.join(part));
+            }
+            match (existing.parent(), existing.file_name()) {
+                (Some(parent), Some(name)) => {
+                    rest.push(name.to_owned());
+                    existing = parent;
+                }
+                _ => return p.to_owned(),
+            }
+        }
+    };
     let here = std::fs::canonicalize(dir).with_context(|| format!("resolve {}", dir.display()))?;
     let atomic_home = real(&crate::state::base_dir()?);
     let why = |why: String| Ok((here.clone(), Some(why)));
@@ -2580,6 +2600,18 @@ fn writes_more(
 /// every command of its turn. That fails closed, and is what supporting
 /// scratch or state directories moved elsewhere and linked back would have to
 /// settle -- by resolving them here, before they are denied.
+/// Make each of `dirs`, scratch roots a session's commands are denied, if
+/// missing, as a workspace makes them: a root that appeared later, while the
+/// session ran, would not be denied to its commands. Made private, as
+/// [`crate::state`] makes its own.
+pub(crate) fn make_denied(dirs: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    for dir in dirs {
+        crate::state::private_dir(dir)
+            .with_context(|| format!("create {}, which its commands are denied", dir.display()))?;
+    }
+    Ok(dirs.to_vec())
+}
+
 pub(crate) fn deny_also(
     profile: PermissionProfile,
     denied: &[PathBuf],

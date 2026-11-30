@@ -587,15 +587,12 @@ impl Session {
                 .chain(temp.map(Path::to_owned))
                 .collect(),
         };
-        // Denied as atoms' workspaces deny them, where they are there.
+        // Denied as atoms' workspaces deny them, made if missing, so one
+        // made later, while the session runs, is denied too.
         // `scripts/controls/codex-exec-scratch-denied.row` switches this off.
-        let also: Vec<PathBuf> = denied
-            .iter()
-            .filter(|d| {
-                !matches!(std::fs::symlink_metadata(d), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            })
-            .cloned()
-            .collect();
+        let also: Vec<PathBuf> = denied.to_vec();
+        // `scripts/controls/codex-exec-scratch-made.row` switches this off.
+        let also = crate::codex::make_denied(&also)?;
         let profile = crate::codex::deny_also(
             crate::codex::permission_profile_with(
                 sandbox,
