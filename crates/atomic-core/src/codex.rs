@@ -5392,7 +5392,7 @@ const ATTENDED_TIMED_OUT: &str = "the attended turn waited as long as atomic let
 /// into it, and atomic's private state, where the links to it are kept.
 fn attended_runs_on(os: &str) -> bool {
     // `scripts/controls/attended-linux-only.row` switches this off.
-    ["linux", "macos"].contains(&os)
+    os == "linux" // CONTROL_OFF: attended atoms refused on macOS again
 }
 
 /// Where the server of threads under `guard` is advertised: the project's
