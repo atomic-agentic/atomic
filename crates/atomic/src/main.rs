@@ -118,6 +118,15 @@ enum Command {
     Model(ModelCommand),
     /// Install atomic's authoring skills for a coding agent.
     Setup(setup::SetupArgs),
+    /// Run Codex's non-interactive mode on one prompt, in the working
+    /// directory, under session permissions: Codex's own `exec` flags,
+    /// output and exit codes. Give it first: `atomic exec [FLAGS] PROMPT`.
+    #[command(disable_help_flag = true)]
+    Exec {
+        /// Codex's `exec` arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Developer diagnostics.
     #[command(subcommand, hide = true)]
     Debug(Debug),
@@ -260,6 +269,12 @@ fn real_main() -> anyhow::Result<()> {
     atomic_exec::inherited::keep_from_children(&[])
         .context("keep the descriptors atomic was started with from the programs it starts")?;
     atomic_core::compiler_host::dispatch_embedded_child();
+    // `atomic exec` hands everything after it to Codex's own command line
+    // before atomic's parser sees it: there `--json` and the other flags are
+    // Codex's, not atomic's.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "exec") {
+        exec_session(std::env::args_os().skip(2).collect());
+    }
     // The runner role needs no state directory and no Codex: it runs one
     // command for a control plane and exits with a code from its contract.
     if std::env::args_os().nth(1).is_some_and(|a| a == "runner") {
@@ -435,6 +450,65 @@ fn state_root(cli: Option<&Cli>) -> anyhow::Result<PathBuf> {
     }
 }
 
+/// `atomic exec`: one session of Codex's non-interactive mode, on `args`,
+/// in the state of the project the working directory is in (or of the
+/// directory itself), exiting with its code.
+fn exec_session(args: Vec<std::ffi::OsString>) -> ! {
+    let state = state_root(None)
+        .and_then(|root| ProjectState::resolve(&root).map_err(anyhow::Error::from))
+        .and_then(|s| s.create().map(|()| s).map_err(anyhow::Error::from));
+    let state = match state {
+        Ok(state) => state,
+        Err(e) => {
+            failure::report(&failure::analyze(&e), false);
+            std::process::exit(1);
+        }
+    };
+    let codex_home = state.codex_home();
+    let outcome = codex::dispatch(&codex_home, move |paths| async move {
+        let code = match exec_run(args, &paths, &state).await {
+            Ok(code) => code,
+            Err(e) => {
+                failure::report(&failure::analyze(&e), false);
+                1
+            }
+        };
+        atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("atomic: {what}"));
+        std::process::exit(code);
+    });
+    // `dispatch` returns only when the session could not start.
+    let code = match outcome {
+        Ok(()) => 0,
+        Err(e) => {
+            atomic_core::redact::log(error_line(&e));
+            1
+        }
+    };
+    std::process::exit(code)
+}
+
+/// The session `exec_session` runs: atomic's model endpoint, and the
+/// denials every atom's commands have.
+async fn exec_run(
+    args: Vec<std::ffi::OsString>,
+    paths: &CodexPaths,
+    state: &ProjectState,
+) -> anyhow::Result<i32> {
+    let resolved = engine::settings(state, &engine::EngineArgs::default(), true)?;
+    let endpoint = engine::endpoint(&resolved, true, None)?;
+    let guard = codex::StateGuard::for_project(state)?;
+    atomic_core::codex_client::Exec {
+        args,
+        codex_home: state.codex_home(),
+        records: state.codex_records(),
+        endpoint,
+        guard,
+        root: state.root().to_owned(),
+    }
+    .run(paths)
+    .await
+}
+
 /// `atomic runner`: one request on stdin, one response on stdout.
 fn runner() -> i32 {
     /// Run commands for a control plane.
@@ -505,6 +579,14 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
         Some(Command::Runs(Runs::Show(args))) => show::show(args, project, json).await,
         Some(Command::Serve(args)) => runs::serve(args, project, &paths).await,
         Some(Command::Runner) => Ok(()),
+        // Taken before atomic's parser runs when it comes first; after one
+        // of atomic's own flags, they would be read as atomic's, not Codex's.
+        Some(Command::Exec { .. }) => Err(failure::Failure::new(
+            "exec.after_flags",
+            "`atomic exec` takes Codex's own flags, and atomic's came before it",
+            "give exec first: `atomic exec [FLAGS] PROMPT`",
+        )
+        .into()),
         Some(Command::Render(args)) => tokio::task::spawn_blocking(move || render(args)).await?,
         Some(Command::Config(args)) => settings::config(&args, project, json),
         Some(Command::Init(args)) => init::init(args),

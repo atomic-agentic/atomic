@@ -1,0 +1,1 @@
+codex-exec-cwd-in-root|crates/atomic-core/src/codex_client/exec.rs|        if !real(&cwd)?.starts_with(real(&self.root)?) {|        if false { // CONTROL_OFF|-p atomic-agentic --test codex_exec -- exec_refuses_a_working_directory_outside_its_state
