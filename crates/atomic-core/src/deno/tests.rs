@@ -675,7 +675,7 @@ fn a_locked_package_missing_from_the_cache_is_not_downloaded() {
     let stderr = fixture.refusal(&fixture.declaration);
     assert_eq!(
         stderr.trim(),
-        "atomic: cannot load the locked packages: Failed caching npm package 'left-pad@1.3.0': npm package not found in cache: \"left-pad\", --cached-only is specified."
+        "atomic: cannot load the locked packages: Failed caching npm package 'left-pad@1.3.0': npm package not found in cache: \"left-pad\", --cached-only is specified.; a run fetches nothing, so put them in the package cache with `atomic runtimes install`, or on a machine with no network `atomic runtimes install --from <archive>`"
     );
 }
 

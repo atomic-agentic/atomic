@@ -633,6 +633,9 @@ runs on Linux, with `env`, `network.allow` and `effects`, and the manifest's
 exec scripts: it writes the lockfile from the npm packages they import,
 resolved from the registry the project's `.npmrc` names under the minimum age
 and the allowed packages, and fills the package cache their runs load from.
+[`atomic runtimes install`](cli.md#lock-a-projects-script-packages) is built
+too: it fills the package cache from the lockfile, from the registry or, with
+`--from`, from an archive checked against the lockfile.
 Separate SDK scripts, `.atom.ts` code atoms (and locking their imports), the
 atom's `runtime.deno` and the manifest's other `runtime.deno` settings,
 named credentials and `atomic test` are planned for v0.7. The runtime they run on is

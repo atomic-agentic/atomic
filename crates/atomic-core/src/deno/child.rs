@@ -1123,7 +1123,7 @@ async fn run(
         .await
         .map_err(|e| {
             Stop::Failed(format!(
-                "atomic: cannot load the locked packages: {}",
+                "atomic: cannot load the locked packages: {}; a run fetches nothing, so put them in the package cache with `atomic runtimes install`, or on a machine with no network `atomic runtimes install --from <archive>`",
                 chain(&e)
             ))
         })?;

@@ -66,6 +66,19 @@ impl Project {
             registry: Some(registry.url()),
             newest: i64::try_from(newest.as_secs()).expect("in range"),
             allow_packages: None,
+            action: LockAction::Lock,
+        }
+    }
+
+    /// [`Self::request`] for an install, from `archive` when given.
+    fn install(&self, registry: &FakeRegistry, archive: Option<PathBuf>) -> LockRequest {
+        LockRequest {
+            entries: Vec::new(),
+            action: match archive {
+                Some(archive) => LockAction::InstallFrom(archive),
+                None => LockAction::Install,
+            },
+            ..self.request(registry)
         }
     }
 
@@ -469,4 +482,171 @@ fn the_project_registry_is_read_from_its_npmrc() {
         error.contains("Too many levels of symbolic links"),
         "{error}"
     );
+}
+
+/// `aged` 1.0.0 locked and cached by a lock against `registry`, then taken
+/// out of the package cache again.
+fn locked_then_uncached(project: &Project, registry: &FakeRegistry) -> String {
+    project.write(
+        "project/main.ts",
+        "import aged from \"npm:aged@^1\";\nconsole.log(JSON.stringify({ out: aged }));\n",
+    );
+    lock(&project.request(registry)).expect("locks");
+    let text = project.lockfile().expect("the lockfile");
+    std::fs::remove_dir_all(project.path("packages/npm")).expect("empty the cache");
+    text
+}
+
+/// `aged` 1.0.0's tarball as the registry served it.
+fn aged_tarball() -> Vec<u8> {
+    crate::testing::npm_registry::tarball(&Release::commonjs(
+        "aged",
+        "1.0.0",
+        Some(OLD),
+        "'aged 1.0.0'",
+    ))
+}
+
+// atomic runtimes install puts what the lockfile pins in the package cache
+// from the registry, and leaves the lockfile byte for byte as it was.
+#[test]
+fn install_fills_the_cache_from_the_registry_and_keeps_the_lockfile() {
+    let registry = aged_registry();
+    let project = Project::new("install");
+    let text = locked_then_uncached(&project, &registry);
+    let installed = lock(&project.install(&registry, None)).expect("installs");
+    assert_eq!(installed.packages, ["aged@1.0.0"]);
+    assert!(project.cached(&registry, "aged/1.0.0"));
+    assert_eq!(project.lockfile().as_deref(), Some(text.as_str()));
+}
+
+// With no network, an archive of the tarballs, each checked against the
+// lockfile's integrity, fills the cache, and the script then runs on it.
+#[test]
+fn install_from_an_archive_fetches_nothing_and_the_script_runs() {
+    let registry = aged_registry();
+    let project = Project::new("install-from");
+    locked_then_uncached(&project, &registry);
+    let archive = project.path("packages.tar.gz");
+    std::fs::write(
+        &archive,
+        crate::testing::npm_registry::gzip(&crate::testing::npm_registry::tar(&[(
+            "aged-1.0.0.tgz".to_owned(),
+            aged_tarball(),
+        )])),
+    )
+    .expect("archive");
+    let fetched = registry.requests();
+    let installed = lock(&project.install(&registry, Some(archive))).expect("installs");
+    assert_eq!(installed.packages, ["aged@1.0.0"]);
+    assert_eq!(
+        registry.requests(),
+        fetched,
+        "the install fetched from the registry"
+    );
+    assert!(project.cached(&registry, "aged/1.0.0"));
+    let finished = run(
+        &project.declaration(&registry),
+        b"",
+        Duration::from_secs(60),
+    )
+    .expect("the script's child runs");
+    assert_eq!(
+        finished.code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&finished.stdout).expect("JSON");
+    assert_eq!(answer["out"], "aged 1.0.0");
+}
+
+// An archive whose copy of a package differs from the lockfile's integrity,
+// or that lacks a package, installs nothing.
+#[test]
+fn an_archive_that_differs_from_the_lockfile_installs_nothing() {
+    let registry = aged_registry();
+    let project = Project::new("install-altered");
+    locked_then_uncached(&project, &registry);
+    let altered = crate::testing::npm_registry::tarball(&Release::commonjs(
+        "aged",
+        "1.0.0",
+        Some(OLD),
+        "'altered'",
+    ));
+    let archive = project.path("altered.tar");
+    std::fs::write(
+        &archive,
+        crate::testing::npm_registry::tar(&[("aged-1.0.0.tgz".to_owned(), altered)]),
+    )
+    .expect("archive");
+    let error = lock(&project.install(&registry, Some(archive))).expect_err("refused");
+    assert_eq!(
+        error,
+        "atomic: the archive's aged-1.0.0.tgz does not match the lockfile's integrity for npm:aged@1.0.0, so nothing was installed"
+    );
+    assert!(!project.cached(&registry, "aged/1.0.0"));
+    let empty = project.path("empty.tar");
+    std::fs::write(&empty, crate::testing::npm_registry::tar(&[])).expect("archive");
+    let error = lock(&project.install(&registry, Some(empty))).expect_err("refused");
+    assert_eq!(
+        error,
+        "atomic: the archive has no aged-1.0.0.tgz for npm:aged@1.0.0, so nothing was installed"
+    );
+    assert!(!project.cached(&registry, "aged/1.0.0"));
+}
+
+// A locked package missing from the cache fails the run, which fetches
+// nothing and names how to install it, with --from for a machine with no
+// network.
+#[test]
+fn a_run_missing_a_locked_package_names_atomic_runtimes_install() {
+    let registry = aged_registry();
+    let project = Project::new("install-hint");
+    locked_then_uncached(&project, &registry);
+    let fetched = registry.requests();
+    let finished = run(
+        &project.declaration(&registry),
+        b"",
+        Duration::from_secs(60),
+    )
+    .expect("the script's child runs");
+    assert_ne!(finished.code, 0);
+    let stderr = String::from_utf8_lossy(&finished.stderr);
+    assert!(
+        stderr.contains("a run fetches nothing, so put them in the package cache with `atomic runtimes install`, or on a machine with no network `atomic runtimes install --from <archive>`"),
+        "{stderr}"
+    );
+    assert_eq!(registry.requests(), fetched);
+}
+
+// Only a sha512 integrity can be checked against an archive's copy; a
+// lockfile that gives another refuses the install from the archive.
+#[test]
+fn an_archive_install_needs_the_lockfiles_sha512_integrity() {
+    let registry = aged_registry();
+    let project = Project::new("install-sha1");
+    let text = locked_then_uncached(&project, &registry);
+    let lockfile: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let sha512 = lockfile["npm"]["aged@1.0.0"]["integrity"]
+        .as_str()
+        .expect("an integrity")
+        .to_owned();
+    let hash = sha512.strip_prefix("sha512-").expect("sha512");
+    project.write(
+        "project/deno.lock",
+        &text.replace(&sha512, &format!("sha1-{hash}")),
+    );
+    let archive = project.path("packages.tar");
+    std::fs::write(
+        &archive,
+        crate::testing::npm_registry::tar(&[("aged-1.0.0.tgz".to_owned(), aged_tarball())]),
+    )
+    .expect("archive");
+    let error = lock(&project.install(&registry, Some(archive))).expect_err("refused");
+    assert_eq!(
+        error,
+        "atomic: the lockfile gives no sha512 integrity for npm:aged@1.0.0, so an archive's copy cannot be checked"
+    );
+    assert!(!project.cached(&registry, "aged/1.0.0"));
 }

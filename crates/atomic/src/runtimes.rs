@@ -12,6 +12,18 @@ pub enum RuntimesCommand {
     /// registry under `minimum_dependency_age` and `allow_packages`, and put
     /// the packages in atomic's package cache.
     Lock,
+    /// Put the packages the manifest's lockfile pins in atomic's package
+    /// cache ahead of time, for CI and image builds, without changing the
+    /// lockfile: from the registry, or with `--from` from an archive of
+    /// their tarballs on a machine with no network, every one checked
+    /// against the lockfile before any is installed.
+    Install {
+        /// A tar archive (gzipped or not) of the packages' tarballs, each
+        /// named as `npm pack` names it (`<name>-<version>.tgz`, a scope's
+        /// `@` dropped and its `/` made `-`).
+        #[arg(long, value_name = "ARCHIVE")]
+        from: Option<std::path::PathBuf>,
+    },
 }
 
 /// Run a `runtimes` command for the project `--project` names, or the one
@@ -19,6 +31,7 @@ pub enum RuntimesCommand {
 pub fn run(command: RuntimesCommand, project: Option<&Path>, json: bool) -> anyhow::Result<()> {
     match command {
         RuntimesCommand::Lock => lock(project, json),
+        RuntimesCommand::Install { from } => install(project, from, json),
     }
 }
 
@@ -32,14 +45,111 @@ fn lock(_project: Option<&Path>, _json: bool) -> anyhow::Result<()> {
     .into())
 }
 
+#[cfg(not(unix))]
+fn install(
+    _project: Option<&Path>,
+    _from: Option<std::path::PathBuf>,
+    _json: bool,
+) -> anyhow::Result<()> {
+    lock(None, false)
+}
+
+/// The request for `project`'s scripts `entries`, to `action`.
 #[cfg(unix)]
-fn lock(project: Option<&Path>, json: bool) -> anyhow::Result<()> {
+fn request(
+    project: &atomic_core::project::Project,
+    root: std::path::PathBuf,
+    entries: Vec<std::path::PathBuf>,
+    action: atomic_core::deno::LockAction,
+) -> anyhow::Result<atomic_core::deno::LockRequest> {
     use anyhow::Context;
-    use atomic_core::{atom, collections};
+    let lockfile = project.deno_lock().map_err(anyhow::Error::msg)?;
+    let npm_registry = atomic_core::deno::project_registry(&root).map_err(anyhow::Error::msg)?;
+    // The package cache a script's child reads.
+    let packages = atomic_core::deno::package_cache().map_err(anyhow::Error::msg)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("read the clock")?;
+    let newest = now
+        .checked_sub(project.deno.minimum_dependency_age)
+        .context("runtime.deno.minimum_dependency_age reaches before 1970")?;
+    Ok(atomic_core::deno::LockRequest {
+        project: root,
+        lockfile,
+        packages,
+        entries,
+        registry: npm_registry,
+        newest: i64::try_from(newest.as_secs()).context("the time is out of range")?,
+        allow_packages: project.deno.allow_packages.clone(),
+        action,
+    })
+}
+
+/// The project `--project` names, or the one the working directory is in,
+/// and its root, resolved.
+#[cfg(unix)]
+fn found(
+    project: Option<&Path>,
+) -> anyhow::Result<(atomic_core::project::Project, std::path::PathBuf)> {
+    use anyhow::Context;
     let cwd = std::env::current_dir().context("read the working directory")?;
     let project = crate::target::project_for(project, None, &cwd)?;
     let root = std::fs::canonicalize(project.root())
         .with_context(|| format!("resolve the project {}", project.root().display()))?;
+    Ok((project, root))
+}
+
+#[cfg(unix)]
+fn install(
+    project: Option<&Path>,
+    from: Option<std::path::PathBuf>,
+    json: bool,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let (project, root) = found(project)?;
+    let action = match from {
+        Some(archive) => atomic_core::deno::LockAction::InstallFrom(
+            std::path::absolute(&archive)
+                .with_context(|| format!("resolve the archive {}", archive.display()))?,
+        ),
+        None => atomic_core::deno::LockAction::Install,
+    };
+    let request = request(&project, root, Vec::new(), action)?;
+    let installed = atomic_core::deno::lock(&request).map_err(|message| {
+        crate::failure::Failure::new(
+            "runtimes.install",
+            message,
+            "fix what it names, then run `atomic runtimes install` again",
+        )
+    })?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"lockfile": installed.lockfile, "packages": installed.packages})
+        );
+    } else {
+        println!(
+            "installed {} package{} from {}",
+            installed.packages.len(),
+            if installed.packages.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+            installed.lockfile.display()
+        );
+        for package in &installed.packages {
+            println!("  npm:{package}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn lock(project: Option<&Path>, json: bool) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use atomic_core::{atom, collections};
+    let (project, root) = found(project)?;
     // Every exec atom's script, as `atomic check` loads the atoms: an atom
     // that does not load is not locked around.
     let files = collections::collect(&project)?;
@@ -74,25 +184,12 @@ fn lock(project: Option<&Path>, json: bool) -> anyhow::Result<()> {
             entries.push(entry);
         }
     }
-    let lockfile = project.deno_lock().map_err(anyhow::Error::msg)?;
-    let npm_registry = atomic_core::deno::project_registry(&root).map_err(anyhow::Error::msg)?;
-    // The package cache a script's child reads.
-    let packages = atomic_core::deno::package_cache().map_err(anyhow::Error::msg)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .context("read the clock")?;
-    let newest = now
-        .checked_sub(project.deno.minimum_dependency_age)
-        .context("runtime.deno.minimum_dependency_age reaches before 1970")?;
-    let request = atomic_core::deno::LockRequest {
-        project: root,
-        lockfile,
-        packages,
-        entries: entries.clone(),
-        registry: npm_registry,
-        newest: i64::try_from(newest.as_secs()).context("the time is out of range")?,
-        allow_packages: project.deno.allow_packages.clone(),
-    };
+    let request = request(
+        &project,
+        root,
+        entries.clone(),
+        atomic_core::deno::LockAction::Lock,
+    )?;
     let locked = atomic_core::deno::lock(&request).map_err(|message| {
         crate::failure::Failure::new(
             "runtimes.lock",

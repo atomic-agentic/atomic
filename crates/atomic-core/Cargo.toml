@@ -143,6 +143,9 @@ rustls = { workspace = true }
 deno_graph = { workspace = true }
 chrono = { workspace = true }
 tempfile = { workspace = true }
+deno_npm = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Package the service binary from the same locked Codex graph as atomic.exe.

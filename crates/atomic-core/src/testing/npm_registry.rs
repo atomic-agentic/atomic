@@ -208,10 +208,19 @@ pub fn integrity(release: &Release) -> String {
 /// The release's files under `package/`, as a gzipped tar: ustar headers,
 /// and deflate's stored blocks, which need no compressor.
 pub fn tarball(release: &Release) -> Vec<u8> {
+    let files: Vec<(String, Vec<u8>)> = release
+        .files
+        .iter()
+        .map(|(name, text)| (format!("package/{name}"), text.as_bytes().to_vec()))
+        .collect();
+    gzip_stored(&tar(&files))
+}
+
+/// `files` (path and bytes) as an uncompressed ustar archive.
+pub fn tar(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut tar = Vec::new();
-    for (name, text) in &release.files {
+    for (path, text) in files {
         let mut header = [0u8; 512];
-        let path = format!("package/{name}");
         header[..path.len()].copy_from_slice(path.as_bytes());
         header[100..107].copy_from_slice(b"0000644");
         header[108..115].copy_from_slice(b"0000000");
@@ -225,11 +234,16 @@ pub fn tarball(release: &Release) -> Vec<u8> {
         let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
         header[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
         tar.extend_from_slice(&header);
-        tar.extend_from_slice(text.as_bytes());
+        tar.extend_from_slice(text);
         tar.resize(tar.len().div_ceil(512) * 512, 0);
     }
     tar.resize(tar.len() + 1024, 0);
-    gzip_stored(&tar)
+    tar
+}
+
+/// `data` gzipped.
+pub fn gzip(data: &[u8]) -> Vec<u8> {
+    gzip_stored(data)
 }
 
 fn gzip_stored(data: &[u8]) -> Vec<u8> {

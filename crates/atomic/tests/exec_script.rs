@@ -283,6 +283,26 @@ fn runtimes_lock_writes_the_lockfile_a_script_then_runs_on() {
         "the run fetched from the registry"
     );
 
+    // `atomic runtimes install` puts what the lockfile pins back in an
+    // emptied package cache, and leaves the lockfile as it was.
+    std::fs::remove_dir_all(dir.join("atomic-home/deno/npm")).expect("empty the cache");
+    let out = atomic(&dir, &["--json", "runtimes", "install"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let installed: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)));
+    assert_eq!(
+        installed["packages"],
+        serde_json::json!(["aged@1.0.0"]),
+        "{installed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lockfile).expect("lockfile"),
+        text_of_lock,
+        "the install changed the lockfile"
+    );
+    let out = atomic(&dir, &["--json", "run", "aged", "--data", r#"{"n": 2}"#]);
+    assert!(out.status.success(), "{}", text(&out));
+
     // Not locked: 1.1.0 is younger than two days.
     std::fs::write(
         project.join("tools/aged.ts"),

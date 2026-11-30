@@ -273,7 +273,7 @@ replay as a live model result.
 | `atomic check --write-lock` | Write `atomic.policy.lock`, the resolved permissions and limits of every atom and workflow | v1.0 |
 | `atomic check --fix` | Planned Astro-aware escaping assistance; literal syntax currently uses entities | v0.5 |
 | `atomic stale [--as-of <date>]` | List [recorded decisions](manifest.md#recorded-decisions) that need another look: the review date has passed, or the evidence is too old, was produced on a different model or prompt version, or no longer holds | v0.7 |
-| `atomic runtimes install [--from <archive>]` | Fetch and verify the Deno version this Atomic release pins, ahead of time; `--from` installs from a file on a machine with no network | v0.7 |
+| `atomic runtimes install [--from <archive>]` | Put the packages the manifest's lockfile pins in atomic's package cache ahead of time, for CI and image builds; `--from` installs them from an archive of their tarballs on a machine with no network, each checked against the lockfile first. See [lock a project's script packages](#lock-a-projects-script-packages) | v0.3, built (Unix, tested on Linux) |
 | `atomic runtimes lock` | Write the manifest's lockfile (`runtime.deno.lock`) from the npm packages exec atoms' scripts import, and put them in atomic's package cache. See [lock a project's script packages](#lock-a-projects-script-packages) | v0.3 for `exec.script`, built (Unix, tested on Linux); atom code v0.7 |
 | `atomic test` | Run the project's code tests on the managed Deno, with network access limited to the local machine | v0.7 |
 | `atomic deno <args>` | Run the managed Deno directly, for a project's own tests or to update `deno.lock` | v0.7 |
@@ -328,7 +328,23 @@ machine, outside any sandbox, in a child process of atomic with an empty
 `NO_PROXY` and the rest) are passed to it.
 
 At run time the lockfile is frozen: an import it does not pin fails the run,
-and nothing is downloaded.
+and nothing is downloaded. A locked package missing from the package cache
+fails the run too, and the refusal names `atomic runtimes install` and
+`atomic runtimes install --from <archive>`.
+
+`atomic runtimes install` puts every package the manifest's lockfile pins in
+the package cache without changing the lockfile, so CI and image builds can
+fill the cache ahead of time. It fetches them from the registry the
+project's `.npmrc` names, and deno_npm_cache checks each tarball against the
+lockfile's integrity before it extracts it. With `--from <archive>` it
+fetches nothing: the archive is a tar file, gzipped or not, of the packages'
+tarballs, each named as `npm pack` names it (`<name>-<version>.tgz`, a
+scope's `@` dropped and its `/` made `-`). Every package the lockfile pins
+must be in the archive and match the lockfile's `sha512` integrity, or
+nothing is installed; files the lockfile does not pin are passed over. With
+no lockfile there is nothing to install, and it says so. Like the lock, it
+runs no install scripts, and the age and allow rules apply when locking,
+not here.
 
 ## Diagrams
 

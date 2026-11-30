@@ -1,0 +1,1 @@
+install-archive-integrity|crates/atomic-core/src/deno/lock.rs|        if base64(&sha2::Sha512::digest(&bytes)) != expected {|        if false { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::an_archive_that_differs_from_the_lockfile_installs_nothing

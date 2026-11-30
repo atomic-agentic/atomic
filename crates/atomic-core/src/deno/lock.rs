@@ -66,7 +66,13 @@ fn start() -> Result<Locked, String> {
         .enable_all()
         .build()
         .map_err(|e| format!("atomic: cannot start the lock's runtime: {e}"))?;
-    tokio.block_on(lock(&checked))
+    match checked.action.clone() {
+        super::LockAction::Lock => tokio.block_on(lock(&checked)),
+        super::LockAction::Install => tokio.block_on(install(&checked, None)),
+        super::LockAction::InstallFrom(archive) => {
+            tokio.block_on(install(&checked, Some(&archive)))
+        }
+    }
 }
 
 /// A lock request whose paths have been resolved and checked.
@@ -78,6 +84,7 @@ pub(crate) struct CheckedLock {
     pub(crate) registry: Option<String>,
     pub(crate) newest: chrono::DateTime<chrono::Utc>,
     pub(crate) allow_packages: Option<Vec<String>>,
+    pub(crate) action: super::LockAction,
 }
 
 /// The npm package requirements `graph`'s modules import, in the order
@@ -258,15 +265,18 @@ impl deno_npm_cache::NpmCacheHttpClient for Downloads {
     }
 }
 
-type InstallerFactory =
-    deno_npm_installer::NpmInstallerFactory<Downloads, deno_npm_installer::LogReporter, Sys>;
+type InstallerFactory<C> =
+    deno_npm_installer::NpmInstallerFactory<C, deno_npm_installer::LogReporter, Sys>;
 
 /// The resolver stack a script's child loads with (`child::run`), with a
-/// lockfile that may be written, a registry client that downloads, and no
-/// release newer than `newest` resolvable.
-fn installer(
+/// registry client `client` that downloads, and no release newer than
+/// `newest` resolvable. A lock's lockfile may be written; an install's is
+/// frozen, as a run's is, and never written.
+fn installer<C: deno_npm_cache::NpmCacheHttpClient>(
     checked: &CheckedLock,
-) -> Result<(Arc<ResolverFactory<Sys>>, InstallerFactory), String> {
+    client: Arc<C>,
+) -> Result<(Arc<ResolverFactory<Sys>>, InstallerFactory<C>), String> {
+    let frozen = !matches!(checked.action, super::LockAction::Lock);
     let wf = Arc::new(WorkspaceFactory::new(
         RealSys,
         checked.project.clone(),
@@ -274,9 +284,9 @@ fn installer(
             // No deno.json, package.json or .npmrc is read: the registry
             // comes from the request, as the script's child gets it.
             config_discovery: ConfigDiscoveryOption::Disabled,
-            frozen_lockfile: Some(false),
+            frozen_lockfile: Some(frozen),
             lock_arg: Some(checked.lockfile.clone()),
-            lockfile_skip_write: false,
+            lockfile_skip_write: frozen,
             maybe_custom_deno_dir_root: Some(checked.packages.clone()),
             node_modules_dir: Some(deno_config::deno_json::NodeModulesDirMode::None),
             ..Default::default()
@@ -292,10 +302,9 @@ fn installer(
             ..Default::default()
         },
     ));
-    let downloads = Downloads::new()?;
     let inf = deno_npm_installer::NpmInstallerFactory::new(
         rf.clone(),
-        Arc::new(downloads),
+        client,
         // Install scripts never run: this executor does nothing, and with no
         // node_modules directory (the global cache) none are considered.
         Arc::new(deno_npm_installer::lifecycle_scripts::NullLifecycleScriptsExecutor),
@@ -367,7 +376,7 @@ async fn lock(checked: &CheckedLock) -> Result<Locked, String> {
         .map_err(|e| format!("atomic: cannot lock the scripts' imports: {e}"))?;
     let reqs = npm_requirements(&graph, checked.allow_packages.as_deref())?;
 
-    let (rf, inf) = installer(checked)?;
+    let (rf, inf) = installer(checked, Arc::new(Downloads::new()?))?;
     let failed = |what: &str, e: &dyn std::fmt::Display| format!("atomic: {what}: {e:#}");
     // The lockfile as it is: what it pins stays pinned.
     inf.initialize_npm_resolution_if_managed()
@@ -429,6 +438,265 @@ async fn lock(checked: &CheckedLock) -> Result<Locked, String> {
         lockfile: checked.lockfile.clone(),
         packages: locked,
     })
+}
+
+/// The registry client an install from an archive uses: each tarball URL
+/// the lockfile names answered with the archive's file for that package,
+/// once every one has been checked against the lockfile's integrity, and
+/// any other request refused, so nothing is fetched.
+#[derive(Debug, Default)]
+pub(crate) struct ArchiveDownloads {
+    tarballs: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl deno_npm_cache::NpmCacheHttpClient for ArchiveDownloads {
+    async fn download_with_retries_on_any_tokio_runtime(
+        &self,
+        url: Url,
+        _maybe_auth: Option<String>,
+        _maybe_etag: Option<String>,
+        _maybe_registry_config: Option<&deno_npmrc::RegistryConfig>,
+    ) -> Result<deno_npm_cache::NpmCacheHttpClientResponse, deno_npm_cache::DownloadError> {
+        let bytes = self
+            .tarballs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(url.as_str())
+            .cloned();
+        match bytes {
+            Some(bytes) => Ok(deno_npm_cache::NpmCacheHttpClientResponse::Bytes(
+                deno_npm_cache::NpmCacheHttpClientBytesResponse { bytes, etag: None },
+            )),
+            None => Err(deno_npm_cache::DownloadError {
+                status_code: None,
+                error: JsErrorBox::generic(format!(
+                    "atomic: an install from an archive fetches nothing ({url} is not in the archive)"
+                )),
+            }),
+        }
+    }
+}
+
+/// The most an archive may hold, in bytes, uncompressed.
+const ARCHIVE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The `.tgz` files a tar archive (gzipped or not) holds, by file name. A
+/// name met twice, a file larger than [`DOWNLOAD_LIMIT`] or an archive
+/// larger than [`ARCHIVE_LIMIT`] refuses; entries that are not `.tgz`
+/// files are passed over.
+pub(crate) fn read_archive(
+    path: &std::path::Path,
+) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+    use std::io::Read;
+    let refuse = |why: String| format!("atomic: cannot read the archive {}: {why}", path.display());
+    let mut file = std::fs::File::open(path).map_err(|e| refuse(e.to_string()))?;
+    let mut magic = [0u8; 2];
+    let gzipped =
+        file.read(&mut magic).map_err(|e| refuse(e.to_string()))? == 2 && magic == [0x1f, 0x8b];
+    let file = std::fs::File::open(path).map_err(|e| refuse(e.to_string()))?;
+    let reader: Box<dyn Read> = if gzipped {
+        Box::new(flate2::read::GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    let mut archive = tar::Archive::new(reader.take(ARCHIVE_LIMIT + 1));
+    let mut out = std::collections::HashMap::new();
+    let mut total: u64 = 0;
+    for entry in archive.entries().map_err(|e| refuse(e.to_string()))? {
+        let entry = entry.map_err(|e| refuse(e.to_string()))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let name = entry
+            .path()
+            .map_err(|e| refuse(e.to_string()))?
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned);
+        let Some(name) = name.filter(|n| n.ends_with(".tgz")) else {
+            continue;
+        };
+        let size = entry.header().size().map_err(|e| refuse(e.to_string()))?;
+        total = total.saturating_add(size);
+        if size > DOWNLOAD_LIMIT as u64 || total > ARCHIVE_LIMIT {
+            return Err(refuse(format!("{name} makes it larger than atomic reads")));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        entry
+            .take(size)
+            .read_to_end(&mut bytes)
+            .map_err(|e| refuse(e.to_string()))?;
+        if out.insert(name.clone(), bytes).is_some() {
+            return Err(refuse(format!("it holds {name} twice")));
+        }
+    }
+    Ok(out)
+}
+
+/// The file name `npm pack` gives `name`@`version`'s tarball: a scope's
+/// `@` dropped and its `/` made `-`.
+pub(crate) fn packed_name(name: &str, version: &str) -> String {
+    format!(
+        "{}-{version}.tgz",
+        name.trim_start_matches('@').replace('/', "-")
+    )
+}
+
+/// The standard base64 of `bytes`, as a `sha512-` integrity writes it.
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                TABLE[((n >> (18 - 6 * i)) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// Every archive file for the lockfile's packages, by the tarball URL the
+/// lockfile gives each, once all of them match its `sha512` integrity. A
+/// package the archive lacks, one whose integrity is not `sha512` or
+/// missing, or a file that does not match refuses, before anything is put
+/// in the package cache.
+pub(crate) fn verified_tarballs(
+    packages: &[(
+        String,
+        String,
+        Option<deno_npm::registry::NpmPackageVersionDistInfo>,
+    )],
+    archive: &mut std::collections::HashMap<String, Vec<u8>>,
+) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+    use sha2::Digest;
+    let mut out = std::collections::HashMap::new();
+    for (name, version, dist) in packages {
+        let dist = dist.as_ref().ok_or_else(|| {
+            format!("atomic: the lockfile gives no tarball for npm:{name}@{version}")
+        })?;
+        let expected = match dist.integrity() {
+            deno_npm::registry::NpmPackageVersionDistInfoIntegrity::Integrity {
+                algorithm: "sha512",
+                base64_hash,
+            } => base64_hash.to_owned(),
+            _ => {
+                return Err(format!(
+                    "atomic: the lockfile gives no sha512 integrity for npm:{name}@{version}, so an archive's copy cannot be checked"
+                ));
+            }
+        };
+        let file = packed_name(name, version);
+        let bytes = archived_file(archive, &file, name, version)?;
+        if base64(&sha2::Sha512::digest(&bytes)) != expected {
+            return Err(format!(
+                "atomic: the archive's {file} does not match the lockfile's integrity for npm:{name}@{version}, so nothing was installed"
+            ));
+        }
+        out.insert(dist.tarball.clone(), bytes);
+    }
+    Ok(out)
+}
+
+/// The archive's `file` for `name`@`version`, taken out of it; one it
+/// lacks refuses.
+fn archived_file(
+    archive: &mut std::collections::HashMap<String, Vec<u8>>,
+    file: &str,
+    name: &str,
+    version: &str,
+) -> Result<Vec<u8>, String> {
+    archive.remove(file).ok_or_else(|| {
+        format!(
+            "atomic: the archive has no {file} for npm:{name}@{version}, so nothing was installed"
+        )
+    })
+}
+
+/// Put every package the frozen lockfile pins in the package cache: from
+/// the registry, or, with `archive`, from that archive alone, every file
+/// checked against the lockfile before any is installed. The lockfile is
+/// read, never written.
+async fn install(
+    checked: &CheckedLock,
+    archive: Option<&std::path::Path>,
+) -> Result<Locked, String> {
+    let lockfile = checked.lockfile.clone();
+    if !lockfile.is_file() {
+        return Err(format!(
+            "atomic: there is no lockfile {} to install from; run atomic runtimes lock",
+            lockfile.display()
+        ));
+    }
+    let failed = |what: &str, e: &dyn std::fmt::Display| format!("atomic: {what}: {e:#}");
+    let mut archived = match archive {
+        Some(path) => Some(read_archive(path)?),
+        None => None,
+    };
+    let from_archive = Arc::new(ArchiveDownloads::default());
+    let installed = |rf: &ResolverFactory<Sys>| {
+        let mut packages: Vec<String> = rf
+            .npm_resolution()
+            .snapshot()
+            .all_packages_for_every_system()
+            .map(|p| format!("{}@{}", p.id.nv.name, p.id.nv.version))
+            .collect();
+        packages.sort();
+        packages.dedup();
+        packages
+    };
+    let packages = if let Some(archived) = archived.as_mut() {
+        let (rf, inf) = installer(checked, from_archive.clone())?;
+        inf.initialize_npm_resolution_if_managed()
+            .await
+            .map_err(|e| failed("cannot read the lockfile", &e))?;
+        let pinned: Vec<_> = rf
+            .npm_resolution()
+            .snapshot()
+            .all_packages_for_every_system()
+            .map(|p| {
+                (
+                    p.id.nv.name.to_string(),
+                    p.id.nv.version.to_string(),
+                    p.dist.clone(),
+                )
+            })
+            .collect();
+        let verified = verified_tarballs(&pinned, archived)?;
+        *from_archive
+            .tarballs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = verified;
+        inf.npm_installer()
+            .await
+            .map_err(|e| failed("cannot read the package cache", &e))?
+            .cache_packages(deno_npm_installer::PackageCaching::All)
+            .await
+            .map_err(|e| format!("atomic: cannot fill the package cache: {}", chain(&e)))?;
+        installed(&rf)
+    } else {
+        let (rf, inf) = installer(checked, Arc::new(Downloads::new()?))?;
+        inf.initialize_npm_resolution_if_managed()
+            .await
+            .map_err(|e| failed("cannot read the lockfile", &e))?;
+        inf.npm_installer()
+            .await
+            .map_err(|e| failed("cannot read the package cache", &e))?
+            .cache_packages(deno_npm_installer::PackageCaching::All)
+            .await
+            .map_err(|e| format!("atomic: cannot fill the package cache: {}", chain(&e)))?;
+        installed(&rf)
+    };
+    Ok(Locked { lockfile, packages })
 }
 
 /// Refuses `name`@`version` unless it was published (`time`) before
@@ -498,6 +766,7 @@ impl LockRequest {
             registry: self.registry.clone(),
             newest,
             allow_packages: self.allow_packages.clone(),
+            action: self.action.clone(),
         })
     }
 }

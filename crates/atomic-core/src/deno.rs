@@ -202,6 +202,25 @@ pub struct LockRequest {
     pub newest: i64,
     /// When set, the only npm packages the scripts may import.
     pub allow_packages: Option<Vec<String>>,
+    /// What to do: lock the scripts' imports, or install what the lockfile
+    /// pins.
+    #[serde(default)]
+    pub action: LockAction,
+}
+
+/// What a [`LockRequest`] asks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LockAction {
+    /// Resolve the scripts' imports and write the lockfile
+    /// (`atomic runtimes lock`).
+    #[default]
+    Lock,
+    /// Put what the frozen lockfile pins in the package cache, from the
+    /// registry (`atomic runtimes install`).
+    Install,
+    /// The same from an archive of the packages' tarballs, fetching nothing
+    /// (`atomic runtimes install --from`).
+    InstallFrom(PathBuf),
 }
 
 /// What a lock wrote: the lockfile and the packages it pins.
