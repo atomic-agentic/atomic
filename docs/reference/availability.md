@@ -505,8 +505,8 @@ Codex's Linux sandbox helper, which the `atomic` binary provides, can deny
 them, so a process without it refuses the turn instead of running it. On macOS
 none of this is verified. An exec atom's command, which has a scratch
 directory of its own too, is kept out of the others in the same way, its own
-apart, wherever its command is confined, on Linux; where exec atoms' commands
-run unconfined, it is not. (Codex's sandbox keeps its registry of the mount
+apart, on Linux and, under Seatbelt, on macOS (Windows refuses exec atoms'
+commands). (Codex's sandbox keeps its registry of the mount
 points it makes in a directory every turn of the project shares, which no
 turn's command may write.) Tools found through `HOME` are therefore not found: cargo's registry and tools, pyenv, nvm,
 Maven's `~/.m2` and the like. Every Codex turn's `CARGO_HOME` is `.cargo` in the
@@ -745,6 +745,48 @@ can start at the drive root even though Windows assigned the worktree as the
 process directory. Select `cmd.exe` for commands that use relative file paths
 in that layout. Standalone exec commands on Windows return an
 unsupported-confinement error.
+
+## What macOS refuses today
+
+On macOS atomic refuses the following for now, where Linux runs them, rather
+than run them with less protection than they have on Linux:
+
+- **Secret variables for a confined command, and loader variables.** Any
+  process of your user, another atom's command among them, can read a
+  running command's arguments and environment on macOS, and Seatbelt does
+  not stop it, so atomic refuses to start a confined command it would have
+  to hand secret variables. An exec atom cannot declare a variable the
+  dynamic loader reads (`DYLD_*`, `LD_*`, `GCONV_PATH`, `GLIBC_TUNABLES`),
+  since the program that starts its command runs outside the sandbox.
+- **A declared host's connections from another user's program.** An exec
+  atom's command that declares hosts reaches them through a bridge of its
+  own (see [atom files](atom-files.md#network-access)). While a program that
+  runs as another user, such as a set-user-ID one like `sudo` or `ping`, runs
+  in the command's process group, the bridge cannot tell whose its
+  connections are, and refuses every one. Certificate authorities added to
+  your own keychain are not trusted there; give a command its CA as a file.
+
+`atomic-admin` is not served on macOS: `atomic gates approve`, `reject` and
+`answer` decide in their own process there, with the operator's credential,
+as they do on Linux when nothing answers.
+
+Some things run on macOS with less than Linux gives them:
+
+- A Codex turn's commands run under Codex's own Seatbelt policy, with what
+  atomic denies added, and a link made in a denied place since the turn
+  began is denied to its next command, as on Linux; but which of atomic's
+  denials hold there is not yet verified as it is for an exec atom's
+  commands (described above).
+- An exec command's memory limit is held from outside, by reading the
+  footprint of each of its processes about every ten milliseconds: a process
+  can exceed it between two readings, and one whose parent ends before any
+  reading finds it may not be held at all (see
+  [development](../development.md#exec-command-process-limits)).
+- When atomic stops, a command's process whose parent has already ended may
+  outlive it, as described above.
+- A program that embeds atomic's library without starting through atomic's
+  own entry point names no Seatbelt launcher, so its turns' commands are not
+  walked again as they start.
 
 ## Observability stages
 
