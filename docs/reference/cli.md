@@ -228,8 +228,8 @@ machine with no OS keyring, such as a headless server or a container, atomic
 refuses with an error rather than store the secret elsewhere; to keep it in a
 directory readable by you only (`$ATOMIC_HOME/credentials`, or
 `~/.config/atomic/credentials`), opt in with `ATOMIC_CREDENTIAL_STORE=file`.
-Credentialed decisions are available on Linux only for now (see
-[availability](availability.md)).
+Credentialed decisions are available on Linux and macOS (see
+[availability](availability.md)); on macOS the keyring is the login keychain.
 
 While a process runs the project's work, `atomic gates approve`, `reject` and
 `answer` send the decision, with your credential, to the `atomic-admin`
@@ -437,7 +437,10 @@ A stock Codex terminal client, or `codex exec --remote`, attached there lists
 the atoms' threads under `<step> · <run id>`, reads and follows their
 transcripts, and answers their approvals. Whoever takes the execution lock
 removes the link the previous holder left, and the link names that holder's
-server only while it runs. Another process that runs atoms without the lock,
+server only while it runs. A holder that stops on a signal, or as bare
+`atomic`'s client closes, removes the link, its server's socket and that
+server's own link as it stops, as described for the stop signals below; one that is killed
+leaves them, and the next holder removes the link. Another process that runs atoms without the lock,
 such as `atomic eval`, keeps its server under its own name,
 `app-server-<pid>-<n>.sock`, beside it.
 
@@ -921,7 +924,11 @@ included, though not when atomic itself panics. A process that left atomic's
 descendants, as one that daemonizes outside its sandbox's process namespace
 does, is not found. Elsewhere than Linux, atomic kills each command's process
 group and exits without waiting, so a process that left the group may outlive
-it and its lock. Then it exits: `atomic serve` with status 1, `atomic run` and
+it and its lock. Before it exits, it stops the Codex app-servers it hosts (see
+[attach a Codex client](#attach-a-codex-client)), each with every task it
+started, giving each five seconds, and removes their sockets and the links to
+them, the project's `app-server.sock` among them; a client attached to one is
+disconnected, and a second signal exits without waiting for them. Then it exits: `atomic serve` with status 1, `atomic run` and
 `atomic runs resume` with status 130, leaving the run for `atomic runs resume`. Unfinished work stays recorded for the
 next `serve` or `runs resume`, and an interrupted command runs again only if it
 declares `effects.external` as `read-only` or `idempotent`; any other is parked
