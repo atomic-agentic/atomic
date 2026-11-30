@@ -444,12 +444,16 @@ the host in charge of the actual fork options and a per-bead Codex home and
 rollout lineage outside the sandbox. Use configured provider access without
 copying the operator's personal credential store. Retain checkpoint ancestry
 while a journal can recover. Keep the existing app-server fork refusal and
-give the new path an explicit trusted fork entry. Prove that it applies the
-same sandbox and workspace placement as creation. The host needs to freeze
-effective instructions, model, provider and environment/network policy, and
-reapply them for every attempt. Empty `allowHosts` means network off for
-the turn's tools. Use the existing profile-building checks and refuse
-unsupported isolation.
+give the new path an explicit trusted fork entry. Select the persistent
+store when starting the managed server, and keep that server out of stock
+client socket discovery. Bind its control transport to the current graph
+claim, including attachment, settings, and approval and tool replies.
+Reuse the existing graph fence before publication and in asynchronous
+host work that changes durable state. Prove that recovery applies the same
+sandbox and workspace placement as creation. The host freezes effective
+instructions, model, provider and environment/network policy for every
+attempt. Empty `allowHosts` means network off for the turn's tools. Use
+the existing profile-building checks and refuse unsupported isolation.
 [Hosted configuration](../../crates/atomic-core/src/codex/app_server.rs#L409), [Turn configuration](../../crates/atomic-core/src/codex.rs#L5876)
 
 1. **Admission.** Inside a short fenced write transaction verify the scope,
@@ -465,16 +469,20 @@ unsupported isolation.
    [Budget admission](../../crates/atomic-durable/src/usage.rs#L1116)
 2. **Prepare and run.** Outside SQL, reset a host-owned attempt checkout to
    the recorded commit with `Worktrees::prepare`, which removes and recreates
-   a detached worktree at a full commit ID. Use a new attempt path when a
-   former holder could still write. Reopen the private store and fork through
+   a detached worktree at a full commit ID. Derive its path from the
+   admitted claim epoch and attempt so a former holder can only reach its
+   own checkout. Reopen the private store and fork through
    the recorded completed turn. The private path can prepare the stored
    fork boundary and pass it with host-built `StartThreadOptions` to
    `fork_prepared_thread`. For turn one or its retry, start a fresh thread at the saved base with the saved instructions. Submit only the
    input for this turn. Confirm the terminal thread/turn ID and durable
    transcript boundary before publishing a completed checkpoint. A
-   missing boundary fails the attempt. Extract the event loop and progress
-   metering in `codex::run_turn` for the persistent thread path. Retain
-   charges reported before a crash, including before retry on reclaim.
+   missing boundary fails the attempt. Use the frozen prefix when
+   reconciling a lost first `turn/start` reply, and match completion to the
+   actual turn ID. Reuse the existing event loop and progress meter. Seed
+   the meter from the fork's inherited counters so publication charges
+   only the recovered attempt's delta. Retain charges reported before a
+   crash, including before retry on reclaim.
    [Worktree reset](../../crates/atomic-core/src/worktree.rs#L420), [Meter progress](../../crates/atomic-core/src/codex.rs#L6585), [Turn loop](../../crates/atomic-core/src/codex.rs#L6670)
 3. **Commit and publish.** Make the commit outside the sandbox with
    `Worktrees::commit`. Keep it under an attempt ref and persist a private
