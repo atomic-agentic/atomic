@@ -1,12 +1,5 @@
 import { assert, assertEquals, assertExists, assertRejects, assertStringIncludes } from "@std/assert";
-import type {
-  AppendRequest,
-  JournalEntry,
-  Json,
-  OutcomePayload,
-  ProposalPayload,
-  ProposeRequest,
-} from "../../src/host.ts";
+import type { JournalEntry, Json, OutcomePayload, ProposalPayload, ProposeRequest } from "../../src/host.ts";
 import { HostError } from "../../src/host.ts";
 import { encodeKey } from "../../src/keys.ts";
 import { journalShape, runChaos } from "../../src/renderer/chaos.tsx";
@@ -276,10 +269,7 @@ Deno.test("Fix CI replays without turns, reads, proposals, new entries, or anoth
       },
     });
     replay.render(<FixCI />);
-    await waitFor(
-      () => host.calls.slice(calls).some(({ method }) => method === "append"),
-      "root result replay",
-    );
+    await delay(100);
     await replay.idle();
     assertEquals(replay.issues, []);
     assertEquals(replay.store.errors, []);
@@ -287,14 +277,9 @@ Deno.test("Fix CI replays without turns, reads, proposals, new entries, or anoth
     assertEquals(callbacks, 0);
     checkDeliveries(host, 2, true);
 
-    // The host config currently repeats the root Result append when it mounts on a recovered root.
+    // Recovery writes nothing already recorded: the root <Result> finds its settlement in the store.
     const made = host.calls.slice(calls).filter(({ method }) => method !== "fold");
-    assertEquals(made.map(({ method }) => method), ["append"]);
-    assertEquals((made[0].req as unknown as AppendRequest).entries, [{
-      key: [{ name: journal }, { name: "$settle" }],
-      kind: "settle",
-      payload: { status: "done", output: { status: "committed", sha: host.git.main } },
-    }]);
+    assertEquals(made.map(({ method }) => method), []);
   } finally {
     replay?.unmount();
     await replay?.idle();
