@@ -1,0 +1,2 @@
+{"input":{"text":"Review finished."},"expect":["output.text == input.text"]}
+{"input":{"text":"Line one\n\"42\""},"expect":["output.text == input.text"]}

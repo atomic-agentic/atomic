@@ -1,0 +1,12 @@
+---
+export const config = {
+  description: 'Pass the review summary through after a pause long enough to interrupt.',
+  kind: 'exec',
+  effects: { external: 'read-only' },
+  input: { $ref: '../schemas/walk-text.schema.yaml' },
+  output: { $ref: '../schemas/walk-text.schema.yaml' },
+  exec: {
+    command: ['python3', 'tools/v03-checkpoint-window.py'],
+  },
+};
+---
