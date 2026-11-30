@@ -85,7 +85,10 @@ atomic
 
 The planned session uses your configured model connection and coding permissions.
 This entry path is designed to work without a manifest, an atom library or a
-running Atomic server.
+running Atomic server. What is built in v0.3 is narrower: in a project that has
+a manifest, `atomic` on a terminal opens Codex's terminal client on the
+project's own runtime (see [the local console](../reference/cli.md#the-local-console));
+in a directory with no manifest it still prints help.
 
 ### 2. Ask for a small, useful result
 

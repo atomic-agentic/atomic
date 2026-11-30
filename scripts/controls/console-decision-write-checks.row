@@ -1,0 +1,1 @@
+console-decision-write-checks|crates/atomic/src/console.rs|    if write {|    if false && write { // CONTROL_OFF|-p atomic-agentic --test console_cli -- the_console_decides_and_releases_as_the_cli_does

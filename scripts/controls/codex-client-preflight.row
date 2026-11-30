@@ -1,0 +1,1 @@
+codex-client-preflight|crates/atomic-core/src/codex_client.rs|        .context("load the configuration Codex's terminal client starts with")?;|        .ok(); // CONTROL_OFF: a configuration the client cannot load is found only once it runs|-p atomic-agentic --test codex_client -- a_client_that_would_not_start_is_said_before_the_runtime_runs

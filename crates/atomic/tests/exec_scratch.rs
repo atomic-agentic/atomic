@@ -4,13 +4,18 @@
 //! directory, its `HOME` and `TMPDIR`, nor what another backend of the
 //! project keeps in its scratch root, though it reads and writes its own:
 //! the project's scratch roots are denied to a confined command, its own
-//! directory apart, on the local backend and through a runner process.
+//! directory apart, on the local backend and through a runner process. And
+//! its own directories' names resolve, though the directories above them lie
+//! inside the denied root.
 //!
-//! Needs bubblewrap and unprivileged user namespaces, so it runs with the
-//! `sandbox-tests` feature; with the feature on, a sandbox that cannot start
-//! fails the test.
+//! On Linux it needs bubblewrap and unprivileged user namespaces, and on
+//! macOS Seatbelt, so it runs with the `sandbox-tests` feature; with the
+//! feature on, a sandbox that cannot start fails the test.
 
-#![cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "sandbox-tests"
+))]
 #![recursion_limit = "512"]
 
 mod support;
@@ -61,14 +66,22 @@ try:
 except Exception as e:
     listed = type(e).__name__
 own = []
+resolves = []
 for var in ['HOME', 'TMPDIR']:
+    # Resolved as a careful script resolves a name: every directory on the
+    # way is looked at, those inside the denied scratch root too.
+    try:
+        os.path.realpath(os.environ[var], strict=True)
+        resolves.append('yes')
+    except OSError as e:
+        resolves.append(f'{var}: {e}')
     path = os.path.join(os.environ[var], 'mine-' + var)
     with open(path, 'w') as f:
         f.write('mine')
     with open(path) as f:
         own.append(f.read())
 json.dump({'found': found, 'sibling_found': sibling_found, 'listed': listed,
-           'own': ' '.join(own)}, sys.stdout)
+           'own': ' '.join(own), 'resolves': ' '.join(resolves)}, sys.stdout)
 "#;
 
 /// Write exec atom `name`, whose command runs `script`, with `env`
@@ -186,7 +199,7 @@ fn an_exec_command_cannot_read_another_attempts_scratch_and_keeps_its_own() {
                 root.display(),
                 sibling.display()
             ),
-            &["found", "sibling_found", "listed", "own"],
+            &["found", "sibling_found", "listed", "own", "resolves"],
         );
         std::os::unix::fs::symlink(
             env!("CARGO_BIN_EXE_atomic"),
@@ -269,6 +282,10 @@ fn an_exec_command_cannot_read_another_attempts_scratch_and_keeps_its_own() {
             assert_eq!(
                 probed["own"], "mine mine",
                 "{what}: the prober lost its own HOME or TMPDIR: {probed}"
+            );
+            assert_eq!(
+                probed["resolves"], "yes yes",
+                "{what}: the prober could not resolve its own HOME or TMPDIR: {probed}"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -358,5 +375,73 @@ fn executable_criteria_isolate_other_projects_scratch_on_both_runners() {
     let unverified = local.confined(Arc::new(Unverified));
     assert!(matches!(unverified.criterion_exclusions(&candidate),
         Err(atomic_exec::ExecError::Unconfinable { message }) if message == "backend provides no confinement check"));
+    std::fs::remove_dir_all(dir).expect("remove fixtures");
+}
+
+/// On macOS an HTTP criterion is refused before curl starts, on both
+/// runners: its command declares the criterion's host, and atomic cannot
+/// yet give a Seatbelt-confined command a network proxy of its own. The
+/// refusal is a known failure, which a graph item repairs, never a pass and
+/// never an unknown outcome. The URL is a closed loopback port, so the test
+/// needs no network even with the refusal switched off.
+#[cfg(target_os = "macos")]
+#[test]
+fn http_criteria_are_refused_before_they_run_on_macos() {
+    use atomic_app::criteria::{CriterionError, evaluate};
+    use atomic_core::workflow::Criterion;
+    support::require_sandbox();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("criteria-http-macos-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+    let dir = dir.canonicalize().expect("canonical directory");
+    let state = dir.join("state");
+    let scratch_home = dir.join("scratch");
+    let candidate = dir.join("candidate");
+    for root in [&state, &candidate] {
+        std::fs::create_dir_all(root).expect("fixture directory");
+    }
+    let paths = CodexPaths::with_helpers(
+        env!("CARGO_BIN_EXE_atomic").into(),
+        dir.join("bin/codex-linux-sandbox"),
+    );
+    let local = LocalBackend::in_dir(scratch_home.join("project/run"))
+        .denying([scratch_home])
+        .confined(Arc::new(
+            ExecSandbox::new(
+                &paths,
+                StateGuard::deny_state_dir(&state).expect("guard"),
+                state.join("codex"),
+            )
+            .expect("sandbox"),
+        ));
+    let process = atomic_exec::runner::ProcessRunner {
+        workspaces: local.clone(),
+        ..atomic_exec::runner::ProcessRunner::atomic(env!("CARGO_BIN_EXE_atomic").into())
+    };
+    let check = Criterion::Http {
+        method: "GET".into(),
+        url: "http://127.0.0.1:9/ready".into(),
+        allowed_host: "127.0.0.1".into(),
+        status: 200,
+        timeout_ms: 5000,
+    };
+    for (name, backend) in [
+        ("local", &local as &dyn ExecutionBackend),
+        ("runner", &process),
+    ] {
+        match evaluate(&check, backend, &candidate, &[]) {
+            Err(error @ CriterionError::Runner(atomic_exec::ExecError::Start { .. })) => {
+                assert!(!error.outcome_unknown(), "{name}: {error}");
+                assert!(
+                    error.to_string().contains(
+                        "it declares hosts (127.0.0.1), and on macOS atomic cannot yet give a \
+                         confined command a network proxy of its own"
+                    ),
+                    "{name}: {error}"
+                );
+            }
+            other => panic!("{name}: an HTTP criterion was not refused on macOS: {other:?}"),
+        }
+    }
     std::fs::remove_dir_all(dir).expect("remove fixtures");
 }

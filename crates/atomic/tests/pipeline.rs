@@ -29,7 +29,7 @@
 
 use atomic_app::pipeline::{
     PIPELINE, Pinned, Pipeline, PipelineRun, ProjectWorktrees, REPLAY, SNAPSHOT_MEDIA_TYPE,
-    Services, Step, pin_budgets, prepare, register_pipeline, replay_of,
+    Services, Step, pin_budgets, pin_startable, prepare, register_pipeline, replay_of,
 };
 use atomic_core::artifact::{ArtifactRef, ArtifactStore, LocalStore};
 use atomic_core::budget::{BudgetSettings, CallBound, Price};
@@ -606,6 +606,7 @@ async fn engine_built_with_trial(
                     project: json!({"id": "notes-1", "name": "notes"}),
                 }
             }),
+            runs: None,
         },
     );
     rt.launch().await.expect("launch");
@@ -1134,6 +1135,14 @@ fn pipeline_child() {
                 "start" => PipelineRun {
                     pipeline: load(&project, "triage.workflow.yaml", TRIAGE),
                     input: json!({"text": "Exporting a file named café.txt crashes the app."}),
+                },
+                "start-asks" => PipelineRun {
+                    pipeline: asks_pipeline(&project, ""),
+                    input: json!({"text": "Accents crash the export."}),
+                },
+                "start-reviewed-asks" => PipelineRun {
+                    pipeline: asks_pipeline(&project, REVIEWED_ASK),
+                    input: json!({"text": "Accents crash the export."}),
                 },
                 "start-legacy-context" => {
                     let mut pipeline = load(&project, "triage.workflow.yaml", TRIAGE);
@@ -2100,6 +2109,11 @@ fn an_interrupted_exec_step_declared_read_only_runs_again() {
 /// process with what the sandbox needs, recording nothing: the run stays
 /// pending, its command never ran, and it finishes when resumed where the
 /// sandbox can start. (A step's failure, recorded, would end it for good.)
+///
+/// Linux only: the test stands a refusing helper in for bubblewrap, and on
+/// macOS commands run under the system's own `sandbox-exec`, which cannot be
+/// replaced.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_run_stops_without_an_outcome_where_the_sandbox_cannot_start() {
     on_codex_runtime(async {
@@ -6349,7 +6363,7 @@ steps:
 returns: steps.code.output
 "#;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_review_refuses_missing_trial_merge_before_any_turn() {
     let dir = scratch("coding-missing-trial");
@@ -6368,7 +6382,7 @@ fn coding_review_refuses_missing_trial_merge_before_any_turn() {
     assert!(error.contains("trial merge"), "wrong refusal: {error}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_review_refuses_runtime_snapshot_without_trial_merge() {
     let dir = scratch("coding-runtime-missing-trial");
@@ -6556,7 +6570,7 @@ fn seed_self_review_fixture(project: &Path, with_controls: bool, blind: bool) ->
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn self_review_fixture(project: &Path, with_controls: bool, blind: bool) -> (Pipeline, String) {
     let workflow = seed_self_review_fixture(project, with_controls, blind);
     let pipeline = load(project, "self-reviewed.workflow.yaml", &workflow);
@@ -6568,12 +6582,12 @@ fn self_review_fixture(project: &Path, with_controls: bool, blind: bool) -> (Pip
     (pipeline, base)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn self_reviewed(project: &Path) -> (Pipeline, String) {
     self_review_fixture(project, false, false)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_review_requires_host_inventory_input_contract() {
     let dir = scratch("review-host-contract");
@@ -6613,7 +6627,7 @@ fn coding_review_requires_host_inventory_input_contract() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_panel_refuses_incompatible_required_host_inventory_schema_before_model() {
     let dir = scratch("panel-host-contract");
@@ -6639,7 +6653,7 @@ fn coding_panel_refuses_incompatible_required_host_inventory_schema_before_model
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_panel_preflights_nested_host_inventory_for_every_member_before_reviewers() {
     on_codex_runtime(async {
@@ -6703,7 +6717,7 @@ fn coding_panel_preflights_nested_host_inventory_for_every_member_before_reviewe
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn panel_reviewed(project: &Path) -> (Pipeline, String) {
     let (_, _) = self_reviewed(project);
     for extension in ["atom.astro", "input.schema.json", "output.schema.json"] {
@@ -8210,7 +8224,7 @@ fn trial_cargo_registry_link_is_read_only_to_candidate_checks() {
 }
 
 #[test]
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn trial_merge_is_refused_at_load_without_a_linux_sandbox() {
     let dir = scratch("trial-no-sandbox");
     let project = project(&dir);
@@ -8219,7 +8233,7 @@ fn trial_merge_is_refused_at_load_without_a_linux_sandbox() {
         SELF_REVIEW_WORKFLOW.replace("checks: [['true']]", "checks: [[python3, -c, 'pass']]");
     let error = try_load(&project, "trial-no-sandbox.workflow.yaml", &workflow)
         .expect_err("trial merge requires Linux confinement");
-    assert!(error.contains("Linux execution sandbox"), "{error}");
+    assert!(error.contains("confined execution sandbox"), "{error}");
 }
 
 #[cfg(target_os = "linux")]
@@ -8565,7 +8579,7 @@ fn legacy_fake_controls_receipt_cannot_resume_or_replay_under_current_layout() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn self_review_evidence_is_a_sibling_step_and_reaches_reviewer_with_diff() {
     on_codex_runtime(async {
@@ -8636,7 +8650,7 @@ fn self_review_evidence_is_a_sibling_step_and_reaches_reviewer_with_diff() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn self_review_cannot_claim_a_control_that_the_host_did_not_prove() {
     on_codex_runtime(async {
@@ -9867,14 +9881,14 @@ fn controls_proof_refuses_declared_network_before_any_model_turn() {
     });
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn controls_proof_requires_the_linux_exec_sandbox() {
     let dir = scratch("controls-proof-linux-only");
     let project = project(&dir);
     let _ = seed_self_review_fixture(&project, true, false);
-    // A coding review is refused earlier on macOS because trial merge itself
-    // needs Linux. Remove that separate dependency to exercise controls proof.
+    // A coding review is refused earlier where trial merge itself cannot be
+    // confined. Remove that separate dependency to exercise controls proof.
     let workflow = controls_self_review_workflow()
         .replace("    coding: true\n", "    coding: false\n")
         .replace(
@@ -9889,10 +9903,10 @@ fn controls_proof_requires_the_linux_exec_sandbox() {
         &workflow,
     )
     .expect_err("source loader refuses controls without Linux sandbox");
-    assert!(error.contains("Linux exec sandbox"), "{error}");
+    assert!(error.contains("confined exec sandbox"), "{error}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn reviewer_gets_the_exact_nonempty_host_patch_with_self_review_evidence() {
     on_codex_runtime(async {
@@ -9965,7 +9979,7 @@ fn reviewer_gets_the_exact_nonempty_host_patch_with_self_review_evidence() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_panel_requires_both_fresh_reviewers_before_publication() {
     on_codex_runtime(async {
@@ -10047,7 +10061,7 @@ fn coding_panel_requires_both_fresh_reviewers_before_publication() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_panel_either_rejection_blocks_publication() {
     for rejected in 0..2 {
@@ -10111,7 +10125,7 @@ fn coding_panel_either_rejection_blocks_publication() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_panel_repairs_then_requires_both_reviewers_again() {
     on_codex_runtime(async {
@@ -10233,7 +10247,7 @@ fn coding_panel_repairs_then_requires_both_reviewers_again() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_panel_recovery_does_not_repeat_first_reviewer() {
     on_codex_runtime(async {
@@ -10299,7 +10313,7 @@ fn coding_panel_recovery_does_not_repeat_first_reviewer() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn recovered_panel_refuses_stale_main_before_unfinished_reviewer() {
     on_codex_runtime(async {
@@ -10376,7 +10390,7 @@ fn recovered_panel_refuses_stale_main_before_unfinished_reviewer() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_panel_selection_is_fixed_by_workflow_source() {
     let dir = scratch("coding-review-panel-policy");
@@ -10402,7 +10416,7 @@ fn coding_panel_selection_is_fixed_by_workflow_source() {
     assert!(error.contains("requires `require: all`"), "{error}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn incomplete_self_review_evidence_refuses_before_reviewer_turn() {
     on_codex_runtime(async {
@@ -10454,7 +10468,7 @@ fn incomplete_self_review_evidence_refuses_before_reviewer_turn() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn host_decision_inventory_refuses_workflow_and_model_omission_before_reviewer() {
     on_codex_runtime(async {
@@ -11095,7 +11109,7 @@ fn reviewed_decision_inventory_refuses_missing_malformed_and_link_loop_base() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn candidate_cannot_rewrite_reviewed_decision_inventory_before_reviewer() {
     on_codex_runtime(async {
@@ -11153,7 +11167,7 @@ fn candidate_cannot_rewrite_reviewed_decision_inventory_before_reviewer() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn earlier_unreviewed_worktree_cannot_replace_admitted_decision_inventory() {
     on_codex_runtime(async {
@@ -11745,7 +11759,7 @@ fn coding_revert_of_control_row_refuses_untrusted_definition_change() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn unreadable_touched_control_source_refuses_before_reviewer() {
     on_codex_runtime(async {
@@ -11860,7 +11874,7 @@ fn self_review_refuses_empty_na_and_omitted_selected_row() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_step_refuses_removed_self_review_before_any_model_turn() {
     on_codex_runtime(async {
@@ -11915,7 +11929,7 @@ fn coding_step_refuses_removed_self_review_before_any_model_turn() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_step_refuses_reviewer_without_host_diff_before_any_model_turn() {
     on_codex_runtime(async {
@@ -11965,7 +11979,7 @@ fn coding_step_refuses_reviewer_without_host_diff_before_any_model_turn() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_step_does_not_send_author_reasoning_to_reviewer() {
     on_codex_runtime(async {
@@ -12015,7 +12029,7 @@ fn coding_step_does_not_send_author_reasoning_to_reviewer() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn noncoding_worktree_cannot_claim_a_host_diff_that_is_not_produced() {
     let dir = scratch("noncoding-no-diff");
@@ -12034,7 +12048,7 @@ fn noncoding_worktree_cannot_claim_a_host_diff_that_is_not_produced() {
     assert!(error.contains("review/with/diff"), "{error}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn coding_author_cannot_be_its_own_reviewer_in_a_direct_pipeline() {
     on_codex_runtime(async {
@@ -13746,4 +13760,870 @@ fn an_exec_step_whose_store_is_held_while_its_inputs_are_given_is_run_again() {
             .await
             .expect("shutdown");
     });
+}
+
+/// The note project with `ask-followup`, a codex atom whose file lets it
+/// start the workflow `follow-up` and read where runs are, and `follow-up`
+/// itself, which reads a note.
+fn asks_project(dir: &Path) -> PathBuf {
+    let project = project(dir);
+    write_atom(
+        &project,
+        "ask-followup",
+        "Ask for a follow-up on the note.\nNote: {input.text}",
+        object(json!({"text": {"type": "string"}})),
+        object(json!({"done": {"type": "boolean"}})),
+    );
+    let file = project.join("atoms/ask-followup.atom.astro");
+    let source = std::fs::read_to_string(&file).expect("atom");
+    std::fs::write(
+        &file,
+        source.replace(
+            "{ description: 'ask-followup' }",
+            "{ description: 'ask-followup', kind: 'codex', tools: { atomic: ['workflow_status', \
+             { workflow_start: ['follow-up'] }] } }",
+        ),
+    )
+    .expect("declaring atom");
+    project
+}
+
+const FOLLOW_UP: &str = "\
+atomic: 1
+name: follow-up
+input: { $ref: ../atoms/read-note.input.schema.json }
+output: { $ref: ../atoms/read-note.output.schema.json }
+steps:
+  read:
+    atom: read-note
+    with: { text: input.text }
+returns: steps.read.output
+";
+
+/// `ask`'s review by `check-ask` (see [`write_check_ask`]), as `extra` for
+/// [`asks_pipeline`].
+const REVIEWED_ASK: &str = "    review:
+      reviewer: check-ask
+      with: { text: input.text }
+      rounds: 1
+";
+
+/// The reviewer atom `check-ask`, in `project`.
+fn write_check_ask(project: &Path) {
+    write_atom(
+        project,
+        "check-ask",
+        "Review the follow-up.\nNote: {input.text}",
+        object(json!({"text": {"type": "string"}})),
+        object(json!({
+            "verdict": {"type": "string", "enum": ["approve", "request_changes", "reject"]},
+            "findings": {"type": "array", "items": object(json!({
+                "file": {"type": "string"},
+                "severity": {"type": "string", "enum": ["blocker", "major", "minor", "nit"]},
+                "message": {"type": "string"},
+            }))},
+        })),
+    );
+}
+
+/// The workflow `asks`, whose one step `ask` runs `ask-followup`, with
+/// `extra` after its steps, prepared with `follow-up` pinned as atomic run
+/// pins it.
+fn asks_pipeline(project: &Path, extra: &str) -> Pipeline {
+    let mut pipeline = load(
+        project,
+        "asks.workflow.yaml",
+        &format!(
+            "atomic: 1
+name: asks
+input: {{ $ref: ../atoms/ask-followup.input.schema.json }}
+output: {{ $ref: ../atoms/ask-followup.output.schema.json }}
+steps:
+  ask:
+    atom: ask-followup
+    with: {{ text: input.text }}
+{extra}returns: steps.ask.output
+"
+        ),
+    );
+    pin_startable(&mut pipeline, |name| {
+        Ok((name == "follow-up").then(|| load(project, "follow-up.workflow.yaml", FOLLOW_UP)))
+    })
+    .expect("pins follow-up");
+    pipeline
+}
+
+/// What the last tool call a model request answers returned, as JSON, or
+/// as its text when it is not JSON.
+fn last_tool_output(request: &Value) -> Option<Value> {
+    let output = request["input"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|entry| entry["type"] == "function_call_output")?
+        .get("output")?
+        .clone();
+    // A string, or a list of text parts.
+    let output = match output {
+        Value::String(text) => text,
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let output = output
+        .split_once("\nOutput:\n")
+        .map_or(output.as_str(), |(_, o)| o)
+        .to_owned();
+    Some(serde_json::from_str(&output).unwrap_or(Value::String(output)))
+}
+
+/// The run a `workflow_start` receipt names.
+fn started_id(request: &Value) -> String {
+    let receipt = last_tool_output(request).expect("a tool's output");
+    receipt["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run id in {receipt}"))
+        .to_owned()
+}
+
+/// The runs `run` started as children, by id, from its recorded steps.
+async fn children_of(rt: &Durare, run: &str) -> Vec<String> {
+    rt.steps(run)
+        .await
+        .expect("steps")
+        .into_iter()
+        .filter_map(|s| s.child_workflow_id)
+        .collect()
+}
+
+/// A model's `workflow_start` asks for a listed workflow; it starts once the
+/// step is accepted, under the id the tool named, as a child of the run,
+/// with its input as external data. Until then `workflow_status` says it has
+/// not started.
+#[test]
+fn a_listed_workflow_starts_once_its_step_is_accepted() {
+    on_codex_runtime(async {
+        let dir = scratch("workflow-start");
+        let project = asks_project(&dir);
+        let pipeline = asks_pipeline(&project, "");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let model = FakeModel::respond(move |request| {
+            match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Reply::McpTool {
+                    server: "atomic".into(),
+                    name: "workflow_start".into(),
+                    arguments: json!({"workflow": "follow-up",
+                        "input": {"text": "Accents crash the export."}}),
+                },
+                1 => Reply::McpTool {
+                    server: "atomic".into(),
+                    name: "workflow_status".into(),
+                    arguments: json!({"run_id": started_id(request)}),
+                },
+                2 => Reply::Text(r#"{"done": true}"#.into()),
+                3 => Reply::Text(READ.into()),
+                _ => Reply::Text("unexpected extra model call".into()),
+            }
+        })
+        .await
+        .expect("fake model");
+        let rt = engine(&dir, &model.base_url()).await;
+        let run = PipelineRun {
+            pipeline,
+            input: json!({"text": "Accents crash the export."}),
+        };
+        rt.start(PIPELINE, "asks-1", run).await.expect("start");
+        let out: Value = rt.result("asks-1").await.expect("finishes");
+        assert_eq!(out, json!({"done": true}));
+        let requests = model.requests();
+        let child = started_id(&requests[1]);
+        assert!(child.starts_with("asks-1+start.ask."), "{child}");
+        assert_eq!(
+            last_tool_output(&requests[2]).expect("status"),
+            json!({"run_id": child, "status": "not started"}),
+            "nothing starts before the step is accepted"
+        );
+        let started: Value = rt.result(&child).await.expect("the started run finishes");
+        assert_eq!(started, serde_json::from_str::<Value>(READ).expect("json"));
+        assert_eq!(
+            children_of(&rt, "asks-1").await,
+            std::slice::from_ref(&child)
+        );
+        assert_eq!(model.calls(), 4, "the step's turn, then the started run's");
+        let started_request = model.requests()[3].to_string();
+        assert!(
+            started_request.contains("Accents crash the export."),
+            "{started_request}"
+        );
+        assert!(
+            started_request.contains("external"),
+            "the started run's input is external data: {started_request}"
+        );
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A workflow the atom's file does not list cannot be started: the tool
+/// refuses it, and nothing starts.
+#[test]
+fn an_unlisted_workflow_is_refused_and_starts_nothing() {
+    on_codex_runtime(async {
+        let dir = scratch("workflow-start-unlisted");
+        let project = asks_project(&dir);
+        let pipeline = asks_pipeline(&project, "");
+        let model = FakeModel::start(vec![
+            Reply::McpTool {
+                server: "atomic".into(),
+                name: "workflow_start".into(),
+                arguments: json!({"workflow": "triage-note", "input": {"text": "x"}}),
+            },
+            Reply::McpTool {
+                server: "atomic".into(),
+                name: "workflow_status".into(),
+                arguments: json!({"run_id": "someone-elses-run"}),
+            },
+            Reply::Text(r#"{"done": true}"#.into()),
+        ])
+        .await
+        .expect("fake model");
+        let rt = engine(&dir, &model.base_url()).await;
+        let run = PipelineRun {
+            pipeline,
+            input: json!({"text": "x"}),
+        };
+        rt.start(PIPELINE, "asks-unlisted", run)
+            .await
+            .expect("start");
+        let out: Value = rt.result("asks-unlisted").await.expect("finishes");
+        assert_eq!(out, json!({"done": true}));
+        let requests = model.requests();
+        // The server checks the argument against the tool's schema, which
+        // lists only the workflows the atom may start, before the tool runs.
+        let refused = last_tool_output(&requests[1]).expect("refusal").to_string();
+        assert!(
+            refused.contains(r#"invalid tool argument at `/workflow`: \"triage-note\" is not one of \"follow-up\""#),
+            "{refused}"
+        );
+        let unread = last_tool_output(&requests[2]).expect("refusal").to_string();
+        assert!(
+            unread.contains("workflow_status reads only this run and the runs it started"),
+            "{unread}"
+        );
+        assert_eq!(
+            children_of(&rt, "asks-unlisted").await,
+            Vec::<String>::new()
+        );
+        assert_eq!(model.calls(), 3);
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A started run's model calls are charged to the run that started it: when
+/// that run has spent what its budget allows, the started run parks before
+/// its first call, naming the starting run's cap.
+#[test]
+fn a_started_run_cannot_spend_more_than_its_starting_run_has_left() {
+    on_codex_runtime(async {
+        let dir = scratch("workflow-start-budget");
+        let project = asks_project(&dir);
+        // Room for the asking turn's bound, and no more once it has spent.
+        let pipeline = asks_pipeline(&project, "budget:\n  tokens: 150\n");
+        let model = FakeModel::start(vec![
+            Reply::McpTool {
+                server: "atomic".into(),
+                name: "workflow_start".into(),
+                arguments: json!({"workflow": "follow-up", "input": {"text": "x"}}),
+            },
+            Reply::Text(r#"{"done": true}"#.into()),
+            Reply::Text(READ.into()),
+        ])
+        .await
+        .expect("fake model");
+        let rt = engine_with(&dir, &model.base_url(), small_calls()).await;
+        let run = PipelineRun {
+            pipeline,
+            input: json!({"text": "x"}),
+        };
+        rt.start(PIPELINE, "asks-tight", run).await.expect("start");
+        let out: Value = rt.result("asks-tight").await.expect("finishes");
+        assert_eq!(out, json!({"done": true}));
+        let child = started_id(&model.requests()[1]);
+        let park = nth_park(&rt, &child, 1).await;
+        assert!(park.reason.contains("run:asks-tight"), "{}", park.reason);
+        assert_eq!(model.calls(), 2, "the started run made no model call");
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// What an attempt its review sent back asked to start never starts; what
+/// the repair round that was accepted asked to start does.
+#[test]
+fn only_the_accepted_attempts_starts_run() {
+    on_codex_runtime(async {
+        let dir = scratch("workflow-start-repair");
+        let project = asks_project(&dir);
+        write_atom(
+            &project,
+            "check-ask",
+            "Approve only a second attempt.\nNote: {input.text}",
+            object(json!({"text": {"type": "string"}})),
+            object(json!({
+                "verdict": {"type": "string", "enum": ["approve", "request_changes", "reject"]},
+                "findings": {"type": "array", "items": object(json!({
+                    "file": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["blocker", "major", "minor", "nit"]},
+                    "message": {"type": "string"},
+                }))},
+            })),
+        );
+        let pipeline = asks_pipeline(&project, "").clone();
+        // The same workflow, its step reviewed once.
+        let reviewed = load(
+            &project,
+            "asks.workflow.yaml",
+            "atomic: 1
+name: asks
+input: { $ref: ../atoms/ask-followup.input.schema.json }
+output: { $ref: ../atoms/ask-followup.output.schema.json }
+steps:
+  ask:
+    atom: ask-followup
+    with: { text: input.text }
+    review:
+      reviewer: check-ask
+      with: { text: input.text }
+      rounds: 1
+returns: steps.ask.output
+",
+        );
+        let mut reviewed = reviewed;
+        reviewed.startable = pipeline.startable;
+        let start = |text: &str| Reply::McpTool {
+            server: "atomic".into(),
+            name: "workflow_start".into(),
+            arguments: json!({"workflow": "follow-up", "input": {"text": text}}),
+        };
+        let model = FakeModel::start(vec![
+            start("first attempt"),
+            Reply::Text(r#"{"done": true}"#.into()),
+            Reply::Text(
+                r#"{"verdict": "request_changes", "findings": [{"file": "note", "severity": "major", "message": "again"}]}"#
+                    .into(),
+            ),
+            start("second attempt"),
+            Reply::Text(r#"{"done": true}"#.into()),
+            Reply::Text(r#"{"verdict": "approve", "findings": []}"#.into()),
+            Reply::Text(READ.into()),
+        ])
+        .await
+        .expect("fake model");
+        let rt = engine(&dir, &model.base_url()).await;
+        let run = PipelineRun {
+            pipeline: reviewed,
+            input: json!({"text": "x"}),
+        };
+        rt.start(PIPELINE, "asks-repaired", run)
+            .await
+            .expect("start");
+        let out: Value = rt.result("asks-repaired").await.expect("finishes");
+        assert_eq!(out, json!({"done": true}));
+        let requests = model.requests();
+        let (first, second) = (started_id(&requests[1]), started_id(&requests[4]));
+        assert_ne!(first, second);
+        let started: Value = rt.result(&second).await.expect("the accepted start runs");
+        assert_eq!(started, serde_json::from_str::<Value>(READ).expect("json"));
+        assert_eq!(
+            rt.status(&first).await.expect("status"),
+            None,
+            "the sent-back attempt's start never ran"
+        );
+        assert_eq!(children_of(&rt, "asks-repaired").await, [second]);
+        assert!(model.requests()[6].to_string().contains("second attempt"));
+        assert_eq!(model.calls(), 7);
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A process killed after the step is accepted and its workflow started
+/// starts nothing again when its run is recovered: the start is keyed by the
+/// step's position, and the step's turn is not run again.
+#[test]
+fn a_recovered_run_starts_its_workflow_once() {
+    on_codex_runtime(async {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let model = FakeModel::respond(move |request| {
+            let text = request.to_string();
+            if text.contains("Ask for a follow-up") {
+                match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => Reply::McpTool {
+                        server: "atomic".into(),
+                        name: "workflow_start".into(),
+                        arguments: json!({"workflow": "follow-up",
+                            "input": {"text": "Accents crash the export."}}),
+                    },
+                    _ => Reply::Text(r#"{"done": true}"#.into()),
+                }
+            } else {
+                Reply::Text(READ.into())
+            }
+        })
+        .await
+        .expect("fake model");
+        let dir = scratch("workflow-start-killed");
+        asks_project(&dir);
+        let url = model.base_url();
+        let (d, u) = (dir.clone(), url.clone());
+        let status = tokio::task::spawn_blocking(move || {
+            child(
+                &d,
+                &u,
+                "start-asks",
+                "asks-killed",
+                Some("pipeline:after:ask"),
+            )
+        })
+        .await
+        .expect("child");
+        assert!(!status.success(), "the first process was killed: {status}");
+        let (d, u) = (dir.clone(), url.clone());
+        let status =
+            tokio::task::spawn_blocking(move || child(&d, &u, "recover", "asks-killed", None))
+                .await
+                .expect("child");
+        assert!(status.success(), "the second process finished: {status}");
+        let rt = engine(&dir, &url).await;
+        let children = children_of(&rt, "asks-killed").await;
+        assert_eq!(children.len(), 1, "{children:?}");
+        assert!(
+            children[0].starts_with("asks-killed+start.ask."),
+            "{children:?}"
+        );
+        let asked = model
+            .requests()
+            .iter()
+            .filter(|r| r.to_string().contains("Ask for a follow-up"))
+            .count();
+        assert_eq!(
+            asked, 2,
+            "the asking turn ran once: its tool call and its answer"
+        );
+        let started: Value = rt
+            .result(&children[0])
+            .await
+            .expect("the started run finishes");
+        assert_eq!(started, serde_json::from_str::<Value>(READ).expect("json"));
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A run stopped after its step's turn ran but before the step was
+/// accepted has started nothing: the turn's start is only an intent until
+/// the step is accepted.
+#[test]
+fn a_run_stopped_before_its_step_is_accepted_starts_nothing() {
+    on_codex_runtime(async {
+        let model = FakeModel::start(vec![
+            Reply::McpTool {
+                server: "atomic".into(),
+                name: "workflow_start".into(),
+                arguments: json!({"workflow": "follow-up",
+                    "input": {"text": "Accents crash the export."}}),
+            },
+            Reply::Text(r#"{"done": true}"#.into()),
+        ])
+        .await
+        .expect("fake model");
+        let dir = scratch("workflow-start-stopped");
+        asks_project(&dir);
+        let url = model.base_url();
+        let (d, u) = (dir.clone(), url.clone());
+        let status = tokio::task::spawn_blocking(move || {
+            child(
+                &d,
+                &u,
+                "start-asks",
+                "asks-stopped",
+                Some("pipeline:ran:ask"),
+            )
+        })
+        .await
+        .expect("child");
+        assert!(!status.success(), "the process stopped: {status}");
+        let child_id = started_id(&model.requests()[1]);
+        let rt = engine(&dir, &url).await;
+        assert_eq!(rt.status(&child_id).await.expect("status"), None);
+        assert_eq!(children_of(&rt, "asks-stopped").await, Vec::<String>::new());
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// Rewrite the starts run `run`'s step `ask` checkpointed with its
+/// candidate, with `change`, and the candidate's digest to match, as someone
+/// who can write the store could.
+async fn rewrite_checkpointed_starts(rt: &Durare, run: &str, change: fn(&mut Value)) {
+    fn candidate(value: &mut Value) -> Option<&mut Value> {
+        if value.get("proposal").is_some() && value.get("digest").is_some() {
+            return Some(value);
+        }
+        match value {
+            Value::Object(map) => map.values_mut().find_map(candidate),
+            Value::Array(items) => items.iter_mut().find_map(candidate),
+            _ => None,
+        }
+    }
+    let run = run.to_owned();
+    rt.control_transaction(move |mut tx| {
+        let run = run.clone();
+        Box::pin(async move {
+            let rows = tx
+                .query_all(
+                    "SELECT function_name, output FROM operation_outputs WHERE workflow_uuid = ?",
+                    &[atomic_durable::Param::Text(run.clone())],
+                )
+                .await?;
+            let mut names = Vec::new();
+            let mut found = None;
+            for row in rows {
+                let (name, stored) = (row.text("function_name")?, row.text_opt("output")?);
+                let recorded: Option<Value> =
+                    stored.and_then(|stored| serde_json::from_slice(&base64_decode(&stored)).ok());
+                if recorded
+                    .as_ref()
+                    .is_some_and(|r| r.to_string().contains("workflow_starts"))
+                {
+                    found = Some((name.clone(), recorded.expect("decoded")));
+                }
+                names.push(name);
+            }
+            let (name, mut recorded) =
+                found.unwrap_or_else(|| panic!("no checkpoint holds the starts: {names:?}"));
+            let found = candidate(&mut recorded).expect("a candidate");
+            let starts = &mut found["proposal"]["metadata"]["workflow_starts"];
+            assert!(starts.is_array(), "the turn recorded its starts: {starts}");
+            change(starts);
+            let digest = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&found["proposal"]).expect("encode"))
+            );
+            found["digest"] = Value::String(digest);
+            let again = base64_encode(&serde_json::to_vec(&recorded).expect("encode"));
+            tx.execute(
+                "UPDATE operation_outputs SET output = ? \
+                 WHERE workflow_uuid = ? AND function_name = ?",
+                &[
+                    atomic_durable::Param::Text(again),
+                    atomic_durable::Param::Text(run),
+                    atomic_durable::Param::Text(name),
+                ],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+    .expect("rewritten");
+}
+
+/// A start read back from a step's checkpoint is checked again before it
+/// starts: one rewritten in the store to an id that is not the step's own,
+/// a workflow its atom does not list, or an input that does not fit fails
+/// the run, and nothing starts.
+#[test]
+fn a_start_rewritten_in_its_checkpoint_is_refused() {
+    /// A case: its name, how it rewrites the starts, and what the run says.
+    type Case = (&'static str, fn(&mut Value), &'static str);
+    let cases: [Case; 3] = [
+        (
+            "id",
+            |starts| starts[0]["id"] = json!("elsewhere+start.ask.1.0"),
+            "step `ask` recorded a start under the id elsewhere+start.ask.1.0, which is not one \
+             of its own",
+        ),
+        (
+            "listed",
+            |starts| starts[0]["workflow"] = json!("asks"),
+            "step `ask` recorded a start of `asks`, which its atom does not list",
+        ),
+        (
+            "input",
+            |starts| starts[0]["input"] = json!({"text": 5}),
+            "step `ask` recorded a start of `follow-up` whose input does not fit its input schema",
+        ),
+    ];
+    for (case, change, said) in cases {
+        on_codex_runtime(async move {
+            // The step's turn asks to start `follow-up`; its reviewer's turn
+            // is where the first process stops, its candidate checkpointed
+            // and not yet published; recovered, the reviewer approves.
+            let model = FakeModel::respond(|request| {
+                let text = request.to_string();
+                if text.contains("Review the follow-up") {
+                    Reply::Text(r#"{"verdict": "approve", "findings": []}"#.into())
+                } else if text.contains("function_call_output") {
+                    Reply::Text(r#"{"done": true}"#.into())
+                } else {
+                    Reply::McpTool {
+                        server: "atomic".into(),
+                        name: "workflow_start".into(),
+                        arguments: json!({"workflow": "follow-up",
+                            "input": {"text": "Accents crash the export."}}),
+                    }
+                }
+            })
+            .await
+            .expect("fake model");
+            let dir = scratch(&format!("workflow-start-rewritten-{case}"));
+            let project = asks_project(&dir);
+            write_check_ask(&project);
+            let url = model.base_url();
+            let (d, u) = (dir.clone(), url.clone());
+            let run = format!("asks-rewritten-{case}");
+            let r = run.clone();
+            let status = tokio::task::spawn_blocking(move || {
+                child(
+                    &d,
+                    &u,
+                    "start-reviewed-asks",
+                    &r,
+                    Some("pipeline:ran:ask.review.0"),
+                )
+            })
+            .await
+            .expect("child");
+            assert!(!status.success(), "the process stopped: {status}");
+            let asked = started_id(&model.requests()[1]);
+            let rt = engine(&dir, &url).await;
+            rewrite_checkpointed_starts(&rt, &run, change).await;
+            let refused = recovered_refused(&rt, &run).await;
+            assert!(refused.contains(said), "{case}: {refused}");
+            assert_eq!(children_of(&rt, &run).await, Vec::<String>::new(), "{case}");
+            for id in [asked, "elsewhere+start.ask.1.0".into()] {
+                assert_eq!(rt.status(&id).await.expect("status"), None, "{case}: {id}");
+            }
+            rt.shutdown(std::time::Duration::from_secs(5))
+                .await
+                .expect("shutdown");
+        });
+    }
+}
+
+/// A replay of a run whose step started a workflow starts nothing: it
+/// serves the step's recorded result.
+#[test]
+fn a_replay_starts_no_workflow() {
+    on_codex_runtime(async {
+        let dir = scratch("workflow-start-replay");
+        let project = asks_project(&dir);
+        let model = FakeModel::start(vec![
+            Reply::McpTool {
+                server: "atomic".into(),
+                name: "workflow_start".into(),
+                arguments: json!({"workflow": "follow-up", "input": {"text": "x"}}),
+            },
+            Reply::Text(r#"{"done": true}"#.into()),
+            Reply::Text(READ.into()),
+        ])
+        .await
+        .expect("fake model");
+        let rt = engine(&dir, &model.base_url()).await;
+        let run = PipelineRun {
+            pipeline: asks_pipeline(&project, ""),
+            input: json!({"text": "x"}),
+        };
+        rt.start(PIPELINE, "recorded", run).await.expect("start");
+        let _: Value = rt.result("recorded").await.expect("finishes");
+        let child = started_id(&model.requests()[1]);
+        let _: Value = rt.result(&child).await.expect("the started run finishes");
+        let replay = replay_of(&rt, "recorded").await.expect("a replay");
+        rt.start(REPLAY, "replayed", replay).await.expect("start");
+        let _: Value = rt.result("replayed").await.expect("the replay finishes");
+        assert_eq!(children_of(&rt, "replayed").await, Vec::<String>::new());
+        assert_eq!(model.calls(), 3, "the replay called no model");
+        rt.shutdown(std::time::Duration::from_secs(5))
+            .await
+            .expect("shutdown");
+    });
+}
+
+/// A workflow an atom lists is pinned with its run; one the project does
+/// not have, or one whose own atoms may start workflows, is refused when
+/// the run is prepared.
+#[test]
+fn workflows_to_start_are_pinned_and_never_nest() {
+    let dir = scratch("workflow-start-pinned");
+    let project = asks_project(&dir);
+    let mut pipeline = load(
+        &project,
+        "asks.workflow.yaml",
+        "atomic: 1
+name: asks
+input: { $ref: ../atoms/ask-followup.input.schema.json }
+output: { $ref: ../atoms/ask-followup.output.schema.json }
+steps:
+  ask:
+    atom: ask-followup
+    with: { text: input.text }
+returns: steps.ask.output
+",
+    );
+    let missing = pin_startable(&mut pipeline.clone(), |_| Ok(None)).expect_err("missing");
+    assert_eq!(
+        missing.message,
+        "atom `ask-followup` may start the workflow `follow-up`, which the project does not have"
+    );
+    // A started workflow that would start workflows itself.
+    let nesting = pin_startable(&mut pipeline.clone(), |_| {
+        Ok(Some(load(
+            &project,
+            "nesting.workflow.yaml",
+            "atomic: 1
+name: follow-up
+input: { $ref: ../atoms/ask-followup.input.schema.json }
+output: { $ref: ../atoms/ask-followup.output.schema.json }
+steps:
+  ask:
+    atom: ask-followup
+    with: { text: input.text }
+returns: steps.ask.output
+",
+        )))
+    })
+    .expect_err("nesting");
+    assert_eq!(
+        nesting.message,
+        "atom `ask-followup` may start the workflow `follow-up`, whose atom `ask-followup` may \
+         start workflows too: a started run cannot start runs at this version of atomic"
+    );
+    pin_startable(&mut pipeline, |name| {
+        Ok((name == "follow-up").then(|| load(&project, "follow-up.workflow.yaml", FOLLOW_UP)))
+    })
+    .expect("pins");
+    assert_eq!(pipeline.startable.keys().collect::<Vec<_>>(), ["follow-up"]);
+}
+
+/// An atom that may start workflows is refused when the run is prepared if
+/// it reviews a step, in any of the ways a step is reviewed: a review's
+/// result is never published, so what it asked to start would never start.
+#[test]
+fn an_atom_that_reviews_a_step_may_not_start_workflows() {
+    use atomic_app::pipeline::{ReviewStep, SelfReviewStep};
+    let dir = scratch("workflow-start-review");
+    let project = asks_project(&dir);
+    let plain = load(
+        &project,
+        "asks.workflow.yaml",
+        "atomic: 1
+name: asks
+input: { $ref: ../atoms/ask-followup.input.schema.json }
+output: { $ref: ../atoms/ask-followup.output.schema.json }
+steps:
+  ask:
+    atom: ask-followup
+    with: { text: input.text }
+returns: steps.ask.output
+",
+    );
+    let review = |reviewer: &str, reviewers: &[&str], own: Option<SelfReviewStep>| ReviewStep {
+        reviewer: reviewer.into(),
+        reviewers: reviewers.iter().map(|r| (*r).to_owned()).collect(),
+        with: BTreeMap::new(),
+        origins: BTreeMap::new(),
+        rounds: 1,
+        self_review: own,
+        trial_merge: None,
+    };
+    let own = |atom: &str, controls: Option<&str>| SelfReviewStep {
+        atom: atom.into(),
+        with: BTreeMap::new(),
+        origins: BTreeMap::new(),
+        decision_points: Vec::new(),
+        selected_controls: Vec::new(),
+        controls_atom: controls.map(str::to_owned),
+    };
+    for (case, reviewed) in [
+        ("reviewer", review("ask-followup", &[], None)),
+        ("panel", review("other", &["other", "ask-followup"], None)),
+        (
+            "self-review",
+            review("other", &[], Some(own("ask-followup", None))),
+        ),
+        (
+            "controls",
+            review("other", &[], Some(own("other", Some("ask-followup")))),
+        ),
+    ] {
+        let mut pipeline = plain.clone();
+        let Some(Step::Atom(step)) = pipeline.steps.first_mut() else {
+            panic!("an atom step");
+        };
+        step.review = Some(reviewed);
+        let refused = pin_startable(&mut pipeline, |name| {
+            Ok((name == "follow-up").then(|| load(&project, "follow-up.workflow.yaml", FOLLOW_UP)))
+        })
+        .expect_err(case);
+        assert_eq!(
+            refused.message,
+            "atom `ask-followup` may start workflows, and reviews step `ask`: a review's result \
+             is never published, so a workflow it asked to start would never start",
+            "{case}"
+        );
+    }
+}
+
+/// `atomic check` refuses an atom that may start a workflow the project
+/// does not have, naming it.
+#[test]
+fn atomic_check_refuses_a_workflow_to_start_the_project_does_not_have() {
+    // Outside the system's temporary directory, where atomic keeps no state.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pipeline-workflow-start-check");
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["project/atoms", "project/workflows"] {
+        std::fs::create_dir_all(dir.join(sub)).expect("scratch");
+    }
+    let project = asks_project(&dir);
+    std::fs::write(project.join("workflows/follow-up.workflow.yaml"), FOLLOW_UP).expect("wf");
+    let check = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_atomic"))
+            .arg("check")
+            .current_dir(&project)
+            .env("ATOMIC_HOME", dir.join("state"))
+            .env("ATOMIC_DETECT_OLLAMA_ADDR", "127.0.0.1:9")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("OPENAI_BASE_URL")
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .output()
+            .expect("atomic check")
+    };
+    let checked = check();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    std::fs::remove_file(project.join("workflows/follow-up.workflow.yaml")).expect("remove");
+    let refused = check();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "`tools.atomic` lets the atom start the workflow `follow-up`, which the project does \
+             not have"
+        ),
+        "{stderr}"
+    );
 }

@@ -824,3 +824,34 @@ fn an_unreadable_retries_file_is_the_longest_timeout() {
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o600)).expect("mode");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// On macOS the kernel's connect timeout is `net.inet.tcp.keepinit`, in
+/// milliseconds, and a few seconds' margin; unreadable, zero or negative, it
+/// is the longest timeout, as an unreadable `tcp_syn_retries` is.
+#[test]
+fn the_macos_linger_is_keepinit_and_its_margin() {
+    assert_eq!(keepinit_lifetime(Some(75_000)), Duration::from_secs(78));
+    assert_eq!(keepinit_lifetime(Some(1)), Duration::from_millis(3001));
+    let most = connect_lifetime(None);
+    for unreadable in [None, Some(0), Some(-1), Some(i64::MIN)] {
+        assert_eq!(keepinit_lifetime(unreadable), most, "{unreadable:?}");
+    }
+}
+
+/// The relay's linger on macOS is what this machine's
+/// `net.inet.tcp.keepinit` sets, not the longest timeout an unreadable
+/// value falls back to; a name that does not exist, or a sysctl that is not
+/// one `int`, reads as nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_the_linger_is_read_from_keepinit() {
+    let keepinit = sysctl_int(c"net.inet.tcp.keepinit");
+    let ms = keepinit.expect("net.inet.tcp.keepinit reads on macOS");
+    assert!(ms > 0, "keepinit {ms}");
+    let linger = Timeouts::production().linger;
+    assert_eq!(linger, keepinit_lifetime(keepinit));
+    assert!(linger < connect_lifetime(None), "{linger:?}");
+    assert_eq!(sysctl_int(c"net.inet.tcp.atomic-no-such-name"), None);
+    // A string, longer than an int.
+    assert_eq!(sysctl_int(c"kern.ostype"), None);
+}

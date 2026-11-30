@@ -165,7 +165,24 @@ fn processes_exclude_pid_1_the_runner_zombies_and_kernel_threads() {
 #[test]
 fn an_unreadable_proc_is_an_error() {
     let f = Fixture::new("noproc");
-    assert!(attempt_processes(&f.path("missing"), &BTreeSet::new()).is_err());
+    let missing = f.path("missing");
+    assert_eq!(
+        attempt_processes(&missing, &BTreeSet::new()),
+        Err(format!(
+            "there is no {}: the attempt's processes are read from a Linux sandbox's /proc",
+            missing.display()
+        ))
+    );
+    // Any other error is reported as itself, and is as much an error.
+    let looped = f.path("looped");
+    std::os::unix::fs::symlink(&looped, &looped).expect("link");
+    let Err(message) = attempt_processes(&looped, &BTreeSet::new()) else {
+        panic!("a /proc that links to itself was scanned");
+    };
+    assert!(
+        message.starts_with(&format!("reading {}: ", looped.display())),
+        "{message}"
+    );
 }
 
 #[test]
@@ -741,4 +758,42 @@ fn filters_defined_only_in_submodules_never_run() {
     std::fs::remove_file(&marker).expect("reset marker");
     assert_eq!(worktree("git", &parent).expect("safe status").changes, 1);
     assert!(!marker.exists(), "submodule filter ran");
+}
+
+/// On macOS, which has no `/proc`, the process and exec-server checks
+/// cannot be made, so a sandbox is busy even when everything else is
+/// quiet, and a turn the log calls open is not lost.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_a_sandbox_is_never_quiescent_or_lost() {
+    let (f, mut inputs) = Fixture::quiescent("macos");
+    inputs.proc_root = Inputs::new(f.path("work")).proc_root;
+    assert_eq!(inputs.proc_root, Path::new("/proc"));
+    assert!(!inputs.proc_root.exists(), "macOS has no /proc");
+    for log in [FINISHED, IN_PROGRESS] {
+        f.write("work/run/events.jsonl", log.as_bytes());
+        let report = check(&inputs);
+        assert_eq!(report.state, State::Busy, "{:?}", report.reasons);
+        assert!(!report.quiescent());
+        let failed: Vec<(&str, &str)> = report
+            .reasons
+            .iter()
+            .filter_map(|r| match r {
+                Reason::CheckFailed { check, message } => Some((check.as_str(), message.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                (
+                    "processes",
+                    "there is no /proc: the attempt's processes are read from a Linux sandbox's /proc"
+                ),
+                ("exec-server sessions", "no TCP table under /proc"),
+            ],
+            "{:?}",
+            report.reasons
+        );
+    }
 }
