@@ -234,12 +234,13 @@ async function render(args: WorkerArgs, tools: EffectTool[] | undefined): Promis
         const output = (done.payload as { output: Json }).output;
         emit({ event: "settled", seq: done.seq, output });
         await root.idle();
+        // Unmount holds active requests through the host while this epoch still owns the journal.
+        root.unmount();
+        await root.idle();
         await host.close({ journal: args.journal, epoch, status: "done", result: output });
         emit({ event: "closed", status: "done" });
         stopped = true;
         await beating;
-        root.unmount();
-        await root.idle();
         return 0;
       }
     }
