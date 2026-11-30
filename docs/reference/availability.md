@@ -322,16 +322,22 @@ directories, the Codex home's files); such threads are refused on Windows and
 on a server an atom's turn started. The server reports the project's root
 trusted, and the directory below it that bare `atomic` opens its client in,
 so Codex's client asks no one whether to trust them; a stock `codex --remote`
-client started anywhere else in the project asks, and cannot save the answer:
-every request that writes the server's configuration or applies it to its
-threads is refused there (a value or batch write, an experimental feature's
-enablement, a model provider's or the skills' configuration, extra skill
-roots, a plugin's install, uninstall, reconcile or checkout, a marketplace's
-add, remove or upgrade, another agent's configuration imported, and a reload
-of the threads' MCP servers), and a sign-in or sign-out, which would reload
-every thread's MCP servers, reloads none of atomic's, since a reload would
-otherwise put a client's MCP servers into running threads and drop an atom's
-own. The trust enables nothing: the server never loads a project's own Codex
+client started anywhere else in the project asks, and cannot save the answer.
+The server refuses each request that writes its configuration or applies it
+to its threads: `config/value/write`, `config/batchWrite`,
+`experimentalFeature/enablement/set`, a model provider's or the skills'
+configuration write, `skills/extraRoots/set`, a plugin's install, uninstall,
+reconcile or share checkout, a marketplace's add, remove or upgrade, an
+external agent's configuration import, and `config/mcpServer/reload`. It
+writes its own `config.toml` for no other request or background task either,
+and keeps a thread's project trust in memory rather than saving it. It
+refuses each request that signs it in or out: `account/login/start`,
+`account/gatewayOAuth/login`, `account/logout`, `account/bedrock/setup` and
+`account/gcp/setup` (`account/read` is answered); `atomic model login` and
+`atomic model logout` sign it in and out.
+A reload of the threads' configuration that does run, such as after a
+plugin's effective set changes, leaves every thread atomic built as it is.
+The trust enables nothing: the server never loads a project's own Codex
 configuration (`.codex/`, with its MCP servers, hooks and command rules), for
 a thread or for `config/read`. Unlike an atom's thread,
 such a session reads the repository's own instruction files as Codex does,

@@ -941,8 +941,8 @@ fn tools_offered(request: &serde_json::Value) -> Vec<(Option<String>, String)> {
 /// A stock client's writes of the server's configuration, and its reloads of
 /// it into the threads, are refused on atomic's server while an atom's turn
 /// runs: a batch write asking to reload, a value write, a feature
-/// enablement and an MCP reload; and a sign-out, which reloads every
-/// thread's MCP servers, leaves atomic's threads as they are. The atom's
+/// enablement and an MCP reload; and so are a sign-out and a sign-in, which
+/// would change the account later turns run on. The atom's
 /// thread keeps atomic's tools through its own `atomic` MCP server, and
 /// gains none the client wrote, and the Codex home's `config.toml` is as it
 /// was.
@@ -1040,13 +1040,25 @@ fn a_clients_config_write_is_refused_and_an_atoms_thread_keeps_its_tools() {
                 "{method} was not refused as a configuration write: {refused}"
             );
         }
-        // A sign-out reloads every thread's MCP servers from the server's
-        // files, which atomic keeps its threads out of; the reload runs
-        // after the answer, so it is given time.
-        let _ = client
-            .try_request("account/logout", serde_json::Value::Null)
-            .await;
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        // A sign-in or sign-out would change the account every later turn
+        // runs on, and reload every thread's MCP servers from the server's
+        // files: each is refused before it does either.
+        for (method, params) in [
+            ("account/logout", serde_json::Value::Null),
+            (
+                "account/login/start",
+                json!({"type": "apiKey", "apiKey": "sk-planted"}),
+            ),
+        ] {
+            let refused = client
+                .try_request(method, params)
+                .await
+                .expect_err("refused");
+            assert!(
+                refused.contains("a client's sign-in or sign-out"),
+                "{method} was not refused as a sign-in or sign-out: {refused}"
+            );
+        }
         std::fs::write(&release, "").unwrap();
         assert_eq!(turn.await.unwrap(), Ok("Ready.".to_owned()));
         // The turn's call after the writes still offers atomic's tool, from

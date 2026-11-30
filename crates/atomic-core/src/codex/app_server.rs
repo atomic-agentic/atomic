@@ -438,14 +438,19 @@ const RELOAD_REFUSED: &str = "atomic builds the configuration of every thread on
      itself: no thread is forked here, and one that is not running is not loaded again; start a \
      new one";
 
-/// Why a thread another client starts on atomic's server, without atomic's
-/// key, is refused.
 /// Why a client's request to write the server's configuration, or to apply
 /// it to the server's threads, is refused on atomic's server.
 const CONFIG_WRITE_REFUSED: &str = "atomic sets the configuration of every thread on \
      its app-server, an atom's and a session's alike: a client's write of the server's \
      configuration, or a reload of it into the threads, is refused here";
 
+/// Why a client's request to sign atomic's server in or out is refused.
+const ACCOUNT_CHANGE_REFUSED: &str = "atomic signs its app-server in and out itself, with \
+     `atomic model login` and `atomic model logout`: a client's sign-in or sign-out, which \
+     every later atom's turn would run on, is refused here";
+
+/// Why a thread another client starts on atomic's server, without atomic's
+/// key, is refused.
 const KEYLESS_REFUSED: &str =
     "atomic refuses a thread another client starts on its app-server here";
 
@@ -1179,6 +1184,15 @@ impl AppServerHost for AtomHost {
         // what it says, MCP servers included, into every running thread.
         // `scripts/controls/config-write-refused.row` switches this off.
         Some(CONFIG_WRITE_REFUSED.to_owned())
+    }
+
+    fn account_change_refused(&self) -> Option<String> {
+        // The server's authentication is the one every atom's turn on it
+        // runs with, which `atomic model login` sets: a person's sign-out from
+        // Codex's client would sign later atoms' turns out, and a sign-in
+        // would run them on another account.
+        // `scripts/controls/account-change-refused.row` switches this off.
+        Some(ACCOUNT_CHANGE_REFUSED.to_owned())
     }
 
     fn thread_config_refresh_refused(&self, _thread_id: ThreadId) -> bool {
