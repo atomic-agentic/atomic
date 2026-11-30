@@ -172,20 +172,28 @@ fn check_exec(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (St
     let Some(Value::Object(exec)) = fm.get("exec") else {
         return refuse(
             "/exec",
-            "an exec atom needs `exec: { command: [program, ...args] }`",
+            "an exec atom needs `exec: { command: [program, ...args] }` or `exec: { script: 'path/to/script.ts' }`",
         );
     };
-    if exec.contains_key("script") {
-        return refuse(
-            "/exec/script",
-            "`exec.script` runs on a managed runtime, which this version of atomic does not provide yet; use `exec.command`",
-        );
-    }
-    if let Some(key) = exec.keys().find(|key| *key != "command") {
+    if let Some(key) = exec
+        .keys()
+        .find(|key| !matches!(key.as_str(), "command" | "script"))
+    {
         return refuse(&format!("/exec/{key}"), &format!("unknown field `{key}`"));
     }
-    match exec.get("command") {
-        Some(Value::Array(args))
+    match (exec.get("command"), exec.get("script")) {
+        (Some(_), Some(_)) => {
+            return refuse(
+                "/exec",
+                "an exec atom runs `exec.command` or `exec.script`, not both",
+            );
+        }
+        (None, Some(script)) => {
+            if let Err(why) = script_path(script) {
+                return refuse("/exec/script", &why);
+            }
+        }
+        (Some(Value::Array(args)), None)
             if !args.is_empty()
                 && args
                     .iter()
@@ -226,6 +234,30 @@ fn check_exec(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (St
         }
     }
     Ok(())
+}
+
+/// An exec atom's `exec.script`, as written: a path to a TypeScript or
+/// JavaScript module, relative to the atom's file, that the embedded Deno
+/// runtime runs (see [`crate::deno`]). Where it leads is checked when it
+/// runs: inside the project, or it does not run.
+pub(crate) fn script_path(script: &Value) -> Result<&str, String> {
+    let script = script
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("`exec.script` is the path to the script, relative to the atom's file")?;
+    if script.starts_with('/') || script.contains('\\') || script.contains('\0') {
+        return Err(
+            "`exec.script` is a relative path with `/` between its parts, such as `../tools/fetch.ts`"
+                .into(),
+        );
+    }
+    if ![".ts", ".mts", ".js", ".mjs"]
+        .iter()
+        .any(|ext| script.ends_with(ext))
+    {
+        return Err("`exec.script` names a `.ts`, `.mts`, `.js` or `.mjs` module".into());
+    }
+    Ok(script)
 }
 
 /// Variables the dynamic loader reads. A codex atom's turn starts Codex's

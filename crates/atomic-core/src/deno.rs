@@ -697,6 +697,22 @@ pub struct ScriptCommand {
 /// left out, so the script reads it as unset; one whose value is not UTF-8
 /// refuses.
 pub fn command(declaration: &Declaration, time_limit: Duration) -> Result<ScriptCommand, String> {
+    command_with(declaration, time_limit, &|name| match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "the environment variable {name} the script declares is not UTF-8"
+        )),
+    })
+}
+
+/// [`command`], with each declared variable's value from `value`: `None`
+/// for one that is not set.
+fn command_with(
+    declaration: &Declaration,
+    time_limit: Duration,
+    value: &dyn Fn(&str) -> Result<Option<String>, String>,
+) -> Result<ScriptCommand, String> {
     let checked = declaration.check()?;
     let program = std::env::current_exe()
         .map_err(|e| format!("cannot find the atomic binary to run the script: {e}"))?;
@@ -711,14 +727,8 @@ pub fn command(declaration: &Declaration, time_limit: Duration) -> Result<Script
         if name == HOME {
             continue;
         }
-        match std::env::var(name) {
-            Ok(value) => env.push((name.clone(), value)),
-            Err(std::env::VarError::NotPresent) => {}
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(format!(
-                    "the environment variable {name} the script declares is not UTF-8"
-                ));
-            }
+        if let Some(value) = value(name)? {
+            env.push((name.clone(), value));
         }
     }
     Ok(ScriptCommand {
@@ -944,9 +954,12 @@ fn finished(code: Option<i32>, stdout: Vec<u8>, stderr: &[u8]) -> Result<Finishe
 
 /// The command that runs `declaration`'s script through an execution
 /// backend's OS sandbox ([`run_confined`]): this atomic binary with the
-/// request [`command`] makes, in the project, writing only scratch, kept out
+/// request [`command`] makes, each declared variable set as `env` gives it
+/// (one `env` does not name is unset), in the project, writing only scratch, kept out
 /// of `denied` (the workspace's, such as other attempts' scratch) and the
-/// declaration's state directory, with no network. The sandbox's terms and
+/// declaration's state directory. It reaches the network only through the
+/// sandbox's proxy, which forwards a request only to a declared host, and
+/// with no host declared it has no network at all. The sandbox's terms and
 /// the request come from the one declaration, checked first, and name each
 /// place where its links lead, as Deno's permissions do.
 ///
@@ -954,21 +967,27 @@ fn finished(code: Option<i32>, stdout: Vec<u8>, stderr: &[u8]) -> Result<Finishe
 /// however it is started, so the command asks the backend for none of them;
 /// a child stopped at its CPU limit is reported as stopped by a signal.
 ///
-/// A script that declares hosts is refused: its traffic would have to go
-/// through the sandbox's proxy, which the runtime does not use yet.
+/// Inside the sandbox only `fetch` has a route, through the proxy (Deno's
+/// permissions let `fetch` alone reach the proxy's own address):
+/// `Deno.connect`, `node:net`, `node:http` and `WebSocket` open connections
+/// of their own, which reach nothing.
 pub fn confined(
     declaration: &Declaration,
+    env: &[(String, String)],
     stdin: &[u8],
     time_limit: Duration,
     denied: &[PathBuf],
 ) -> Result<atomic_exec::Command, String> {
-    if let Some(host) = declaration.network.first() {
-        return Err(format!(
-            "the script declares the host {host}, and a script that reaches the network cannot run under the OS sandbox yet"
-        ));
-    }
     let checked = declaration.check()?;
-    let script = command(declaration, time_limit)?;
+    // The sandbox's proxy takes names (and, for tests, loopback addresses)
+    // without ports; Deno's permissions hold each to its declared port.
+    let network = checked.network.iter().map(|host| host_of(host)).collect();
+    let script = command_with(declaration, time_limit, &|name| {
+        Ok(env
+            .iter()
+            .find(|(declared, _)| declared == name)
+            .map(|(_, value)| value.clone()))
+    })?;
     let mut denied = denied.to_vec();
     denied.push(checked.state.clone());
     Ok(atomic_exec::Command {
@@ -980,9 +999,23 @@ pub fn confined(
         time_limit,
         output_limit: STDOUT_LIMIT,
         writable: vec![checked.scratch],
+        network,
         denied,
         ..Default::default()
     })
+}
+
+/// `host` from a declared `host`, `host:port`, `[v6]` or `[v6]:port`.
+fn host_of(host: &str) -> String {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split_once(']').map_or(rest, |(v6, _)| v6).to_owned();
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_owned();
+    }
+    host.rsplit_once(':')
+        .map_or(host, |(name, _)| name)
+        .to_owned()
 }
 
 /// Run `command`, which [`confined`] made, on `backend`, only under its OS

@@ -1379,6 +1379,63 @@ fn an_exec_atoms_declared_environment_wins_over_its_runs_caches() {
     assert!(writable.is_empty());
 }
 
+// An exec atom's script runs only under its backend's OS sandbox: on a
+// backend that cannot confine it, the step fails, naming why, and the
+// script never starts.
+#[cfg(unix)]
+#[test]
+fn an_exec_script_does_not_run_unconfined() {
+    use crate::{atom, compile};
+    on_codex_runtime(async {
+        let (dir, _, _) = exec_project("exec-script-unconfined", TOTAL, "");
+        let marker = dir.join("ran.txt");
+        std::fs::write(
+            dir.join("tools/total.ts"),
+            format!(
+                "Deno.writeTextFileSync({:?}, \"ran\");\nconsole.log(JSON.stringify({{ total: 3 }}));\n",
+                marker.to_string_lossy()
+            ),
+        )
+        .expect("script");
+        std::fs::write(
+            dir.join("atoms/total.atom.astro"),
+            "---\nimport type { Props, Input, Output } from '../.atomic/types/total';\n\
+             import type { AtomConfig } from '../.atomic/types/authoring';\n\
+             const { input }: Props = Astro.props;\n\
+             export const config: AtomConfig<Input, Output> = { description: 'Total an order.', kind: 'exec', exec: { script: '../tools/total.ts' } };\n---\n",
+        )
+        .expect("atom");
+        let mut registry = Registry::new();
+        let a = atom::load(&dir.join("atoms/total.atom.astro"), &mut registry).expect("loads");
+        let compiled = compile::compile(&a, &registry).expect("compiles");
+        let error = run_exec(
+            &a,
+            &compiled,
+            &json!({"cents": [1, 2]}),
+            &EffectIdentity {
+                run_id: "run-1".into(),
+                step_id: "total".into(),
+            },
+            Arc::new(atomic_exec::LocalBackend::default()),
+            None,
+            &Artifacts::none(),
+            &crate::usage::Metering::none(),
+        )
+        .await
+        .expect_err("refused unconfined");
+        assert!(
+            error.to_string().contains(
+                "runs only under an OS sandbox, and this backend cannot confine commands here"
+            ),
+            "{error}"
+        );
+        match std::fs::symlink_metadata(&marker) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            other => panic!("the script ran: {other:?}"),
+        }
+    });
+}
+
 #[test]
 fn exec_declarations_are_checked_at_load() {
     use crate::atom;
@@ -1386,9 +1443,15 @@ fn exec_declarations_are_checked_at_load() {
         ("kind: 'exec'", "needs `exec"),
         ("kind: 'exec', exec: { command: [] }", "nonempty list"),
         (
-            "kind: 'exec', exec: { script: './x.ts' }",
-            "managed runtime",
+            "kind: 'exec', exec: { script: './x.ts', command: ['x'] }",
+            "not both",
         ),
+        (
+            "kind: 'exec', exec: { script: '/abs/x.ts' }",
+            "relative path",
+        ),
+        ("kind: 'exec', exec: { script: './x.py' }", "`.ts`, `.mts`"),
+        ("kind: 'exec', exec: { script: '' }", "path to the script"),
         (
             "kind: 'exec', exec: { command: ['x'] }, env: { 'BAD-NAME': 'x' }",
             "variable name",

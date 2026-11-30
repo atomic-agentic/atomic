@@ -625,10 +625,12 @@ console follows at v1.0.
 
 Running an atom by the path to its file, and passing input with `--data` or on
 standard input, are part of the v0.1 `atomic run`. `atomic curl` arrives with
-the HTTP API in v0.5. [Code on the Deno runtime](../guides/scripts-and-cloud-sdks.md) is planned
-for v0.7: separate SDK scripts, `.atom.ts` code atoms and
-`exec.script`, with `env` and `runtime.deno`, the manifest's `runtime.deno`
-settings, named credentials and `atomic test`. The runtime they run on is
+the HTTP API in v0.5. [Code on the Deno runtime](../guides/scripts-and-cloud-sdks.md) is partly
+built: an exec atom's [`exec.script`](atom-files.md#scripts-on-the-embedded-deno-runtime)
+runs on Linux, with `env`, `network.allow` and `effects`. Separate SDK
+scripts, `.atom.ts` code atoms, the atom's and the manifest's `runtime.deno`
+settings, named credentials, `atomic runtimes lock` and `atomic test` are
+planned for v0.7. The runtime they run on is
 built for Unix and tested on Linux: Deno's runtime crates, embedded in the
 atomic binary, run a script in a child process of atomic with Deno's
 permissions built from a declaration (the hosts it may reach, the variables
@@ -639,11 +641,12 @@ downloaded at run time. Those checks run inside the child and are not a
 boundary against links made by other processes; the OS sandbox around the
 child is. A script runs through the exec backend under Codex's Linux
 sandbox, which keeps it out of atomic's private state and its declared state
-directory, lets it write only its scratch directory and gives it no network,
-whatever Deno's permissions allow; a backend that cannot confine it, as on
+directory, lets it write only its scratch directory and gives it no network
+but the sandbox's proxy to its declared hosts, whatever Deno's permissions
+allow; a backend that cannot confine it, as on
 macOS and Windows today, or whose sandbox does not deny atomic's private
-state, refuses to run it, and a script that declares hosts
-does not run under the sandbox yet. No atom can name a script yet. No Deno
+state, refuses to run it. A script reaches its declared hosts with `fetch`
+alone, through the sandbox's proxy. No Deno
 executable is downloaded or called. A plain
 `exec.command` is v0.1.
 TypeScript workflows follow in v1.0.

@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! An exec atom's `exec.script` runs on the embedded Deno runtime under the
+//! exec backend's OS sandbox, with the command line atomic builds from the
+//! atom: the script reads its input, answers with its output, sees the
+//! variables its atom declares and atomic's own and no other, and is refused
+//! a host its atom does not declare, by name. A script outside the project
+//! does not run.
+//!
+//! Needs bubblewrap and unprivileged user namespaces, so it runs with the
+//! `sandbox-tests` feature; with the feature on, a sandbox that cannot start
+//! fails the test.
+
+#![cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#![recursion_limit = "512"]
+
+mod support;
+
+use serde_json::Value;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+const SCRIPT: &str = r#"
+const attempt = async (f: () => unknown) => {
+  try { return String(await f()); } catch (e) { return `${(e as Error).name}: ${(e as Error).message}`; }
+};
+const input: { n: number } = JSON.parse(await new Response(Deno.stdin.readable).text());
+console.log(JSON.stringify({
+  doubled: input.n * 2,
+  region: Deno.env.get("REGION") ?? "unset",
+  effect: Deno.env.get("ATOMIC_EFFECT_KEY") ? "set" : "unset",
+  path: String(Deno.env.get("PATH")),
+  fetch: await attempt(() => fetch("https://example.com/")),
+  home: Deno.env.get("HOME") ?? "unset",
+}));
+"#;
+
+/// Write an exec atom named `name` whose `exec.script` is `script`.
+fn script_atom(project: &Path, name: &str, script: &str) {
+    std::fs::write(
+        project.join(format!("atoms/{name}.atom.astro")),
+        format!(
+            "---\nimport type {{ Props, Input, Output }} from '../.atomic/types/{name}';\n\
+             import type {{ AtomConfig }} from '../.atomic/types/authoring';\n\
+             const {{ input }}: Props = Astro.props;\n\
+             export const config: AtomConfig<Input, Output> = {{ description: 'Script.', \
+             kind: 'exec', exec: {{ script: '{script}' }}, env: {{ REGION: 'eu' }} }};\n---\n"
+        ),
+    )
+    .expect("atom");
+    std::fs::write(
+        project.join(format!("atoms/{name}.input.schema.yaml")),
+        "type: object\nadditionalProperties: false\nrequired: [n]\nproperties:\n  n: {type: integer}\n",
+    )
+    .expect("input");
+    let field = "{type: string}";
+    std::fs::write(
+        project.join(format!("atoms/{name}.output.schema.yaml")),
+        format!(
+            "type: object\nadditionalProperties: false\n\
+             required: [doubled, region, effect, path, fetch, home]\n\
+             properties:\n  doubled: {{type: integer}}\n  region: {field}\n  effect: {field}\n\
+             \x20 path: {field}\n  fetch: {field}\n  home: {field}\n"
+        ),
+    )
+    .expect("output");
+}
+
+/// `atomic` with `args`, as a person runs it in `dir/project`, with an
+/// atomic home and a home of its own.
+fn atomic(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_atomic"))
+        .args(args)
+        .current_dir(dir.join("project"))
+        .env("HOME", dir.join("home"))
+        .env("ATOMIC_HOME", dir.join("atomic-home"))
+        .env("USER", "dev")
+        .env("ATOMIC_MODEL_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ATOMIC_MODEL", "unused")
+        .env_remove("ATOMIC_DATABASE_URL")
+        .env_remove("ATOMIC_FAILPOINT")
+        .stdin(Stdio::null())
+        .output()
+        .expect("atomic runs")
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn an_exec_script_runs_on_the_embedded_runtime_under_its_atom() {
+    support::require_sandbox();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("atomic-exec-script-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("home")).expect("home");
+    let dir = std::fs::canonicalize(&dir).expect("canonical");
+    let project = dir.join("project");
+    for sub in ["atoms", "tools"] {
+        std::fs::create_dir_all(project.join(sub)).expect("project");
+    }
+    std::fs::write(project.join("atomic.yaml"), "atomic: 1\nname: scripts\n").expect("manifest");
+    std::fs::write(project.join("tools/probe.ts"), SCRIPT).expect("script");
+    std::fs::write(dir.join("outside.ts"), SCRIPT).expect("script outside");
+    script_atom(&project, "probe", "../tools/probe.ts");
+    script_atom(&project, "outside", "../../outside.ts");
+
+    let out = atomic(&dir, &["--json", "run", "probe", "--data", r#"{"n": 21}"#]);
+    assert!(out.status.success(), "{}", text(&out));
+    let result: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&out)));
+    let output = &result["output"];
+    assert_eq!(output["doubled"], 42, "{result}");
+    assert_eq!(output["region"], "eu", "{result}");
+    assert_eq!(output["effect"], "set", "{result}");
+    // atomic's own environment has PATH; the script, which does not
+    // declare it, reads it as unset.
+    assert_eq!(output["path"], "undefined", "{result}");
+    assert_eq!(
+        output["fetch"],
+        "NotCapable: Requires net access to \"example.com:443\", which the atom does not declare (network.allow)",
+        "{result}"
+    );
+    assert!(
+        output["home"].as_str().is_some_and(
+            |home| home.starts_with(&dir.join("atomic-home/scratch").display().to_string())
+        ),
+        "{result}"
+    );
+
+    let out = atomic(&dir, &["run", "outside", "--data", r#"{"n": 21}"#]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "the script {} is outside the project {}",
+            dir.join("outside.ts").display(),
+            project.display()
+        )),
+        "{}",
+        text(&out)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

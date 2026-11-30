@@ -1797,6 +1797,7 @@ fn policy(network: &[String]) -> deno_runtime::deno_permissions::ResolvedNetPoli
             .map(|range| range.parse().expect("range"))
             .collect(),
         granted: granted_addresses(network),
+        proxy: None,
     }
 }
 
@@ -1859,7 +1860,7 @@ fn a_script_runs_on_a_backend_only_under_its_os_sandbox() {
         marker.to_string_lossy()
     ));
     let script = command(&fixture.declaration, LIMIT).expect("command");
-    let confined = confined(&fixture.declaration, b"", LIMIT, &[]).expect("command");
+    let confined = confined(&fixture.declaration, &[], b"", LIMIT, &[]).expect("command");
     let error = run_confined(&atomic_exec::LocalBackend::default(), &confined)
         .expect_err("refused unconfined");
     assert_eq!(
@@ -1875,16 +1876,22 @@ fn a_script_runs_on_a_backend_only_under_its_os_sandbox() {
     }
 }
 
-// The OS sandbox gives a confined script no network; one that declares a
-// host is refused rather than run with hosts the sandbox would not reach.
+// A confined script's declared hosts go to its sandbox, whose proxy
+// forwards to names on their usual ports; Deno holds each to its port.
 #[test]
-fn a_script_that_declares_hosts_is_not_confined_without_its_network() {
+fn a_confined_scripts_hosts_go_to_its_sandbox_without_ports() {
     let fixture = Fixture::new("confined-hosts");
     let mut declaration = fixture.declaration.clone();
-    declaration.network = vec!["api.example.com".into()];
+    declaration.network = vec![
+        "api.example.com".into(),
+        "files.example.com:443".into(),
+        "127.0.0.2".into(),
+        "[::1]:8080".into(),
+    ];
+    let confined = confined(&declaration, &[], b"", LIMIT, &[]).expect("command");
     assert_eq!(
-        confined(&declaration, b"", LIMIT, &[]).expect_err("refused"),
-        "the script declares the host api.example.com, and a script that reaches the network cannot run under the OS sandbox yet"
+        confined.network,
+        ["api.example.com", "files.example.com", "127.0.0.2", "::1"]
     );
 }
 
@@ -1906,8 +1913,14 @@ fn a_confined_script_writes_only_scratch_and_is_denied_its_state() {
     // Lexically `<root>/state`; where its links lead, `<root>/outside/state`.
     declaration.state = fixture.root.join("away/../state");
     let other = fixture.root.join("elsewhere");
-    let confined =
-        confined(&declaration, b"in", LIMIT, std::slice::from_ref(&other)).expect("command");
+    let confined = confined(
+        &declaration,
+        &[],
+        b"in",
+        LIMIT,
+        std::slice::from_ref(&other),
+    )
+    .expect("command");
     assert_eq!(confined.writable, [fixture.path("scratch")]);
     assert_eq!(confined.denied, [other, fixture.path("outside/state")]);
     assert!(confined.network.is_empty());
@@ -1915,4 +1928,218 @@ fn a_confined_script_writes_only_scratch_and_is_denied_its_state() {
     let script = command(&declaration, LIMIT).expect("command");
     assert_eq!((confined.args, confined.env), (script.args, script.env));
     assert_eq!(confined.stdin, b"in");
+}
+
+// A script that declares hosts keeps the proxy variables its sandbox sets,
+// which no declaration can name, for the runtime's fetch; one that declares
+// none keeps none, and NO_PROXY goes either way.
+#[test]
+fn only_a_script_that_declares_hosts_keeps_its_sandboxs_proxy_variables() {
+    let fixture = Fixture::new("proxy-env");
+    let names = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "PATH",
+    ]
+    .map(std::ffi::OsString::from);
+    let none = fixture.declaration.check().expect("checked");
+    assert_eq!(
+        child::undeclared(names.iter().map(|n| n.as_os_str()), &none),
+        names.to_vec()
+    );
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec!["api.example.com".into()];
+    let hosts = declaration.check().expect("checked");
+    assert_eq!(
+        child::undeclared(names.iter().map(|n| n.as_os_str()), &hosts),
+        ["NO_PROXY", "no_proxy", "PATH"].map(std::ffi::OsString::from)
+    );
+}
+
+// The proxy fetch may reach is the one address every http:// proxy
+// variable names, for a script that declares hosts; anything else is none.
+#[test]
+fn the_runtime_proxy_is_the_one_address_the_proxy_variables_name() {
+    let fixture = Fixture::new("runtime-proxy");
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec!["api.example.com".into()];
+    let hosts = declaration.check().expect("checked");
+    let none = fixture.declaration.check().expect("checked");
+    let proxy = |checked: &Checked, vars: &[(&str, &str)]| {
+        child::runtime_proxy(checked, |name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| (*v).to_owned())
+        })
+    };
+    let at: std::net::SocketAddr = "127.0.0.1:3128".parse().expect("address");
+    let same = [
+        ("HTTP_PROXY", "http://127.0.0.1:3128"),
+        ("HTTPS_PROXY", "http://127.0.0.1:3128/"),
+    ];
+    assert_eq!(proxy(&hosts, &same), Some(at));
+    assert_eq!(proxy(&none, &same), None, "no host declared");
+    assert_eq!(proxy(&hosts, &[]), None, "no proxy given");
+    assert_eq!(
+        proxy(
+            &hosts,
+            &[
+                ("HTTP_PROXY", "http://127.0.0.1:3128"),
+                ("HTTPS_PROXY", "http://127.0.0.1:3129"),
+            ]
+        ),
+        None,
+        "two proxies"
+    );
+    assert_eq!(
+        proxy(&hosts, &[("HTTP_PROXY", "http://proxy.example:3128")]),
+        None,
+        "a proxy named, not addressed"
+    );
+    // A SOCKS proxy is no proxy fetch may reach (fetch refuses SOCKS).
+    assert_eq!(
+        proxy(
+            &hosts,
+            &[
+                ("ALL_PROXY", "socks5h://127.0.0.1:1080"),
+                ("HTTP_PROXY", "http://127.0.0.1:3128"),
+            ]
+        ),
+        Some(at)
+    );
+}
+
+// fetch reaches a declared host through the proxy the runtime is given, at
+// that proxy's address, which nothing else may reach: Deno.connect to it is
+// refused, and so is fetch to a host the atom does not declare.
+#[test]
+fn fetch_alone_reaches_the_runtime_proxy_and_only_for_declared_hosts() {
+    use std::io::{BufRead, Write};
+    let fixture = Fixture::new("runtime-proxy-fetch");
+    let proxy = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let address = proxy.local_addr().expect("address");
+    // Another proxy, which only the runtime's own address would let through.
+    let other_proxy = TcpListener::bind("127.0.0.1:0").expect("listener");
+    other_proxy.set_nonblocking(true).expect("nonblocking");
+    let other_address = other_proxy.local_addr().expect("address");
+    let seen = std::thread::spawn(move || {
+        let (stream, _) = proxy.accept().expect("the proxy is reached");
+        let mut reader = std::io::BufReader::new(stream.try_clone().expect("stream"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("request line");
+        let mut stream = stream;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\nvia proxy",
+            )
+            .expect("answer");
+        line
+    });
+    // An address of the documentation range: never contacted, since the
+    // proxy answers for it.
+    fixture.script(&format!(
+        r#"{TRY}
+console.log(JSON.stringify({{
+  declared: await (async () => {{ try {{ return await (await fetch("http://192.0.2.7/report")).text(); }} catch (e) {{ return `${{(e as Error).name}}: ${{(e as Error).message}}`; }} }})(),
+  undeclared: await attempt(() => fetch("http://192.0.2.8/")),
+  other_proxy: await attempt(() => fetch("http://192.0.2.7/", {{ client: Deno.createHttpClient({{ proxy: {{ url: "http://{other}" }} }}) }})),
+  connect: await attempt(async () => (await Deno.connect({{ hostname: "127.0.0.1", port: {port} }})).close()),
+  env: String(Deno.env.get("HTTP_PROXY")),
+}}));
+"#,
+        port = address.port(),
+        other = other_address,
+    ));
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec!["192.0.2.7".into()];
+    let mut script = command(&declaration, LIMIT).expect("command");
+    script
+        .env
+        .push(("HTTP_PROXY".into(), format!("http://{address}")));
+    let finished = run_command(&script, b"", LIMIT).expect("runs");
+    let answer: Value = serde_json::from_slice(&finished.stdout).unwrap_or_else(|e| {
+        panic!(
+            "no answer ({e}): {}",
+            String::from_utf8_lossy(&finished.stderr)
+        )
+    });
+    assert_eq!(answer["declared"], "via proxy", "{answer}");
+    assert_eq!(
+        seen.join().expect("proxy thread"),
+        "GET http://192.0.2.7/report HTTP/1.1\r\n"
+    );
+    assert_eq!(
+        answer["undeclared"],
+        "NotCapable: Requires net access to \"192.0.2.8:80\", which the atom does not declare (network.allow)",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["connect"],
+        format!(
+            "NotCapable: Requires net access to \"{address}\", which the atom does not declare (network.allow)"
+        ),
+        "{answer}"
+    );
+    // The runtime reads it; the script reads it as unset.
+    assert_eq!(answer["env"], "undefined", "{answer}");
+    // A proxy the script names itself needs net access of its own.
+    assert_eq!(
+        answer["other_proxy"],
+        format!(
+            "NotCapable: Requires net access to \"{other_address}\", which the atom does not declare (network.allow)"
+        ),
+        "{answer}"
+    );
+    assert!(
+        matches!(other_proxy.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the other proxy was reached: {answer}"
+    );
+}
+
+// fetch reaches only the proxy the runtime was given: where the proxy
+// variables name two, it was given none, and the one fetch picks is held as
+// a direct connection to a loopback address is, and refused.
+#[test]
+fn a_proxy_the_runtime_was_not_given_is_not_reached() {
+    let fixture = Fixture::new("runtime-proxy-none");
+    let first = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let second = TcpListener::bind("127.0.0.1:0").expect("listener");
+    for listener in [&first, &second] {
+        listener.set_nonblocking(true).expect("nonblocking");
+    }
+    let (first_address, second_address) = (
+        first.local_addr().expect("address"),
+        second.local_addr().expect("address"),
+    );
+    fixture.script(&format!(
+        r#"{TRY}
+console.log(JSON.stringify({{ fetch: await attempt(() => fetch("http://192.0.2.7/")) }}));
+"#
+    ));
+    let mut declaration = fixture.declaration.clone();
+    declaration.network = vec!["192.0.2.7".into()];
+    let mut script = command(&declaration, LIMIT).expect("command");
+    script.env.extend([
+        ("HTTP_PROXY".to_owned(), format!("http://{first_address}")),
+        ("HTTPS_PROXY".to_owned(), format!("http://{second_address}")),
+    ]);
+    // A proxy reached would never answer: the script would run to this.
+    let finished = run_command(&script, b"", Duration::from_secs(20)).expect("runs");
+    let answer: Value = serde_json::from_slice(&finished.stdout).unwrap_or_else(|e| {
+        panic!(
+            "no answer ({e}): {}",
+            String::from_utf8_lossy(&finished.stderr)
+        )
+    });
+    assert_eq!(answer["fetch"], "TypeError: fetch failed", "{answer}");
+    for listener in [&first, &second] {
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "a proxy was reached: {answer}"
+        );
+    }
 }

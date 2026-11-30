@@ -610,8 +610,12 @@ where
           dst: proxy_dst,
           auth,
         } => {
-          let mut connector =
-            HttpsConnector::from((self.http.clone(), self.tls_proxy.clone()));
+          // atomic: the connection to the proxy itself, checked as one
+          // (PermissionedHttpConnector::to_proxy).
+          let mut connector = HttpsConnector::from((
+            self.http.to_proxy(),
+            self.tls_proxy.clone(),
+          ));
           let connecting = connector.call(proxy_dst);
           let tls = TlsConnector::from(self.tls.clone());
           Box::pin(async move {

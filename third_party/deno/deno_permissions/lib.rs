@@ -4160,6 +4160,11 @@ pub struct PermissionsContainer {
 pub struct ResolvedNetPolicy {
   pub guarded: Vec<IpNet>,
   pub granted: Vec<(IpAddr, Option<u16>)>,
+  /// The proxy the runtime was given, such as the OS sandbox's: `fetch()`
+  /// may connect to it, and only `fetch()`, for a destination its own
+  /// permission check passed (see
+  /// [`PermissionsContainer::check_net_proxy`]).
+  pub proxy: Option<std::net::SocketAddr>,
 }
 
 impl ResolvedNetPolicy {
@@ -4890,6 +4895,26 @@ impl PermissionsContainer {
       }));
     }
     Ok(())
+  }
+
+  /// atomic: the connection `fetch()` makes to a proxy, for a request whose
+  /// destination passed its own net check. The proxy the runtime was given
+  /// ([`ResolvedNetPolicy::proxy`]) passes, at its exact address and port;
+  /// any other proxy is held to [`Self::check_net_resolved`], as a direct
+  /// connection is. Nothing but `fetch()`'s proxy connector asks this, so
+  /// `Deno.connect` and node:net never reach the runtime's proxy this way.
+  pub fn check_net_proxy(
+    &mut self,
+    resolved_ip: &std::net::IpAddr,
+    port: u16,
+    api_name: &str,
+  ) -> Result<(), PermissionCheckError> {
+    let address = std::net::SocketAddr::new(normalize_ip(*resolved_ip), port);
+    let proxy = self.resolved_net.as_ref().and_then(|policy| policy.proxy);
+    if proxy == Some(address) {
+      return Ok(());
+    }
+    self.check_net_resolved(resolved_ip, port, api_name)
   }
 
   /// After resolving a module specifier's hostname to an IP address, check

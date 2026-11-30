@@ -96,6 +96,49 @@ nothing, so the run continues once resumed where the sandbox can start; atoms
 that run no commands, such as lite atoms, run as usual. On macOS and Windows the
 command is not confined yet.
 
+### Scripts on the embedded Deno runtime
+
+```astro
+---
+export const config = {
+  description: 'Fetch one operations report.',
+  kind: 'exec',
+  exec: {script: '../tools/fetch_report.ts'},
+  network: {allow: ['reports.example.com']},
+  env: {REGION: 'eu'},
+  effects: {external: 'read-only'},
+};
+---
+```
+
+`exec.script` names a TypeScript or JavaScript module (`.ts`, `.mts`, `.js`
+or `.mjs`), relative to the atom's file, that atomic runs on the Deno runtime
+built into the atomic binary; an atom declares `exec.command` or
+`exec.script`, not both. The script must lie inside the project, where its
+links lead. It reads its input as JSON on stdin and writes its output as JSON
+on stdout, as a command does, and atomic builds its command line from the
+atom: no Deno executable is involved.
+
+A script gets nothing it is not given. It may read the project, the inputs it
+is given and the npm package cache, write only its scratch directory (its
+`HOME` and `TMPDIR`), and read the variables its atom declares in `env`, with
+`TMPDIR`, the effect variables and, when it is given files, `ATOMIC_INPUTS`
+and `ATOMIC_OUTPUTS`; reading any other variable fails, naming it. It cannot
+start a process, load native code, start a worker or prompt, and it imports
+only from the project and from `deno.lock`'s packages in the cache, with
+nothing downloaded and no module loaded from a URL.
+
+Its network is the atom's `network.allow`, and it reaches those hosts with
+`fetch` alone, through the sandbox's proxy, on ports 80 and 443. A request to
+any other host fails, naming it. `Deno.connect`, `node:net`, `node:http` and
+`WebSocket` open connections of their own, which reach nothing inside the
+sandbox, even to a declared host.
+
+A script runs only under the OS sandbox, which keeps it out of atomic's
+private state, as it keeps a command, whatever Deno's own permissions would
+allow. Where atomic cannot confine it, on macOS and Windows today, the step
+fails and the script does not run.
+
 A step runs at least once, and Atomic cannot see what a command does to other
 systems. If execution is interrupted after the command started and before its
 result was saved, `effects.external` decides what recovery does. This includes

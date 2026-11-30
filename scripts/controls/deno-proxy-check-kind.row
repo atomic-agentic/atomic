@@ -1,0 +1,1 @@
+deno-proxy-check-kind|third_party/deno/deno_fetch/dns.rs|    ResolvedDenyCheckKind::Net if to_proxy => {|    ResolvedDenyCheckKind::Net if false => { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::tests::fetch_alone_reaches_the_runtime_proxy_and_only_for_declared_hosts

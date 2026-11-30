@@ -112,6 +112,8 @@ fn start() -> Result<i32, Stop> {
         request.cpu_seconds,
     )
     .map_err(failed)?;
+    // Read before the environment is cut to what the script may hold.
+    let proxy = runtime_proxy(&checked, |name| std::env::var(name).ok());
     keep_only_declared_env(&checked);
     // Only now, once the environment is set: from here the child has
     // threads.
@@ -131,7 +133,7 @@ fn start() -> Result<i32, Stop> {
         .enable_all()
         .build()
         .map_err(|e| failed(format!("atomic: cannot start the script's runtime: {e}")))?;
-    tokio.block_on(run(&checked, request.heap))
+    tokio.block_on(run(&checked, request.heap, proxy))
 }
 
 /// Closes every descriptor this process holds past the standard three but
@@ -261,12 +263,52 @@ pub(crate) fn undeclared<'a>(
         let declared = name
             .to_str()
             .is_some_and(|name| checked.env.iter().any(|declared| declared == name));
-        let keep = declared && name != HOME;
+        // A script that declares hosts reaches them through the proxy its
+        // sandbox names in these, which no declaration can name: the
+        // runtime's fetch reads them; the script cannot.
+        let proxy = !checked.network.is_empty()
+            && name
+                .to_str()
+                .is_some_and(|name| PROXY_VARIABLES.contains(&name));
+        let keep = (declared || proxy) && name != HOME;
         if !keep {
             dropped.push(name.to_os_string());
         }
     }
     dropped
+}
+
+/// The variables Deno's `fetch` finds a proxy in. `NO_PROXY` is not among
+/// them: inside the sandbox there is no route but the proxy.
+pub(crate) const PROXY_VARIABLES: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+/// The proxy `fetch` may connect to: the one address every `http://` proxy
+/// variable this process holds names, for a script that declares hosts.
+/// `None` where it declares none, where no variable names an `http://`
+/// proxy, or where they name more than one; then `fetch` has no proxy it
+/// may reach. A `socks5://` value is kept for `fetch`, which refuses SOCKS.
+pub(crate) fn runtime_proxy(
+    checked: &Checked,
+    get: impl Fn(&str) -> Option<String>,
+) -> Option<std::net::SocketAddr> {
+    if checked.network.is_empty() {
+        return None;
+    }
+    let mut named = PROXY_VARIABLES.iter().filter_map(|name| {
+        let value = get(name)?;
+        let address = value.strip_prefix("http://")?;
+        let address = address.strip_suffix('/').unwrap_or(address);
+        Some(address.parse::<std::net::SocketAddr>().ok())
+    });
+    let first = named.next()??;
+    named.all(|other| other == Some(first)).then_some(first)
 }
 
 /// Ends this process once it has used `cpu_seconds` of CPU time, counted
@@ -924,7 +966,11 @@ fn chain(error: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
-async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
+async fn run(
+    checked: &Checked,
+    heap: usize,
+    proxy: Option<std::net::SocketAddr>,
+) -> Result<i32, Stop> {
     let failed =
         |what: &str, e: &dyn std::fmt::Display| Stop::Failed(format!("atomic: {what}: {e:#}"));
     let wf = workspace_factory(checked);
@@ -985,6 +1031,7 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
     permissions.set_resolved_net_policy(deno_runtime::deno_permissions::ResolvedNetPolicy {
         guarded,
         granted: super::granted_addresses(&checked.network),
+        proxy,
     });
     let node_services = NodeExtInitServices {
         node_require_loader: Rc::new(RequireLoader {

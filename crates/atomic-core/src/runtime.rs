@@ -2229,11 +2229,26 @@ pub async fn run_exec_opened_with_context_and_cargo(
             .map(str::to_owned)
             .collect()
     };
-    let mut command = strings(&atom.frontmatter["exec"]["command"]).into_iter();
-    let program = command
-        .next()
-        .ok_or_else(|| AtomError::Runtime(format!("{} has no exec.command", atom.name)))?;
-    let args: Vec<String> = command.collect();
+    // A script runs on the embedded Deno runtime, which atomic starts with
+    // the command line its declaration builds; a command runs as written.
+    let script = match atom.frontmatter["exec"].get("script") {
+        Some(script) => Some(
+            crate::atom::script_path(script)
+                .map_err(|e| AtomError::Runtime(format!("{}: {e}", atom.name)))?
+                .to_owned(),
+        ),
+        None => None,
+    };
+    let (program, args) = match &script {
+        Some(script) => (format!("exec.script {script}"), Vec::new()),
+        None => {
+            let mut command = strings(&atom.frontmatter["exec"]["command"]).into_iter();
+            let program = command
+                .next()
+                .ok_or_else(|| AtomError::Runtime(format!("{} has no exec.command", atom.name)))?;
+            (program, command.collect())
+        }
+    };
     let stdin = serde_json::to_vec(input).map_err(|e| AtomError::Runtime(e.to_string()))?;
     let mut h = Sha256::new();
     for part in std::iter::once(&program).chain(&args) {
@@ -2316,25 +2331,43 @@ pub async fn run_exec_opened_with_context_and_cargo(
         })?;
     let time = limit.time_within(EXEC_TIME_LIMIT);
     let bounded_by = ticket.as_ref().and_then(|t| t.bounded_by.clone());
-    let done = run_command(
-        &workspace,
-        program.clone(),
-        args,
-        stdin,
-        identity.environment(),
-        time,
-        exchange_env,
-        Reach {
-            read_only,
-            writable: extra_writable,
-            network: if cargo.is_some() {
-                Vec::new()
-            } else {
-                declared_network(atom)
-            },
+    let reach = Reach {
+        read_only,
+        writable: extra_writable,
+        network: if cargo.is_some() {
+            Vec::new()
+        } else {
+            declared_network(atom)
         },
-    )
-    .await;
+    };
+    let done = match &script {
+        Some(script) => {
+            run_script(
+                &workspace,
+                atom,
+                script,
+                stdin,
+                identity.environment(),
+                time,
+                exchange_env,
+                reach,
+            )
+            .await
+        }
+        None => {
+            run_command(
+                &workspace,
+                program.clone(),
+                args,
+                stdin,
+                identity.environment(),
+                time,
+                exchange_env,
+                reach,
+            )
+            .await
+        }
+    };
     // Cut off by the minutes cap, not by a command's own limit.
     let capped = time < EXEC_TIME_LIMIT
         && matches!(
@@ -2715,6 +2748,116 @@ async fn run_command(
     .await
     .map_err(|e| CommandError::Join(e.to_string()))?
     .map_err(CommandError::Exec)
+}
+
+/// Run an exec atom's script, `script` as its `exec.script` names it, on
+/// the embedded Deno runtime in `workspace`, only under its backend's OS
+/// sandbox ([`crate::deno::run_confined`]'s terms): the project readable, the
+/// workspace's scratch the one writable place, the hosts `reach` names
+/// reached only through the sandbox's proxy, and atomic's private state out
+/// of reach. The script reads only the variables its atom declares in `env`
+/// and those atomic sets for every exec command: `TMPDIR`, the step's effect
+/// identity (`effect`) and its exchange's directories (`exchange`); `HOME` is
+/// its scratch directory. Where Deno or the sandbox is missing, as on a
+/// platform atomic has no sandbox for, the script does not run.
+#[allow(clippy::too_many_arguments)] // each is one thing the script needs
+async fn run_script(
+    guard: &WorkspaceGuard,
+    atom: &AtomFile,
+    script: &str,
+    stdin: Vec<u8>,
+    effect: [(String, String); 3],
+    time_limit: std::time::Duration,
+    exchange: Vec<(String, String)>,
+    reach: Reach,
+) -> Result<atomic_exec::Completed, CommandError> {
+    #[cfg(unix)]
+    {
+        let refuse = |message: String| {
+            CommandError::Exec(atomic_exec::ExecError::Start {
+                program: format!("exec.script {script}"),
+                message,
+            })
+        };
+        let workspace = guard.workspace();
+        let scratch = workspace.require_scratch()?.clone();
+        let project = workspace.require_root()?.clone();
+        let dir = atom
+            .program
+            .file
+            .parent()
+            .ok_or_else(|| refuse("the atom's file has no directory".into()))?;
+        let entry = std::fs::canonicalize(dir.join(script))
+            .map_err(|e| refuse(format!("cannot find the script: {e}")))?;
+        let entry = entry
+            .strip_prefix(&atom.program.root)
+            .map_err(|_| {
+                refuse(format!(
+                    "the script {} is outside the project {}",
+                    entry.display(),
+                    atom.program.root.display()
+                ))
+            })?
+            .to_owned();
+        let home = crate::state::base_dir().map_err(|e| refuse(e.to_string()))?;
+        // Deno's permissions refuse the atomic home's private state, which
+        // the sandbox denies too; npm packages load only from its cache.
+        let state = home.join("private");
+        let packages = home.join("deno").join("npm");
+        for dir in [&state, &packages] {
+            crate::state::private_dir(dir).map_err(|e| refuse(e.to_string()))?;
+        }
+        // What its atom declares, and not the build caches' variables a
+        // command's workspace gives it: a script installs nothing.
+        let mut values: Vec<(String, String)> = declared_env(atom)
+            .into_iter()
+            .filter(|(k, _)| {
+                k != "HOME"
+                    && k != "TMPDIR"
+                    && !EFFECT_VARIABLES.contains(&k.as_str())
+                    && !EXCHANGE_VARIABLES.contains(&k.as_str())
+            })
+            .collect();
+        values.push(("TMPDIR".into(), scratch.display().to_string()));
+        values.extend(effect);
+        values.extend(exchange);
+        // The inputs it is given are inside scratch, which Deno lets it
+        // read; the sandbox holds them read-only.
+        let declaration = crate::deno::Declaration {
+            project,
+            scratch,
+            state,
+            packages,
+            entry,
+            network: reach.network,
+            env: values.iter().map(|(name, _)| name.clone()).collect(),
+            ..crate::deno::Declaration::default()
+        };
+        let mut request =
+            crate::deno::confined(&declaration, &values, &stdin, time_limit, &workspace.denied)
+                .map_err(refuse)?;
+        request.output_limit = EXEC_OUTPUT_LIMIT;
+        // Inside scratch, the inputs it is given, which it only reads.
+        request.read_only = reach.read_only;
+        let held = guard.hold();
+        tokio::task::spawn_blocking(move || {
+            let done = held.backend.run_confined(&request);
+            drop(held);
+            done
+        })
+        .await
+        .map_err(|e| CommandError::Join(e.to_string()))?
+        .map_err(CommandError::Exec)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (guard, atom, stdin, effect, time_limit, exchange, reach);
+        Err(CommandError::Exec(atomic_exec::ExecError::Unconfinable {
+            message: format!(
+                "exec.script {script} runs on atomic's embedded Deno runtime, which this platform does not have"
+            ),
+        }))
+    }
 }
 
 /// Why [`run_command`] has no result.
