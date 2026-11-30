@@ -19,9 +19,11 @@
 //! [`scrub`], the first thing atomic's `main` does there, moves the
 //! environment out: each of the environment's strings that lies in the area
 //! is copied to memory of atomic's own, the environment's table is pointed
-//! at the copy, and the area from its last argument to the first of the
-//! strings the kernel adds after the environment (`apple[0]`) is zeroed, so
-//! a string removed or replaced before `main` goes too. Then atomic reads its
+//! at the copy, and the area from its last argument is zeroed: up to the
+//! first of the strings the kernel adds after the environment (the `apple`
+//! vector's) where one of them is found there, so that a string removed or
+//! replaced before `main` goes too, and otherwise to the end of the last of
+//! the environment's strings. Then atomic reads its
 //! own area back through the same `sysctl`, and refuses to go on unless that
 //! span reads as zeros, nothing outside it changed, and no variable of its
 //! environment is left anywhere after its arguments. The process keeps its
@@ -161,23 +163,27 @@ fn ended(s: &[u8]) -> Vec<u8> {
 
 /// What to move and zero, from the area as `KERN_PROCARGS2` gave it
 /// (`area`, after its argument count `argc`), the first argument's address
-/// and bytes as the process holds them (`argv0`), the address of the first
-/// string the kernel adds after the environment (`apple0`, `apple[0]`), and
-/// each string of the environment's table with its address (`entries`, in
-/// table order).
+/// and bytes as the process holds them (`argv0`), the addresses in the
+/// `apple` vector the kernel laid out after the environment's (`apple`),
+/// and each string of the environment's table with its address (`entries`,
+/// in table order).
 ///
 /// The first argument places the area in memory: it must be where the area
-/// holds it. `apple[0]` must be the start of a string after the arguments.
-/// A string whose address is outside the area is memory the process
-/// allocated and no other process can read through the `sysctl`, and is left
-/// as it is. A string inside the area must be one of its strings between the
-/// arguments and `apple[0]`, with the same bytes: anything else refuses,
-/// since what to zero is then unknown. One of [`KEPT`] stays where it is.
+/// holds it. A string whose address is outside the area is memory the
+/// process allocated and no other process can read through the `sysctl`,
+/// and is left as it is. A string inside the area must be one of its
+/// strings after the arguments, with the same bytes. The span to zero ends
+/// at the first `apple` string past the last of those (`apple[0]` itself is
+/// the executable's path, at the area's start, in xnu's layout), or, with
+/// none there, at the end of the last of them. An `apple` string between
+/// the arguments and the end of the environment's strings, or one that does
+/// not start a string, refuses, since what to zero is then unknown. One of
+/// [`KEPT`] stays where it is.
 fn plan(
     area: &[u8],
     argc: usize,
     argv0: (usize, &[u8]),
-    apple0: usize,
+    apple: &[usize],
     entries: &[(usize, Vec<u8>)],
 ) -> Result<Plan, String> {
     let (first, after) = arguments(area, argc)?;
@@ -190,30 +196,53 @@ fn plan(
         .0
         .checked_sub(first)
         .ok_or_else(|| "atomic's argument area would start below address zero".to_owned())?;
-    let end = apple0.wrapping_sub(base);
-    let elsewhere = apple0 < base || end < after || end >= area.len() || area[end - 1] != 0;
-    if elsewhere {
-        return Err(
-            "the strings the kernel adds after atomic's environment are not where its \
-             argument area holds them"
-                .to_owned(),
-        );
+    let in_area = |address: usize| address.checked_sub(base).filter(|&o| o < area.len());
+    let refuse = |bytes: &[u8]| {
+        Err(format!(
+            "the variable {} lies in atomic's argument area but not among its environment's strings",
+            name(bytes)
+        ))
+    };
+    // The end of the environment's strings in the area, each of which must
+    // be one of its strings after the arguments.
+    let mut env_end = after;
+    for (address, bytes) in entries {
+        let Some(offset) = in_area(*address) else {
+            continue;
+        };
+        let foreign =
+            offset < after || area.get(offset..offset + bytes.len() + 1) != Some(&ended(bytes)[..]);
+        if foreign {
+            return refuse(bytes);
+        }
+        env_end = env_end.max(offset + bytes.len() + 1);
     }
+    let mut first_apple: Option<usize> = None;
+    for offset in apple.iter().filter_map(|a| in_area(*a)) {
+        // Before the arguments' end, as the executable's path is: not in the
+        // span either way.
+        if offset < after {
+            continue;
+        }
+        let elsewhere = offset < env_end || area[offset - 1] != 0;
+        if elsewhere {
+            return Err(
+                "the strings the kernel adds after atomic's environment are not where its \
+                 argument area holds them"
+                    .to_owned(),
+            );
+        }
+        first_apple = Some(first_apple.map_or(offset, |f| f.min(offset)));
+    }
+    let end = first_apple.unwrap_or(env_end);
+    // Every string of the environment in the area ends by `env_end`, at or
+    // before `end`.
     let mut moved = Vec::new();
     let mut held = Vec::new();
     for (place, (address, bytes)) in entries.iter().enumerate() {
-        let Some(offset) = address.checked_sub(base).filter(|&o| o < area.len()) else {
+        let Some(offset) = in_area(*address) else {
             continue;
         };
-        let foreign = offset < after
-            || offset + bytes.len() + 1 > end
-            || area.get(offset..offset + bytes.len() + 1) != Some(&ended(bytes)[..]);
-        if foreign {
-            return Err(format!(
-                "the variable {} lies in atomic's argument area but not among its environment's strings",
-                name(bytes)
-            ));
-        }
         if kept(bytes) {
             held.push(offset..offset + bytes.len() + 1);
             continue;
@@ -408,19 +437,20 @@ unsafe fn table() -> Vec<(*mut *mut libc::c_char, Vec<u8>)> {
     found
 }
 
-/// The address of `apple[0]`, the first of the strings the kernel adds after
-/// the environment, from the vectors it laid out on the stack: `argv`, its
-/// NULL, the environment's vector as the kernel made it, its NULL, then
-/// `apple`. The environment's vector may since have had entries removed in
-/// place, each leaving one more NULL before `apple`; at most `bound` NULLs
-/// are passed over, and `None` is what is not found within them.
+/// The addresses in the `apple` vector, from the vectors the kernel laid out
+/// on the stack: `argv`, its NULL, the environment's vector as the kernel
+/// made it, its NULL, then `apple` and its NULL. The environment's vector
+/// may since have had entries removed in place, each leaving one more NULL
+/// before `apple`: at most `bound` NULLs are passed over, and at most
+/// `bound` addresses taken; none found within them is an empty list.
 ///
 /// # Safety
 ///
 /// `argv` is the vector the kernel gave the process, `argc` long.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-unsafe fn apple0(argv: *mut *mut libc::c_char, argc: usize, bound: usize) -> Option<usize> {
+unsafe fn apple(argv: *mut *mut libc::c_char, argc: usize, bound: usize) -> Vec<usize> {
+    let mut found = Vec::new();
     // SAFETY: the kernel's vectors follow `argv` on the stack, each ended by
     // a NULL, `apple` last and never empty.
     unsafe {
@@ -428,14 +458,17 @@ unsafe fn apple0(argv: *mut *mut libc::c_char, argc: usize, bound: usize) -> Opt
         while !(*slot).is_null() {
             slot = slot.add(1);
         }
-        for _ in 0..bound {
-            if !(*slot).is_null() {
-                return Some(*slot as usize);
-            }
+        let mut nulls = 0;
+        while (*slot).is_null() && nulls < bound {
+            slot = slot.add(1);
+            nulls += 1;
+        }
+        while !(*slot).is_null() && found.len() < bound {
+            found.push(*slot as usize);
             slot = slot.add(1);
         }
     }
-    None
+    found
 }
 
 /// Move the environment this process was started with out of its argument
@@ -475,15 +508,13 @@ pub unsafe fn scrub() -> Result<(), String> {
     let slots = unsafe { table() };
     // SAFETY: argv is the kernel's, argc long; as many NULLs as there were
     // variables, and some, are enough for every entry removed in place.
-    let apple = unsafe { apple0(argv, argc, slots.len() + 64) }.ok_or_else(|| {
-        "the strings the kernel adds after atomic's environment cannot be found".to_owned()
-    })?;
+    let apple = unsafe { apple(argv, argc, slots.len() + 64) };
     let entries: Vec<(usize, Vec<u8>)> = slots
         .iter()
         // SAFETY: each slot holds the string it was read with.
         .map(|(slot, bytes)| (unsafe { **slot } as usize, bytes.clone()))
         .collect();
-    let plan = plan(area, argc, (argv0 as usize, &argv0_bytes), apple, &entries)?;
+    let plan = plan(area, argc, (argv0 as usize, &argv0_bytes), &apple, &entries)?;
     for &place in &plan.moved {
         let slot = slots[place].0;
         // SAFETY: the slot points at a NUL-terminated string; strdup copies
@@ -504,9 +535,10 @@ pub unsafe fn scrub() -> Result<(), String> {
         // SAFETY: the part lies inside the argument area, the top of this
         // process's main stack, which is mapped and writable, and nothing
         // points into it any more: every environment string there was
-        // moved, the arguments end where the span starts, the strings the
-        // kernel adds begin where it ends, and the strings of `KEPT`, which
-        // stay pointed at, are left out of it.
+        // moved, the arguments end where the span starts, it ends at or
+        // before the first of the strings the kernel adds after the
+        // environment, and the strings of `KEPT`, which stay pointed at, are
+        // left out of it.
         if unsafe { libc::memset_s(start, len, 0, len) } != 0 {
             return Err("zero atomic's environment in its argument area".to_owned());
         }
@@ -534,12 +566,18 @@ mod tests {
     /// The strings the kernel adds after the environment.
     const APPLE: &[u8] = b"executable_path=/usr/local/bin/atomic\0ptr_munge=\0\0\0";
 
-    /// An area as the kernel lays it out: the executable's path and its
-    /// padding, the arguments, the environment, then the strings the kernel
-    /// adds; with the first argument's offset, `apple[0]`'s address, and
-    /// each environment string's address.
-    fn laid_out(env: &[&str]) -> (Vec<u8>, usize, usize, Entries) {
-        let mut area = b"/usr/local/bin/atomic\0\0\0\0".to_vec();
+    /// An area as xnu's `exec_copyout_strings` lays it out and
+    /// `KERN_PROCARGS2` gives it after the argument count: the executable's
+    /// path, NULs to a pointer's alignment, the arguments, the environment,
+    /// then the strings the kernel adds; with the first argument's offset,
+    /// the `apple` vector's addresses (`apple[0]` the executable's path, as
+    /// xnu has it, the rest those strings) and each environment string's
+    /// address.
+    fn laid_out(env: &[&str]) -> (Vec<u8>, usize, Vec<usize>, Entries) {
+        let mut area = b"/usr/local/bin/atomic\0".to_vec();
+        while !area.len().is_multiple_of(8) {
+            area.push(0);
+        }
         let argv0 = area.len();
         area.extend_from_slice(b"atomic\0run\0look\0");
         let mut entries = Vec::new();
@@ -548,8 +586,13 @@ mod tests {
             area.extend_from_slice(e.as_bytes());
             area.push(0);
         }
-        let apple = BASE + area.len();
-        area.extend_from_slice(APPLE);
+        let mut apple = vec![BASE];
+        for s in APPLE.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            apple.push(BASE + area.len());
+            area.extend_from_slice(s);
+            area.push(0);
+        }
+        area.extend_from_slice(b"\0\0");
         (area, argv0, apple, entries)
     }
 
@@ -579,19 +622,22 @@ mod tests {
     fn the_plan_zeroes_from_the_last_argument_to_the_kernels_own_strings() {
         let env = ["HOME=/Users/me", "OPENAI_API_KEY=sk-canary"];
         let (area, argv0, apple, entries) = laid_out(&env);
-        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries).expect("a plan");
+        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries).expect("a plan");
         let after = argv0 + b"atomic\0run\0look\0".len();
         assert_eq!(
             plan,
             Plan {
                 base: BASE,
-                span: after..apple - BASE,
+                span: after..apple[1] - BASE,
                 kept: Vec::new(),
                 moved: vec![0, 1],
             }
         );
         // What the kernel adds after the environment is left.
-        assert_eq!(&area[plan.span.end..], APPLE);
+        assert_eq!(
+            &area[plan.span.end..],
+            b"executable_path=/usr/local/bin/atomic\0ptr_munge=\0\0\0"
+        );
         verify(
             &answer(&area),
             &scrubbed(&area, &plan),
@@ -614,7 +660,7 @@ mod tests {
         // last with a copy on the heap: the table no longer names either.
         entries.remove(0);
         entries[1] = (0x10_0000, b"SECRET=rotated".to_vec());
-        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries).expect("a plan");
+        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries).expect("a plan");
         assert_eq!(plan.moved, vec![0]);
         let after = scrubbed(&area, &plan);
         assert!(
@@ -644,7 +690,7 @@ mod tests {
             "TZX=not-kept",
         ];
         let (area, argv0, apple, entries) = laid_out(&env);
-        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries).expect("a plan");
+        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries).expect("a plan");
         let at = |i: usize| entries[i].0 - BASE;
         assert_eq!(plan.moved, vec![0, 2, 4]);
         assert_eq!(
@@ -720,7 +766,7 @@ mod tests {
         let (area, argv0, apple, mut entries) = laid_out(&["HOME=/Users/me"]);
         // setenv before main put this one on the heap.
         entries.insert(0, (0x10_0000, b"TERM=xterm".to_vec()));
-        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries).expect("a plan");
+        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries).expect("a plan");
         assert_eq!(plan.moved, vec![1]);
     }
 
@@ -735,7 +781,7 @@ mod tests {
         // Its address is in the area, a byte off its string.
         entries[1].0 += 1;
         assert_eq!(
-            plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries),
+            plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries),
             refused("KEY")
         );
         // One among the arguments.
@@ -743,37 +789,41 @@ mod tests {
         entries[0].0 = BASE + argv0 + b"atomic\0".len();
         entries[0].1 = b"run".to_vec();
         assert_eq!(
-            plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries),
+            plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries),
             refused("(one with no name)")
         );
-        // One among the strings the kernel adds.
+        // One among the strings the kernel adds: they then lie among the
+        // environment's.
         let (area, argv0, apple, mut entries) = laid_out(&["HOME=/Users/me"]);
-        entries[0] = (apple, b"executable_path=/usr/local/bin/atomic".to_vec());
+        entries[0] = (apple[1], b"executable_path=/usr/local/bin/atomic".to_vec());
         assert_eq!(
-            plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries),
-            refused("executable_path")
+            plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries),
+            Err(
+                "the strings the kernel adds after atomic's environment are not where its \
+                 argument area holds them"
+                    .to_owned()
+            )
         );
     }
 
     #[test]
-    fn the_kernels_strings_elsewhere_than_after_the_environment_refuse() {
-        let (area, argv0, apple, entries) = laid_out(&["HOME=/Users/me"]);
+    fn the_kernels_strings_among_the_environments_refuse() {
+        let (area, argv0, apple, entries) = laid_out(&["HOME=/Users/me", "KEY=sk-canary"]);
         let elsewhere = Err(
             "the strings the kernel adds after atomic's environment are not where its argument \
              area holds them"
                 .to_owned(),
         );
         for at in [
-            // Inside a string.
-            apple + 1,
-            // Among the arguments.
-            BASE + argv0 + 1,
-            // Past the area, and below it.
-            BASE + area.len(),
-            0,
+            // Inside one of them, not at a string's start.
+            apple[1] + 1,
+            // At one of the environment's strings.
+            entries[1].0,
         ] {
+            let mut moved = apple.clone();
+            moved.push(at);
             assert_eq!(
-                plan(&area, 3, (BASE + argv0, b"atomic"), at, &entries),
+                plan(&area, 3, (BASE + argv0, b"atomic"), &moved, &entries),
                 elsewhere,
                 "{at:#x}"
             );
@@ -781,21 +831,55 @@ mod tests {
     }
 
     #[test]
+    fn with_none_of_the_kernels_strings_found_after_it_the_span_ends_with_the_environment() {
+        let env = ["HOME=/Users/me", "KEY=sk-canary"];
+        let (area, argv0, apple, entries) = laid_out(&env);
+        let env_end = entries[1].0 - BASE + env[1].len() + 1;
+        for found in [
+            Vec::new(),
+            // The executable's path alone, before the arguments.
+            vec![apple[0]],
+            // Outside the area, above and below.
+            vec![BASE + area.len(), 1],
+        ] {
+            let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &found, &entries)
+                .unwrap_or_else(|e| panic!("{found:x?}: {e}"));
+            assert_eq!(plan.span.end, env_end, "{found:x?}");
+        }
+    }
+
+    #[test]
+    fn a_string_removed_after_the_last_variable_goes_once_the_kernels_are_found() {
+        let env = ["HOME=/Users/me", "SECRET=sk-canary"];
+        let (area, argv0, apple, mut entries) = laid_out(&env);
+        // The last variable was removed before main, and is not in the table.
+        entries.pop();
+        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries).expect("a plan");
+        assert_eq!(plan.span.end, apple[1] - BASE);
+        let after = scrubbed(&area, &plan);
+        assert!(
+            !after.windows(b"sk-canary".len()).any(|w| w == b"sk-canary"),
+            "{:?}",
+            String::from_utf8_lossy(&after)
+        );
+    }
+
+    #[test]
     fn a_first_argument_elsewhere_than_the_area_refuses() {
         let (area, argv0, apple, entries) = laid_out(&["HOME=/Users/me"]);
         for (argc, bytes) in [(3, &b"atomik"[..]), (3, &b"atom"[..]), (0, &b"atomic"[..])] {
             assert_eq!(
-                plan(&area, argc, (BASE + argv0, bytes), apple, &entries),
+                plan(&area, argc, (BASE + argv0, bytes), &apple, &entries),
                 Err("atomic's first argument is not where its argument area holds it".to_owned()),
                 "{argc} {bytes:?}"
             );
         }
         assert_eq!(
-            plan(&area, 3, (argv0 - 1, b"atomic"), apple, &entries),
+            plan(&area, 3, (argv0 - 1, b"atomic"), &apple, &entries),
             Err("atomic's argument area would start below address zero".to_owned())
         );
         assert_eq!(
-            plan(&area, 9, (BASE + argv0, b"atomic"), apple, &entries),
+            plan(&area, 9, (BASE + argv0, b"atomic"), &apple, &entries),
             Err("an argument runs past the end of the argument area".to_owned())
         );
     }
@@ -804,7 +888,7 @@ mod tests {
     fn an_area_that_still_holds_a_zeroed_byte_refuses() {
         let env = ["HOME=/Users/me", "OPENAI_API_KEY=sk-canary"];
         let (area, argv0, apple, entries) = laid_out(&env);
-        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries).expect("a plan");
+        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries).expect("a plan");
         // Zeroed all but the first byte of the key's name: what is left is
         // none of the variables whole, and still the key.
         let mut left = scrubbed(&area, &plan);
@@ -825,10 +909,10 @@ mod tests {
     fn an_area_changed_outside_what_was_zeroed_refuses() {
         let env = ["TZ=UTC", "OPENAI_API_KEY=sk-canary"];
         let (area, argv0, apple, entries) = laid_out(&env);
-        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries).expect("a plan");
+        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries).expect("a plan");
         let changed = Err("atomic's argument area changed outside what it zeroed".to_owned());
         // An argument, a string the kernel adds, and a kept variable.
-        for at in [argv0 + 1, apple - BASE + 1, entries[0].0 - BASE + 3] {
+        for at in [argv0 + 1, apple[1] - BASE + 1, entries[0].0 - BASE + 3] {
             let mut moved = scrubbed(&area, &plan);
             moved[4 + at] ^= 0x20;
             assert_eq!(
@@ -849,7 +933,7 @@ mod tests {
     fn a_variable_left_whole_after_the_arguments_refuses() {
         let env = ["HOME=/Users/me", "OPENAI_API_KEY=sk-canary"];
         let (area, argv0, apple, entries) = laid_out(&env);
-        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries).expect("a plan");
+        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries).expect("a plan");
         // The key again among the kernel's own strings, in both answers.
         let mut with_key = area.clone();
         let at = plan.span.end + b"executable_path=/usr/local/bin/atomic\0".len();
@@ -870,7 +954,7 @@ mod tests {
     fn an_area_whose_arguments_moved_or_shrank_refuses() {
         let env = ["HOME=/Users/me"];
         let (area, argv0, apple, entries) = laid_out(&env);
-        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), apple, &entries).expect("a plan");
+        let plan = plan(&area, 3, (BASE + argv0, b"atomic"), &apple, &entries).expect("a plan");
         let before = answer(&area);
         let mut fewer = scrubbed(&area, &plan);
         fewer[..4].copy_from_slice(&2i32.to_ne_bytes());
