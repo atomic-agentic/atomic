@@ -187,19 +187,46 @@ impl Resolver for ProjectResolver {
 #[derive(Debug)]
 pub(crate) struct Downloads {
     client: reqwest::Client,
+    /// The registry's origin: every request, and every redirect, must stay
+    /// on it.
+    registry: url::Origin,
+}
+
+/// The registry a lock or install resolves from: the one the request
+/// names, else the public npm registry.
+pub(crate) fn registry_url(registry: Option<&str>) -> Result<Url, String> {
+    let text = registry.unwrap_or("https://registry.npmjs.org/");
+    Url::parse(text).map_err(|e| format!("atomic: the registry {text} is not a URL: {e}"))
 }
 
 /// The most one packument or tarball may hold, in bytes.
 const DOWNLOAD_LIMIT: usize = 256 * 1024 * 1024;
 
 impl Downloads {
-    fn new() -> Result<Self, String> {
+    fn new(registry: &Url) -> Result<Self, String> {
+        let origin = registry.origin();
+        let allowed = origin.clone();
+        // A redirect may move within the registry, never off it.
+        let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if attempt.url().origin() == allowed {
+                attempt.follow()
+            } else {
+                let to = attempt.url().to_string();
+                attempt.error(format!("a redirect to {to}, off the registry"))
+            }
+        });
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             .timeout(std::time::Duration::from_secs(300))
+            .redirect(redirects)
             .build()
             .map_err(|e| format!("atomic: cannot start the registry client: {e}"))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            registry: origin,
+        })
     }
 }
 
@@ -216,6 +243,17 @@ impl deno_npm_cache::NpmCacheHttpClient for Downloads {
             status_code,
             error: JsErrorBox::generic(message),
         };
+        // A packument's tarball URL, or a lockfile's, names any host it
+        // likes: only the registry's is fetched from.
+        if url.origin() != self.registry {
+            return Err(failed(
+                None,
+                format!(
+                    "atomic: {url} is not on the registry {}, so it is not fetched",
+                    self.registry.ascii_serialization()
+                ),
+            ));
+        }
         let mut request = self.client.get(url.clone());
         if let Some(auth) = maybe_auth {
             request = request.header(reqwest::header::AUTHORIZATION, auth);
@@ -226,7 +264,7 @@ impl deno_npm_cache::NpmCacheHttpClient for Downloads {
         let mut response = request
             .send()
             .await
-            .map_err(|e| failed(None, format!("atomic: cannot fetch {url}: {e}")))?;
+            .map_err(|e| failed(None, format!("atomic: cannot fetch {url}: {}", chain(&e))))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(deno_npm_cache::NpmCacheHttpClientResponse::NotFound);
@@ -376,7 +414,7 @@ async fn lock(checked: &CheckedLock) -> Result<Locked, String> {
         .map_err(|e| format!("atomic: cannot lock the scripts' imports: {e}"))?;
     let reqs = npm_requirements(&graph, checked.allow_packages.as_deref())?;
 
-    let (rf, inf) = installer(checked, Arc::new(Downloads::new()?))?;
+    let (rf, inf) = installer(checked, Arc::new(Downloads::new(&registry_url(checked.registry.as_deref())?)?))?;
     let failed = |what: &str, e: &dyn std::fmt::Display| format!("atomic: {what}: {e:#}");
     // The lockfile as it is: what it pins stays pinned.
     inf.initialize_npm_resolution_if_managed()
@@ -397,6 +435,81 @@ async fn lock(checked: &CheckedLock) -> Result<Locked, String> {
         .registry_info_provider()
         .map_err(|e| failed("cannot read the registry", &e))?;
     let snapshot = rf.npm_resolution().snapshot();
+    check_pins(&snapshot, checked.allow_packages.as_deref())?;
+    let locked = check_ages(registry, &snapshot, checked.newest).await?;
+    // Only now into the package cache, as the lockfile pins them.
+    installer
+        .cache_packages(deno_npm_installer::PackageCaching::All)
+        .await
+        .map_err(|e| format!("atomic: cannot fill the package cache: {}", chain(&e)))?;
+    let lockfile = inf
+        .maybe_lockfile()
+        .await
+        .map_err(|e| failed("cannot read the lockfile", &e))?
+        .ok_or_else(|| "atomic: no lockfile was opened".to_owned())?;
+    lockfile
+        .write_if_changed()
+        .map_err(|e| format!("atomic: cannot write the lockfile: {}", chain(&e)))?;
+    Ok(Locked {
+        lockfile: checked.lockfile.clone(),
+        packages: locked,
+    })
+}
+
+/// Refuses a resolution, the lockfile's pins included, that holds a
+/// top-level requirement `allow` does not cover (a pin added by hand, or
+/// left from before the list), or a package with no `sha512` integrity to
+/// check its tarball against: the vendored cache accepts a weaker one, or
+/// none.
+pub(crate) fn check_pins(
+    snapshot: &deno_npm::resolution::NpmResolutionSnapshot,
+    allow: Option<&[String]>,
+) -> Result<(), String> {
+    if let Some(allow) = allow {
+        let mut names: Vec<&str> = snapshot
+            .package_reqs()
+            .keys()
+            .map(|req| req.name.as_str())
+            .collect();
+        names.sort_unstable();
+        for name in names {
+            if !allow
+                .iter()
+                .any(|pattern| crate::project::package_allowed(pattern, name))
+            {
+                return Err(format!(
+                    "atomic: the lockfile pins npm:{name}, which the manifest's runtime.deno.allow_packages does not allow"
+                ));
+            }
+        }
+    }
+    for package in snapshot.all_packages_for_every_system() {
+        let sha512 = package.dist.as_ref().is_some_and(|dist| {
+            matches!(
+                dist.integrity(),
+                deno_npm::registry::NpmPackageVersionDistInfoIntegrity::Integrity {
+                    algorithm: "sha512",
+                    ..
+                }
+            )
+        });
+        if !sha512 {
+            return Err(format!(
+                "atomic: npm:{}@{} has no sha512 integrity to check its tarball against",
+                package.id.nv.name, package.id.nv.version
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Every package `snapshot` holds, as `name@version`, sorted, once each
+/// has been seen in `registry` published before `newest` ([`check_age`]).
+pub(crate) async fn check_ages<C: deno_npm_cache::NpmCacheHttpClient>(
+    registry: &deno_npm_cache::RegistryInfoProvider<C, Sys>,
+    snapshot: &deno_npm::resolution::NpmResolutionSnapshot,
+    newest: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<String>, String> {
     let mut locked: Vec<String> = Vec::new();
     for package in snapshot.all_packages_for_every_system() {
         let nv = &package.id.nv;
@@ -415,29 +528,13 @@ async fn lock(checked: &CheckedLock) -> Result<Locked, String> {
             &nv.name,
             &nv.version.to_string(),
             info.time.get(&nv.version),
-            checked.newest,
+            newest,
         )?;
         locked.push(format!("{}@{}", nv.name, nv.version));
     }
     locked.sort();
     locked.dedup();
-    // Only now into the package cache, as the lockfile pins them.
-    installer
-        .cache_packages(deno_npm_installer::PackageCaching::All)
-        .await
-        .map_err(|e| format!("atomic: cannot fill the package cache: {}", chain(&e)))?;
-    let lockfile = inf
-        .maybe_lockfile()
-        .await
-        .map_err(|e| failed("cannot read the lockfile", &e))?
-        .ok_or_else(|| "atomic: no lockfile was opened".to_owned())?;
-    lockfile
-        .write_if_changed()
-        .map_err(|e| format!("atomic: cannot write the lockfile: {}", chain(&e)))?;
-    Ok(Locked {
-        lockfile: checked.lockfile.clone(),
-        packages: locked,
-    })
+    Ok(locked)
 }
 
 /// The registry client an install from an archive uses: each tarball URL
@@ -684,7 +781,7 @@ async fn install(
             .map_err(|e| format!("atomic: cannot fill the package cache: {}", chain(&e)))?;
         installed(&rf)
     } else {
-        let (rf, inf) = installer(checked, Arc::new(Downloads::new()?))?;
+        let (rf, inf) = installer(checked, Arc::new(Downloads::new(&registry_url(checked.registry.as_deref())?)?))?;
         inf.initialize_npm_resolution_if_managed()
             .await
             .map_err(|e| failed("cannot read the lockfile", &e))?;

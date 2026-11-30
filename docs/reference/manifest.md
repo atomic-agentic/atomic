@@ -162,8 +162,9 @@ business, and a `require()` of a package's file by its path is held to the
 lockfile but not to the list, since `require()` does not say which module
 asks. When an atom loads, a first check refuses a script whose own file names
 an `npm:` package the list does not cover; the control is the script's
-runtime, which refuses any import of such a package from the project's
-modules when the script runs, however it is written. `minimum_dependency_age`
+runtime, which refuses a lockfile whose top level pins such a package, and
+any import of one from the project's modules when the script runs, however
+it is written. `minimum_dependency_age`
 applies when [`atomic runtimes lock`](cli.md#lock-a-projects-script-packages)
 locks packages: it does not lock a release published less than that long ago,
 nor one the registry gives no publish time for, including one the lockfile

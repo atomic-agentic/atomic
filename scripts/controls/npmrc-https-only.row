@@ -1,0 +1,1 @@
+npmrc-https-only|crates/atomic-core/src/deno.rs|        "http" => loopback,|        "http" => true, // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::the_project_registry_is_read_from_its_npmrc

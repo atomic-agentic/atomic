@@ -450,12 +450,16 @@ fn the_project_registry_is_read_from_its_npmrc() {
             "atomic reads only `registry` from .npmrc, not `//registry.npmjs.org/:_authToken`",
         ),
         (
+            "registry=http://npm.example.com/",
+            "is not an https URL (or http to this machine) with a host and no credentials",
+        ),
+        (
             "registry=file:///tmp/x",
-            "is not an http or https URL with a host and no credentials",
+            "is not an https URL (or http to this machine) with a host and no credentials",
         ),
         (
             "registry=https://user:pass@npm.acme.test/",
-            "is not an http or https URL with a host and no credentials",
+            "is not an https URL (or http to this machine) with a host and no credentials",
         ),
         ("always-auth", "not a `key=value` setting"),
     ] {
@@ -480,6 +484,87 @@ fn the_project_registry_is_read_from_its_npmrc() {
     let error = project_registry(&dir).expect_err("a link loop refuses");
     assert!(
         error.contains("Too many levels of symbolic links"),
+        "{error}"
+    );
+}
+
+// A lockfile pin the manifest's allow_packages does not cover, added by hand
+// or left from before the list, is refused at lock, though no script
+// imports it now.
+#[test]
+fn a_lockfile_pin_outside_allow_packages_is_refused_at_lock() {
+    let registry = aged_registry();
+    let project = Project::new("pin-unallowed");
+    project.write("project/main.ts", "import aged from \"npm:aged@^1\";\n");
+    lock(&project.request(&registry)).expect("locks");
+    project.write("project/main.ts", "console.log(1);\n");
+    let mut request = project.request(&registry);
+    request.allow_packages = Some(vec!["npm:zod".into()]);
+    let error = lock(&request).expect_err("refused");
+    assert_eq!(
+        error,
+        "atomic: the lockfile pins npm:aged, which the manifest's runtime.deno.allow_packages does not allow"
+    );
+}
+
+// A pin with no sha512 integrity, which the vendored cache would accept, is
+// refused at lock.
+#[test]
+fn a_pin_without_a_sha512_integrity_is_refused_at_lock() {
+    let registry = aged_registry();
+    let project = Project::new("pin-sha1");
+    project.write("project/main.ts", "import aged from \"npm:aged@^1\";\n");
+    lock(&project.request(&registry)).expect("locks");
+    let text = project.lockfile().expect("lockfile");
+    let written: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let sha512 = written["npm"]["aged@1.0.0"]["integrity"]
+        .as_str()
+        .expect("integrity")
+        .to_owned();
+    project.write(
+        "project/deno.lock",
+        &text.replace(&sha512, "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk="),
+    );
+    std::fs::remove_dir_all(project.path("packages/npm")).expect("empty the cache");
+    let error = lock(&project.request(&registry)).expect_err("refused");
+    assert_eq!(
+        error,
+        "atomic: npm:aged@1.0.0 has no sha512 integrity to check its tarball against"
+    );
+    assert!(!project.cached(&registry, "aged/1.0.0"));
+}
+
+// Only the registry is fetched from: a packument naming a tarball on
+// another host is refused, and so is a redirect off the registry.
+#[test]
+fn fetches_stay_on_the_registry() {
+    let registry = aged_registry();
+    let project = Project::new("off-registry");
+    project.write("project/main.ts", "import aged from \"npm:aged@^1\";\n");
+    registry.tarball_host("localhost");
+    let error = lock(&project.request(&registry)).expect_err("refused");
+    assert!(
+        error.contains(&format!(
+            "atomic: http://localhost:{}/aged/-/aged-1.0.0.tgz is not on the registry http://127.0.0.1:{}, so it is not fetched",
+            registry.cache_folder(),
+            registry.cache_folder()
+        )),
+        "{error}"
+    );
+    assert!(!project.cached(&registry, "aged/1.0.0"));
+    let project = Project::new("redirected");
+    project.write("project/main.ts", "import aged from \"npm:aged@^1\";\n");
+    let registry = aged_registry();
+    registry.redirect(
+        "/aged",
+        &format!("http://localhost:{}/aged", registry.cache_folder()),
+    );
+    let error = lock(&project.request(&registry)).expect_err("refused");
+    assert!(
+        error.contains(&format!(
+            "a redirect to http://localhost:{}/aged, off the registry",
+            registry.cache_folder()
+        )),
         "{error}"
     );
 }
