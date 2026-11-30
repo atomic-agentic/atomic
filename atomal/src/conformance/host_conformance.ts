@@ -1,6 +1,7 @@
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, equal } from "@std/assert";
 import {
   type AppendEntry,
+  type AskPayload,
   type AskRequest,
   type CommandRequest,
   type EffectDeclarations,
@@ -17,6 +18,7 @@ import {
   type OutcomePayload,
   type ProposalPayload,
   type ProposeRequest,
+  type ProposeResult,
   type SignalPayload,
 } from "../host.ts";
 
@@ -25,6 +27,8 @@ export interface HostUnderTest {
   /** Open another connection to the same store. */
   open(): Promise<Host & Operator>;
   setNow?(ms: number): void;
+  /** Sends received by the factory's `conformance-tool`, in order, across every connection. */
+  deliveries?(): Promise<{ operationId: string; input: Json }[]>;
   /** Close every connection opened through this fixture. */
   close(): Promise<void>;
 }
@@ -43,7 +47,10 @@ type Options = { channels?: Record<string, { from: string[] }> };
 
 export interface HostFactory {
   name: string;
-  /** For effects, register a fake tool named "conformance-tool" that accepts the fixture's JSON. */
+  /**
+   * For effects, register an allowed fake `conformance-tool` that accepts the fixture's JSON.
+   * To test ask approvals for effects, also register and allow `conformance-other-tool`.
+   */
   create(opts: Options): Promise<HostUnderTest>;
   /** A group absent from this set is registered with `ignore`. */
   serves: ReadonlySet<Group>;
@@ -54,6 +61,8 @@ const key: Key = [{ name: journal }, { name: "scope", id: "a/b" }, { name: "step
 const waitMs = 2_000;
 const quietMs = 60;
 const tool = { name: "conformance-tool", binding: { sink: "fixture" } };
+const otherTool = { ...tool, name: "conformance-other-tool" };
+const toolEffects: EffectDeclarations = { [tool.name]: {} };
 const channels = { inbox: { from: ["trigger"] }, other: { from: ["trigger"] } };
 const signalRequest = { journal, key: [...key, { name: "inbox" }], channel: "inbox" };
 
@@ -75,8 +84,9 @@ async function createClaim(
   host: Host & Operator,
   id = journal,
   effects: EffectDeclarations = {},
+  subject?: string,
 ): Promise<number> {
-  await host.createBead({ journal: id, effects });
+  await host.createBead({ journal: id, effects, ...(subject === undefined ? {} : { subject }) });
   return (await held(host, "first", 10_000, id)).epoch;
 }
 
@@ -98,16 +108,98 @@ function assertEntry(entry: JournalEntry, expected: Omit<JournalEntry, "seq">): 
   assertEquals(entry, { ...expected, seq: entry.seq });
 }
 
+function requestKey(name: string, id = journal, scope = key[1]): Key {
+  return [{ name: id }, scope, { name }];
+}
+
+function effectRequest(epoch: number, at = key): ProposeRequest {
+  return { journal: at[0].name, epoch, key: at, tool, input: { value: [false, 1] } };
+}
+
+function gatedRequest(epoch: number, at = key): ProposeRequest {
+  return { ...effectRequest(epoch, at), approval: "always" };
+}
+
+function assertId(id: unknown): asserts id is string {
+  assert(typeof id === "string" && id.length > 0, "Expected a nonempty id");
+}
+
+async function waitForEntry(
+  host: Host,
+  request: Pick<ProposeRequest, "journal" | "key">,
+  kind: HostKind,
+  after = 0,
+): Promise<JournalEntry> {
+  const deadline = performance.now() + waitMs;
+  while (performance.now() < deadline) {
+    const fold = await host.fold({
+      journal: request.journal,
+      after,
+      waitMs: Math.max(0, Math.ceil(deadline - performance.now())),
+    });
+    const entry = fold.entries.find((entry) => entry.kind === kind && equal(entry.key, request.key));
+    if (entry) return entry;
+    after = fold.head;
+  }
+  throw new Error(`Missing ${kind} entry for ${JSON.stringify(request.key)}`);
+}
+
+async function waitForOutcome(
+  host: Host,
+  request: Pick<ProposeRequest, "journal" | "key" | "epoch">,
+  status: OutcomePayload["status"],
+  after = 0,
+) {
+  const entry = await waitForEntry(host, request, "outcome", after);
+  const payload = entry.payload as unknown as OutcomePayload;
+  assertEquals([entry.journal, entry.epoch], [request.journal, request.epoch]);
+  assertEquals(payload.status, status);
+  assertId(payload.outcomeId);
+  return { entry, payload };
+}
+
+function acceptedProposal(result: ProposeResult) {
+  assert(result.status === "new", `Expected a new proposal, got ${result.status}`);
+  assertId(result.operationId);
+  return result;
+}
+
+function effectGate(result: ProposeResult) {
+  const accepted = acceptedProposal(result);
+  const { gateId } = accepted;
+  assertEquals(accepted.stage, "gated");
+  assertId(gateId);
+  return { ...accepted, gateId };
+}
+
+async function refusedEffect(host: Host, request: ProposeRequest) {
+  const result = acceptedProposal(await host.propose(request));
+  assertEquals([result.stage, result.gateId], ["refused", undefined]);
+  const { entry } = await waitForOutcome(host, request, "refused");
+  assertEquals(
+    (await host.fold({ journal: request.journal, after: entry.seq, waitMs: quietMs })).entries,
+    [],
+  );
+  return result;
+}
+
+async function sendEffect(host: Host, request: ProposeRequest) {
+  const result = acceptedProposal(await host.propose(request));
+  await waitForOutcome(host, request, "done");
+  return { operationId: result.operationId, input: request.input };
+}
+
 export function hostConformance(factory: HostFactory): void {
   function test(
-    group: Group,
+    group: Group | [Group, Group],
     behavior: string,
     run: (fixture: HostUnderTest, context: Deno.TestContext) => Promise<void>,
     options: Options = {},
   ): void {
+    const groups = typeof group === "string" ? [group] : group;
     Deno.test({
-      name: `${factory.name}: ${group}: ${behavior}`,
-      ignore: !factory.serves.has(group),
+      name: `${factory.name}: ${groups[0]}: ${behavior}`,
+      ignore: groups.some((group) => !factory.serves.has(group)),
       async fn(context) {
         const fixture = await factory.create(options);
         try {
@@ -116,6 +208,19 @@ export function hostConformance(factory: HostFactory): void {
           await fixture.close();
         }
       },
+    });
+  }
+
+  function deliveryTest(
+    behavior: string,
+    run: (fixture: HostUnderTest, deliveries: NonNullable<HostUnderTest["deliveries"]>) => Promise<void>,
+  ): void {
+    test("effects", behavior, async (fixture, t) => {
+      if (!fixture.deliveries) {
+        await t.step({ name: "requires a delivery observer", ignore: true, fn() {} });
+        return;
+      }
+      await run(fixture, fixture.deliveries.bind(fixture));
     });
   }
 
@@ -656,9 +761,7 @@ export function hostConformance(factory: HostFactory): void {
       assert(repeat.status === "existing");
       assertEquals(repeat.operationId, first.operationId);
 
-      const { entries } = await host.fold({ journal, after: 0, waitMs });
-      const proposal = entries.find((entry) => entry.kind === "proposal");
-      assert(proposal, "The journal must record the proposal");
+      const proposal = await waitForEntry(host, request, "proposal");
       const { inputHash } = proposal.payload as unknown as ProposalPayload;
       assert(typeof inputHash === "string" && inputHash.length > 0);
       assertEntry(proposal, {
@@ -684,27 +787,230 @@ export function hostConformance(factory: HostFactory): void {
     },
   );
 
-  test("effects", "propose records a refused outcome for an undeclared tool", async ({ host }) => {
-    const epoch = await createClaim(host);
-    const result = await host.propose({ journal, epoch, key, tool, input: { value: 1 } });
-    assertEquals(result.status, "new");
-    const deadline = performance.now() + waitMs;
-    let after = 0;
-    let outcome: JournalEntry | undefined;
-    while (!outcome && performance.now() < deadline) {
-      const fold = await host.fold({
+  test("effects", "undeclared and unavailable tools are refused before a gate opens", async ({ host }) => {
+    const missing = { ...tool, name: "unregistered-tool" };
+    const epoch = await createClaim(host, journal, { [missing.name]: {} });
+    await refusedEffect(host, gatedRequest(epoch, requestKey("undeclared")));
+    await refusedEffect(host, { ...gatedRequest(epoch, requestKey("unavailable")), tool: missing });
+  });
+
+  for (const cap of ["max", "perScope"] as const) {
+    deliveryTest(`${cap} refuses the next proposal in the capped ${cap === "max" ? "bead" : "scope"}`, async (
+      { host },
+      deliveries,
+    ) => {
+      const epoch = await createClaim(host, journal, { [tool.name]: { [cap]: 1 } });
+      const first = await sendEffect(host, effectRequest(epoch, requestKey("first")));
+      await refusedEffect(host, gatedRequest(epoch, requestKey("second")));
+
+      if (cap === "perScope") {
+        const elsewhere = requestKey("first", journal, { ...key[1], id: "a%2Fb" });
+        const second = await sendEffect(host, effectRequest(epoch, elsewhere));
+        assertEquals(await deliveries(), [first, second]);
+      } else {
+        assertEquals(await deliveries(), [first]);
+      }
+    });
+  }
+
+  deliveryTest("perSubject refuses across beads with the same subject", async (fixture, deliveries) => {
+    const { host } = fixture;
+    const other = await fixture.open();
+    const effects = { [tool.name]: { perSubject: { max: 1, windowMs: 60_000 } } };
+    const epoch = await createClaim(host, journal, effects, "shared");
+    const same = await createClaim(other, "same-subject", effects, "shared");
+    const different = await createClaim(other, "different-subject", effects, "separate");
+
+    const first = await sendEffect(host, effectRequest(epoch));
+    await refusedEffect(other, gatedRequest(same, requestKey("send", "same-subject")));
+    const second = await sendEffect(other, effectRequest(different, requestKey("send", "different-subject")));
+    assertEquals(await deliveries(), [first, second]);
+  });
+
+  deliveryTest("an allowed effect records one done outcome and a replay never sends again", async (
+    fixture,
+    deliveries,
+  ) => {
+    const { host } = fixture;
+    const other = await fixture.open();
+    const epoch = await createClaim(host, journal, toolEffects);
+    const request = effectRequest(epoch);
+    const { operationId } = acceptedProposal(await host.propose(request));
+    const { entry } = await waitForOutcome(host, request, "done");
+    const delivery = { operationId, input: request.input };
+    assertEquals(await deliveries(), [delivery]);
+
+    const replay = await other.propose(request);
+    assertEquals(replay, { status: "existing", stage: "done", operationId: delivery.operationId });
+    assertEquals((await other.fold({ journal, after: entry.seq, waitMs: quietMs })).entries, []);
+    assertEquals((await other.fold({ journal })).entries.filter(({ kind }) => kind === "outcome"), [entry]);
+    assertEquals(await deliveries(), [delivery]);
+  });
+
+  for (const status of ["done", "declined"] as const) {
+    deliveryTest(`effect approval waits for an answer and applies ${status} only once`, async (
+      fixture,
+      deliveries,
+    ) => {
+      const { host } = fixture;
+      const operator = await fixture.open();
+      const epoch = await createClaim(host, journal, toolEffects);
+      const request = gatedRequest(epoch);
+      const { gateId, operationId } = effectGate(await host.propose(request));
+      const proposal = await waitForEntry(host, request, "proposal");
+      assertEquals((await host.fold({ journal, after: proposal.seq, waitMs: quietMs })).entries, []);
+      assertEquals(await deliveries(), []);
+
+      await operator.answer({ gateId, status, by: "operator" });
+      const { entry } = await waitForOutcome(host, request, status, proposal.seq);
+      const expected = status === "done" ? [{ operationId, input: request.input }] : [];
+      assertEquals(await deliveries(), expected);
+      const ledger = await operator.ledger(journal);
+      await assertRejects(
+        () => operator.answer({ gateId, status: status === "done" ? "declined" : "done", by: "operator" }),
+        HostError,
+      );
+      assertEquals((await host.fold({ journal, after: entry.seq, waitMs: quietMs })).entries, []);
+      assertEquals((await host.fold({ journal })).entries, [proposal, entry]);
+      assertEquals(await operator.ledger(journal), ledger);
+      assertEquals(await deliveries(), expected);
+    });
+  }
+
+  for (const answerWhileHeld of [false, true]) {
+    deliveryTest(
+      answerWhileHeld
+        ? "a gate answered while held sends on release"
+        : "releasing a hold restores a pending gate",
+      async ({ host }, deliveries) => {
+        const epoch = await createClaim(host, journal, toolEffects);
+        const request = gatedRequest(epoch);
+        const { gateId, operationId } = effectGate(await host.propose(request));
+        const proposal = await waitForEntry(host, request, "proposal");
+        const hold = { journal, epoch, key };
+        const answer = { gateId, status: "done" as const, by: "operator" };
+
+        assertEquals(await host.hold({ ...hold, held: true }), { stage: "held" });
+        if (answerWhileHeld) await host.answer(answer);
+        assertEquals((await host.fold({ journal, after: proposal.seq, waitMs: quietMs })).entries, []);
+        assertEquals(await deliveries(), []);
+
+        const release = await host.hold({ ...hold, held: false });
+        if (!answerWhileHeld) {
+          assertEquals(release.stage, "gated");
+          assertEquals((await host.fold({ journal, after: proposal.seq, waitMs: quietMs })).entries, []);
+          assertEquals(await deliveries(), []);
+          await host.answer(answer);
+        }
+        const { entry } = await waitForOutcome(host, request, "done", proposal.seq);
+        assertEquals((await host.fold({ journal, after: entry.seq, waitMs: quietMs })).entries, []);
+        assertEquals(await deliveries(), [{ operationId, input: request.input }]);
+      },
+    );
+  }
+
+  test(
+    ["effects", "asks"],
+    "approvedBy binds a done ask to the tool, binding, and input",
+    async ({ host }) => {
+      const epoch = await createClaim(host, journal, { ...toolEffects, [otherTool.name]: {} });
+      const original = effectRequest(epoch);
+      const ask: AskRequest = {
         journal,
-        after,
-        waitMs: Math.max(0, Math.ceil(deadline - performance.now())),
+        epoch,
+        key: requestKey("approval"),
+        question: "Approve this effect?",
+        about: { tool, input: original.input },
+      };
+      const gate = await host.ask(ask);
+      assertEquals(gate.status, "new");
+      await host.answer({ gateId: gate.gateId, status: "done", by: "operator" });
+      const { payload } = await waitForOutcome(host, ask, "done");
+      const approved = { ...original, approvedBy: payload.outcomeId };
+      const result = acceptedProposal(await host.propose(approved));
+      assertEquals([result.stage, result.gateId], ["intent", undefined]);
+      await waitForOutcome(host, approved, "done");
+
+      // Establish that the other tool can also reach intent, independent of the mismatched approval.
+      await sendEffect(host, {
+        ...effectRequest(epoch, requestKey("other-tool-control")),
+        tool: otherTool,
       });
-      outcome = fold.entries.find((entry) => entry.kind === "outcome");
-      after = fold.head;
+      for (
+        const changed of [
+          { ...approved, key: requestKey("changed-tool"), tool: otherTool },
+          { ...approved, key: requestKey("changed-binding"), tool: { ...tool, binding: { sink: "other" } } },
+          { ...approved, key: requestKey("changed-input"), input: { value: [false, 2] } },
+        ]
+      ) {
+        await refusedEffect(host, changed);
+      }
+    },
+  );
+
+  test("effects", "reclaim fences stale proposals and holds, including proposal replays", async (fixture) => {
+    const { host } = fixture;
+    const other = await fixture.open();
+    await host.createBead({ journal, effects: toolEffects });
+    const ttlMs = 100;
+    const { epoch, leaseUntil } = await held(host, "first", ttlMs);
+    const request = gatedRequest(epoch);
+    effectGate(await host.propose(request));
+    const proposal = await waitForEntry(host, request, "proposal");
+    const before = await host.ledger(journal);
+
+    await expire(fixture, leaseUntil, ttlMs);
+    await held(other, "second", 10_000);
+    await rejects(() => host.propose(request), "stale-epoch");
+    await rejects(() => host.propose(effectRequest(epoch, requestKey("stale"))), "stale-epoch");
+    await rejects(() => host.hold({ journal, epoch, key, held: true }), "stale-epoch");
+    assertEquals((await other.fold({ journal, after: proposal.seq, waitMs: quietMs })).entries, []);
+    assertEquals(await other.ledger(journal), before);
+  });
+
+  test("effects", "a closed journal refuses a new proposal", async ({ host }) => {
+    const epoch = await createClaim(host, journal, toolEffects);
+    await host.close({ journal, epoch, status: "done", result: null });
+    await assertRejects(() => host.propose(effectRequest(epoch)), HostError);
+    assertEquals((await host.fold({ journal, after: 0, waitMs: quietMs })).entries, []);
+    assertEquals(await host.ledger(journal), []);
+  });
+
+  test("effects", "ledger lists each request once with its identity and final stage", async (fixture) => {
+    const { host } = fixture;
+    const other = await fixture.open();
+    const epoch = await createClaim(host, journal, toolEffects);
+    const sent = effectRequest(epoch, requestKey("sent"));
+    const refused = {
+      ...effectRequest(epoch, requestKey("refused")),
+      tool: { ...tool, name: "undeclared-tool" },
+      input: { value: 2 },
+    };
+    const delivery = await sendEffect(host, sent);
+    const denial = await refusedEffect(host, refused);
+    assertEquals((await other.propose(sent)).status, "existing");
+    assert(delivery.operationId !== denial.operationId);
+
+    const ledger = await other.ledger(journal);
+    assertEquals(ledger.length, 2);
+    for (
+      const { request, operationId, stage } of [
+        { request: sent, operationId: delivery.operationId, stage: "done" },
+        { request: refused, operationId: denial.operationId, stage: "refused" },
+      ]
+    ) {
+      const proposal = await waitForEntry(host, request, "proposal");
+      const { inputHash } = proposal.payload as unknown as ProposalPayload;
+      assert(typeof inputHash === "string" && inputHash.length > 0);
+      assertEquals(ledger.find((row) => equal(row.key, request.key)), {
+        journal,
+        key: request.key,
+        tool: request.tool,
+        inputHash,
+        operationId,
+        stage,
+      });
     }
-    assert(outcome, "An undeclared tool must have a journaled refusal");
-    const payload = outcome.payload as unknown as OutcomePayload;
-    assertEquals([outcome.journal, outcome.epoch, outcome.key], [journal, epoch, key]);
-    assertEquals(payload.status, "refused");
-    assert(typeof payload.outcomeId === "string" && payload.outcomeId.length > 0);
   });
 
   test("asks", "ask opens one gate, reuses it, and reports a changed question", async ({ host }) => {
@@ -719,25 +1025,25 @@ export function hostConformance(factory: HostFactory): void {
       gateId: first.gateId,
     });
 
-    const { entries } = await host.fold({ journal, after: 0, waitMs });
-    assertEquals(entries.length, 1);
-    assertEntry(entries[0], {
+    const entry = await waitForEntry(host, request, "ask");
+    assertEntry(entry, {
       journal,
       epoch,
       key,
       kind: "ask",
       payload: { gateId: first.gateId, question: request.question },
     });
+    assertEquals((await host.fold({ journal })).entries, [entry]);
   });
 
   test("asks", "the first answer wins and unknown gates return not-found", async (fixture) => {
     const { host } = fixture;
     const operator = await fixture.open();
     const epoch = await createClaim(host);
-    const gate = await host.ask({ journal, epoch, key, question: "Proceed?" });
+    const request = { journal, epoch, key, question: "Proceed?" };
+    const gate = await host.ask(request);
     assert(gate.status === "new");
-    const { head } = await host.fold({ journal, after: 0, waitMs });
-    assert(head > 0);
+    const ask = await waitForEntry(host, request, "ask");
 
     await rejects(
       () => operator.answer({ gateId: "missing-gate", status: "done", by: "operator" }),
@@ -750,18 +1056,109 @@ export function hostConformance(factory: HostFactory): void {
       // The interface does not specify the reply to an answer that loses.
       if (!(error instanceof HostError)) throw error;
     }
-    const { entries } = await host.fold({ journal, after: head, waitMs });
-    assertEquals(entries.length, 1);
-    const outcome = entries[0];
-    const { outcomeId } = outcome.payload as unknown as OutcomePayload;
-    assert(typeof outcomeId === "string" && outcomeId.length > 0);
-    assertEntry(outcome, {
+    const { entry, payload } = await waitForOutcome(host, request, "done", ask.seq);
+    assertEntry(entry, {
       journal,
       epoch,
       key,
       kind: "outcome",
-      payload: { status: "done", outcomeId, value: { approved: true }, by: "operator" },
+      payload: { status: "done", outcomeId: payload.outcomeId, value: { approved: true }, by: "operator" },
     });
-    assertEquals((await host.fold({ journal, after: outcome.seq, waitMs: quietMs })).entries, []);
+    assertEquals((await host.fold({ journal, after: entry.seq, waitMs: quietMs })).entries, []);
+    assertEquals((await host.fold({ journal })).entries, [ask, entry]);
+  });
+
+  test("asks", "only the named recipient can answer and the outcome records their value and identity", async (
+    fixture,
+  ) => {
+    const { host } = fixture;
+    const operator = await fixture.open();
+    const epoch = await createClaim(host);
+    const request = { journal, epoch, key, question: "Proceed?", to: "recipient" };
+    const gate = await host.ask(request);
+    assertEquals(gate.status, "new");
+    assertId(gate.gateId);
+    const ask = await waitForEntry(host, request, "ask");
+    const askPayload = {
+      gateId: gate.gateId,
+      question: request.question,
+      to: request.to,
+    } satisfies AskPayload;
+    assertEquals(ask.payload, askPayload);
+
+    await assertRejects(
+      () => operator.answer({ gateId: gate.gateId, status: "done", value: true, by: "someone-else" }),
+      HostError,
+    );
+    assertEquals((await host.fold({ journal, after: ask.seq, waitMs: quietMs })).entries, []);
+    await operator.answer({ gateId: gate.gateId, status: "done", value: false, by: request.to });
+    const { entry, payload } = await waitForOutcome(host, request, "done", ask.seq);
+    assertEquals([payload.value, payload.by], [false, request.to]);
+    assertEquals((await host.fold({ journal, after: entry.seq, waitMs: quietMs })).entries, []);
+    assertEquals((await host.fold({ journal })).entries, [ask, entry]);
+  });
+
+  test("asks", "a timeout records one outcome and refuses a late answer", async (fixture, t) => {
+    const { host } = fixture;
+    if (!fixture.setNow) {
+      await t.step({ name: "requires an injected clock", ignore: true, fn() {} });
+      return;
+    }
+    fixture.setNow(1_000);
+    const epoch = await createClaim(host);
+    const request = { journal, epoch, key, question: "Proceed?", timeoutMs: 100 };
+    const gate = await host.ask(request);
+    assertEquals(gate.status, "new");
+    assertId(gate.gateId);
+    const ask = await waitForEntry(host, request, "ask");
+    fixture.setNow(1_099);
+    assertEquals((await host.fold({ journal, after: ask.seq, waitMs: quietMs })).entries, []);
+
+    fixture.setNow(1_101);
+    const { entry } = await waitForOutcome(host, request, "timeout", ask.seq);
+    await assertRejects(
+      () => host.answer({ gateId: gate.gateId, status: "done", by: "operator" }),
+      HostError,
+    );
+    assertEquals((await host.fold({ journal, after: entry.seq, waitMs: quietMs })).entries, []);
+    assertEquals((await host.fold({ journal })).entries, [ask, entry]);
+  });
+
+  test("asks", "changing only about input conflicts under the same key", async ({ host }) => {
+    const epoch = await createClaim(host);
+    const request: AskRequest = { journal, epoch, key, question: "Proceed?", about: { tool, input: 1 } };
+    const gate = await host.ask(request);
+    assertEquals(gate.status, "new");
+    assertId(gate.gateId);
+    const ask = await waitForEntry(host, request, "ask");
+
+    assertEquals(await host.ask({ ...request, about: { tool, input: 2 } }), {
+      status: "conflict",
+      gateId: gate.gateId,
+    });
+    assertEquals(await host.ask(request), { status: "existing", gateId: gate.gateId });
+    assertEquals((await host.fold({ journal, after: ask.seq, waitMs: quietMs })).entries, []);
+  });
+
+  test("asks", "reclaim fences stale asks, including replays", async (fixture) => {
+    const { host } = fixture;
+    const other = await fixture.open();
+    await host.createBead({ journal, effects: {} });
+    const ttlMs = 100;
+    const { epoch, leaseUntil } = await held(host, "first", ttlMs);
+    const request = { journal, epoch, key, question: "Proceed?" };
+    const gate = await host.ask(request);
+    assertEquals(gate.status, "new");
+    const ask = await waitForEntry(host, request, "ask");
+
+    await expire(fixture, leaseUntil, ttlMs);
+    const current = await held(other, "second", 10_000);
+    await rejects(() => host.ask(request), "stale-epoch");
+    await rejects(() => host.ask({ ...request, key: requestKey("stale") }), "stale-epoch");
+    assertEquals(await other.ask({ ...request, epoch: current.epoch }), {
+      status: "existing",
+      gateId: gate.gateId,
+    });
+    assertEquals((await other.fold({ journal, after: ask.seq, waitMs: quietMs })).entries, []);
   });
 }
