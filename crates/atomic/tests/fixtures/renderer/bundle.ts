@@ -218,8 +218,15 @@ try {
   const modules: Record<string, string> = {};
   const packages = new Set<string>();
   const used = new Map<string, Set<string>>();
-  // The Durare recovery fixture also exercises Advance through this captured graph.
-  const pending = [ENTRY, CODEX_ENTRY, FIX_CI, MIGRATION, "atomal/src/renderer/advance.tsx"];
+  // The native recovery fixtures exercise Advance and replay the completed Fix CI tree under chaos.
+  const pending = [
+    ENTRY,
+    CODEX_ENTRY,
+    FIX_CI,
+    MIGRATION,
+    "atomal/src/renderer/advance.tsx",
+    "atomal/src/renderer/chaos.tsx",
+  ];
   while (pending.length > 0) {
     const path = pending.pop()!;
     const url = SCHEME + path;
