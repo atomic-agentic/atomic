@@ -19,6 +19,7 @@ const epoch = Number(process.env.EPOCH);
 const evaluations = [];
 const callbacks = [];
 const errors = [];
+const treeCommitted = Promise.withResolvers();
 const h = React.createElement;
 
 function Read({ name }) {
@@ -27,6 +28,11 @@ function Read({ name }) {
     return Promise.resolve(name === "a" ? 29 : recovered ? 99 : 11);
   });
   return h(Result, { value });
+}
+
+function FinalTree({ values, zDone }) {
+  React.useLayoutEffect(() => treeCommitted.resolve(), []);
+  return h(Prompt, null, JSON.stringify({ a: values.a, z: values.z, zDone }));
 }
 
 function Agent() {
@@ -53,7 +59,9 @@ function Agent() {
         h(Read, { name }),
       )
     ),
-    values.a !== undefined && values.z !== undefined && zDone > 0 ? h(Result, { value: values }) : null,
+    values.a !== undefined && values.z !== undefined && zDone > 0
+      ? h(React.Fragment, null, h(FinalTree, { values, zDone }), h(Result, { value: values }))
+      : null,
   );
 }
 
@@ -182,9 +190,14 @@ if (loadTurns > 0) {
     callback
   ] ?? Agent;
   root.render(h(SelectedAgent));
+  const settlement = root.store.waitFor(settleKey([{ name: journal }]), "settle");
+  // The settlement is already in the replay journal before React starts rendering.
+  const completed = SelectedAgent === Agent
+    ? Promise.all([settlement, treeCommitted.promise]).then(([entry]) => entry)
+    : settlement;
   let timer;
   const settled = await Promise.race([
-    root.store.waitFor(settleKey([{ name: journal }]), "settle"),
+    completed,
     failure,
     new Promise((resolve) => {
       timer = setTimeout(resolve, 20000);
@@ -192,11 +205,14 @@ if (loadTurns > 0) {
   ]);
   clearTimeout(timer);
   await root.idle();
+  const prompt = root.container.children.find((child) => child.kind === "prompt");
+  const tree = prompt?.children?.[0]?.text ?? null;
   root.unmount();
   await root.idle();
   channel.send({
     report: {
       settled: settled?.payload ?? null,
+      tree,
       evaluations,
       callbacks,
       errors,
