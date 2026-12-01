@@ -286,7 +286,7 @@ pub(super) fn run() {
                         assert_eq!(params["agent"].get("allowHosts"), None);
                         assert_eq!(params.get("after"), None);
                         let mut expected = package_key(pkg.name, &["migrate", "migrator", "$turn"]);
-                        expected.as_array_mut().unwrap().last_mut().unwrap()["id"] = json!("1");
+                        expected.as_array_mut().expect("package key path").last_mut().expect("turn key segment")["id"] = json!("1");
                         assert_eq!(params["key"], expected);
                         let step = hosted_journal::turn_input_step(&steps, &expected);
                         let authority = TurnAuthority::new(lease.clone(), RUN.into(), projection, params.clone())
@@ -295,7 +295,7 @@ pub(super) fn run() {
                             &base
                         } else {
                             let time = &commits[TIME.name].commit;
-                            assert_eq!(deliveries.lock().unwrap().as_slice(), [(TIME.name, time.clone())]);
+                            assert_eq!(deliveries.lock().expect("merge delivery log").as_slice(), [(TIME.name, time.clone())]);
                             time
                         };
                         let worktree = trees.prepare(RUN, pkg.name, source).expect("prepare package worktree");
@@ -356,7 +356,7 @@ pub(super) fn run() {
                         let key = package_key(pkg.name, &["merge", "merge"]);
                         assert_eq!(params, &json!({"journal": RUN, "epoch": 1, "key": key, "tool": tool, "input": input}));
                         let checkpoint = &commits[pkg.name];
-                        assert_eq!(trees.repo().ref_target(&checkpoint.reference).unwrap().as_deref(), Some(checkpoint.commit.as_str()));
+                        assert_eq!(trees.repo().ref_target(&checkpoint.reference).expect("resolve committed worktree reference").as_deref(), Some(checkpoint.commit.as_str()));
                         let operation = format!("merge:{}", pkg.name);
                         host.record(params, json!({"key": key, "kind": "proposal", "payload": {
                             "operationId": operation, "tool": tool, "inputHash": format!("sha256:{:x}", Sha256::digest(input.to_string())),
@@ -415,10 +415,25 @@ pub(super) fn run() {
         assert_ne!(time["threadId"], billing["threadId"]);
         assert_eq!(time["commit"], billing["baseCommit"]);
         let expected_deliveries = vec![
-            (TIME.name, time["commit"].as_str().unwrap().to_owned()),
-            (BILLING.name, billing["commit"].as_str().unwrap().to_owned()),
+            (
+                TIME.name,
+                time["commit"]
+                    .as_str()
+                    .expect("time package commit")
+                    .to_owned(),
+            ),
+            (
+                BILLING.name,
+                billing["commit"]
+                    .as_str()
+                    .expect("billing package commit")
+                    .to_owned(),
+            ),
         ];
-        assert_eq!(*sink.lock().unwrap(), expected_deliveries);
+        assert_eq!(
+            *sink.lock().expect("merge delivery log"),
+            expected_deliveries
+        );
         let attempts = ledger.attempts(RUN).await.expect("durable turn meters");
         assert_eq!(attempts.len(), 2);
         assert!(
@@ -464,7 +479,10 @@ pub(super) fn run() {
             call["method"].as_str(),
             Some("hello" | "fold" | "readSignals")
         )));
-        assert_eq!(*sink.lock().unwrap(), expected_deliveries);
+        assert_eq!(
+            *sink.lock().expect("merge delivery log"),
+            expected_deliveries
+        );
         assert_eq!(model.requests().len(), 4);
     });
 }

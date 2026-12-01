@@ -433,7 +433,10 @@ impl Repair {
             .expect("checkpoint the real Codex repair");
         assert_eq!(checkpoint.base, self.base);
         assert_eq!(
-            self.trees.repo().parents(&checkpoint.commit).unwrap(),
+            self.trees
+                .repo()
+                .parents(&checkpoint.commit)
+                .expect("parents of the repair commit"),
             [self.base.clone()]
         );
         assert_eq!(
