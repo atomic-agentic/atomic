@@ -433,7 +433,10 @@ impl Repair {
             .expect("checkpoint the real Codex repair");
         assert_eq!(checkpoint.base, self.base);
         assert_eq!(
-            self.trees.repo().parents(&checkpoint.commit).unwrap(),
+            self.trees
+                .repo()
+                .parents(&checkpoint.commit)
+                .expect("parents of the repair commit"),
             [self.base.clone()]
         );
         assert_eq!(
@@ -517,10 +520,12 @@ impl Repair {
         let mut host = ScriptedHost {
             entries: projection.entries().to_vec(),
         };
+        // The input is one field with one exact commit, so its JSON is canonical.
+        let input_hash = format!("sha256:{:x}", Sha256::digest(input.to_string()));
         let proposal = host.record(
             params,
             json!({"key": Self::merge_key(), "kind": "proposal",
-            "payload": {"tool": tool, "inputHash": input.to_string(), "operationId": operation}}),
+            "payload": {"tool": tool, "inputHash": input_hash, "operationId": operation}}),
         );
         let outcome = host.record(params, json!({"key": Self::merge_key(), "kind": "outcome",
             "payload": {"status": "done", "outcomeId": operation, "value": {"commit": checkpoint.commit}}}));
