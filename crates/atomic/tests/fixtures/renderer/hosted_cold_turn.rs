@@ -52,6 +52,7 @@ const PARTIAL: &str = "partial second-turn transcript witness";
 const COMPLETE: &str = "The fixture repair is complete.";
 const FAILURE: &str = "fixture test failed: expected repair.txt to contain repaired";
 const WAIT: Duration = Duration::from_secs(25);
+const LIVE_HOLDER: &str = "live-holder.json";
 
 #[derive(Serialize, Deserialize)]
 struct FixtureConfig {
@@ -71,13 +72,17 @@ impl FixtureConfig {
             .expect("reopen the original fixture repository")
     }
 
+    fn codex_home(&self) -> PathBuf {
+        self.root.join("private/codex")
+    }
+
     fn runtime(&self, cwd: &Path) -> CodexRuntime {
         CodexRuntime {
             paths: CodexPaths::with_helpers(
                 env!("CARGO_BIN_EXE_atomic").into(),
                 self.root.join("bin/codex-linux-sandbox"),
             ),
-            codex_home: self.root.join("private/codex"),
+            codex_home: self.codex_home(),
             cwd: cwd.to_path_buf(),
             endpoint: ModelEndpoint {
                 base_url: self.endpoint.clone(),
@@ -97,6 +102,18 @@ impl FixtureConfig {
             sessions: None,
         }
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LiveHolder {
+    pid: u32,
+    lease: Lease,
+    codex_home: PathBuf,
+    request: String,
+    attempt: i64,
+    thread_id: String,
+    input_id: String,
+    turn_id: String,
 }
 
 struct Holder(Child);
@@ -346,7 +363,8 @@ async fn serve(
                     .await
                     .expect("send the authorized turn to the retained host");
                 if retry.is_none() && turns == 2 {
-                    observe_before_kill(config, &journal, &authority, &observation_runtime).await;
+                    observe_before_kill(config, &journal, &lease, &authority, &observation_runtime)
+                        .await;
                 }
                 let (output, report) = tokio::time::timeout(WAIT, reports.recv())
                     .await
@@ -418,6 +436,7 @@ async fn serve(
 async fn observe_before_kill(
     config: &FixtureConfig,
     journal: &Durare,
+    lease: &Lease,
     authority: &TurnAuthority,
     runtime: &CodexRuntime,
 ) {
@@ -428,14 +447,33 @@ async fn observe_before_kill(
     })
     .await
     .expect("driver witnessed the actual partial tool and the blocked provider");
-    let (_, thread, input) = request_identity(authority, journal).await;
+    let (attempt, thread, input) = request_identity(authority, journal).await;
     let observed = observe_retained_renderer_turn(runtime, &thread, &input)
         .await
         .expect("observe the exact persisted input before SIGKILL")
         .expect("the live retained host knows its second dispatched input");
     assert_eq!(observed.status, HostedTurnStatus::InProgress);
-    fs::write(config.root.join("interrupted-turn-id"), &observed.turn_id)
-        .expect("tell the driver the precise live turn identity");
+    assert_eq!(observed.thread_id, thread);
+    assert_eq!(observed.input_id, input);
+    let live = LiveHolder {
+        pid: std::process::id(),
+        lease: lease.clone(),
+        codex_home: fs::canonicalize(&runtime.codex_home).expect("canonical live retained home"),
+        request: authority.request_id().expect("exact live submission key"),
+        attempt,
+        thread_id: observed.thread_id,
+        input_id: observed.input_id,
+        turn_id: observed.turn_id,
+    };
+    let target = config.root.join(LIVE_HOLDER);
+    let temp = target.with_extension("tmp");
+    fs::write(
+        &temp,
+        serde_json::to_vec(&live).expect("encode the live holder observation"),
+    )
+    .expect("write the complete holder observation");
+    fs::rename(temp, target)
+        .expect("publish the live observation before the driver kills the host");
 }
 
 #[test]
@@ -589,12 +627,15 @@ pub(super) fn run() {
         );
         fs::write(config.root.join("observe-interrupted"), [])
             .expect("ask the live host to verify its retained input");
-        let live_turn = tokio::time::timeout(WAIT, async {
+        let live: LiveHolder = tokio::time::timeout(WAIT, async {
             loop {
-                if let Ok(id) = fs::read_to_string(config.root.join("interrupted-turn-id"))
-                    && !id.is_empty()
-                {
-                    break id;
+                match fs::read(config.root.join(LIVE_HOLDER)) {
+                    Ok(bytes) => {
+                        break serde_json::from_slice(&bytes)
+                            .expect("decode the complete live observation");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("read the live observation: {error}"),
                 }
                 assert!(
                     holder
@@ -608,6 +649,19 @@ pub(super) fn run() {
         })
         .await
         .expect("the original host observed the exact persisted InProgress turn");
+        assert_eq!(
+            live.pid,
+            holder.0.id(),
+            "observation is from the spawned host"
+        );
+        assert_eq!(
+            live.lease, config.original_lease,
+            "observation belongs to the original full graph lease"
+        );
+        assert_eq!(
+            live.codex_home,
+            fs::canonicalize(config.codex_home()).expect("canonical original Codex home")
+        );
         let params: Value = serde_json::from_slice(
             &fs::read(config.root.join("stalled-request.json"))
                 .expect("renderer requested the interrupted turn"),
@@ -643,15 +697,15 @@ pub(super) fn run() {
                 .expect("frozen authored prompt")
                 .contains(FAILURE)
         );
-        let original = TurnAuthority::new(
-            config.original_lease.clone(),
-            RUN.into(),
-            projection,
-            params.clone(),
-        )
-        .expect("original dispatch authority");
+        let original =
+            TurnAuthority::new(live.lease.clone(), RUN.into(), projection, params.clone())
+                .expect("original dispatch authority");
         let previous_request = original.request_id().expect("original second-turn request");
         let (attempt, thread_id, input_id) = request_identity(&original, &journal).await;
+        assert_eq!(previous_request, live.request);
+        assert_eq!(attempt, live.attempt);
+        assert_eq!(thread_id, live.thread_id);
+        assert_eq!(input_id, live.input_id);
         assert_eq!(attempt, 1);
         assert_eq!(thread_id, first["threadId"]);
         assert_ne!(input_id, first["inputId"]);
@@ -705,11 +759,11 @@ pub(super) fn run() {
             .await
             .expect("claim the same bead after expiry")
             .expect("new graph lease");
-        assert_eq!(lease.epoch, config.original_lease.epoch + 1);
+        assert_eq!(lease.epoch, live.lease.epoch + 1);
         let (projection, _) = hosted_journal::project(&journal).await;
         assert_eq!(projection.entries(), prefix.as_slice());
         let head = projection.head();
-        let stale = config.original_lease.clone();
+        let stale = live.lease.clone();
         let refused = journal
             .control_transaction(move |mut tx| {
                 let stale = stale.clone();
@@ -745,6 +799,11 @@ pub(super) fn run() {
             "{status:?}"
         );
         let runtime = config.runtime(&checkout.path);
+        assert_eq!(
+            fs::canonicalize(&runtime.codex_home).expect("canonical replacement retained home"),
+            live.codex_home,
+            "cold observation must use the original holder's private Codex home"
+        );
         let anchor = RecordedForkAnchor {
             thread_id: field(&first, "threadId"),
             turn_id: field(&first, "turnId"),
@@ -757,10 +816,21 @@ pub(super) fn run() {
                 .expect("read the retained completed first input");
         assert_eq!(previous.status, HostedTurnStatus::Completed);
         assert_eq!(previous.turn_id, anchor.turn_id);
-        let proof =
-            verify_reaped_renderer_interrupt(&runtime, &mut holder.0, &thread_id, &input_id)
-                .await
-                .expect("verify the interrupted exact input from the killed host's private store");
+        let proof = verify_reaped_renderer_interrupt(
+            &runtime,
+            &mut holder.0,
+            &live.thread_id,
+            &live.input_id,
+        )
+        .await
+        .expect("verify the interrupted exact input from the killed host's private store");
+        assert_eq!(proof.thread_id(), live.thread_id);
+        assert_eq!(proof.input_id(), live.input_id);
+        assert_eq!(
+            proof.turn_id(),
+            live.turn_id,
+            "cold proof must identify the same turn observed live before SIGKILL"
+        );
         assert_eq!(
             model.calls(),
             4,
@@ -775,14 +845,14 @@ pub(super) fn run() {
             previous_request
         );
         let outcome = recovery
-            .retire_interrupted(journal.as_ref(), &config.original_lease, attempt, &proof)
+            .retire_interrupted(journal.as_ref(), &live.lease, live.attempt, &proof)
             .await
             .expect("retire only the verified dead dispatch under the new graph lease")
             .expect("canonical interrupted turn record");
         assert_eq!(outcome["key"], entry_key("$turn", "2", false));
         assert_eq!(outcome["payload"]["status"], "interrupted");
         assert_eq!(outcome["payload"]["threadId"], thread_id);
-        assert_eq!(outcome["payload"]["turnId"], live_turn);
+        assert_eq!(outcome["payload"]["turnId"], live.turn_id);
         assert_eq!(outcome["payload"]["commit"], checkpoint);
         let mut host = ScriptedHost {
             entries: prefix.clone(),
