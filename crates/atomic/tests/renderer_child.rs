@@ -1222,27 +1222,77 @@ fn replay_finished_codex_fixture(
     projection: atomic_durable::renderer_journal::Projection,
 ) -> Run {
     use atomic_core::renderer_child::CHANNEL_MESSAGE_LIMIT;
-    use atomic_durable::renderer_journal::FoldPage;
+    use atomic_durable::renderer_journal::{FoldPage, Projection};
+    use std::sync::Arc;
 
-    case.run(move |call| {
-        let params = &call["params"];
-        match call["method"].as_str() {
-            Some("hello") => Ok(json!({"protocol": 1, "host": "durare-replay-test"})),
-            Some("fold") => {
-                assert_eq!(params["journal"], projection.journal());
-                if let Some(wait_ms) = params["waitMs"].as_u64() {
-                    std::thread::sleep(Duration::from_millis(wait_ms.min(5)));
+    let host = |projection: Arc<Projection>| {
+        move |call: &Value| {
+            let params = &call["params"];
+            match call["method"].as_str() {
+                Some("hello") => Ok(json!({"protocol": 1, "host": "durare-replay-test"})),
+                Some("fold") => {
+                    assert_eq!(params["journal"], projection.journal());
+                    if let Some(wait_ms) = params["waitMs"].as_u64() {
+                        std::thread::sleep(Duration::from_millis(wait_ms.min(5)));
+                    }
+                    let after = params["after"].as_u64();
+                    let page = params
+                        .get("page")
+                        .map(|page| serde_json::from_value::<FoldPage>(page.clone()))
+                        .transpose()
+                        .map_err(|_| "invalid replay fold page")?;
+                    projection
+                        .fold(1, after, page, CHANNEL_MESSAGE_LIMIT)
+                        .map_err(|(_, reason)| reason)
                 }
-                let after = params["after"].as_u64();
-                let page = serde_json::from_value::<FoldPage>(params["page"].clone())
-                    .map_err(|_| "replay requires a paged fold")?;
-                projection
-                    .fold(1, after, Some(page), CHANNEL_MESSAGE_LIMIT)
-                    .map_err(|(_, reason)| reason)
+                _ => Err("the replay host can only read the committed journal"),
             }
-            _ => Err("the replay host can only read the committed journal"),
         }
-    })
+    };
+    let projection = Arc::new(projection);
+    let plain = case.run(host(projection.clone()));
+    if case == HostedCase::FixCiRepair {
+        const ENTRY: &str = "atomic-renderer:///fix-ci-chaos.mjs";
+        let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("captured renderer graph");
+        let mut modules = graph["modules"].as_object().expect("modules").clone();
+        modules.insert(
+            ENTRY.into(),
+            include_str!("fixtures/renderer/fix_ci_chaos.mjs").into(),
+        );
+        let chaos = run_graph(ENTRY, modules, host(projection.clone()));
+        let shown = format!("{:#?}\n{:?}\n{}", chaos.calls, chaos.report, chaos.stderr);
+        assert!(chaos.status.success(), "{}: {shown}", chaos.status);
+        let [hello, first_fold, later @ ..] = chaos.calls.as_slice() else {
+            panic!("chaos replay must open the journal: {shown}");
+        };
+        assert_eq!(hello["method"], "hello", "{shown}");
+        assert_eq!(first_fold["method"], "fold", "{shown}");
+        assert_eq!(first_fold["params"]["page"], json!({}), "{shown}");
+        assert!(later.iter().all(|call| call["method"] == "fold"), "{shown}");
+        let final_fold = later.last().expect("fold the complete journal after chaos");
+        assert_eq!(
+            final_fold["params"],
+            json!({"journal":projection.journal(),"after":0}),
+            "{shown}"
+        );
+        let report = chaos.report.expect("chaos replay reports its result");
+        let expected = plain
+            .report
+            .as_ref()
+            .expect("plain replay reports its result");
+        assert_eq!(report["settled"], expected["settled"], "{shown}");
+        assert_eq!(report["rendered"], expected["rendered"], "{shown}");
+        assert_eq!(report["issues"], json!([]), "{shown}");
+        assert_eq!(report["remounts"], 1, "{shown}");
+        assert!(
+            report["suspensions"]
+                .as_u64()
+                .is_some_and(|count| count > 0),
+            "{shown}"
+        );
+        assert_eq!(report["entries"], json!(projection.entries()), "{shown}");
+    }
+    plain
 }
 
 /// Drive the renderer's first turn through Atomic's existing hosted Codex
@@ -1735,10 +1785,31 @@ fn exercise_hosted_renderer(case: HostedCase) {
         if let Some(landing) = &landing {
             landing.assert_landed_once();
         }
+        let preserved = if case == HostedCase::FixCiRepair {
+            let reader = atomic_durable::Durare::sqlite(&database)
+                .await
+                .expect("open the completed journal for verification");
+            let steps = reader
+                .steps(CODEX_FIXTURE_JOURNAL)
+                .await
+                .expect("steps before chaos");
+            Some((reader, steps))
+        } else {
+            None
+        };
         let replay =
             tokio::task::spawn_blocking(move || replay_finished_codex_fixture(case, projection))
                 .await
                 .expect("join the replay renderer");
+        if let Some((reader, steps)) = preserved {
+            assert_eq!(
+                reader
+                    .steps(CODEX_FIXTURE_JOURNAL)
+                    .await
+                    .expect("steps after chaos"),
+                steps
+            );
+        }
         let shown = format!(
             "{:#?}\n{:?}\n{}",
             replay.calls, replay.report, replay.stderr
