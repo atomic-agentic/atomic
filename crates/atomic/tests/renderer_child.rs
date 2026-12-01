@@ -1251,7 +1251,7 @@ fn replay_finished_codex_fixture(
     };
     let projection = Arc::new(projection);
     let plain = case.run(host(projection.clone()));
-    if case == HostedCase::FixCiRepair {
+    if case == HostedCase::FixCiRepair && plain.status.success() {
         const ENTRY: &str = "atomic-renderer:///fix-ci-chaos.mjs";
         let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("captured renderer graph");
         let mut modules = graph["modules"].as_object().expect("modules").clone();

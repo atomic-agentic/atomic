@@ -6,6 +6,7 @@ import {
 } from "atomic-renderer:///npm/react.mjs";
 import { FixCI } from "atomic-renderer:///atomal/examples/fix_ci/fix_ci.tsx";
 import { connectHostObjects } from "atomic-renderer:///atomal/src/channel/host_client.ts";
+import { keyEquals } from "atomic-renderer:///atomal/src/keys.ts";
 import { runChaos } from "atomic-renderer:///atomal/src/renderer/chaos.tsx";
 import { RESULT } from "atomic-renderer:///atomal/src/renderer/host_config.ts";
 import {
@@ -16,7 +17,7 @@ import {
 const channel = globalThis.__atomicChannel;
 const host = connectHostObjects(channel);
 const journal = "renderer-codex";
-const rootSettlement = JSON.stringify(settleKey([{ name: journal }]));
+const rootSettlement = settleKey([{ name: journal }]);
 let rendered = null;
 
 function ObserveResult() {
@@ -44,7 +45,7 @@ const { entries, issues, remounts, suspensions } = await runChaos({
 });
 const settled =
   entries.find((entry) =>
-    entry.kind === "settle" && JSON.stringify(entry.key) === rootSettlement
+    entry.kind === "settle" && keyEquals(entry.key, rootSettlement)
   )?.payload ?? null;
 channel.send({
   report: { settled, rendered, issues, remounts, suspensions, entries },
