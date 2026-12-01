@@ -26,8 +26,11 @@ else:
     with open("paused-provider.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         pathlib.Path("paused-provider.ready").touch()
-        deadline = time.monotonic() + 12
         if pathlib.Path("pause-before-mutation").exists():
+            # The live-holder test proves refusal with the original Apply parked.
+            # Its process-stop and competing CLI bounds both fit within this
+            # window and within the adapter's 30-second production limit.
+            deadline = time.monotonic() + 25
             release = pathlib.Path("release-paused-provider")
             while os.getppid() == parent and not release.is_file():
                 if time.monotonic() >= deadline:
@@ -38,6 +41,7 @@ else:
         else:
             # The crash driver draws a time independently of application state.
             # The fake may commit during this window, but its response stays here.
+            deadline = time.monotonic() + 12
             time.sleep(0.08)
             if os.getppid() == parent:
                 sys.stdout = io.StringIO()
