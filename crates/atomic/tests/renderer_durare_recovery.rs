@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Drive two fresh native React renderers through the same Durare journal.
+//! Drive fresh native React renderers through the same Durare journal.
 //! The first Durare worker dies after committing a read, settlement, or delivery and before host acknowledgement.
 //! Other scenarios keep a durable signal receive or timer pending while a sibling commits.
 //! A checkpointed Codex anchor also survives a worker loss and a graph reclaim.
@@ -56,6 +56,9 @@ const SUBSCRIBE: &str = "renderer-subscribe";
 const SUBSCRIBED: &str = "renderer-subscribed";
 const RELEASE: &str = "renderer-release";
 const TIMER_RUN: &str = "renderer-timer-wait";
+const INDEPENDENT_RUN: &str = "renderer-independent-bead";
+const JOURNAL_RUN_ENV: &str = "ATOMIC_TEST_RENDERER_JOURNAL_RUN";
+const LIVENESS_PROJECT: &str = "renderer-liveness/test";
 const ARM_TIMER: &str = "renderer-arm-timer";
 const TEN_MINUTES_MS: i64 = 600_000;
 const TIMER_SIBLING_LIMIT_MS: i64 = 10_000;
@@ -236,6 +239,15 @@ impl Worker {
         ))
     }
 
+    fn liveness_bead(path: &Path, run: &str, scenario: Scenario) -> Self {
+        Self(Some(
+            Self::command(path, scenario, None)
+                .env(JOURNAL_RUN_ENV, run)
+                .spawn()
+                .expect("start Durare liveness worker"),
+        ))
+    }
+
     fn command(path: &Path, scenario: Scenario, failpoint: Option<&str>) -> Command {
         let mut command = Command::new(std::env::current_exe().expect("this test executable"));
         command
@@ -263,6 +275,7 @@ impl Worker {
                 },
             )
             .env_remove(LOAD_WRITER_ENV)
+            .env_remove(JOURNAL_RUN_ENV)
             .env_remove("ATOMIC_FAILPOINT")
             .env_remove("ATOMIC_FAILPOINT_LOG")
             .env_remove("ATOMIC_FAILPOINT_PANIC")
@@ -628,6 +641,7 @@ async fn render(
         let env = json!({
             "NODE_ENV": "production",
             "EPOCH": lease.epoch.to_string(),
+            "JOURNAL": lease.item_id,
             "RECOVER": recover.to_string(),
             "CALLBACK": callback,
             "DURARE_TIMER": timer.to_string(),
@@ -646,7 +660,7 @@ async fn render(
                 match method {
                     Some("hello") => Ok(json!({ "protocol": 1, "host": "durare-test" })),
                     Some("fold") => {
-                        assert_eq!(params["journal"], RUN);
+                        assert_eq!(params["journal"], lease.item_id);
                         if signal && !signal_published {
                             signal_published = publish_signal(&runtime, &lease).await;
                         }
@@ -669,7 +683,7 @@ async fn render(
                                     .map_err(|_| ("invalid", "Invalid renderer fold page"))
                             })
                             .transpose()?;
-                        durable_projection(&runtime).await.fold(
+                        project_journal(&runtime, &lease.item_id).await.fold(
                             lease.epoch,
                             after,
                             page,
@@ -725,6 +739,13 @@ async fn render(
                             .await
                             .expect("arm the renderer's timer");
                         let armed = wait_for(async || timer_checkpoint(&runtime).await).await;
+                        // Keep the timer bead open until the separately claimed bead finishes.
+                        wait_for(async || {
+                            (runtime.status(INDEPENDENT_RUN).await.expect("independent bead status")
+                                == Some(RunStatus::Succeeded))
+                                .then_some(())
+                        })
+                        .await;
                         Ok(json!({"status": "new", "fireAt": armed.completed_at.expect("timer deadline")}))
                     }
                     Some("propose" | "hold") if callback == "effect-result" => {
@@ -803,7 +824,7 @@ async fn render(
                             .await
                     }
                     Some("append") => {
-                        assert_eq!(params["journal"], RUN);
+                        assert_eq!(params["journal"], lease.item_id);
                         assert_eq!(params["epoch"], lease.epoch);
                         let receipt = format!("{}:{}", lease.epoch, call["id"]);
                         let entries = params["entries"].as_array().expect("renderer entries");
@@ -922,8 +943,12 @@ async fn setup() -> (Scratch, SqliteStore, Arc<AtomicU64>, Arc<Durare>) {
 }
 
 async fn running(runtime: &Durare) {
+    running_journal(runtime, RUN).await;
+}
+
+async fn running_journal(runtime: &Durare, run: &str) {
     wait_for(async || {
-        (runtime.status(RUN).await.expect("worker status") == Some(RunStatus::Pending))
+        (runtime.status(run).await.expect("worker status") == Some(RunStatus::Pending))
             .then_some(())
     })
     .await;
@@ -1886,12 +1911,69 @@ async fn renderer_sibling_settles_while_a_durare_signal_receive_waits() {
 
 #[tokio::test]
 async fn renderer_sibling_settles_while_a_ten_minute_durare_sleep_waits() {
-    let (scratch, graph, _, runtime) = setup().await;
+    let (scratch, graph, _, _) = setup().await;
+    let runtime = Arc::new(
+        Durare::open(
+            &Database::Sqlite(scratch.0.join("bead.sqlite")),
+            None,
+            DEFAULT_VERSION,
+            LIVENESS_PROJECT,
+        )
+        .await
+        .expect("open the shared liveness project"),
+    );
     let lease = claim(&graph, "timer-fixture").await;
-    let worker = Worker::start(&scratch.0, Scenario::Timer, false);
+    let worker = Worker::liveness_bead(&scratch.0, RUN, Scenario::Timer);
     running(&runtime).await;
-    let run = render(runtime.clone(), lease, Scenario::Timer, None).await;
-    let observed = report(run);
+    graph
+        .create_item(
+            Actor::agent("fixture"),
+            "create-independent".into(),
+            Draft::new(INDEPENDENT_RUN, "Independent renderer"),
+        )
+        .await
+        .expect("create independent bead on the same SQLite file");
+    let independent_lease = claim_run(&graph, "independent-fixture", INDEPENDENT_RUN).await;
+    let independent_worker = Worker::liveness_bead(&scratch.0, INDEPENDENT_RUN, Scenario::Baseline);
+    running_journal(&runtime, INDEPENDENT_RUN).await;
+    for run in [RUN, INDEPENDENT_RUN] {
+        let record = runtime
+            .own_run_record(run)
+            .await
+            .expect("read liveness run ownership")
+            .expect("run belongs to the shared project");
+        assert_eq!(record.executor, run);
+    }
+
+    let timer_renderer = tokio::spawn(render(runtime.clone(), lease, Scenario::Timer, None));
+    let timer = wait_for(async || timer_checkpoint(&runtime).await).await;
+    assert_eq!(
+        runtime.status(TIMER_RUN).await.expect("armed timer status"),
+        Some(RunStatus::Pending)
+    );
+    let independent =
+        report(render(runtime.clone(), independent_lease, Scenario::Baseline, None).await);
+    assert_worker_finished(independent_worker.output().await);
+    assert_eq!(independent["errors"], json!([]), "{independent}");
+    assert_eq!(independent["storeErrors"], json!([]), "{independent}");
+    assert_eq!(
+        independent["settled"],
+        json!({"status": "done", "output": {"a": 29, "z": 11}}),
+        "{independent}"
+    );
+    let independent_journal = project_journal(&runtime, INDEPENDENT_RUN).await;
+    let independent_settle = independent_journal
+        .entries()
+        .last()
+        .expect("bead settlement");
+    assert_eq!(independent_settle["kind"], "settle");
+    assert_eq!(
+        independent_settle["key"],
+        json!([{"name": INDEPENDENT_RUN}, {"name": "$settle"}])
+    );
+    assert_eq!(independent_settle["payload"], independent["settled"]);
+
+    let observed = report(timer_renderer.await.expect("join timer renderer"));
     assert_worker_finished(worker.output().await);
     assert_eq!(observed["errors"], json!([]), "{observed}");
     assert_eq!(observed["storeErrors"], json!([]), "{observed}");
@@ -1901,9 +1983,6 @@ async fn renderer_sibling_settles_while_a_ten_minute_durare_sleep_waits() {
         "{observed}"
     );
 
-    let timer = timer_checkpoint(&runtime)
-        .await
-        .expect("durable ten-minute timer");
     assert_eq!(timer.error, None);
     assert!(timer.output.is_some(), "the wake deadline was recorded");
     let armed_at = timer.started_at.expect("timer arm time");
@@ -2979,10 +3058,18 @@ async fn renderer_checkpoint_worker() {
     let load: Option<LoadWriter> = std::env::var(LOAD_WRITER_ENV)
         .ok()
         .map(|config| serde_json::from_str(&config).expect("load writer configuration"));
+    let named = std::env::var(JOURNAL_RUN_ENV).ok();
     let run = load
         .as_ref()
-        .map_or(RUN, |config| config.lease.item_id.as_str())
+        .map(|config| config.lease.item_id.as_str())
+        .or(named.as_deref())
+        .unwrap_or(RUN)
         .to_owned();
+    let project = match (load.is_some(), named.is_some()) {
+        (true, _) => Some("renderer-load/test"),
+        (false, true) => Some(LIVENESS_PROJECT),
+        (false, false) => None,
+    };
     let limit = if load.is_some() {
         LOAD_WRITER_LIMIT
     } else {
@@ -2990,15 +3077,15 @@ async fn renderer_checkpoint_worker() {
     };
     tokio::time::timeout(limit, async {
         let database = path.join("bead.sqlite");
-        let mut runtime = if load.is_some() {
+        let mut runtime = if let Some(project) = project {
             let runtime = Durare::open(
                 &Database::Sqlite(database),
                 Some(&run),
                 DEFAULT_VERSION,
-                "renderer-load/test",
+                project,
             )
             .await
-            .expect("open the shared SQLite file under this writer's executor");
+            .expect("open the shared SQLite file under this bead's executor");
             assert_eq!(runtime.executor_id(), run);
             runtime
         } else {
