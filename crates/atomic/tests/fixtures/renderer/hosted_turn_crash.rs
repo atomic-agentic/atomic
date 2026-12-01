@@ -270,13 +270,13 @@ pub(super) fn run() {
             attempt: 1,
             thread_id,
             input_id,
-        }) = dispatch.clone()
+        }) = dispatch.as_ref()
         else {
             panic!(
                 "expected the original dispatched turn while the provider is waiting: {dispatch:?}"
             );
         };
-        let active = observe_hosted_turn(&runtime, &thread_id, &input_id)
+        let active = observe_hosted_turn(&runtime, thread_id, input_id)
             .await
             .expect("inspect the live hosted turn")
             .expect("find the exact dispatched input before the renderer dies");
