@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{DeliverySeed, LAYOUT_VERSION, RUN, command, gate, seed_delivery_command};
-use atomic_durable::{Database, DurableRuntime, Durare};
+use atomic_durable::{Database, DurableRuntime, Durare, Param};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -299,6 +299,22 @@ async fn approved_fixture(case: &str) -> ApprovedFixture {
     }
 }
 
+async fn workflow_updated_at(runtime: &Durare) -> i64 {
+    runtime
+        .read_transaction(|mut tx| {
+            Box::pin(async move {
+                tx.query_one(
+                    "SELECT updated_at FROM workflow_status WHERE workflow_uuid=?",
+                    &[Param::Text(RUN.into())],
+                )
+                .await?
+                .int("updated_at")
+            })
+        })
+        .await
+        .expect("read delivery workflow update time")
+}
+
 async fn trial(case: &str, selected: usize, delay: Duration) -> bool {
     let fixture = approved_fixture(case).await;
     let root = &fixture.root.0;
@@ -404,8 +420,14 @@ async fn trial(case: &str, selected: usize, delay: Duration) -> bool {
         "replay completed delivery result"
     };
     let inspections = dir.join("wire-inspects.ndjson");
-    let before_inspections = parked
-        .then(|| fs::read(&inspections).expect("first reconciliation inspected the provider"));
+    let parked_state = if parked {
+        Some((
+            workflow_updated_at(runtime).await,
+            fs::read(&inspections).expect("first reconciliation inspected the provider"),
+        ))
+    } else {
+        None
+    };
     assert_eq!(
         resume(root, case, stage, REPLAY_LIMIT).await,
         recovered,
@@ -416,7 +438,12 @@ async fn trial(case: &str, selected: usize, delay: Duration) -> bool {
         calls,
         "a second resume must not issue another provider Apply"
     );
-    if let Some(before) = before_inspections {
+    if let Some((updated_at, before)) = parked_state {
+        assert_eq!(
+            workflow_updated_at(runtime).await,
+            updated_at,
+            "{case} restarted the unreleased durable workflow"
+        );
         assert_eq!(
             fs::read(&inspections).expect("read reconciliation wire log"),
             before,
