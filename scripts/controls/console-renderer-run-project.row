@@ -1,0 +1,1 @@
+console-renderer-run-project|crates/atomic/src/renderer_inspect.rs|                     WHERE j.item_id=? AND p.project=? ORDER BY j.run_id LIMIT ?",|                     WHERE j.item_id=? AND (p.project=? OR 1=1) ORDER BY j.run_id LIMIT ?",|-p atomic-agentic --test console_cli -- the_console_shows_only_the_projects_committed_renderer_records

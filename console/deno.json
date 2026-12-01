@@ -1,0 +1,21 @@
+{
+  "nodeModulesDir": "auto",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "deno.ns",
+      "esnext"
+    ]
+  },
+  "imports": {
+    "/modules/vendor/react.js": "npm:react@19.3.1",
+    "/modules/vendor/react-dom-client.js": "npm:react-dom@19.3.1/client",
+    "/server/react-dom-server.js": "npm:react-dom@19.3.1/server"
+  },
+  "tasks": {
+    "test": "NODE_ENV=production deno test --allow-env=NODE_ENV --allow-read=. tests",
+    "build": "deno run --check --allow-read=.,../crates/atomic/assets --allow-write=../crates/atomic/assets tools/build.ts"
+  }
+}

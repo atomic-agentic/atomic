@@ -26,6 +26,9 @@ inputs:
   backends:
     description: '"true" to start the test Postgres and allow the user namespaces the sandbox tests need'
     default: "false"
+  min-free-gib:
+    description: Free disk threshold below which to remove unused hosted runner SDKs
+    default: "40"
   warm:
     description: >-
       "true" for a job that saves its build cache on main. On main it restores
@@ -61,9 +64,11 @@ runs:
     # not, by dropping toolchains these jobs never use.
     - name: Disk space
       shell: bash
+      env:
+        MIN_FREE_GIB: ${{ inputs.min-free-gib }}
       run: |
         df -h /
-        if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 40 ]; then
+        if [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt "$MIN_FREE_GIB" ]; then
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
         fi

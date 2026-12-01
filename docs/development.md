@@ -1135,48 +1135,31 @@ direct-invocation file checkpoint; do not substitute it for a durable transactio
 
 ## Local console
 
-The pages `atomic serve` serves on loopback are an Astro site with React
-islands in `console/`. They are built ahead of time and committed under
-`crates/atomic/assets/console`, which the binary embeds; running atomic needs
-no Node, npm or Deno. npm is a build-time supply chain only: nothing it
-installs runs in the binary but the built files the console ships.
+The Rust HTTP server serves the console on loopback and owns the operator
+session and project API. A capability-free embedded Deno worker renders the
+React page shells from a fixed route list. Rust caches those shells and uses
+the pinned Deno transpiler to serve the first-party TypeScript and TSX as
+individual ES modules. The browser hydrates the shell, exchanges the page key
+and reads records from the authenticated API.
 
-Build them where Node is installed, not through `scripts/dev.sh` (the
-development image has no Node), with the Node version in `console/package.json`'s
-`engines`. CI's Console job runs the same commands in its pinned
-`node:24.21.0` container, then fails if the committed assets differ from the
-rebuild, file for file, and the Pins job runs `scripts/check-console-assets.py`,
-which needs no Node and fails when a console source, its lockfile included,
-changed without a rebuild:
+The release embeds console sources, React production modules, styles,
+fonts and icons. From `console/`, use Deno 2.9.8 to test and package them.
 
 ```sh
-cd console
-npm ci --ignore-scripts
-npm test
-npm run build
+deno install --frozen
+deno task test
+deno task build
 python3 ../scripts/check-console-assets.py
 ```
 
-`npm run build` (`console/tools/build.mjs`) runs Astro's static build, moves
-the inline scripts and styles Astro writes into files of their own, and
-refuses an output that still holds an inline script or style, a style or
-event-handler attribute, a stylesheet `data:` URL, or any absolute URL but the
-few `console/tools/strict.mjs` lists exactly, each in its own file and with
-why nothing fetches it (XML namespace names and React's error link in the React
-DOM chunk, and the icon's namespace): the console is served under a
-Content-Security-Policy without `'unsafe-inline'`, and contacts no outside
-host. `npm test` includes `console/tests/escaping.test.mjs`, which bundles
-every screen's view with rolldown, renders each from the test fixtures with
-markup added to every string they hold, and fails when any of it comes out as
-an element, a handler or a link off the console, or when a console source
-writes HTML from a string. CI's Console job mounts only
-`console/` and `crates/atomic/assets` into the Node container, with no
-credential left in the checkout, and compares the result with git's diff
-drivers, text conversion and hooks off. It writes `crates/atomic/assets/console-manifest.json`, the
-hashes of every source and built file and the versions and licences of the
-npm packages the pages ship, which the SBOM lists (the build derives those
-packages from the modules and assets that end up in its output and fails,
-naming them, when they differ from the list in `console/tools/shipped.mjs`), and copies those packages'
-licence files to `crates/atomic/assets/console-licenses`, which release
-archives carry under `licenses/console/`. Dependencies are pinned to exact
-versions in `console/package.json` and locked in `console/package-lock.json`.
+The packaging script writes the files under `crates/atomic/assets/console`,
+their licenses under `crates/atomic/assets/console-licenses`, and the manifest
+used by the asset check and the SBOM. CI reproduces those outputs from the
+locked dependencies. The release binary loads them without a separate Deno
+installation or an npm cache.
+
+The console's same-origin Content Security Policy applies to the rendered
+pages and every module. The Deno tests render each view with markup in the
+record strings and assert React escapes it, including the work graph and
+goals. The Rust console tests walk the paths loaded by the rendered pages,
+styles and modules and check that every resource resolves to the binary.

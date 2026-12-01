@@ -116,9 +116,10 @@ with zipfile.ZipFile(dist / (prefix + ".zip")) as archive:
         assert archive.read(prefix + "/" + name)
     assert any(n.startswith(prefix + "/licenses/") for n in archive.namelist())
     assert prefix + "/licenses/console/react-LICENSE.txt" in archive.namelist()
+    assert prefix + "/licenses/console/Inter-LICENSE.txt" in archive.namelist()
 npm = {c["name"]: c for c in doc["components"] if c.get("purl", "").startswith("pkg:npm/")}
 assert npm["react"]["licenses"] == [{"license": {"id": "MIT"}}], npm.get("react")
 assert npm["@fontsource-variable/funnel-sans"]["licenses"] == [{"license": {"id": "OFL-1.1"}}]
-assert any(c["name"] == "console/index.html" and c["hashes"] for c in doc["components"])
+assert any(c["name"] == "console/server/server.tsx" and c["hashes"] for c in doc["components"])
 PYZIP
 echo "release-package tests passed" >&2

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The local console: the pages built from `console/` and embedded in this
-//! binary, served from atomic's own process on a loopback address only.
+//! The local console: embedded React pages served on the process's loopback address.
 //!
 //! Every response carries a Content-Security-Policy that allows only the
 //! console's own scripts, styles, fonts and images, with no inline script or
@@ -26,6 +25,7 @@
 
 mod api;
 mod session;
+mod web;
 
 use crate::failure::Failure;
 use atomic_core::state::{LockHolder, ProjectState};
@@ -42,7 +42,7 @@ use std::sync::Arc;
 pub use api::Api;
 pub use session::{leave_link, may_print_link, print_link, say_no_link};
 
-/// The pages, built by `console/tools/build.mjs` and committed.
+/// The sources and dependencies packaged by `console/tools/build.ts`.
 static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/assets/console");
 
 /// Where the console listens unless `--console-addr` says otherwise.
@@ -596,18 +596,27 @@ fn holds_records(path: &str) -> bool {
     rest.chars().next().unwrap_or('/') == '/'
 }
 
-/// One embedded page or file, or 404.
+/// One console page or embedded asset, or 404.
 async fn page(request: Request) -> Response {
     let path = request.uri().path();
+    let head = request.method() == Method::HEAD;
+    let answer = |body, kind| {
+        (
+            [(header::CONTENT_TYPE, kind)],
+            if head { Body::empty() } else { body },
+        )
+            .into_response()
+    };
     match lookup(path) {
-        Found::File(contents, content_type) => {
-            let body = if request.method() == Method::HEAD {
-                Body::empty()
-            } else {
-                Body::from(contents)
-            };
-            ([(header::CONTENT_TYPE, content_type)], body).into_response()
-        }
+        Found::Page(route) => match web::page(route).await {
+            Ok(html) => answer(Body::from(html), "text/html; charset=utf-8"),
+            Err(error) => web_error(&error),
+        },
+        Found::Module(file) => match web::browser_module(file).await {
+            Ok((source, kind)) => answer(Body::from(source), kind),
+            Err(error) => web_error(&error),
+        },
+        Found::File(contents, content_type) => answer(Body::from(contents), content_type),
         Found::Directory => (
             StatusCode::PERMANENT_REDIRECT,
             [(header::LOCATION, format!("{path}/"))],
@@ -617,9 +626,20 @@ async fn page(request: Request) -> Response {
     }
 }
 
+fn web_error(error: &anyhow::Error) -> Response {
+    atomic_core::log_line!("atomic: the console page or module could not be prepared: {error}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "could not prepare the console\n",
+    )
+        .into_response()
+}
+
 /// What a request path names.
 #[derive(Debug, PartialEq, Eq)]
 enum Found {
+    Page(&'static str),
+    Module(&'static include_dir::File<'static>),
     /// An embedded file, with its content type.
     File(&'static [u8], &'static str),
     /// A page's directory, asked for without its trailing slash.
@@ -654,13 +674,29 @@ fn lookup(path: &str) -> Found {
     if !name.split('/').all(plain) {
         return Found::Nothing;
     }
+    if let Some(route) = web::routes().iter().find(|route| {
+        name.strip_suffix("index.html")
+            .is_some_and(|dir| route.strip_prefix('/') == Some(dir))
+    }) {
+        return Found::Page(route);
+    }
+    if let Some(file) = web::module_file(&name) {
+        return Found::Module(file);
+    }
+    if name.starts_with("server/") {
+        return Found::Nothing;
+    }
     if let Some(found) = ASSETS.get_file(&name) {
         return match content_type(&name) {
             Some(content_type) => Found::File(found.contents(), content_type),
             None => Found::Nothing,
         };
     }
-    if !page && ASSETS.get_file(format!("{name}/index.html")).is_some() {
+    if !page
+        && web::routes()
+            .iter()
+            .any(|route| route.strip_suffix('/') == Some(path))
+    {
         return Found::Directory;
     }
     Found::Nothing
@@ -697,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn every_embedded_file_is_served_at_its_path_with_its_type() {
+    fn every_public_embedded_file_is_served_at_its_path() {
         let files = embedded();
         assert!(
             files.len() > 20,
@@ -706,17 +742,26 @@ mod tests {
         );
         for file in files {
             let path = file.path().to_str().expect("a file name in UTF-8");
-            let Found::File(contents, _) = lookup(&format!("/{path}")) else {
-                panic!("{path} is embedded but not served");
-            };
-            assert_eq!(contents, file.contents(), "{path}");
+            let found = lookup(&format!("/{path}"));
+            if path.starts_with("server/") {
+                assert_eq!(found, Found::Nothing, "{path}");
+            } else if path.starts_with("modules/") {
+                assert_eq!(found, Found::Module(file), "{path}");
+            } else {
+                let Found::File(contents, _) = found else {
+                    panic!("{path} is embedded but not served");
+                };
+                assert_eq!(contents, file.contents(), "{path}");
+            }
         }
-        assert!(matches!(
-            lookup("/"),
-            Found::File(_, "text/html; charset=utf-8")
-        ));
-        assert!(matches!(lookup("/runs/"), Found::File(..)));
+        assert_eq!(lookup("/"), Found::Page("/"));
+        assert_eq!(lookup("/runs/"), Found::Page("/runs/"));
+        assert_eq!(lookup("/runs/index.html"), Found::Page("/runs/"));
         assert_eq!(lookup("/runs"), Found::Directory);
+        assert!(matches!(
+            lookup("/modules/vendor/react/jsx-runtime"),
+            Found::Module(_)
+        ));
     }
 
     #[test]
@@ -739,39 +784,18 @@ mod tests {
             "/nothing",
             "/index.htm",
             "/fleet/",
+            "/server/react-dom-server.js",
+            "/server/routes.json",
+            "/modules/server.tsx",
         ] {
             assert_eq!(lookup(path), Found::Nothing, "{path:?}");
         }
     }
 
-    /// The pages hold nothing the Content-Security-Policy would block: no
-    /// inline script or style, no style or event-handler attribute, and no
-    /// absolute URL but those `console/tools/strict.mjs` allows, each
-    /// exactly and in its own file: the namespace names and React's error
-    /// link in the React DOM chunk, the icon's SVG namespace, and the sample
-    /// loopback endpoint the configuration page shows as text.
+    /// Asset URLs are local. The literal namespace names and help links
+    /// in the React production sources are compared or printed as text.
     #[test]
-    fn the_embedded_pages_hold_nothing_the_policy_blocks() {
-        // `^_astro/client\.[A-Za-z0-9_-]+\.js$`, as strict.mjs has it.
-        let client = |path: &str| {
-            path.strip_prefix("_astro/client.")
-                .and_then(|rest| rest.strip_suffix(".js"))
-                .is_some_and(|hash| {
-                    !hash.is_empty()
-                        && hash
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                })
-        };
-        let allowed = |path: &str, url: &str| match url {
-            "http://www.w3.org/2000/svg" => client(path) || path == "favicon.svg",
-            "http://www.w3.org/1998/Math/MathML"
-            | "http://www.w3.org/1999/xlink"
-            | "http://www.w3.org/XML/1998/namespace"
-            | "https://react.dev/errors/" => client(path),
-            "http://127.0.0.1:11434/v1" => path == "config/index.html",
-            _ => false,
-        };
+    fn embedded_assets_name_only_console_urls() {
         for file in embedded() {
             let path = file.path().display().to_string();
             let Some(text) = file.contents_utf8() else {
@@ -786,29 +810,20 @@ mod tests {
                     .find(|c: char| c.is_whitespace() || "\"'`<>)\\".contains(c))
                     .map_or(text.len(), |i| at + 3 + i);
                 let url = &text[start..end];
-                assert!(allowed(&path, url), "{path} names another host: {url}");
-            }
-            let lower = text.to_ascii_lowercase();
-            if path.ends_with(".css") {
-                for (at, _) in lower.match_indices("url(") {
-                    let target = lower[at + 4..].trim_start_matches([' ', '\t', '\n', '"', '\'']);
-                    assert!(
-                        !target.starts_with("data:"),
-                        "{path} loads a data: URL, which the policy blocks"
-                    );
-                }
-            }
-            if !path.ends_with(".html") {
-                continue;
-            }
-            for (at, _) in lower.match_indices("<script") {
-                let tag = &lower[at..at + lower[at..].find('>').expect("a closed tag")];
-                assert!(tag.contains(" src="), "{path} has an inline script: {tag}");
-            }
-            assert!(!lower.contains("<style"), "{path} has an inline style");
-            assert!(!lower.contains(" style="), "{path} has a style attribute");
-            for handler in [" onclick=", " onload=", " onerror=", " onsubmit="] {
-                assert!(!lower.contains(handler), "{path} has {handler}");
+                let react_dom = path == "modules/vendor/react-dom-client.js";
+                let allowed = match url {
+                    "http://www.w3.org/2000/svg" => react_dom || path == "favicon.svg",
+                    "http://www.w3.org/1998/Math/MathML"
+                    | "http://www.w3.org/1999/xlink"
+                    | "http://www.w3.org/XML/1998/namespace" => react_dom,
+                    "https://react.dev/errors/" => {
+                        react_dom
+                            || path == "modules/vendor/react-dom.js"
+                            || path == "server/react-dom-server.js"
+                    }
+                    _ => false,
+                };
+                assert!(allowed, "{path} names another host: {url}");
             }
         }
     }

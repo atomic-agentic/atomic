@@ -355,6 +355,49 @@ fn the_renderer_package_runs_an_agent_in_the_child_against_a_scripted_host() {
 }
 
 #[test]
+fn the_native_renderer_refuses_unknown_host_elements_at_render() {
+    const ENTRY: &str = "atomic-renderer:///unknown-element.mjs";
+    let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
+    let mut modules = graph["modules"].as_object().expect("modules").clone();
+    modules.insert(
+        ENTRY.to_owned(),
+        r#"
+import React from "atomic-renderer:///npm/react.mjs";
+import { connectHostObjects } from "atomic-renderer:///atomal/src/channel/host_client.ts";
+import { Effect } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
+import { createRoot } from "atomic-renderer:///atomal/src/renderer/root.ts";
+
+const channel = globalThis.__atomicChannel;
+const host = connectHostObjects(channel);
+const failure = Promise.withResolvers();
+const root = createRoot(host, "unknown-element", 1, {
+  retry: false,
+  onUncaughtError: failure.resolve,
+});
+const h = React.createElement;
+root.render(h(React.Fragment, null,
+  h(Effect, { name: "send", tool: { name: "sink", binding: "fixture" }, input: 1 }),
+  h("unsupported"),
+));
+const error = await failure.promise;
+root.unmount();
+await root.idle();
+channel.send({ report: { type: error.name, message: error.message } });
+"#
+        .into(),
+    );
+    let run = run_graph(ENTRY, modules, |_| {
+        Err("a refused render cannot issue a request")
+    });
+    assert!(run.status.success(), "{}: {}", run.status, run.stderr);
+    assert_eq!(
+        run.report.expect("the renderer reported the render error"),
+        json!({"type": "TypeError", "message": "<unsupported> is not an atomal host element"})
+    );
+    assert!(run.calls.is_empty(), "{:#?}", run.calls);
+}
+
+#[test]
 fn the_native_renderer_discards_uncommitted_requests() {
     let run = run_request_visibility("discard");
     let shown = format!("{:?}\n{}\n{:#?}", run.report, run.stderr, run.calls);

@@ -1,0 +1,1 @@
+console-private-modules|crates/atomic/src/console.rs|    if name.starts_with("server/") {|    if false { // CONTROL_OFF|-p atomic-agentic --bin atomic -- console::tests::every_public_embedded_file_is_served_at_its_path

@@ -181,6 +181,14 @@ pub(crate) async fn gather(rt: &Durare, id: &str) -> anyhow::Result<Option<Value
         return Ok(None);
     };
     let steps = rt.steps(id).await?;
+    if let Some(journal) = crate::renderer_inspect::journal(rt, id, &steps).await? {
+        return Ok(Some(json!({
+            "run": record.id,
+            "workflow": workflow_of(&record, &record.input),
+            "status": status_word(&record.status),
+            "renderer": journal,
+        })));
+    }
     let executions = history::executions(rt, id).await?;
     let calls = rt.ledger().attempts(id).await?;
     let recorded: Vec<Option<i64>> = steps
@@ -357,6 +365,28 @@ fn field(v: &Value) -> String {
 
 /// The document for a person.
 fn render(doc: &Value) -> String {
+    if let Some(journal) = doc.get("renderer") {
+        let mut out = format!(
+            "{}  {}  {}\nRenderer journal through sequence {}\n",
+            field(&doc["run"]),
+            field(&doc["workflow"]),
+            field(&doc["status"]),
+            journal["through"],
+        );
+        if let Some(item) = journal["work_item"].as_str() {
+            out.push_str(&format!("Work item: {}\n", plain(item)));
+        }
+        for event in journal["events"].as_array().into_iter().flatten() {
+            out.push_str(&format!(
+                "  #{}  claim epoch {}  {} {}\n",
+                event["sequence"],
+                event["epoch"],
+                field(&event["kind"]),
+                field(&event["status"]),
+            ));
+        }
+        return out;
+    }
     let mut out = String::new();
     let attempts = doc["attempts"].as_array().cloned().unwrap_or_default();
     out.push_str(&format!(

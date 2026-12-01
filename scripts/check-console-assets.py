@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Reject console sources changed without a rebuild, and built console assets
-changed by hand, without running npm.
+changed by hand, without running Deno.
 
-console/tools/build.mjs writes crates/atomic/assets/console-manifest.json: the
-SHA-256 of every file under console/ (but node_modules, .astro and dist), of
+console/tools/build.ts writes crates/atomic/assets/console-manifest.json: the
+SHA-256 of every file under console/ (excluding node_modules), of
 every file it built under crates/atomic/assets/console, and of the licence
 files of the npm packages the build ships, under
 crates/atomic/assets/console-licenses. Each set must be exactly what is
 there, file for file, and every shipped package must have its licence file. CI's Console job also rebuilds the
-assets in its pinned Node container and fails on any difference.
+assets in its pinned Deno container and fails on any difference.
 """
 import hashlib
 import json
@@ -20,8 +20,8 @@ root = Path(__file__).resolve().parents[1]
 source_dir = root / 'console'
 asset_dir = root / 'crates/atomic/assets/console'
 license_dir = root / 'crates/atomic/assets/console-licenses'
-NOT_SOURCE = {'node_modules', '.astro', 'dist'}
-REBUILD = 'run npm run build in console/ (see console/README.md)'
+NOT_SOURCE = {'node_modules'}
+REBUILD = 'run deno task build in console/ (see console/README.md)'
 
 
 def files(base, skip=frozenset()):

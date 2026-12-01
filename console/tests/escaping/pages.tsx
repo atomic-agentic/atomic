@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Every console screen's view, rendered to HTML from records the test
-// gives: what tests/escaping.test.mjs bundles, then reads for markup the
-// records carried in.
+// Every console view rendered from the fixture records.
 
 import type { ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';

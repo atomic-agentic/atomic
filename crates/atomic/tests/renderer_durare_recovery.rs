@@ -54,13 +54,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 const RUN: &str = "renderer-recovery";
 const TOPIC: &str = "renderer-append-input";
-const ADMIT: &str = "renderer-append";
+const ADMIT: &str = atomic_durable::renderer_journal::APPEND_OPERATION;
 const CHECKPOINT: &str = "checkpoint:after:renderer-append";
 const RECOVERY_ENTRY: &str = "atomic-renderer:///durare-recovery.mjs";
 const SIGNAL_ENTRY: &str = "atomic-renderer:///durare-signal.mjs";
 const CODEX_ENTRY: &str = "atomic-renderer:///durare-codex.mjs";
 const CODEX_WORKTREE: &str = "pinned-worktree";
 const SIGNAL_RUN: &str = "renderer-release-wait";
+const OFFLINE_SIGNALS: usize = 2;
 const SUBSCRIBE: &str = "renderer-subscribe";
 const SUBSCRIBED: &str = "renderer-subscribed";
 const RELEASE: &str = "renderer-release";
@@ -152,7 +153,7 @@ impl Admission {
 #[derive(Serialize, Deserialize)]
 struct SignalDelivery {
     key: Value,
-    message: Value,
+    messages: Vec<Value>,
 }
 
 enum Scenario {
@@ -166,6 +167,7 @@ enum Scenario {
     },
     RecoverLoad,
     Signal,
+    OfflineSignals,
     Timer,
     #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
     LongCheck(Option<PathBuf>),
@@ -175,7 +177,7 @@ enum Scenario {
 #[derive(Serialize, Deserialize)]
 enum JournalWait {
     None,
-    Signal,
+    Signal(usize),
     Timer,
 }
 
@@ -290,6 +292,7 @@ impl Worker {
                 "ATOMIC_TEST_RENDERER_WAIT",
                 match scenario {
                     Scenario::Signal => "signal",
+                    Scenario::OfflineSignals => "offline-signals",
                     Scenario::Timer => "timer",
                     _ => "none",
                 },
@@ -430,17 +433,29 @@ fn checkpoint_append(
     Some(recorded)
 }
 
-async fn wait_for_signal(ctx: impl WorkflowContext) -> Result<SignalDelivery, DurableError> {
+async fn wait_for_signal(
+    ctx: impl WorkflowContext,
+    count: usize,
+) -> Result<SignalDelivery, DurableError> {
     let key = ctx
         .recv::<Value>(SUBSCRIBE, WAIT)
         .await?
         .ok_or_else(|| DurableError::Failed("no signal subscription".into()))?;
     let key = ctx.step(SUBSCRIBED, |_| async move { Ok(key) }).await?;
-    let message = ctx
-        .recv::<Value>(RELEASE, WAIT)
-        .await?
-        .ok_or_else(|| DurableError::Failed("no release signal".into()))?;
-    Ok(SignalDelivery { key, message })
+    let mut messages = Vec::with_capacity(count);
+    for _ in 0..count {
+        let message = ctx
+            .recv::<Value>(RELEASE, WAIT)
+            .await?
+            .ok_or_else(|| DurableError::Failed("no release signal".into()))?;
+        messages.push(message);
+    }
+    if count == OFFLINE_SIGNALS && ctx.recv::<Value>(RELEASE, Duration::ZERO).await?.is_some() {
+        return Err(DurableError::Failed(
+            "unexpected duplicate release signal".into(),
+        ));
+    }
+    Ok(SignalDelivery { key, messages })
 }
 
 async fn wait_for_timer(ctx: impl WorkflowContext) -> Result<(), DurableError> {
@@ -469,8 +484,8 @@ async fn timer_checkpoint(runtime: &Durare) -> Option<StepRecord> {
 async fn journal(ctx: impl WorkflowContext, wait: JournalWait) -> Result<Vec<Value>, DurableError> {
     match wait {
         JournalWait::None => {}
-        JournalWait::Signal => {
-            ctx.start_child_as::<(), SignalDelivery>(SIGNAL_RUN, SIGNAL_RUN, ())
+        JournalWait::Signal(count) => {
+            ctx.start_child_as::<usize, SignalDelivery>(SIGNAL_RUN, SIGNAL_RUN, count)
                 .await?;
         }
         JournalWait::Timer => {
@@ -630,7 +645,8 @@ async fn render(
         .as_object()
         .expect("captured modules")
         .clone();
-    let signal = matches!(scenario, Scenario::Signal);
+    let offline_signals = matches!(scenario, Scenario::OfflineSignals);
+    let signal = offline_signals || matches!(scenario, Scenario::Signal);
     let timer = matches!(scenario, Scenario::Timer);
     let recover = matches!(scenario, Scenario::Recover | Scenario::Replay);
     let callback = match &scenario {
@@ -660,7 +676,7 @@ async fn render(
             include_str!("fixtures/renderer/long_check.mjs"),
             None,
         ),
-        Scenario::Signal | Scenario::Timer => (
+        Scenario::Signal | Scenario::OfflineSignals | Scenario::Timer => (
             SIGNAL_ENTRY,
             include_str!("fixtures/renderer/durare_signal.mjs"),
             None,
@@ -693,6 +709,7 @@ async fn render(
             "SCOPE_RETRY_ATTEMPT": scope_retry.is_some_and(|(explicit, _)| explicit).to_string(),
             "SCOPE_RETRY_RECOVERING": scope_retry.is_some_and(|(_, recovering)| recovering).to_string(),
             "DURARE_TIMER": timer.to_string(),
+            "DURARE_OFFLINE_SIGNALS": offline_signals.to_string(),
             "LOAD_TURNS": if recover_load { LOAD_TURNS } else { 0 }.to_string(),
             "LOAD_RECOVERY_LIMIT_MS": LOAD_RECOVERY_LIMIT_MS.to_string(),
         });
@@ -764,6 +781,9 @@ async fn render(
                         assert_eq!(params["journal"], RUN);
                         assert_eq!(params["epoch"], lease.epoch);
                         assert_eq!(params["channel"], RELEASE);
+                        if signal_published {
+                            return Ok(json!({"recorded": null}));
+                        }
                         wait_for(async || {
                             runtime
                                 .status(SIGNAL_RUN)
@@ -945,7 +965,7 @@ async fn publish_signal(runtime: &Durare, lease: &Lease) -> bool {
     }
     // The host projects the durable receive into the same ordered journal as
     // renderer writes. Fold exposes it only after the graph-fenced append.
-    let SignalDelivery { key, message } = runtime
+    let SignalDelivery { key, messages } = runtime
         .result(SIGNAL_RUN)
         .await
         .expect("durable signal receive");
@@ -958,7 +978,7 @@ async fn publish_signal(runtime: &Durare, lease: &Lease) -> bool {
             entries: vec![json!({
                 "key": key,
                 "kind": "signal",
-                "payload": {"channel": RELEASE, "messages": [message], "cursor": 1},
+                "payload": {"channel": RELEASE, "cursor": messages.len(), "messages": messages},
             })],
         },
     )
@@ -1988,6 +2008,70 @@ async fn renderer_sibling_settles_while_a_durare_signal_receive_waits() {
     let sequence = |entry: &Value| entry["seq"].as_u64().expect("journal sequence");
     assert!(sequence(&fast) < sequence(signal) && sequence(signal) < sequence(slow));
     assert_eq!(signal["payload"]["messages"], json!(["slow released"]));
+}
+
+#[tokio::test]
+async fn renderer_reads_offline_signals_once_in_order_after_durare_restart() {
+    let (scratch, graph, elapsed, runtime) = setup().await;
+    let before = claim(&graph, "before-offline-signals").await;
+    let cut = "checkpoint:after:renderer-subscribed";
+    let first = Worker::with_failpoint(&scratch.0, Scenario::OfflineSignals, Some(cut));
+    wait_for(async || runtime.status(SIGNAL_RUN).await.expect("receiver exists")).await;
+    let key = json!([{"name": RUN}, {"name": "slow"}, {"name": RELEASE}]);
+    runtime
+        .send(SIGNAL_RUN, SUBSCRIBE, &key, "subscribe")
+        .await
+        .expect("subscribe the renderer scope");
+    assert_crash_at(first.crash_output().await, cut);
+
+    let expected = json!(["first message", "second message"]);
+    for (receipt, message) in [
+        ("first", "first message"),
+        ("first", "first message"),
+        ("second", "second message"),
+    ] {
+        runtime
+            .send(SIGNAL_RUN, RELEASE, message, receipt)
+            .await
+            .expect("post while the reader process is down");
+    }
+    assert_eq!(
+        runtime
+            .status(SIGNAL_RUN)
+            .await
+            .expect("reader remains pending"),
+        Some(RunStatus::Pending)
+    );
+
+    elapsed.store(LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+    let lease = claim(&graph, "after-offline-signals").await;
+    assert!(lease.epoch > before.epoch);
+    let worker = Worker(Some(
+        Worker::command(&scratch.0, Scenario::OfflineSignals, None)
+            .env("ATOMIC_TEST_RENDERER_RECOVER", "1")
+            .spawn()
+            .expect("restart the Durare worker"),
+    ));
+    let observed = report(render(runtime.clone(), lease, Scenario::OfflineSignals, None).await);
+    assert_worker_finished(worker.output().await);
+    assert_eq!(observed["errors"], json!([]), "{observed}");
+    assert_eq!(observed["storeErrors"], json!([]), "{observed}");
+    assert_eq!(
+        observed["settled"],
+        json!({"status": "done", "output": {"slow": expected}}),
+        "{observed}"
+    );
+    let steps = runtime.steps(RUN).await.expect("journal checkpoints");
+    let signals: Vec<_> = admissions(&steps)
+        .flat_map(Admission::into_entries)
+        .filter(|entry| entry["kind"] == "signal")
+        .collect();
+    assert_eq!(signals.len(), 1, "{signals:?}");
+    assert_eq!(signals[0]["key"], key);
+    assert_eq!(
+        signals[0]["payload"],
+        json!({"channel": RELEASE, "cursor": 2, "messages": expected})
+    );
 }
 
 #[tokio::test]
@@ -3132,7 +3216,8 @@ async fn renderer_checkpoint_worker() {
         .as_str()
     {
         "none" => JournalWait::None,
-        "signal" => JournalWait::Signal,
+        "signal" => JournalWait::Signal(1),
+        "offline-signals" => JournalWait::Signal(OFFLINE_SIGNALS),
         "timer" => JournalWait::Timer,
         value => panic!("unknown worker wait scenario {value}"),
     };
@@ -3173,11 +3258,16 @@ async fn renderer_checkpoint_worker() {
             Durare::sqlite(&database).await.expect("open runtime")
         };
         runtime.register(RUN, journal);
-        runtime.register(SIGNAL_RUN, |ctx, (): ()| wait_for_signal(ctx));
+        runtime.register(SIGNAL_RUN, wait_for_signal);
         runtime.register(TIMER_RUN, |ctx, (): ()| wait_for_timer(ctx));
         runtime.launch().await.expect("launch runtime");
         if recover {
-            assert_eq!(runtime.recover().await.expect("recover bead"), 1);
+            let pending = if matches!(wait, JournalWait::Signal(OFFLINE_SIGNALS)) {
+                2
+            } else {
+                1
+            };
+            assert_eq!(runtime.recover().await.expect("recover bead"), pending);
         } else {
             runtime.start(RUN, &run, wait).await.expect("start bead");
         }

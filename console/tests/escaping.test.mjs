@@ -2,15 +2,13 @@
 //
 // What a run, a model, an author or a command wrote is shown as text on every
 // console screen: every record's text is given markup, each screen's view is
-// rendered, and none of that markup comes out as markup. The views are
-// bundled with rolldown, the console's own build tool, for Node to import.
+// rendered on Deno, and the markup must appear as text.
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { build } from 'rolldown';
+import { fileURLToPath } from 'node:url';
+import { pages } from './escaping/pages.tsx';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -48,30 +46,12 @@ async function records() {
   };
 }
 
-async function bundled() {
-  const dir = await mkdtemp(path.join(tmpdir(), 'atomic-console-escaping-'));
-  const file = path.join(dir, 'pages.mjs');
-  await build({
-    input: path.join(here, 'escaping', 'pages.tsx'),
-    cwd: root,
-    platform: 'node',
-    logLevel: 'silent',
-    output: { file, format: 'esm' },
-  });
-  try {
-    return await import(pathToFileURL(file).href);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}
-
 /** Each element an HTML string opens, by name. */
 function elements(html) {
   return [...html.matchAll(/<([a-zA-Z][a-zA-Z0-9-]*)/g)].map((m) => m[1].toLowerCase());
 }
 
 test('every screen shows the markup in its records as text', async () => {
-  const { pages } = await bundled();
   const plain = pages(await records());
   const shown = pages(tainted(await records()));
   assert.ok(shown.length >= 20, `only ${shown.length} views rendered`);

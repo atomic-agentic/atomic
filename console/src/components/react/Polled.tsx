@@ -3,7 +3,7 @@
 // Reading the console's API every few seconds with the tab's session, and
 // what a screen shows while it cannot: no session, an error, or nothing yet.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState } from '/modules/vendor/react.js';
 import { api } from '../../lib/session.ts';
 
 const POLL = 5000;
@@ -46,4 +46,3 @@ export function Blocked({ loaded, what }: { loaded: Loaded; what: string }) {
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The {what} could not be read: {loaded.message}</p>;
   return <p className="console-panel empty-state" role="status">Reading the project's {what}…</p>;
 }
-

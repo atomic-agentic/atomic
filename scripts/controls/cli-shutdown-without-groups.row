@@ -1,0 +1,1 @@
+cli-shutdown-without-groups|crates/atomic/src/main.rs|    std::process::exit(0); // cli-shutdown-without-groups|    if _stopped > 0 { std::process::exit(0); } // CONTROL_OFF|-p atomic-agentic --bin atomic -- --exact shutdown_tests::exits_when_a_worker_reaches_startup_after_shutdown shutdown_tests::exits_when_a_reaped_command_has_left_the_registry
