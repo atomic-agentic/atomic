@@ -488,6 +488,71 @@ fn the_native_renderer_holds_requests_removed_by_an_error_boundary() {
     assert_eq!(holds, ["confirm", "send"], "{shown}");
 }
 
+#[test]
+fn the_native_renderer_separates_requests_remounted_under_new_keys() {
+    let run = run_request_visibility("new-key");
+    let shown = format!("{:?}\n{}\n{:#?}", run.report, run.stderr, run.calls);
+    assert!(run.status.success(), "{shown}");
+    let report = run.report.as_ref().expect("a renderer report");
+    assert_eq!(
+        report["commits"],
+        json!(["requests", "requests"]),
+        "{shown}"
+    );
+    assert_eq!(report["uncaught"], json!([]), "{shown}");
+    assert_eq!(report["issues"], json!([]), "{shown}");
+
+    let remount = run
+        .calls
+        .iter()
+        .position(|call| {
+            call["method"] == "hello" && call["params"]["worker"] == "fixture-remounted"
+        })
+        .expect("an acknowledgement after remount");
+    let mut requests: Vec<_> = run.calls[..remount]
+        .iter()
+        .filter(|call| !matches!(call["method"].as_str(), Some("hello" | "fold")))
+        .map(|call| {
+            let method = call["method"].as_str().expect("renderer method");
+            let key = &call["params"]["key"][1];
+            if method == "hold" {
+                assert_eq!(call["params"]["held"], true, "{shown}");
+            }
+            (
+                method,
+                key["name"].as_str().expect("request name"),
+                key["id"].as_str().expect("request ID"),
+            )
+        })
+        .collect();
+    requests.sort_unstable();
+    assert_eq!(
+        requests,
+        [
+            ("ask", "confirm", "first"),
+            ("ask", "confirm", "second"),
+            ("hold", "confirm", "first"),
+            ("hold", "send", "first"),
+            ("propose", "send", "first"),
+            ("propose", "send", "second"),
+        ],
+        "{shown}"
+    );
+    let mut removed: Vec<_> = run.calls[remount + 1..]
+        .iter()
+        .filter(|call| call["method"] != "fold")
+        .map(|call| {
+            assert_eq!(call["method"], "hold", "{shown}");
+            assert_eq!(call["params"]["held"], true, "{shown}");
+            let key = &call["params"]["key"][1];
+            assert_eq!(key["id"], "second", "{shown}");
+            key["name"].as_str().expect("request name")
+        })
+        .collect();
+    removed.sort_unstable();
+    assert_eq!(removed, ["confirm", "send"], "{shown}");
+}
+
 fn run_request_visibility(visibility: &str) -> Run {
     const ENTRY: &str = "atomic-renderer:///discarded-requests.mjs";
     let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
