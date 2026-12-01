@@ -763,6 +763,7 @@ dependencies = [
  "astro2tsx",
  "async-trait",
  "atomic-agentic-exec",
+ "atomic-agentic-git",
  "atomic-agentic-schema",
  "axum",
  "chrono",
@@ -878,12 +879,17 @@ dependencies = [
 name = "atomic-agentic-exec"
 version = "0.3.0"
 dependencies = [
+ "atomic-agentic-git",
  "libc",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "atomic-agentic-git"
+version = "0.3.0"
 
 [[package]]
 name = "atomic-agentic-graph"
