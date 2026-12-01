@@ -43,6 +43,15 @@ jobs:
           cargo test -p atomic-agentic --locked --features sandbox-tests,cold-retry-spike --test renderer_child -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/cold-renderer.log"
           grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/cold-renderer.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/cold-renderer.log"
+      - name: Reclaim the live hosted turn under a different graph lease
+        env:
+          ATOMIC_TEST_PRIVATE_TMP: "1"
+        run: |
+          set -euo pipefail
+          test_name=renderer_sigkill_preserves_an_active_hosted_codex_turn
+          cargo test -p atomic-agentic --locked --features sandbox-tests,cold-retry-spike --test renderer_child -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/live-reclaim.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/live-reclaim.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/live-reclaim.log"
       - name: Recover the sealed interruption after losing its replacement holder
         run: |
           set -euo pipefail
@@ -57,3 +66,11 @@ jobs:
           cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/hosted-fork.log"
           grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/hosted-fork.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/hosted-fork.log"
+
+      - name: Recover the first accepted fork turn when its reply is lost
+        run: |
+          set -euo pipefail
+          test_name=codex::app_server::tests::a_retained_fork_recovers_its_first_turn_after_the_start_reply_is_lost
+          cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/first-fork-reply.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/first-fork-reply.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/first-fork-reply.log"
