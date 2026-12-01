@@ -8,6 +8,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "test:coverage": "c8 --reporter=cobertura --reporter=text-summary --report-dir=coverage npm test",
     "probe:lsp": "node src/lsp-probe.mjs",
     "probe:format": "node src/format-probe.mjs",
     "probe:controls": "node src/control-probe.mjs",
@@ -40,6 +41,7 @@
     "prettier": "3.10.1",
     "prettier-plugin-astro": "1.1.2",
     "typescript": "5.9.3",
-    "source-map-js": "1.2.2"
+    "source-map-js": "1.2.2",
+    "c8": "12.0.0"
   }
 }

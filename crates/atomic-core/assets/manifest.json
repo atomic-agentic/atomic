@@ -17,8 +17,8 @@
     "authoring/src/balance.mjs": "6d3b86bdca989b51f21fb1088d93dfe36b2bbaf2d8431c83e3bd3cd92286c1c8",
     "authoring/authoring.d.ts": "ede992b4e79d65d2c4e0165e24daca1c66b23da042f586a7ece81c25df83e6da",
     "authoring/raw-imports.d.ts": "3524906713e0894182e56cb109492de2728c13a46c98c8da9d579d3ae2d68126",
-    "authoring/package.json": "529de7c420faf73873c2fccd77d998f84bf6ebbd7efb1d84ee754438fd617438",
-    "authoring/package-lock.json": "9aa4288a0c0f6c7d44c63d081d5eb8d510cf54c41c337e147d0cf60265f67346"
+    "authoring/package.json": "54ae770cfa554a8a284ea3e231359514583a136608bed7b8398ecbddbf9f5adf",
+    "authoring/package-lock.json": "ab8d54cc0bcfa2b0cef922e9c92840c1b110495ff6849422377dee111ade7880"
   },
   "assets": {
     "typescript-es2022.json": "67cc96f621fdaf5cb2c2df0d808afa8e4880ad4e1471ab11634a5de44850d7f3",

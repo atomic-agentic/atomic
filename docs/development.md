@@ -1126,6 +1126,10 @@ npm run probe:controls
 
 Use the Node version in `authoring/.node-version`. npm dependencies are contributor
 tooling only. Parser/compiler licenses accompany the assets and release notices.
+`npm run test:coverage` runs the same tests under [c8](https://github.com/bcoe/c8)
+and writes a Cobertura report to `authoring/coverage/cobertura-coverage.xml`;
+CI's Astro compiler job runs it and uploads that report to GitHub's code
+coverage API.
 The `authoring/embedded` experiment is kept out of the repository, because it is a
 second Cargo workspace. Deno's runtime crates are in the one workspace, carried
 onto Codex's V8 in `third_party/deno` (see its README), and released in the
@@ -1156,6 +1160,11 @@ npm test
 npm run build
 python3 ../scripts/check-console-assets.py
 ```
+
+`npm run test:coverage` runs the same tests under
+[c8](https://github.com/bcoe/c8) and writes a Cobertura report to
+`console/coverage/cobertura-coverage.xml`; CI's Console job runs it and uploads
+that report to GitHub's code coverage API.
 
 `npm run build` (`console/tools/build.mjs`) runs Astro's static build, moves
 the inline scripts and styles Astro writes into files of their own, and

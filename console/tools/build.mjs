@@ -25,7 +25,7 @@ const licenses = path.join(repo, 'crates/atomic/assets/console-licenses');
 
 
 /** Directories under console/ that are not its source. */
-export const NOT_SOURCE = new Set(['node_modules', '.astro', 'dist']);
+export const NOT_SOURCE = new Set(['node_modules', '.astro', 'dist', 'coverage']);
 
 async function files(dir, skip = new Set()) {
   const found = [];

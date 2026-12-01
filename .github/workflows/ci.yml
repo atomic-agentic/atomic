@@ -122,11 +122,18 @@ jobs:
             -v "${GITHUB_WORKSPACE}/crates/atomic-core/assets:/work/crates/atomic-core/assets" \
             -w /work/authoring \
             node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
-            sh -c 'npm ci --ignore-scripts --no-audit --no-fund && node src/generate.mjs >/dev/null && node --test test/*.test.mjs && node src/build-worker.mjs'
+            sh -c 'npm ci --ignore-scripts --no-audit --no-fund && node src/generate.mjs >/dev/null && npm run test:coverage && node src/build-worker.mjs'
       - name: The committed assets match the rebuild
         run: |
           git -c core.hooksPath=/dev/null diff --exit-code --no-ext-diff --no-textconv -- crates/atomic-core/assets
           python3 scripts/check-authoring-assets.py
+      - name: Upload coverage artifact
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report-javascript
+          path: authoring/coverage/cobertura-coverage.xml
+          if-no-files-found: error
 
   # The console's own tests, and a rebuild of its pages from their sources
   # in the same pinned Node: the pages embedded in the binary must be exactly
@@ -148,7 +155,7 @@ jobs:
             -v "${GITHUB_WORKSPACE}/crates/atomic/assets:/work/crates/atomic/assets" \
             -w /work/console \
             node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
-            sh -c 'npm ci --ignore-scripts --no-audit --no-fund && npm test && npm run build'
+            sh -c 'npm ci --ignore-scripts --no-audit --no-fund && npm run test:coverage && npm run build'
       - name: The committed sources and assets match the rebuild
         run: |
           git -c core.hooksPath=/dev/null diff --exit-code --no-ext-diff --no-textconv -- crates/atomic/assets console
@@ -159,6 +166,55 @@ jobs:
             exit 1
           fi
           python3 scripts/check-console-assets.py
+      - name: Upload coverage artifact
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report-typescript
+          path: console/coverage/cobertura-coverage.xml
+          if-no-files-found: error
+
+  # Uploads the Astro compiler's Cobertura report to GitHub's code coverage
+  # API, from a job of its own so the coverage token stays out of the job
+  # that runs third-party npm packages and repository code.
+  upload-coverage-javascript:
+    name: Upload coverage (JavaScript)
+    needs: authoring
+    if: ${{ !cancelled() && needs.authoring.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      code-quality: write
+    steps:
+      - name: Download coverage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-report-javascript
+      - uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1.4.4
+        with:
+          file: cobertura-coverage.xml
+          language: JavaScript
+          label: code-coverage-agent
+
+  # As upload-coverage-javascript, for the console's TypeScript sources.
+  upload-coverage-typescript:
+    name: Upload coverage (TypeScript)
+    needs: console
+    if: ${{ !cancelled() && needs.console.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      code-quality: write
+    steps:
+      - name: Download coverage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-report-typescript
+      - uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1.4.4
+        with:
+          file: cobertura-coverage.xml
+          language: TypeScript
+          label: code-coverage-agent
 
   # The example catalog against the proposed authoring contract, offline,
   # until atomic's own loader checks the same files. Its Astro checks run on

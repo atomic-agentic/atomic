@@ -42,15 +42,15 @@
     }
   },
   "sources": {
-    "console/.gitignore": "aa468dd6e946817fd077cfbb0744b0df7c1652789bfe92cc6f8c6813ea2e3f83",
+    "console/.gitignore": "12ec53af0f827915a302e4d76a4e023b95ff1e4c6e197c2cc5a8e9b07d4ebcd0",
     "console/README.md": "e58ad0ad03db7676f759c65833bdda02bfecff4f68bb09acfe8c5aa874177866",
     "console/astro.config.mjs": "34dd6b43193b8c639266731aeeb0f8f2bb6a407df1a09c746951e959e87e5234",
     "console/later/fleet/FleetTable.tsx": "4d521c97124ad5229ff5da56d39f11516413555bbc1d6c273ac4c835e6e1db01",
     "console/later/fleet/fleet.astro": "c8f8705d5e6da332f41db3b46e10301a9a946159f437227353dd83897e15ae1f",
     "console/later/fleet/fleet.ts": "b5f99e077ffbf73b137572d64e815ae95af440e1887ce25acd4aa69fd9a8eb6c",
     "console/later/fleet/overview.ts": "1028cdbddfdc0107a1ecf9b809fb01e20cc86066c58b22e444253a88640bf612",
-    "console/package-lock.json": "a442d302a6a46263585bd149421a779adba208e063eefb9d3098ac7e329b768d",
-    "console/package.json": "c21e0ef99bf4c4dd730b99b4905b328a78aa1c7c5f0f05bc82f1c7bfb5870068",
+    "console/package-lock.json": "1d211fc37b16a5a4e391d665c068e849610b9bc1a056348ccddc17679ac20887",
+    "console/package.json": "7ae86b473401ec356d17b39ae72c8872e122cd3f2efb4941580c7135f7e03dd6",
     "console/public/favicon.svg": "a1921a662a3fbaf98ecc9aaf66c66ea7ed12fec911fff5d9dd8e4ac70d2ca86f",
     "console/src/components/Button.astro": "732752ddeba876aef0cf9c5507dae258b846a6918f6fb7471e91b5638f30ae7b",
     "console/src/components/Chip.astro": "30528a7e22e486633d94806be318f0f396a21d3397f4b7af4de92bb697dd9e63",
@@ -121,7 +121,7 @@
     "console/tests/strict.test.mjs": "88ce0914ed97ec954403e124757c9ae851547c269249e67513caa072a38e9c5c",
     "console/tests/timeline.test.ts": "2288f078220dde8a1518677ff49b4e2b10519c9ce57a943b29c8da558d0402c8",
     "console/tests/work-view.test.ts": "77b6c2a9fa7a40c8192e05b2e7ce628a526d5e5cf6dc7442036a32f7b139f066",
-    "console/tools/build.mjs": "57645f2dc275f45300da71d00c4e4a5500d273271b51c6975e236b6fbde831fd",
+    "console/tools/build.mjs": "832d66e8b4610eb0595741e2577497da7785fe02b64340bedfdf13e23b8544ab",
     "console/tools/shipped.mjs": "4a0b19c7aeaf75868a42fe67eb331721fea2d4ebb65c84edfedc34685b8538ae",
     "console/tools/strict.mjs": "f04e760f9bfd72abae3b9aefd43dde29f17a953d5c3ec1d117c17d728e2b194f",
     "console/tsconfig.json": "084fa004ed35f8f881e50370da60ee902d25d2f3cab2c11f8b1b1e3cc74e2089"
