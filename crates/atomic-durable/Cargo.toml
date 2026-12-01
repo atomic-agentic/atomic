@@ -24,6 +24,8 @@ failpoints = ["dep:libc"]
 # Run the Postgres variants of the tests against ATOMIC_TEST_DATABASE_URL.
 # With this on, a missing database fails the tests instead of skipping them.
 postgres-tests = []
+# Authoritative interruption accounting for the isolated hosted cold-retry fixture.
+cold-retry-spike = []
 
 [dependencies]
 durare = { workspace = true }

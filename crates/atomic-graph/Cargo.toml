@@ -17,6 +17,9 @@ name = "atomic_graph"
 [lints]
 workspace = true
 
+[features]
+cold-retry-spike = ["atomic-core/cold-retry-spike", "atomic-durable/cold-retry-spike"]
+
 [dependencies]
 atomic-core = { package = "atomic-agentic-core", path = "../atomic-core" }
 atomic-durable = { package = "atomic-agentic-durable", path = "../atomic-durable" }

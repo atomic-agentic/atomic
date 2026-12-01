@@ -1095,6 +1095,69 @@ async fn settle_in(
 }
 
 impl Ledger {
+    /// Settle an exact reaped attempt, preserving its token and dollar charges and its last
+    /// reported counters. Active time uses the same dead-heartbeat measure as reconciliation.
+    /// The caller must have verified the previous sender and the exact interrupted transcript
+    /// before invoking this inside the transaction that seals the dispatch. Returns `None` when
+    /// this attempt cannot be retired. The pair returned for an unreported call is `(0, 0)`.
+    #[cfg(feature = "cold-retry-spike")]
+    pub async fn retire_reaped_attempt_in(
+        &self,
+        tx: &mut Tx<'_, '_>,
+        run: &str,
+        request: &str,
+        attempt: i64,
+    ) -> Result<Option<(i64, i64)>> {
+        let key = [
+            Param::Text(run.to_owned()),
+            Param::Text(request.to_owned()),
+            Param::Int(attempt),
+        ];
+        if tx.execute(
+            "UPDATE atomic_usage_attempts SET attempt=attempt WHERE run=? AND request_id=? AND attempt=? AND state='reserved'",
+            &key,
+        ).await? != 1 {
+            return Ok(None);
+        }
+        let now = (self.clock)();
+        if settle_time(tx, request, attempt, now, Measure::Dead)
+            .await?
+            .is_none()
+        {
+            return Err(corrupt("reaped reservation disappeared while locked"));
+        }
+        let row = tx.query_one(
+            "SELECT input_tokens,output_tokens FROM atomic_usage_attempts WHERE run=? AND request_id=? AND attempt=?",
+            &key,
+        ).await?;
+        let usage = match (row.int_opt("input_tokens")?, row.int_opt("output_tokens")?) {
+            (Some(input), Some(output)) => (input, output),
+            (None, None) => (0, 0),
+            _ => return Err(corrupt("an attempt recorded only one usage counter")),
+        };
+        if tx.execute(
+            "UPDATE atomic_usage_attempts SET state='settled' WHERE run=? AND request_id=? AND attempt=? AND state='reserved' AND settled_at IS NOT NULL",
+            &key,
+        ).await? != 1 {
+            return Err(corrupt("reaped reservation changed while locked"));
+        }
+        Ok(Some(usage))
+    }
+
+    /// Lock a final ledger row while verifying the separately sealed interruption in the graph.
+    #[cfg(feature = "cold-retry-spike")]
+    pub async fn lock_retired_interruption(
+        tx: &mut Tx<'_, '_>,
+        run: &str,
+        request: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        Ok(tx.execute(
+            "UPDATE atomic_usage_attempts SET attempt=attempt WHERE run=? AND request_id=? AND attempt=? AND state='settled' AND settled_at IS NOT NULL",
+            &[Param::Text(run.into()), Param::Text(request.into()), Param::Int(attempt)],
+        ).await? == 1)
+    }
+
     /// Verify an unsettled reservation and lock it until the caller's control transaction ends.
     pub async fn lock_active_reservation(
         tx: &mut Tx<'_, '_>,

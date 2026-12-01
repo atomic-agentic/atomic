@@ -39,6 +39,12 @@ enum DispatchMarker {
         acquisition: String,
         observation: ObservedTurn,
     },
+    #[cfg(feature = "cold-retry-spike")]
+    Interrupted {
+        acquisition: String,
+        observation: ObservedTurn,
+        usage: (i64, i64),
+    },
 }
 
 /// Evidence obtained by matching an input in the durable hosted transcript.
@@ -85,6 +91,9 @@ pub enum DispatchState {
     },
     /// The hosted transcript confirmed the input was received by this turn.
     Observed(ObservedTurn),
+    /// The previous sender was verified reaped and the exact attempt was retired.
+    #[cfg(feature = "cold-retry-spike")]
+    Interrupted(ObservedTurn),
     /// The record lacks trustworthy handoff evidence, including older marker formats.
     Unknown,
 }
@@ -230,6 +239,12 @@ impl TurnAuthority {
                         {
                             DispatchState::Observed(observation)
                         }
+                        #[cfg(feature = "cold-retry-spike")]
+                        Ok(DispatchMarker::Interrupted { observation, .. })
+                            if observation.is_complete() =>
+                        {
+                            DispatchState::Interrupted(observation)
+                        }
                         _ => DispatchState::Unknown,
                     }))
                 })
@@ -239,7 +254,11 @@ impl TurnAuthority {
 
     /// The stable usage request ID of this logical renderer turn.
     pub fn request_id(&self) -> Result<String> {
-        let segments = self.params["key"]
+        self.request_id_for(&self.params["key"])
+    }
+
+    fn request_id_for(&self, key: &Value) -> Result<String> {
+        let segments = key
             .as_array()
             .ok_or_else(|| invalid("missing renderer turn key"))?;
         // Segment field order on the wire must not create another logical attempt.
@@ -308,6 +327,234 @@ impl TurnAuthority {
                 Ok(true)
             })
         }).await
+    }
+
+    /// Seal one exact interrupted dispatch and settle its charge under the replacement claim.
+    /// The supervisor must associate `proof` with the process and private hosted transcript of
+    /// `previous`. The seal survives a loss before the caller commits the returned journal entry.
+    /// Neither a new lease nor an absent transcript authorizes this transition.
+    #[cfg(feature = "cold-retry-spike")]
+    pub async fn retire_interrupted(
+        &self,
+        runtime: &impl DurableRuntime,
+        previous: &Lease,
+        attempt: i64,
+        proof: &atomic_core::testing::VerifiedInterruptedTurn,
+    ) -> Result<Option<Value>> {
+        self.seal_interruption(
+            runtime,
+            previous,
+            &ObservedTurn {
+                attempt,
+                thread_id: proof.thread_id().to_owned(),
+                input_id: proof.input_id().to_owned(),
+                turn_id: proof.turn_id().to_owned(),
+            },
+        )
+        .await
+    }
+
+    #[cfg(feature = "cold-retry-spike")]
+    async fn seal_interruption(
+        &self,
+        runtime: &impl DurableRuntime,
+        previous: &Lease,
+        observation: &ObservedTurn,
+    ) -> Result<Option<Value>> {
+        if !observation.is_complete()
+            || previous.item_id != self.lease.item_id
+            || previous.epoch >= self.lease.epoch
+            || previous.acquisition.is_empty()
+            || previous.acquisition == self.lease.acquisition
+        {
+            return Ok(None);
+        }
+        let authority = self.clone();
+        let previous = previous.acquisition.clone();
+        let observation = observation.clone();
+        let ledger = runtime.ledger();
+        runtime.control_transaction(move |mut tx| {
+            let (authority, previous, observation, ledger) =
+                (authority.clone(), previous.clone(), observation.clone(), ledger.clone());
+            Box::pin(async move {
+                if !authority.interruption_pending(&mut tx).await? {
+                    return Ok(None);
+                }
+                let request = authority.request_id()?;
+                let Some(before) = read_dispatch_marker(&mut tx, &request).await? else {
+                    return Ok(None);
+                };
+                let Ok(marker) = serde_json::from_str(&before) else {
+                    return Ok(None);
+                };
+                match marker {
+                    DispatchMarker::MayHaveSent { acquisition, attempt, thread_id, input_id }
+                        if acquisition == previous
+                            && attempt == observation.attempt
+                            && thread_id == observation.thread_id
+                            && input_id == observation.input_id => (),
+                    DispatchMarker::Observed { acquisition, observation: earlier }
+                        if acquisition == previous && earlier == observation => (),
+                    DispatchMarker::Interrupted { acquisition, observation: earlier, usage }
+                        if acquisition == previous && earlier == observation
+                            && Ledger::lock_retired_interruption(&mut tx, &authority.run, &request, observation.attempt).await? =>
+                    {
+                        return authority.interruption_entry_for(&authority.params["key"], &observation, usage).map(Some);
+                    }
+                    _ => return Ok(None),
+                }
+                let Some(usage) = ledger.retire_reaped_attempt_in(&mut tx, &authority.run, &request, observation.attempt).await? else {
+                    return Ok(None);
+                };
+                let entry = authority.interruption_entry_for(&authority.params["key"], &observation, usage)?;
+                let after = serde_json::to_string(&DispatchMarker::Interrupted {
+                    acquisition: previous,
+                    observation,
+                    usage,
+                }).map_err(|error| invalid(error.to_string()))?;
+                let changed = tx.execute(
+                    "UPDATE atomic_graph_requests SET value=? WHERE request_id=? AND kind=? AND value=?",
+                    &[text(&after), text(&request), text(TURN_REQUEST), text(&before)],
+                ).await?;
+                if changed != 1 {
+                    return Err(invalid("renderer interrupt seal changed"));
+                }
+                Ok(Some(entry))
+            })
+        }).await
+    }
+
+    /// Recover the canonical journal entry after a host loss between sealing the old dispatch
+    /// and appending its interruption to Durare. Appending still requires the current lease.
+    #[cfg(feature = "cold-retry-spike")]
+    pub async fn interrupted_entry(&self, runtime: &impl DurableRuntime) -> Result<Option<Value>> {
+        let authority = self.clone();
+        runtime
+            .control_transaction(move |mut tx| {
+                let authority = authority.clone();
+                Box::pin(async move {
+                    if !authority.interruption_pending(&mut tx).await? {
+                        return Ok(None);
+                    }
+                    let request = authority.request_id()?;
+                    let Some(seal) = read_dispatch_marker(&mut tx, &request).await? else {
+                        return Ok(None);
+                    };
+                    let Ok(DispatchMarker::Interrupted {
+                        acquisition,
+                        observation,
+                        usage,
+                    }) = serde_json::from_str(&seal)
+                    else {
+                        return Ok(None);
+                    };
+                    if acquisition == authority.lease.acquisition
+                        || !observation.is_complete()
+                        || !Ledger::lock_retired_interruption(
+                            &mut tx,
+                            &authority.run,
+                            &request,
+                            observation.attempt,
+                        )
+                        .await?
+                    {
+                        return Ok(None);
+                    }
+                    authority
+                        .interruption_entry_for(&authority.params["key"], &observation, usage)
+                        .map(Some)
+                })
+            })
+            .await
+    }
+
+    #[cfg(feature = "cold-retry-spike")]
+    async fn interruption_pending(&self, tx: &mut Tx<'_, '_>) -> Result<bool> {
+        if !matches!(self.current_state(tx).await?, Some(TurnState::Ready))
+            || self
+                .projection
+                .entries()
+                .iter()
+                .any(|entry| entry["kind"] == "turn" && entry["key"] == self.params["key"])
+        {
+            return Ok(false);
+        }
+        check_frozen_request(self.projection.entries(), &self.params)?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "cold-retry-spike")]
+    fn interruption_entry_for(
+        &self,
+        key: &Value,
+        observation: &ObservedTurn,
+        usage: (i64, i64),
+    ) -> Result<Value> {
+        let base = self.params["after"]["commit"]
+            .as_str()
+            .filter(|commit| !commit.is_empty())
+            .ok_or_else(|| invalid("an interrupted retry needs a completed anchor"))?;
+        Ok(json!({"key": key, "kind": "turn", "payload": {
+            "status": "interrupted", "threadId": observation.thread_id, "turnId": observation.turn_id,
+            "baseCommit": base, "commit": base, "output": null,
+            "usage": {"inputTokens": usage.0, "outputTokens": usage.1},
+        }}))
+    }
+
+    #[cfg(feature = "cold-retry-spike")]
+    async fn validate_interrupted_retry(&self, tx: &mut Tx<'_, '_>) -> Result<()> {
+        let entries = self.projection.entries();
+        let Some((_, scope)) = self.params["key"]
+            .as_array()
+            .and_then(|key| key.split_last())
+        else {
+            return Err(invalid("missing renderer turn scope"));
+        };
+        let previous = entries.iter().rev().find(|entry| {
+            entry["kind"] == "turn"
+                && entry["key"]
+                    .as_array()
+                    .is_some_and(|key| key.len() == scope.len() + 1 && key.starts_with(scope))
+        });
+        let Some(previous) = previous.filter(|turn| turn["payload"]["status"] == "interrupted")
+        else {
+            return Ok(());
+        };
+        check_frozen_request(entries, &self.params)?;
+        let key = &previous["key"];
+        let original_input = frozen_input(entries, key)
+            .ok_or_else(|| invalid("interrupted renderer turn has no frozen input"))?;
+        if original_input["input"] != self.params["input"]
+            || original_input.get("after") != self.params.get("after")
+        {
+            return Err(invalid(
+                "retry changed the interrupted turn's frozen input or anchor",
+            ));
+        }
+        let request = self.request_id_for(key)?;
+        let seal = read_dispatch_marker(tx, &request)
+            .await?
+            .ok_or_else(|| invalid("interrupted renderer turn has no sealed dispatch"))?;
+        let Ok(DispatchMarker::Interrupted {
+            acquisition,
+            observation,
+            usage,
+        }) = serde_json::from_str(&seal)
+        else {
+            return Err(invalid("interrupted renderer turn has no sealed dispatch"));
+        };
+        if acquisition == self.lease.acquisition
+            || !observation.is_complete()
+            || previous["payload"]
+                != self.interruption_entry_for(key, &observation, usage)?["payload"]
+            || !Ledger::lock_retired_interruption(tx, &self.run, &request, observation.attempt)
+                .await?
+        {
+            return Err(invalid(
+                "interrupted renderer result differs from its sealed dispatch",
+            ));
+        }
+        Ok(())
     }
 
     /// Close dispatch before releasing the exact unused ticket. Repeating after a crash
@@ -397,6 +644,8 @@ impl TurnAuthority {
                     Some(TurnState::Cancelled) => return Ok(Some(TurnDecline::Cancelled)),
                     Some(TurnState::Ready) => (),
                 }
+                #[cfg(feature = "cold-retry-spike")]
+                authority.validate_interrupted_retry(&mut tx).await?;
                 let row = tx.query_opt(
                     "SELECT value FROM atomic_graph_requests WHERE request_id=? AND kind=?",
                     &[text(&request), text(TURN_REQUEST)],
@@ -490,6 +739,8 @@ impl TurnAuthority {
             None
         };
         check_frozen_request(entries, &self.params)?;
+        #[cfg(feature = "cold-retry-spike")]
+        self.validate_interrupted_retry(tx).await?;
         let marker = serde_json::to_string(&DispatchMarker::Reserved {
             acquisition: self.lease.acquisition.clone(),
         })
@@ -514,6 +765,27 @@ impl TurnAuthority {
         }
         Ok(ControlFlow::Continue(()))
     }
+}
+
+#[cfg(feature = "cold-retry-spike")]
+async fn read_dispatch_marker(tx: &mut Tx<'_, '_>, request: &str) -> Result<Option<String>> {
+    tx.query_opt(
+        "SELECT value FROM atomic_graph_requests WHERE request_id=? AND kind=?",
+        &[text(request), text(TURN_REQUEST)],
+    )
+    .await?
+    .map(|row| row.text("value"))
+    .transpose()
+}
+
+#[cfg(feature = "cold-retry-spike")]
+fn frozen_input<'a>(entries: &'a [Value], turn_key: &Value) -> Option<&'a Value> {
+    let mut key = turn_key.clone();
+    key.as_array_mut()?.last_mut()?["name"] = json!("$input");
+    entries
+        .iter()
+        .find(|entry| entry["kind"] == "read" && entry["key"] == key)
+        .and_then(|entry| entry["payload"].get("value"))
 }
 
 fn check_frozen_request(entries: &[Value], params: &Value) -> Result<()> {
@@ -663,3 +935,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "cold-retry-spike"))]
+#[path = "renderer_admission/cold_tests.rs"]
+mod cold_tests;

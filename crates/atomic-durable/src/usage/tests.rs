@@ -1563,3 +1563,86 @@ on_postgres!(
     only_a_call_never_dispatched_is_released,
     usage_past_the_reservation_is_recorded_against_its_bound,
 );
+
+#[cfg(feature = "cold-retry-spike")]
+#[tokio::test]
+async fn reaped_attempt_keeps_partial_charge_and_uses_dead_heartbeat_time() {
+    use std::sync::atomic::AtomicI64;
+
+    let rt = sqlite().await;
+    let now = Arc::new(AtomicI64::new(1_000));
+    let clock = now.clone();
+    let ledger = rt
+        .ledger()
+        .with_clock(move || clock.load(Ordering::Relaxed));
+    let run = unique("reaped");
+    let (id, attempt) = admitted(
+        &ledger
+            .admit(request(&run, 1, 0, 500, 500))
+            .await
+            .expect("admit"),
+    );
+    ledger
+        .progress(
+            &id,
+            attempt,
+            Settlement::Partial {
+                input_tokens: 80,
+                output_tokens: 40,
+                micro_usd: 60,
+                in_flight: Charge::default(),
+            },
+        )
+        .await
+        .expect("record partial usage");
+    now.store(1_400, Ordering::Relaxed);
+    ledger
+        .heartbeat(&id, attempt, 300)
+        .await
+        .expect("record last live heartbeat");
+    now.store(30_000, Ordering::Relaxed);
+
+    let retire = |run: String| {
+        let (ledger, id) = (ledger.clone(), id.clone());
+        rt.control_transaction(move |mut tx| {
+            let (ledger, id, run) = (ledger.clone(), id.clone(), run.clone());
+            Box::pin(async move {
+                ledger
+                    .retire_reaped_attempt_in(&mut tx, &run, &id, attempt)
+                    .await
+            })
+        })
+    };
+    assert_eq!(
+        retire("unrelated-run".into()).await.expect("wrong run"),
+        None
+    );
+    assert_eq!(
+        retire(run.clone()).await.expect("retire reaped usage"),
+        Some((80, 40))
+    );
+    assert_eq!(
+        retire(run.clone()).await.expect("idempotent retirement"),
+        None
+    );
+    assert_eq!(
+        ledger
+            .release(&id, attempt)
+            .await
+            .expect("old charge is final"),
+        Settled::Already
+    );
+
+    let settled = ledger.attempts(&run).await.expect("read final charge");
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].state, "settled");
+    assert_eq!(settled[0].usage, Some((80, 40)));
+    let expected = Charge {
+        tokens: 120,
+        millis: 400,
+        micro_usd: 60,
+    };
+    assert_eq!(settled[0].charged, expected);
+    assert_eq!(charged(&ledger, &format!("run:{run}")).await, expected);
+    assert_eq!(charged(&ledger, &format!("atom:{run}:1")).await, expected);
+}
