@@ -3,7 +3,8 @@
 import { createElement, useEffect } from "atomic-renderer:///npm/react.mjs";
 import { Fragment } from "atomic-renderer:///npm/react/jsx-runtime.mjs";
 import { connectHostObjects } from "atomic-renderer:///atomal/src/channel/host_client.ts";
-import { Effect, Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
+import { CodexAgent } from "atomic-renderer:///atomal/src/renderer/codex_agent.tsx";
+import { Effect, Prompt, Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
 import { ErrorBoundary } from "atomic-renderer:///atomal/src/renderer/error_boundary.tsx";
 import { result } from "atomic-renderer:///atomal/src/renderer/reads.ts";
 import { openRoot } from "atomic-renderer:///atomal/src/renderer/root.ts";
@@ -43,6 +44,16 @@ function Duplicate() {
           input: "duplicate",
         }),
       ),
+  );
+}
+
+function DuplicateAgents() {
+  const props = { name: "review", model: "fixture-model", maxTurns: 1 };
+  return createElement(
+    Scope,
+    { name: "team" },
+    createElement(CodexAgent, props, createElement(Prompt, null, "First review")),
+    createElement(CodexAgent, props, createElement(Prompt, null, "Second review")),
   );
 }
 
@@ -93,6 +104,8 @@ root.render(createElement(
   { fallback: createElement(Result, { value: "refused" }) },
   mode === "duplicate"
     ? createElement(Duplicate)
+    : mode === "duplicate-agents"
+    ? createElement(DuplicateAgents)
     : createElement(Retry, { explicit: mode === "new-attempt" }),
 ));
 

@@ -586,15 +586,23 @@ fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
         (
             "duplicate",
             "refused",
-            json!({"name": "shared"}),
+            Some(json!({"name": "shared"})),
             Some(
                 "two scopes with the key renderer-scopes/shared under one parent: give each its own name, id or key",
             ),
         ),
         (
+            "duplicate-agents",
+            "refused",
+            None,
+            Some(
+                "two scopes with the key renderer-scopes/team/review under one parent: give each its own name, id or key",
+            ),
+        ),
+        (
             "missing-attempt",
             "refused",
-            json!({"name": "triage"}),
+            Some(json!({"name": "triage"})),
             Some(
                 "the scope renderer-scopes/triage already finished and left the tree; a retry needs a new attempt",
             ),
@@ -602,7 +610,7 @@ fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
         (
             "new-attempt",
             "second",
-            json!({"name": "triage", "attempt": 1}),
+            Some(json!({"name": "triage", "attempt": 1})),
             None,
         ),
     ] {
@@ -650,9 +658,14 @@ fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
                 json!({"key": params["key"], "input": params["input"]})
             })
             .collect();
-        let mut expected = vec![json!({
-            "key": [{"name": JOURNAL}, scope, {"name": "send"}], "input": "first",
-        })];
+        let mut expected: Vec<_> = scope
+            .iter()
+            .map(|scope| {
+                json!({
+                    "key": [{"name": JOURNAL}, scope, {"name": "send"}], "input": "first",
+                })
+            })
+            .collect();
         if mode == "new-attempt" {
             expected.push(json!({
                 "key": [{"name": JOURNAL}, {"name": "triage", "attempt": 2}, {"name": "send"}],
@@ -660,6 +673,10 @@ fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
             }));
         }
         assert_eq!(proposals, expected, "{shown}");
+        assert!(
+            !run.calls.iter().any(|call| call["method"] == "turn"),
+            "{shown}"
+        );
 
         let appends: Vec<_> = run
             .calls
@@ -677,21 +694,35 @@ fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
             .filter(|entry| entry["kind"] == "error")
             .collect();
         if let Some(message) = error {
-            assert_eq!(
-                errors,
-                [&json!({
-                    "key": [{"name": JOURNAL}, {"name": "$error"}],
-                    "kind": "error",
-                    "payload": {"name": "DuplicateKey", "message": message},
-                })],
-                "{shown}"
-            );
+            let mut error_keys = vec![json!([{"name": JOURNAL}, {"name": "$error"}])];
+            if mode == "duplicate-agents" {
+                error_keys.insert(
+                    0,
+                    json!([{"name": JOURNAL}, {"name": "team"}, {"name": "$error"}]),
+                );
+            }
+            let expected: Vec<_> = error_keys
+                .iter()
+                .map(|key| {
+                    json!({
+                        "key": key,
+                        "kind": "error",
+                        "payload": {"name": "DuplicateKey", "message": message},
+                    })
+                })
+                .collect();
+            assert_eq!(errors, expected.iter().collect::<Vec<_>>(), "{shown}");
         } else {
             assert!(errors.is_empty(), "{shown}");
         }
-        if mode != "duplicate" {
+        let retired = match mode {
+            "duplicate-agents" => Some(json!({"name": "team"})),
+            "missing-attempt" | "new-attempt" => scope,
+            _ => None,
+        };
+        if let Some(retired) = retired {
             let retirement = json!({
-                "key": [{"name": JOURNAL}, scope, {"name": "$retired"}],
+                "key": [{"name": JOURNAL}, retired, {"name": "$retired"}],
                 "kind": "admission",
                 "payload": {"retired": true},
             });
