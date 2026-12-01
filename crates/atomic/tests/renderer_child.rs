@@ -344,15 +344,7 @@ fn the_renderer_package_runs_an_agent_in_the_child_against_a_scripted_host() {
 
 #[test]
 fn the_native_renderer_discards_uncommitted_effects_and_asks() {
-    const ENTRY: &str = "atomic-renderer:///discarded-requests.mjs";
-    let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
-    let mut modules = graph["modules"].as_object().expect("modules").clone();
-    modules.insert(
-        ENTRY.to_owned(),
-        include_str!("fixtures/renderer/discarded_requests.mjs").into(),
-    );
-    let mut host = ScriptedHost::default();
-    let run = run_graph(ENTRY, modules, move |call| host.answer(call));
+    let run = run_request_visibility("discard");
     let shown = format!("{:?}\n{}\n{:#?}", run.report, run.stderr, run.calls);
     assert!(run.status.success(), "{shown}");
     let report = run.report.as_ref().expect("a renderer report");
@@ -384,25 +376,7 @@ fn the_native_renderer_discards_uncommitted_effects_and_asks() {
 
 #[test]
 fn the_native_renderer_keeps_hidden_requests_in_force_through_reveal() {
-    const ENTRY: &str = "atomic-renderer:///discarded-requests.mjs";
-    let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
-    let mut modules = graph["modules"].as_object().expect("modules").clone();
-    modules.insert(
-        ENTRY.to_owned(),
-        include_str!("fixtures/renderer/discarded_requests.mjs").into(),
-    );
-    let mut host = ScriptedHost::default();
-    let run = process::run_graph(
-        ENTRY,
-        modules,
-        json!({"NODE_ENV": "production", "REQUEST_VISIBILITY": "hide-and-reveal"}),
-        move |call| match call["method"].as_str() {
-            Some("ask") => Ok(json!({"status": "new", "gateId": "fixture-open-ask"})),
-            _ => host
-                .answer(call)
-                .map_err(|message| ("unavailable", message)),
-        },
-    );
+    let run = run_request_visibility("hide-and-reveal");
     let shown = format!("{:?}\n{}\n{:#?}", run.report, run.stderr, run.calls);
     assert!(run.status.success(), "{shown}");
     let report = run.report.as_ref().expect("a renderer report");
@@ -445,6 +419,95 @@ fn the_native_renderer_keeps_hidden_requests_in_force_through_reveal() {
         .collect();
     removed.sort_unstable();
     assert_eq!(removed, ["confirm", "send"], "{shown}");
+}
+
+#[test]
+fn the_native_renderer_holds_requests_removed_by_an_error_boundary() {
+    let run = run_request_visibility("boundary-removal");
+    let shown = format!("{:?}\n{}\n{:#?}", run.report, run.stderr, run.calls);
+    assert!(run.status.success(), "{shown}");
+    let report = run.report.as_ref().expect("a renderer report");
+    assert_eq!(report["commits"], json!(["requests"]), "{shown}");
+    assert_eq!(
+        report["settled"],
+        json!({"status": "done", "output": "caught"}),
+        "{shown}"
+    );
+    assert_eq!(report["uncaught"], json!([]), "{shown}");
+    assert_eq!(report["issues"], json!([]), "{shown}");
+    let calls: Vec<_> = run
+        .calls
+        .iter()
+        .map(shape)
+        .filter(|call| call != "fold")
+        .collect();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("propose "))
+            .count(),
+        1,
+        "{shown}"
+    );
+    assert_eq!(
+        calls.iter().filter(|call| *call == "ask").count(),
+        1,
+        "{shown}"
+    );
+    let errors: Vec<_> = run
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "append")
+        .flat_map(|call| {
+            call["params"]["entries"]
+                .as_array()
+                .expect("append entries")
+        })
+        .filter(|entry| entry["kind"] == "error")
+        .collect();
+    assert_eq!(
+        errors,
+        [&json!({
+            "key": [{"name": "renderer-discarded-requests"}, {"name": "$error"}], "kind": "error",
+            "payload": {"name": "Error", "message": "fixture boundary removed the requests"},
+        })],
+        "{shown}"
+    );
+    let mut holds: Vec<_> = run
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "hold")
+        .map(|call| {
+            assert_eq!(call["params"]["held"], true, "{shown}");
+            call["params"]["key"][1]["name"]
+                .as_str()
+                .expect("a held request name")
+        })
+        .collect();
+    holds.sort_unstable();
+    assert_eq!(holds, ["confirm", "send"], "{shown}");
+}
+
+fn run_request_visibility(visibility: &str) -> Run {
+    const ENTRY: &str = "atomic-renderer:///discarded-requests.mjs";
+    let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
+    let mut modules = graph["modules"].as_object().expect("modules").clone();
+    modules.insert(
+        ENTRY.to_owned(),
+        include_str!("fixtures/renderer/discarded_requests.mjs").into(),
+    );
+    let mut host = ScriptedHost::default();
+    process::run_graph(
+        ENTRY,
+        modules,
+        json!({"NODE_ENV": "production", "REQUEST_VISIBILITY": visibility}),
+        move |call| match call["method"].as_str() {
+            Some("ask") => Ok(json!({"status": "new", "gateId": "fixture-open-ask"})),
+            _ => host
+                .answer(call)
+                .map_err(|message| ("unavailable", message)),
+        },
+    )
 }
 
 #[test]
