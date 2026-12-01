@@ -38,10 +38,17 @@ locked but unbuilt alternative behind the disabled `quickjs` feature.
 The Astro compiler worker and captured helpers use `deno_core` `0.413.0`
 through the vendored `deno_v8` `0.5.0` binding layer. Atomic carries both
 crates under `third_party/deno` with the changes that move them onto
-`v8` `152.2.0`. The embedded build uses `deno_core` without
-`deno_runtime` or its I/O extensions.
+`v8` `152.2.0`. The compiler and helper isolates omit Deno's runtime I/O
+extensions. On Unix, `exec.script` uses the embedded, permission-checked
+`deno_runtime` `0.268.0` on the same V8.
 [Cargo.toml](../../Cargo.toml), [Cargo.lock](../../Cargo.lock),
 [third_party/deno/README.md](../../third_party/deno/README.md).
+
+The v0.4 native renderer uses a separate `deno_core` isolate with Atomic's
+host channel. The React console renders its page shells through the
+existing captured helper.
+[Renderer child](../../crates/atomic-core/src/renderer_child.rs),
+[Console pages](../../crates/atomic/src/console/web.rs).
 
 ## SQLite
 
