@@ -1030,6 +1030,7 @@ fn replay_finished_codex_fixture(projection: atomic_durable::renderer_journal::P
 /// Drive the renderer's first turn through Atomic's existing hosted Codex
 /// path and inspect the actual request to the scripted Responses server. A
 /// second renderer reopens its finished journal from Durare with read-only host authority.
+// needs_sandbox
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[test]
 fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
