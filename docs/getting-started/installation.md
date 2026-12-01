@@ -10,7 +10,7 @@ prerequisites for building that app.
 
 ## Release status
 
-[Atomic v0.2.0](https://github.com/atomic-agentic/atomic/releases/tag/v0.2.0)
+[Atomic v0.3.0](https://github.com/atomic-agentic/atomic/releases/tag/v0.3.0)
 provides archives for Linux AMD64, macOS on Apple silicon and Windows AMD64.
 Use the archive and matching signature
 bundle from the same tagged release. See [verifying a download](#verifying-a-download).
@@ -33,7 +33,7 @@ Which commands are built and which are a later stage's plan is listed in
 
 ## What you will need
 
-- Linux AMD64, macOS on Apple silicon, or Windows AMD64 for the v0.2 release
+- Linux AMD64, macOS on Apple silicon, or Windows AMD64 for the v0.3 release
   build. Windows coding atoms use the bundled Codex elevated sandbox. Windows
   may prompt an administrator during initial sandbox setup.
 - Model access through an eligible ChatGPT subscription with Codex access, an
@@ -111,14 +111,16 @@ are what tie a file to the release.
 
 ## After installation
 
-For the **v0.5 interactive CLI**, open a directory and start Atomic:
+From a terminal in a project, start Atomic and follow the link it prints to
+open the local console in your browser. On Linux and macOS, Atomic also opens
+the Codex terminal client.
 
 ```sh
 cd my-app
 atomic
 ```
 
-For **v0.1 file-defined automations**, initialize a project:
+To create a project for file-defined automations, run these commands.
 
 ```sh
 atomic init
@@ -150,4 +152,4 @@ Replay checks the recorded answer without calling the model. See the
 for cassette behavior.
 
 Continue with the [CLI quickstart](quickstart.md), or go straight to
-[your first atom](first-atom.md) for the planned v0.1 automation path.
+[your first atom](first-atom.md) to define an automation.
