@@ -225,6 +225,11 @@ async fn a_reclaimed_delivery_inspects_the_same_intent_and_fences_the_resumed_ho
     let original_projection = renderer_projection(&runtime).await;
     assert_eq!(original_projection.head(), 1);
     assert_eq!(
+        original_projection.entries()[0]["payload"]["inputHash"],
+        "sha256:9dd70385da463401dfc831aa7b8fdf96ce366d7707f3e243ab746c101c07d49b",
+        "the committed push uses the renderer's canonical input hash"
+    );
+    assert_eq!(
         original_projection.entries(),
         std::slice::from_ref(&expected_proposal)
     );

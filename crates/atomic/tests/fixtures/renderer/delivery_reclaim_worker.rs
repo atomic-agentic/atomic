@@ -62,9 +62,10 @@ pub(super) async fn renderer_projection(runtime: &Durare) -> Projection {
 }
 
 pub(super) fn proposal_entry(proposal: &Value, epoch: i64) -> Value {
-    let input =
-        serde_json::to_vec(&proposal["input"]).expect("encode the committed renderer input");
-    let input_hash = format!("sha256:{:x}", Sha256::digest(input));
+    let input: std::collections::BTreeMap<String, Value> =
+        serde_json::from_value(proposal["input"].clone()).expect("renderer push input object");
+    let canonical = serde_json::to_vec(&input).expect("encode the canonical renderer input");
+    let input_hash = format!("sha256:{:x}", Sha256::digest(canonical));
     json!({
         "journal": RUN, "epoch": epoch, "seq": 1, "kind": "proposal", "key": proposal["key"],
         "payload": {"tool": proposal["tool"], "inputHash": input_hash, "operationId": RUN},
