@@ -117,7 +117,7 @@ pub(super) fn run() {
             caches: None,
         };
         let database = root.join("journal.sqlite");
-        let (journal, lease) = hosted_journal::start(&database, false).await;
+        let (journal, lease) = hosted_journal::start(&database, None).await;
         let budget = RunBudget::new(
             journal.ledger(),
             Arc::new(BudgetSettings {

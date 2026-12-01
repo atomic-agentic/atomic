@@ -3,7 +3,11 @@
 //! Test-only approval workflow and a counting sink for Fix CI's local landing.
 
 use super::{CODEX_FIXTURE_JOURNAL as RUN, ScriptedHost, hosted_journal};
-use atomic_core::git::Signature;
+use atomic_core::{
+    git::{Repo, Signature},
+    testing::Reply,
+    worktree::{StepCommit, Worktree, Worktrees},
+};
 use atomic_durable::{
     DurableRuntime, Durare, DurareContext, RunStatus,
     gate::{
@@ -18,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -32,6 +36,12 @@ const OPERATION: &str = "renderer-codex/land";
 const OPERATOR: &str = "fix-ci-operator";
 const SECRET: &str = "fixture-only credential";
 const FILE: &str = "src/fixture.ts";
+const BROKEN: &str = "export const value = 1;\n";
+const FIXED: &str = "export const value = 2;\n";
+const TEST: &str = "the fixture value is two";
+const TEST_OUTPUT: &str = "expected fixture value 2";
+pub(super) const WORKTREE: &str = "value-r0";
+pub(super) const REPAIR_REPLY: &str = "Fixed the fixture value.";
 
 async fn approve(ctx: DurareContext, show: Value) -> atomic_durable::Result<Resolution> {
     gate::gate(
@@ -65,33 +75,61 @@ pub(super) fn register(runtime: &mut Durare) {
 
 #[derive(Clone)]
 pub(super) struct Landing {
-    commit: String,
-    pub(super) tree: String,
-    pub(super) diff: String,
+    reviewed: Arc<OnceLock<Reviewed>>,
     calls: Arc<AtomicUsize>,
 }
 
+#[derive(Debug)]
+struct Reviewed {
+    commit: String,
+    tree: String,
+    diff: String,
+}
+
 impl Landing {
+    pub(super) fn pending() -> Self {
+        Self {
+            reviewed: Arc::new(OnceLock::new()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
     pub(super) fn fixture(root: &Path) -> Self {
-        let (trees, base) =
-            super::hosted_until::fixture_worktrees(root, &[(FILE, "export const value = 1;\n")]);
+        let (trees, base) = super::hosted_until::fixture_worktrees(root, &[(FILE, BROKEN)]);
         let work = trees
             .prepare(RUN, "reviewed-integration", &base)
             .expect("prepare reviewed integration");
-        std::fs::write(work.path.join(FILE), "export const value = 2;\n")
-            .expect("write the fixture change");
+        std::fs::write(work.path.join(FILE), FIXED).expect("write the fixture change");
         let checkpoint = trees
             .commit(&work, "Fixture change", &Signature::default())
             .expect("commit fixture change");
-        let repo = trees.repo();
-        Self {
-            tree: repo.tree_of(&checkpoint.commit).expect("reviewed tree"),
-            diff: repo
-                .review_diff(&base, &checkpoint.commit)
-                .expect("diff of the reviewed commit"),
-            commit: checkpoint.commit,
-            calls: Arc::new(AtomicUsize::new(0)),
-        }
+        let landing = Self::pending();
+        landing.set_reviewed(trees.repo(), &base, &checkpoint.commit);
+        landing
+    }
+
+    fn set_reviewed(&self, repo: &Repo, base: &str, commit: &str) {
+        self.reviewed
+            .set(Reviewed {
+                tree: repo.tree_of(commit).expect("reviewed tree"),
+                diff: repo
+                    .review_diff(base, commit)
+                    .expect("diff of the reviewed commit"),
+                commit: commit.to_owned(),
+            })
+            .expect("record one integration commit for review");
+    }
+
+    fn reviewed(&self) -> &Reviewed {
+        self.reviewed.get().expect("merged fixture before review")
+    }
+
+    pub(super) fn diff(&self) -> &str {
+        &self.reviewed().diff
+    }
+
+    pub(super) fn tree(&self) -> &str {
+        &self.reviewed().tree
     }
 
     fn key() -> Value {
@@ -103,12 +141,12 @@ impl Landing {
     }
 
     fn input(&self) -> Value {
-        json!({"message": "fix: failing tests", "skipped": [], "tree": self.tree, "unresolved": []})
+        json!({"message": "fix: failing tests", "skipped": [], "tree": self.tree(), "unresolved": []})
     }
 
     fn show(&self) -> Value {
         json!({"journal": RUN, "key": Self::key(), "tool": Self::tool(), "input": self.input(),
-               "reviewedCommit": self.commit})
+               "reviewedCommit": self.reviewed().commit})
     }
 
     pub(super) fn assert_landed_once(&self) {
@@ -116,7 +154,7 @@ impl Landing {
     }
 
     pub(super) fn result(&self) -> Value {
-        json!({"status": "committed", "sha": self.commit})
+        json!({"status": "committed", "sha": self.reviewed().commit})
     }
 
     pub(super) async fn drive_operator(&self, runtime: &Durare) {
@@ -202,7 +240,7 @@ impl Landing {
             !projection
                 .entries()
                 .iter()
-                .any(|entry| entry["kind"] == "proposal")
+                .any(|entry| entry["kind"] == "proposal" && entry["key"] == Self::key())
         );
         let entry = ScriptedHost {
             entries: projection.entries().to_vec(),
@@ -298,7 +336,7 @@ impl Landing {
         let params = json!({"journal": RUN, "epoch": lease.epoch});
         let entry = ScriptedHost { entries: entries.to_vec() }.record(&params, json!({
             "key": Self::key(), "kind": "outcome",
-            "payload": {"status": "done", "outcomeId": "renderer-codex-land-complete", "value": {"sha": self.commit}}
+            "payload": {"status": "done", "outcomeId": "renderer-codex-land-complete", "value": {"sha": self.reviewed().commit}}
         }));
         hosted_journal::append(
             runtime,
@@ -321,5 +359,195 @@ impl Landing {
                 .any(|entry| entry["kind"] == "outcome" && entry["key"] == Self::key())
         );
         json!({"stage":"done"})
+    }
+}
+
+fn committed_fixture(repo: &Repo, commit: &str) -> String {
+    let entries = repo.entries(commit).expect("committed fixture files");
+    let [file] = entries.as_slice() else {
+        panic!("expected only the fixture file: {entries:?}");
+    };
+    assert_eq!(file.path, FILE);
+    String::from_utf8(
+        repo.blob_by_id(&file.id)
+            .expect("committed fixture contents"),
+    )
+    .expect("UTF-8 fixture")
+}
+
+pub(super) struct Repair {
+    trees: Worktrees,
+    base: String,
+    checkpoint: Option<StepCommit>,
+    merged: bool,
+}
+
+impl Repair {
+    pub(super) fn fixture(root: &Path) -> Self {
+        let (trees, base) = super::hosted_until::fixture_worktrees(root, &[(FILE, BROKEN)]);
+        Self {
+            trees,
+            base,
+            checkpoint: None,
+            merged: false,
+        }
+    }
+
+    pub(super) fn script() -> Vec<Reply> {
+        vec![
+            Reply::Tool {
+                name: "exec_command".into(),
+                arguments: json!({
+                    "cmd": format!("printf '%s' '{}' > '{}'", FIXED, FILE),
+                    "yield_time_ms": 20000,
+                }),
+            },
+            Reply::Text(REPAIR_REPLY.into()),
+        ]
+    }
+
+    pub(super) fn turn_key() -> Value {
+        json!([{"name": RUN}, {"name": "coders", "attempt": 0}, {"name": WORKTREE}, {"name": "coder"},
+            {"name": "$turn", "id": "1"}])
+    }
+
+    fn merge_key() -> Value {
+        json!([{"name": RUN}, {"name": "merge", "attempt": 0}])
+    }
+
+    pub(super) fn prepare(&self, params: &Value) -> Worktree {
+        assert_eq!(params["key"], Self::turn_key());
+        assert_eq!(params["agent"]["worktree"], WORKTREE);
+        assert!(params.get("after").is_none());
+        assert!(self.checkpoint.is_none());
+        self.trees
+            .prepare(RUN, WORKTREE, &self.base)
+            .expect("prepare repair worktree")
+    }
+
+    pub(super) fn checkpoint(&mut self, worktree: &Worktree) -> &StepCommit {
+        assert!(self.checkpoint.is_none());
+        let checkpoint = self
+            .trees
+            .commit(worktree, REPAIR_REPLY, &Signature::default())
+            .expect("checkpoint the real Codex repair");
+        assert_eq!(checkpoint.base, self.base);
+        assert_eq!(
+            self.trees.repo().parents(&checkpoint.commit).unwrap(),
+            [self.base.clone()]
+        );
+        assert_eq!(
+            committed_fixture(self.trees.repo(), &checkpoint.commit),
+            FIXED
+        );
+        self.checkpoint.insert(checkpoint)
+    }
+
+    pub(super) fn read(&self, params: &Value) -> Option<Value> {
+        if *params
+            == json!({"journal": RUN, "connector": "named", "name": "ci.junit-failures",
+                            "args": {"command": ["deno", "test", "--reporter=junit"]}})
+        {
+            let value = if self.merged {
+                assert_eq!(self.fixed_contents(), FIXED);
+                json!([])
+            } else {
+                assert!(self.checkpoint.is_none());
+                assert_eq!(committed_fixture(self.trees.repo(), &self.base), BROKEN);
+                json!([{"id": "value", "name": TEST, "output": TEST_OUTPUT, "relatedPaths": [FILE]}])
+            };
+            return Some(json!({"connector": "named", "value": value}));
+        }
+        if *params == json!({"journal": RUN, "connector": "files", "paths": [FILE]}) {
+            let content = committed_fixture(self.trees.repo(), &self.base);
+            assert_eq!(content, BROKEN);
+            return Some(
+                json!({"connector": "files", "files": [{"path": FILE, "content": content}]}),
+            );
+        }
+        if *params
+            == json!({"journal": RUN, "connector": "shell",
+                            "args": ["deno", "test", "--filter", TEST], "worktree": WORKTREE})
+        {
+            assert!(!self.merged);
+            assert_eq!(self.fixed_contents(), FIXED);
+            return Some(json!({"connector": "shell", "code": 0, "stdout": "", "stderr": ""}));
+        }
+        None
+    }
+
+    fn fixed_contents(&self) -> String {
+        let commit = &self
+            .checkpoint
+            .as_ref()
+            .expect("repair was checkpointed")
+            .commit;
+        committed_fixture(self.trees.repo(), commit)
+    }
+
+    pub(super) async fn merge(
+        &mut self,
+        landing: &Landing,
+        runtime: &Durare,
+        lease: &Lease,
+        projection: &Projection,
+        call: &Value,
+    ) -> Value {
+        let checkpoint = self.checkpoint.as_ref().expect("repair before merge");
+        let tool =
+            json!({"name": "git.merge", "binding": {"repo": "workspace", "into": "integration"}});
+        let input = json!({"commits": [checkpoint.commit]});
+        let params = &call["params"];
+        assert_eq!(
+            params,
+            &json!({"journal": RUN, "epoch": lease.epoch,
+                                  "key": Self::merge_key(), "tool": tool, "input": input})
+        );
+        assert!(!self.merged, "merge only the one repair commit");
+        assert!(
+            projection
+                .entries()
+                .iter()
+                .any(|entry| entry["kind"] == "turn"
+                    && entry["key"] == Self::turn_key()
+                    && entry["payload"]["commit"] == checkpoint.commit)
+        );
+        assert_eq!(self.fixed_contents(), FIXED);
+        let operation = "renderer-codex/merge";
+        let mut host = ScriptedHost {
+            entries: projection.entries().to_vec(),
+        };
+        let proposal = host.record(
+            params,
+            json!({"key": Self::merge_key(), "kind": "proposal",
+            "payload": {"tool": tool, "inputHash": input.to_string(), "operationId": operation}}),
+        );
+        let outcome = host.record(params, json!({"key": Self::merge_key(), "kind": "outcome",
+            "payload": {"status": "done", "outcomeId": operation, "value": {"commit": checkpoint.commit}}}));
+        hosted_journal::append(
+            runtime,
+            lease,
+            call,
+            projection.head(),
+            vec![proposal, outcome],
+        )
+        .await;
+        landing.set_reviewed(self.trees.repo(), &self.base, &checkpoint.commit);
+        self.merged = true;
+        json!({"status": "new", "stage": "done", "operationId": operation})
+    }
+
+    pub(super) fn merge_hold(params: &Value, projection: &Projection) -> Option<Value> {
+        if params["key"] != Self::merge_key() {
+            return None;
+        }
+        assert_eq!(params["held"], true);
+        assert!(
+            projection
+                .entries()
+                .iter()
+                .any(|entry| entry["kind"] == "outcome" && entry["key"] == Self::merge_key())
+        );
+        Some(json!({"stage": "done"}))
     }
 }
