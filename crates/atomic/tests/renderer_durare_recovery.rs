@@ -11,6 +11,8 @@
 mod long_check;
 #[path = "fixtures/renderer/process.rs"]
 mod process;
+#[path = "fixtures/renderer/random_worker.rs"]
+mod random_worker;
 #[path = "fixtures/renderer/scope_retirement_recovery.rs"]
 mod scope_retirement_recovery;
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
