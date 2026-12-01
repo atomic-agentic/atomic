@@ -711,7 +711,7 @@ fn a_reclaimed_managed_turn_is_refused_before_mutating_the_recovered_fork() {
 }
 
 fn run_case(stale: bool) {
-    on_codex_runtime_with(|| async {
+    on_codex_runtime_with(move || async move {
         let scratch = Scratch(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "atomic-cold-renderer-{:016x}",
             getrandom::u64().expect("fixture directory nonce")

@@ -5,127 +5,113 @@ name: CI
 on:
   workflow_dispatch:
 
-concurrency:
-  group: atomic-v04-codex-residency-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+
 jobs:
-
-  codex-managed-initialize-residency:
-    name: Codex managed initialization residency
+  cold-retry:
+    name: Native cold renderer retry
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    defaults:
-      run:
-        working-directory: codex-upstream/codex-rs
-    env:
-      CODEX_RESIDENCY_REV: 11e04b6f5d1dad07eea82a6cfea3be9e9a024105
-      CARGO_INCREMENTAL: "0"
-      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-      CARGO_NET_RETRY: "10"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_TERM_COLOR: never
+    timeout-minutes: 60
     steps:
-      - name: Check out the exact Codex revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: atomic-agentic/codex
-          ref: ${{ env.CODEX_RESIDENCY_REV }}
-          path: codex-upstream
           persist-credentials: false
-      - name: Verify source and prepare the runner
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CODEX_RESIDENCY_REV"
-          test -f app-server/tests/managed_initialize_residency.rs
-          available_gib() { df --output=avail -BG . | tail -1 | tr -dc '0-9'; }
-          if (( $(available_gib) < 35 )); then
-            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          fi
-          df -h .
-          if (( $(available_gib) < 25 )); then
-            echo "::error::The standalone Codex build needs at least 25 GiB free"
-            exit 1
-          fi
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential pkg-config libcap-dev libssl-dev libdbus-1-dev bubblewrap
-          rustup show active-toolchain || rustup toolchain install 1.95.0
-          rustc --version
-      - name: Restore Codex's cargo downloads
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/rust-setup
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: codex-managed-residency-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('codex-upstream/codex-rs/Cargo.lock', 'codex-upstream/codex-rs/rust-toolchain.toml') }}
-      - name: Align disposable Codex workspace lock versions
-        shell: bash
+          target-cache: test
+          min-free-gib: "100"
+          backends: "true"
+      - name: Verify pins and fixtures
+        run: |
+          scripts/codex-pin.sh check
+          scripts/forks-check.sh
+          scripts/lock-check.sh
+          python3 scripts/check-renderer-fixture.py
+      - name: Retry a real hosted turn in a new Atomic process
+        env:
+          ATOMIC_TEST_PRIVATE_TMP: "1"
         run: |
           set -euo pipefail
-          # The fork set workspace.package.version but retained upstream's 0.0.0 lock entries.
-          python3 - <<'PYTHON'
-          import copy
-          import re
-          import subprocess
-          import tomllib
-          from pathlib import Path
-
-          def read(path):
-              return tomllib.loads(Path(path).read_text())
-
-          version = read("Cargo.toml")["workspace"]["package"]["version"]
-          assert version == "0.169.0", version
-          manifests = subprocess.check_output(
-              ["git", "ls-files", "-z", "--", "Cargo.toml", "*/Cargo.toml"]
-          ).decode().split("\0")
-          inherited = {
-              package["name"]
-              for path in manifests if path
-              if (package := read(path).get("package", {})).get("version") == {"workspace": True}
-          }
-
-          lock = Path("Cargo.lock")
-          original = lock.read_text()
-          expected = copy.deepcopy(tomllib.loads(original))
-          workspace = [entry for entry in expected["package"] if "source" not in entry]
-          assert len(workspace) == len(inherited) == 173
-          assert {entry["name"] for entry in workspace} == inherited
-          assert all(entry["version"] == "0.0.0" for entry in workspace)
-          for entry in workspace:
-              entry["version"] = version
-
-          def update(match):
-              return (
-                  match[1] + f'version = "{version}"'
-                  if match[2] in inherited and match[3] is None
-                  else match[0]
-              )
-
-          pattern = (
-              r'(?m)^(\[\[package\]\]\nname = "([^"]+)"\n)'
-              r'version = "0\.0\.0"(?:(\nsource = "[^"]+"))?'
-          )
-          corrected = re.sub(pattern, update, original)
-          assert tomllib.loads(corrected) == expected, "unexpected dependency delta"
-          lock.write_text(corrected)
-          print(f"Aligned {len(workspace)} workspace package versions to {version}; external entries unchanged")
-          PYTHON
-          test "$(git diff --name-only)" = codex-rs/Cargo.lock
-          git diff --check -- Cargo.lock
-          git diff --stat -- Cargo.lock
-      - name: Run the native Codex residency regression
-        shell: bash
+          test_name=a_renderer_retries_the_exact_turn_after_the_atomic_codex_host_is_killed
+          cargo test -p atomic-agentic --locked --features sandbox-tests,cold-retry-spike --test renderer_child -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/cold-renderer.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/cold-renderer.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/cold-renderer.log"
+      - name: Refuse a recovered fork request after its live graph owner is replaced
+        env:
+          ATOMIC_TEST_PRIVATE_TMP: "1"
         run: |
           set -euo pipefail
-          log="$RUNNER_TEMP/codex-managed-initialize-residency.log"
-          cargo test --locked -p codex-app-server --test managed_initialize_residency -- --nocapture 2>&1 | tee "$log"
-          grep -Fxq 'test managed_initialize_preserves_the_existing_residency_header ... ok' "$log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          test_name=hosted_cold_turn::a_reclaimed_managed_turn_is_refused_before_mutating_the_recovered_fork
+          cargo test -p atomic-agentic --locked --features sandbox-tests,cold-retry-spike --test renderer_child -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/stale-managed.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/stale-managed.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/stale-managed.log"
+      - name: Reclaim the live hosted turn under a different graph lease
+        env:
+          ATOMIC_TEST_PRIVATE_TMP: "1"
+        run: |
+          set -euo pipefail
+          test_name=renderer_sigkill_preserves_an_active_hosted_codex_turn
+          cargo test -p atomic-agentic --locked --features sandbox-tests,cold-retry-spike --test renderer_child -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/live-reclaim.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/live-reclaim.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/live-reclaim.log"
+      - name: Recover the sealed interruption after losing its replacement holder
+        run: |
+          set -euo pipefail
+          test_name=renderer_admission::cold_tests::sealed_interruption_survives_a_holder_loss_before_append_and_authorizes_one_exact_retry
+          cargo test -p atomic-agentic-graph --locked --features cold-retry-spike --lib -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/cold-graph.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/cold-graph.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/cold-graph.log"
+      - name: Verify ordinary hosted forks and reloads remain refused
+        run: |
+          set -euo pipefail
+          test_name=codex::app_server::tests::a_fork_or_a_reload_is_refused
+          cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/hosted-fork.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/hosted-fork.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/hosted-fork.log"
+
+      - name: Refuse foreign and duplicate client identities
+        run: |
+          set -euo pipefail
+          legacy=codex::app_server::tests::a_turn_atomic_did_not_send_is_not_taken_for_its_own
+          unique=codex::app_server::a_hosted_observation_requires_one_exact_client_input
+          for test_name in "$legacy" "$unique"; do
+            cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/client-input.log"
+            grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/client-input.log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/client-input.log"
+          done
+      - name: Recover the first accepted fork turn when its reply is lost
+        run: |
+          set -euo pipefail
+          test_name=codex::app_server::tests::a_retained_fork_recovers_its_first_turn_after_the_start_reply_is_lost
+          cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/first-fork-reply.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/first-fork-reply.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/first-fork-reply.log"
+      - name: Recheck the durable graph and exact admission when Codex handles a request
+        run: |
+          set -euo pipefail
+          test_name=metering::tests::a_hosted_handling_grant_rechecks_the_same_pending_turn_once
+          cargo test -p atomic-agentic --locked --features cold-retry-spike --lib -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/managed-meter.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/managed-meter.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/managed-meter.log"
+      - name: Verify retained transport authorization and ordinary socket compatibility
+        run: |
+          set -euo pipefail
+          for test_name in \
+            a_retained_host_exposes_no_ordinary_socket \
+            a_retained_host_handles_only_the_granted_request \
+            a_retained_fork_resends_the_same_grant_only_when_the_first_connection_never_sent \
+            managed_send_distinguishes_rejection_from_a_lost_acknowledgment \
+            a_connection_cut_mid_turn_is_made_again_and_loses_nothing \
+            a_stock_client_follows_before_the_scripted_turn_finishes; do
+            qualified=codex::app_server::tests::$test_name
+            cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$qualified" 2>&1 | tee "${RUNNER_TEMP}/managed-request.log"
+            grep -Fxq "test $qualified ... ok" "${RUNNER_TEMP}/managed-request.log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/managed-request.log"
+          done
