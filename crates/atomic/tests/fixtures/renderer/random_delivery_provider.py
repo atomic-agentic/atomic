@@ -26,16 +26,23 @@ else:
     with open("paused-provider.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         pathlib.Path("paused-provider.ready").touch()
-        # The driver draws a time without observing application or receipt state.
-        # The real provider can commit during this window, but no response is
-        # released back to the CLI. Its inherited stdout stays buffered here.
-        time.sleep(0.08)
-        if os.getppid() == parent:
-            captured = io.StringIO()
-            sys.stdout = captured
-            runpy.run_path("counting-provider.py", run_name="__main__")
-            # Linux's delivery process runner requests SIGKILL when its parent
-            # dies. Poll too, so a missing signal cannot strand this test.
-            deadline = time.monotonic() + 12
-            while os.getppid() == parent and time.monotonic() < deadline:
+        deadline = time.monotonic() + 12
+        if pathlib.Path("pause-before-mutation").exists():
+            release = pathlib.Path("release-paused-provider")
+            while os.getppid() == parent and not release.is_file():
+                if time.monotonic() >= deadline:
+                    sys.exit("timed out waiting to apply the paused provider request")
                 time.sleep(0.02)
+            if os.getppid() == parent:
+                runpy.run_path("counting-provider.py", run_name="__main__")
+        else:
+            # The crash driver draws a time independently of application state.
+            # The fake may commit during this window, but its response stays here.
+            time.sleep(0.08)
+            if os.getppid() == parent:
+                sys.stdout = io.StringIO()
+                runpy.run_path("counting-provider.py", run_name="__main__")
+                # Linux's delivery runner requests SIGKILL on parent death.
+                # Poll too, so a missing signal cannot strand this test.
+                while os.getppid() == parent and time.monotonic() < deadline:
+                    time.sleep(0.02)

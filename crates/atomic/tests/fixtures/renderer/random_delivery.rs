@@ -76,12 +76,11 @@ fn install_timing_adapter(dir: &Path, selected: &str) {
     fs::write(dir.join("interrupt-slot"), selected).expect("choose the provider slot to pause");
 }
 
-async fn kill_during_delivery(root: &Path, dir: &Path, delay: Duration) {
-    let mut victim = atomic(root, &["delivery", "resume", RUN]);
+async fn provider_started(dir: &Path, child: &mut Child) {
     tokio::time::timeout(COMMAND_LIMIT, async {
         while !dir.join("paused-provider.ready").is_file() {
             assert!(
-                victim.try_wait().expect("inspect waiting CLI").is_none(),
+                child.try_wait().expect("inspect waiting CLI").is_none(),
                 "delivery CLI exited before reaching the provider"
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -89,6 +88,11 @@ async fn kill_during_delivery(root: &Path, dir: &Path, delay: Duration) {
     })
     .await
     .expect("delivery CLI never reached the selected provider operation");
+}
+
+async fn kill_during_delivery(root: &Path, dir: &Path, delay: Duration) {
+    let mut victim = atomic(root, &["delivery", "resume", RUN]);
+    provider_started(dir, &mut victim).await;
     tokio::time::sleep(delay).await;
     assert!(
         victim
@@ -129,7 +133,47 @@ fn wire_applies(dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-async fn trial(selected: usize, delay: Duration) -> bool {
+#[derive(Debug, PartialEq)]
+struct DeliveryIntent {
+    key: String,
+    receipt: Option<String>,
+    plan: String,
+    gate: String,
+}
+
+async fn delivery_intents(runtime: &Durare) -> Vec<DeliveryIntent> {
+    runtime
+        .read_transaction(|mut tx| {
+            Box::pin(async move {
+                tx.query_all(
+                    "SELECT provider_key, receipt, plan, gate_id FROM atomic_delivery_effects",
+                    &[],
+                )
+                .await?
+                .into_iter()
+                .map(|row| {
+                    Ok(DeliveryIntent {
+                        key: row.text("provider_key")?,
+                        receipt: row.text_opt("receipt")?,
+                        plan: row.text("plan")?,
+                        gate: row.text("gate_id")?,
+                    })
+                })
+                .collect()
+            })
+        })
+        .await
+        .expect("read durable intents and receipts")
+}
+
+struct ApprovedFixture {
+    runtime: Durare,
+    gate: gate::Gate,
+    dir: PathBuf,
+    root: Fixture,
+}
+
+async fn approved_fixture() -> ApprovedFixture {
     let (root, seed) = seed_delivery_command(DeliverySeed::Renderer);
     let fixture = Fixture(root);
     let root = &fixture.0;
@@ -164,10 +208,25 @@ async fn trial(selected: usize, delay: Duration) -> bool {
         ))
         .await,
     );
-    install_timing_adapter(&dir, SLOTS[selected]);
+    ApprovedFixture {
+        runtime,
+        gate: approved,
+        dir,
+        root: fixture,
+    }
+}
 
-    kill_during_delivery(root, &dir, delay).await;
-    let before_resume = wire_applies(&dir);
+async fn trial(selected: usize, delay: Duration) -> bool {
+    let fixture = approved_fixture().await;
+    let root = &fixture.root.0;
+    let dir = &fixture.dir;
+    let runtime = &fixture.runtime;
+    let approved = &fixture.gate;
+    let gate = &approved.id;
+    install_timing_adapter(dir, SLOTS[selected]);
+
+    kill_during_delivery(root, dir, delay).await;
+    let before_resume = wire_applies(dir);
     assert_eq!(
         before_resume.len(),
         selected + 1,
@@ -189,7 +248,7 @@ async fn trial(selected: usize, delay: Duration) -> bool {
         );
         SLOTS.len()
     };
-    let calls = wire_applies(&dir);
+    let calls = wire_applies(dir);
     let expected_calls = if parked { selected + 1 } else { SLOTS.len() };
     assert_eq!(
         calls.len(),
@@ -214,41 +273,20 @@ async fn trial(selected: usize, delay: Duration) -> bool {
         Some(applied)
     );
 
-    let rows = runtime
-        .read_transaction(|mut tx| {
-            Box::pin(async move {
-                tx.query_all(
-                    "SELECT provider_key, receipt, plan, gate_id FROM atomic_delivery_effects",
-                    &[],
-                )
-                .await?
-                .into_iter()
-                .map(|row| {
-                    Ok((
-                        row.text("provider_key")?,
-                        row.text_opt("receipt")?,
-                        row.text("plan")?,
-                        row.text("gate_id")?,
-                    ))
-                })
-                .collect::<atomic_durable::Result<Vec<_>>>()
-            })
-        })
-        .await
-        .expect("read durable intents and receipts");
+    let rows = delivery_intents(runtime).await;
     assert_eq!(rows.len(), expected_calls);
     for (index, request) in calls.iter().enumerate() {
         let slot = SLOTS[index];
         let key = request["key"].as_str().expect("provider operation key");
         assert_eq!(request["slot"], slot);
         assert_eq!(request["request"], approved.show[slot]);
-        let (_, receipt, plan, actual_gate) = rows
+        let intent = rows
             .iter()
-            .find(|row| row.0 == key)
+            .find(|row| row.key == key)
             .expect("match the original provider key to its ledger row");
-        assert_eq!(actual_gate, gate);
+        assert_eq!(&intent.gate, gate);
         assert_eq!(
-            serde_json::from_str::<Value>(plan).expect("decode frozen delivery plan"),
+            serde_json::from_str::<Value>(&intent.plan).expect("decode frozen delivery plan"),
             approved.show
         );
         if index < applied {
@@ -256,9 +294,13 @@ async fn trial(selected: usize, delay: Duration) -> bool {
                 provider["keys"][key],
                 json!([slot, request["request"], request["number"]])
             );
-            let receipt: Value =
-                serde_json::from_str(receipt.as_deref().expect("applied operation receipt"))
-                    .expect("decode durable receipt");
+            let receipt: Value = serde_json::from_str(
+                intent
+                    .receipt
+                    .as_deref()
+                    .expect("applied operation receipt"),
+            )
+            .expect("decode durable receipt");
             if !parked {
                 assert_eq!(
                     recovered["effects"][index],
@@ -267,7 +309,7 @@ async fn trial(selected: usize, delay: Duration) -> bool {
             }
         } else {
             assert!(
-                receipt.is_none(),
+                intent.receipt.is_none(),
                 "an unconfirmed mutation obtained a receipt"
             );
         }
@@ -279,12 +321,142 @@ async fn trial(selected: usize, delay: Duration) -> bool {
         "a second resume must reproduce the terminal result or park"
     );
     assert_eq!(
-        wire_applies(&dir),
+        wire_applies(dir),
         calls,
         "a second resume must not issue another provider Apply"
     );
-    drop(runtime);
     parked
+}
+
+fn signal_cli(pid: u32, signal: libc::c_int) {
+    let pid = libc::pid_t::try_from(pid).expect("delivery CLI pid fits pid_t");
+    // SAFETY: the caller owns the live subprocess with this pid.
+    #[allow(unsafe_code)]
+    let sent = unsafe { libc::kill(pid, signal) };
+    assert_eq!(
+        sent,
+        0,
+        "signal delivery CLI: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_resume_is_refused_while_the_live_holder_waits_at_the_provider() {
+    let fixture = approved_fixture().await;
+    let root = &fixture.root.0;
+    let dir = &fixture.dir;
+    install_timing_adapter(dir, "push");
+    fs::write(dir.join("pause-before-mutation"), "").expect("pause the selected provider request");
+
+    // kill_on_drop also cleans up a stopped child if an assertion fails.
+    let mut holder = atomic(root, &["delivery", "resume", RUN]);
+    provider_started(dir, &mut holder).await;
+    let pid = holder.id().expect("live delivery CLI");
+    signal_cli(pid, libc::SIGSTOP);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let status = format!("/proc/{pid}/status");
+        loop {
+            let stopped = fs::read_to_string(&status)
+                .expect("read original CLI status")
+                .lines()
+                .any(|line| {
+                    line.starts_with("State:") && line.split_whitespace().nth(1) == Some("T")
+                });
+            if stopped {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("wait until the first CLI is stopped");
+
+    let calls = wire_applies(dir);
+    let [push] = calls.as_slice() else {
+        panic!("the first CLI must have issued exactly one Apply")
+    };
+    assert_eq!(push["slot"], "push");
+    assert_eq!(push["request"], fixture.gate.show["push"]);
+    let intents = delivery_intents(&fixture.runtime).await;
+    let [intent] = intents.as_slice() else {
+        panic!("expected one pending delivery intent")
+    };
+    assert_eq!(push["key"], intent.key);
+    assert_eq!(intent.gate, fixture.gate.id);
+    assert_eq!(
+        serde_json::from_str::<Value>(&intent.plan).expect("decode the intent plan"),
+        fixture.gate.show
+    );
+    assert!(intent.receipt.is_none());
+    assert!(
+        !dir.join("remote-state.json").exists(),
+        "the paused provider has yet to mutate"
+    );
+
+    let refused = output(atomic(root, &["delivery", "resume", RUN])).await;
+    assert!(
+        !refused.status.success(),
+        "the competing CLI must not resume the delivery"
+    );
+    let refusal: Value =
+        serde_json::from_slice(&refused.stdout).expect("decode competing CLI error");
+    assert_eq!(refusal["error"]["kind"], "runtime.busy");
+    assert!(
+        refusal["error"]["description"].as_str().is_some_and(
+            |description| description.contains(&format!("pid {pid} (atomic delivery)"))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(wire_applies(dir), calls);
+    assert_eq!(delivery_intents(&fixture.runtime).await, intents);
+    assert!(
+        !dir.join("remote-state.json").exists(),
+        "the rejected CLI caused no provider operation"
+    );
+
+    signal_cli(pid, libc::SIGCONT);
+    fs::write(dir.join("release-paused-provider"), "")
+        .expect("allow the original request to apply");
+    let finished: Value =
+        serde_json::from_slice(&success(output(holder).await)).expect("decode original CLI result");
+    let effects = finished["effects"]
+        .as_array()
+        .expect("original CLI completes delivery");
+    assert_eq!(effects.len(), SLOTS.len());
+    let after = wire_applies(dir);
+    assert_eq!(after.len(), SLOTS.len());
+    assert_eq!(after[0], *push);
+    assert!(
+        after
+            .iter()
+            .zip(SLOTS)
+            .all(|(call, slot)| call["slot"] == slot)
+    );
+    let remote: Value = serde_json::from_slice(
+        &fs::read(dir.join("remote-state.json")).expect("read fake provider state"),
+    )
+    .expect("decode fake state");
+    assert_eq!(
+        remote["mutations"],
+        json!({"push": 1, "pull_request": 1, "enqueue": 1})
+    );
+    assert_eq!(remote["apply_calls"], remote["mutations"]);
+    let rows = delivery_intents(&fixture.runtime).await;
+    let confirmed = rows
+        .iter()
+        .find(|row| row.key == intent.key)
+        .expect("original intent retained");
+    let receipt: Value = serde_json::from_str(
+        confirmed
+            .receipt
+            .as_deref()
+            .expect("receipt for original intent"),
+    )
+    .expect("decode original push receipt");
+    assert_eq!(effects[0], json!({"slot":"push", "receipt":receipt}));
+    assert_eq!(resume(root).await, finished);
+    assert_eq!(wire_applies(dir), after);
 }
 
 fn next(random: &mut u64) -> u64 {
