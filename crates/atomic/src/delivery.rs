@@ -91,7 +91,7 @@ fn operator_name() -> String {
         .unwrap_or_else(|| "operator".into())
 }
 
-async fn open_runtime(state: &ProjectState, resume: Option<&str>) -> anyhow::Result<Durare> {
+async fn open_runtime(state: &ProjectState) -> anyhow::Result<Durare> {
     state.create()?;
     let database = crate::engine::database(state)?;
     if matches!(database, Database::Postgres { .. }) {
@@ -106,39 +106,6 @@ async fn open_runtime(state: &ProjectState, resume: Option<&str>) -> anyhow::Res
     )
     .await?;
     register_delivery(&mut rt, state.clone());
-    if let Some(run) = resume {
-        let record = rt
-            .own_run_record(run)
-            .await?
-            .with_context(|| format!("no delivery run {run} in this project"))?;
-        if record.workflow != delivery_effect::WORKFLOW {
-            bail!("run {run} is not a delivery workflow");
-        }
-        if record.version != rt.version() {
-            bail!(
-                "delivery run {run} uses layout {}; this binary uses {}",
-                record.version,
-                rt.version()
-            );
-        }
-        if let RunStatus::Failed(reason) = &record.status {
-            bail!("delivery run {run} already failed: {reason}");
-        }
-        if let RunStatus::Other(status) = &record.status
-            && status != "MAX_RECOVERY_ATTEMPTS_EXCEEDED"
-        {
-            bail!("delivery run {run} is {status} and cannot be resumed");
-        }
-        rt.take_resumed_runs(Some(run)).await?;
-        if !matches!(record.status, RunStatus::Succeeded) {
-            rt.resume(run).await?;
-        }
-    }
-    rt.launch().await?;
-    if resume.is_some() {
-        gate::redeliver(&rt).await?;
-        atomic_durable::release::redeliver(&rt).await?;
-    }
     Ok(rt)
 }
 
@@ -166,6 +133,28 @@ pub(crate) async fn open_local_observation_runtime(state: &ProjectState) -> anyh
     .await?)
 }
 
+async fn waiting_park(rt: &Durare, run_id: &str) -> anyhow::Result<Option<String>> {
+    Ok(atomic_durable::release::waiting(rt)
+        .await?
+        .into_iter()
+        .find(|park| park.run == run_id)
+        .map(|park| park.id))
+}
+
+fn report_park(run_id: &str, park_id: &str, as_json: bool) -> anyhow::Result<()> {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string(
+                &json!({"run":run_id,"park":park_id,"status":"outcome_unknown"})
+            )?
+        );
+    } else {
+        println!("delivery run {run_id} awaits reconciliation at park {park_id}");
+    }
+    Ok(())
+}
+
 /// Start or resume the delivery workflow without selecting a model endpoint.
 pub(crate) async fn command(
     command: DeliveryCommand,
@@ -181,7 +170,8 @@ pub(crate) async fn command(
             run_id,
         } => {
             let remote = DeliveryRemote::open(state)?;
-            let rt = open_runtime(state, None).await?;
+            let rt = open_runtime(state).await?;
+            rt.launch().await?;
             let source = delivery_evidence::approved_graph_item(&rt, &source_run, &step).await?;
             let project = crate::engine::store_project(state)?;
             if !source
@@ -262,7 +252,7 @@ pub(crate) async fn command(
             bail!("delivery run {id} did not open its human gate")
         }
         DeliveryCommand::Resume { run_id } => {
-            let rt = open_runtime(state, Some(&run_id)).await?;
+            let rt = open_runtime(state).await?;
             let record = rt
                 .own_run_record(&run_id)
                 .await?
@@ -270,6 +260,36 @@ pub(crate) async fn command(
             if record.workflow != delivery_effect::WORKFLOW {
                 bail!("run {run_id} is not a delivery workflow");
             }
+            if record.version != rt.version() {
+                bail!(
+                    "delivery run {run_id} uses layout {}; this binary uses {}",
+                    record.version,
+                    rt.version(),
+                );
+            }
+            if let RunStatus::Failed(reason) = &record.status {
+                bail!("delivery run {run_id} already failed: {reason}");
+            }
+            if let RunStatus::Other(status) = &record.status
+                && status != "MAX_RECOVERY_ATTEMPTS_EXCEEDED"
+            {
+                bail!("delivery run {run_id} is {status} and cannot be resumed");
+            }
+            // An unreleased park is already the result of this invocation.
+            // Launching the workflow would race a redundant provider inspection
+            // against CLI teardown. A recorded release goes through normal wake-up.
+            if matches!(record.status, RunStatus::Pending)
+                && let Some(park) = waiting_park(&rt, &run_id).await?
+            {
+                return report_park(&run_id, &park, as_json);
+            }
+            rt.take_resumed_runs(Some(&run_id)).await?;
+            if !matches!(record.status, RunStatus::Succeeded) {
+                rt.resume(&run_id).await?;
+            }
+            rt.launch().await?;
+            gate::redeliver(&rt).await?;
+            atomic_durable::release::redeliver(&rt).await?;
             for _ in 0..4800 {
                 let record = rt
                     .own_run_record(&run_id)
@@ -288,25 +308,8 @@ pub(crate) async fn command(
                     RunStatus::Failed(reason) => bail!("delivery run {run_id} failed: {reason}"),
                     RunStatus::Pending | RunStatus::Other(_) => {}
                 }
-                if let Some(park) = atomic_durable::release::waiting(&rt)
-                    .await?
-                    .into_iter()
-                    .find(|park| park.run == run_id)
-                {
-                    if as_json {
-                        println!(
-                            "{}",
-                            serde_json::to_string(
-                                &json!({"run":run_id,"park":park.id,"status":"outcome_unknown"})
-                            )?
-                        );
-                    } else {
-                        println!(
-                            "delivery run {run_id} awaits reconciliation at park {}",
-                            park.id
-                        );
-                    }
-                    return Ok(());
+                if let Some(park) = waiting_park(&rt, &run_id).await? {
+                    return report_park(&run_id, &park, as_json);
                 }
                 let open = gate::gates(
                     &rt,
