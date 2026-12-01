@@ -284,6 +284,7 @@ async fn engine(dir: &Path, base_url: &str) -> Durare {
     // A child process on a machine whose sandbox cannot start: a helper
     // that runs nothing and fails as bubblewrap does where user namespaces
     // are not allowed.
+    #[cfg(unix)]
     let unconfinable = std::env::var_os(ENV_UNCONFINABLE).map(|_| {
         use std::os::unix::fs::PermissionsExt;
         let helper = dir.join("refusing-helper");
@@ -309,6 +310,8 @@ async fn engine(dir: &Path, base_url: &str) -> Durare {
         )
         .expect("connects")
     });
+    #[cfg(not(unix))]
+    let unconfinable = None;
     engine_full(
         dir,
         base_url,
@@ -320,6 +323,7 @@ async fn engine(dir: &Path, base_url: &str) -> Durare {
 }
 
 /// Set in a child process whose sandbox cannot start.
+#[cfg(unix)]
 const ENV_UNCONFINABLE: &str = "ATOMIC_PIPELINE_UNCONFINABLE";
 
 /// Where a child process logs the workspaces it opens, when set.
