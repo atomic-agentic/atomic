@@ -17,6 +17,9 @@ sys.stdin = io.StringIO(wire)
 if message["method"] == "apply":
     with open("wire-applies.ndjson", "a") as arrivals:
         arrivals.write(json.dumps(message) + "\n")
+elif message["method"] == "inspect":
+    with open("wire-inspects.ndjson", "a") as arrivals:
+        arrivals.write(json.dumps(message) + "\n")
 
 selection = pathlib.Path("interrupt-slot")
 if message["method"] != "apply" or not selection.exists() or selection.read_text() != message["slot"]:

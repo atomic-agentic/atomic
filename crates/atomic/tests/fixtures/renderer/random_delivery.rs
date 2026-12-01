@@ -25,9 +25,6 @@ const SELECTED_APPLY_LIMIT: Duration = Duration::from_secs(75);
 // Each provider call has 30 seconds and the CLI also needs time for checkpoints.
 const RECOVERY_LIMIT: Duration = Duration::from_secs(135);
 const REPLAY_LIMIT: Duration = Duration::from_secs(20);
-// A pending delivery can inspect its unresolved slot again before reaching the
-// recorded park. Allow one 30-second provider call and CLI startup/teardown.
-const PARK_REPLAY_LIMIT: Duration = Duration::from_secs(45);
 const REAP_LIMIT: Duration = Duration::from_secs(5);
 const PROVIDER_DRAIN_LIMIT: Duration = Duration::from_secs(15);
 const COMPETING_CLI_LIMIT: Duration = Duration::from_secs(15);
@@ -401,13 +398,16 @@ async fn trial(case: &str, selected: usize, delay: Duration) -> bool {
         }
     }
 
-    let (stage, limit) = if parked {
-        ("replay durable outcome_unknown park", PARK_REPLAY_LIMIT)
+    let stage = if parked {
+        "replay durable outcome_unknown park"
     } else {
-        ("replay completed delivery result", REPLAY_LIMIT)
+        "replay completed delivery result"
     };
+    let inspections = dir.join("wire-inspects.ndjson");
+    let before_inspections = parked
+        .then(|| fs::read(&inspections).expect("first reconciliation inspected the provider"));
     assert_eq!(
-        resume(root, case, stage, limit).await,
+        resume(root, case, stage, REPLAY_LIMIT).await,
         recovered,
         "a second resume must reproduce the terminal result or park"
     );
@@ -416,6 +416,13 @@ async fn trial(case: &str, selected: usize, delay: Duration) -> bool {
         calls,
         "a second resume must not issue another provider Apply"
     );
+    if let Some(before) = before_inspections {
+        assert_eq!(
+            fs::read(&inspections).expect("read reconciliation wire log"),
+            before,
+            "{case} reread the provider before the durable park was released"
+        );
+    }
     assert_eq!(
         delivery_intents(runtime).await,
         rows,
