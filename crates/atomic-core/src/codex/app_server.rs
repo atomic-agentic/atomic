@@ -75,6 +75,19 @@ tokio::task_local! {
     static PENDING_START_INSERTED: Arc<tokio::sync::Notify>;
 }
 
+#[cfg(all(test, unix, feature = "cold-retry-spike"))]
+#[derive(Default)]
+struct TurnStartTraffic {
+    sent: usize,
+    discarded: Option<(Value, Value)>,
+}
+
+#[cfg(all(test, unix, feature = "cold-retry-spike"))]
+tokio::task_local! {
+    /// The fixture measures submissions across both the old and new sockets.
+    static TURN_START_TRAFFIC: Mutex<TurnStartTraffic>;
+}
+
 /// How long the server has to start listening.
 const START_PATIENCE: Duration = Duration::from_secs(60);
 
@@ -1870,6 +1883,32 @@ impl Hosted {
         let client = Client::connect(&self.socket, answers).await?;
         let mut thread = self.bind_thread(id.to_string(), client, answers, tools, false, roots)?;
         thread._fork = Some(fork);
+        // Capture the inherited prefix before any new input can be sent. A lost
+        // turn/start reply is reconciled against turns added after this prefix.
+        let read = thread
+            .request(
+                "thread/read",
+                json!({ "threadId": thread.id, "includeTurns": true }),
+            )
+            .await
+            .context("read the retained fork's inherited turns")?;
+        let inherited = read["thread"]["turns"]
+            .as_array()
+            .context("the retained fork did not report its turns")?
+            .iter()
+            .map(|turn| {
+                turn["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .context("an inherited Codex turn has no ID")
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            read["thread"]["id"] == thread.id && inherited.last() == Some(&anchor.turn_id),
+            "the retained fork does not end at its completed checkpoint"
+        );
+        *thread.turns.get_mut().expect("thread turns") = inherited;
         Ok(thread)
     }
 }
@@ -2296,8 +2335,8 @@ pub(super) struct HostedThread {
     client: tokio::sync::Mutex<Client>,
     /// Which of the server's requests that connection answers.
     answers: Answers,
-    /// The turns of the thread atomic started, in order: atomic's view of
-    /// it, which `thread/read` bears out.
+    /// The turns atomic knows, in order: inherited checkpoint history,
+    /// followed by the turns atomic started.
     turns: Mutex<Vec<String>>,
     /// How often its connection was made again.
     reconnects: AtomicU64,
@@ -2582,7 +2621,7 @@ impl HostedThread {
         }
     }
 
-    /// The turns of the thread atomic started, in order.
+    /// The turns atomic knows, in order.
     #[cfg(test)]
     fn turns(&self) -> Vec<String> {
         self.turns.lock().expect("thread turns").clone()
@@ -2900,11 +2939,26 @@ impl Client {
                 sent: true,
             }));
         }
+        #[cfg(all(test, unix, feature = "cold-retry-spike"))]
+        if method == "turn/start" {
+            let _ = TURN_START_TRAFFIC.try_with(|traffic| {
+                traffic.lock().expect("turn/start traffic").sent += 1;
+            });
+        }
         // Its answer is lost: it comes, and the connection closes before it
         // is read.
         #[cfg(test)]
         if self.cut_after_send.swap(false, Ordering::SeqCst) {
-            let _ = tokio::time::timeout(REQUEST_PATIENCE, rx).await;
+            let _reply = tokio::time::timeout(REQUEST_PATIENCE, rx).await;
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            if method == "turn/start"
+                && let Ok(Ok(Ok(accepted))) = _reply
+            {
+                let _ = TURN_START_TRAFFIC.try_with(|traffic| {
+                    traffic.lock().expect("turn/start traffic").discarded =
+                        Some((message["params"]["clientUserMessageId"].clone(), accepted));
+                });
+            }
             self.cut().await;
             return Err(anyhow::Error::new(Gone {
                 why: format!("the app-server closed atomic's connection during {method}"),
@@ -4049,6 +4103,135 @@ mod tests {
         })
         .await
         .expect("the turn ended within a minute")
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    fn a_retained_fork_recovers_its_first_turn_after_the_start_reply_is_lost() {
+        crate::testing::on_codex_runtime_with(|| async {
+            let temp = tempfile::tempdir().expect("isolated fixture directory");
+            let home = temp.path().canonicalize().expect("fixture home");
+            let state_dir = home.join("state");
+            let private = home.join("private");
+            std::fs::create_dir(&state_dir).expect("socket directory");
+            std::fs::create_dir(&private).expect("private directory");
+            let guard = StateGuard::Deny(PrivateState {
+                state_dir: state_dir.clone(),
+                private,
+                also: Vec::new(),
+            });
+            let model = FakeModel::start(vec![
+                Reply::Text("checkpoint".into()),
+                Reply::Text("recovered".into()),
+            ])
+            .await
+            .expect("fixture model");
+            let endpoint = endpoint_of(&model);
+            let records = retained_renderer_records(&guard, &endpoint).expect("retained records");
+            let paths = CodexPaths::without_helpers();
+            let server = Hosted::for_hosting(
+                ServerPlan {
+                    paths: &paths,
+                    codex_home: &records,
+                    records: Some(&records),
+                    endpoint: &endpoint,
+                    instructions: Arc::new(NoHostInstructions),
+                    socket_dir: &state_dir,
+                    guard: &guard,
+                    project: None,
+                    denied: &[],
+                    windows_sockets_in: &records,
+                },
+                Hosting::Retained,
+            )
+            .await
+            .expect("private retained app-server");
+            let mut config = new_config(&endpoint, &records, &home, paths.0)
+                .await
+                .expect("thread configuration");
+            kept_for_clients(&mut config);
+            let mut source = server
+                .start_thread(config.clone(), None, None, false, &[])
+                .await
+                .expect("source thread");
+            let spec = |prompt: &str| TurnSpec {
+                prompt: prompt.into(),
+                ..TurnSpec::default()
+            };
+            source
+                .await_idle(STOP_PATIENCE)
+                .await
+                .expect("source ready");
+            let source_input = "fixture-checkpoint-input";
+            let started = source
+                .client
+                .lock()
+                .await
+                .request(
+                    "turn/start",
+                    json!({
+                        "threadId": source.id,
+                        "input": [{ "type": "text", "text": "record this checkpoint" }],
+                        "clientUserMessageId": source_input,
+                    }),
+                )
+                .await
+                .expect("record the source input");
+            assert_eq!(answer(&mut source).await, "checkpoint");
+            source
+                .flush_recorded_turn()
+                .await
+                .expect("flush checkpoint");
+            let anchor = crate::testing::RecordedForkAnchor {
+                thread_id: source.id.clone(),
+                turn_id: started["turn"]["id"]
+                    .as_str()
+                    .expect("checkpoint ID")
+                    .into(),
+                input_id: source_input.into(),
+            };
+            let mut fork = server
+                .fork_recorded(&anchor, config, None, &[])
+                .await
+                .expect("fork at the exact private checkpoint");
+            assert_ne!(fork.id, source.id);
+            fork.await_idle(STOP_PATIENCE).await.expect("fork ready");
+            fork.client
+                .lock()
+                .await
+                .cut_after_send
+                .store(true, Ordering::SeqCst);
+            let (retry, traffic) = TURN_START_TRAFFIC
+                .scope(Mutex::new(TurnStartTraffic::default()), async {
+                    let retry = fork
+                        .start_turn(&spec("run the first turn of this fork"))
+                        .await
+                        .expect("reconcile the accepted start after its reply is lost");
+                    let traffic = TURN_START_TRAFFIC.with(|traffic| {
+                        std::mem::take(&mut *traffic.lock().expect("turn/start traffic"))
+                    });
+                    (retry, traffic)
+                })
+                .await;
+            let (input, discarded_reply) = traffic.discarded.expect("accepted reply was discarded");
+            assert_eq!(traffic.sent, 1, "no resend on the replacement socket");
+            assert_eq!(fork.reconnects(), 1);
+            assert_eq!(discarded_reply["turn"]["id"], retry);
+            assert_eq!(answer(&mut fork).await, "recovered");
+            fork.flush_recorded_turn().await.expect("flush the retry");
+            let observed = server
+                .observe_turn(&fork.id, input.as_str().expect("exact clientUserMessageId"))
+                .await
+                .expect("inspect the retained transcript")
+                .expect("find the input once");
+            assert_eq!(observed.status, HostedTurnStatus::Completed);
+            assert_eq!(observed.turn_id, retry);
+            assert_eq!(fork.turns(), [anchor.turn_id, retry]);
+            assert_eq!(model.calls(), 2, "one model call for each input");
+            fork.stop(STOP_PATIENCE).await.expect("stop the fork");
+            source.stop(STOP_PATIENCE).await.expect("stop the source");
+            assert!(server.stop(STOP_PATIENCE).await);
+        });
     }
 
     /// atomic's connection for a thread, cut while the thread's turn waits
