@@ -1336,10 +1336,10 @@ async fn assert_callback_recovery(
     };
     assert_eq!(z_delivery["key"], z_settlement["key"]);
     assert_eq!(z_delivery["answers"], z_settlement["seq"]);
-    let delivery_epoch = match cut {
-        RecoveryCut::Settle => recovered_epoch,
-        RecoveryCut::Delivery => checkpoint_epoch,
-        RecoveryCut::Read => unreachable!("not a callback crash cut"),
+    let delivery_epoch = if matches!(cut, RecoveryCut::Settle) {
+        recovered_epoch
+    } else {
+        checkpoint_epoch
     };
     assert_eq!(z_delivery["epoch"], delivery_epoch);
     let count_key = json!([{"name": RUN}, {"name": "$state", "id": "z-done-count"}]);
