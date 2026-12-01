@@ -226,10 +226,11 @@ permissions, with Codex's flags, `--json` event stream and exit codes
 ([CLI reference](cli.md#one-prompt-with-codex)). It runs Codex's app-server
 inside the command, not attached to a running atomic's, since Codex's
 non-interactive mode has no remote mode at the pinned revision; it saves no
-session; and it refuses a ChatGPT sign-in. Its session uses the same denied
-paths as atom commands. The tests for `atomic exec` verify those denials on
-Linux. Native macOS tests cover atom turns under Seatbelt. Equivalent
-coverage for `atomic exec` on macOS is still pending. Windows is refused.
+session; and it refuses a ChatGPT sign-in. On Linux and macOS, the release
+test runs an `atomic exec` command that writes a file in its working
+directory. The sandbox blocks a read of atomic's private state and a write
+outside that directory. The broader `atomic exec` integration suite runs
+on Linux. Windows is refused.
 For v0.3, every Codex atom runs as a thread on Codex's app-server, which
 atomic hosts in its own process: one server for each Codex home and sign-in a
 process uses, listening on a Unix socket advertised in the project's state
