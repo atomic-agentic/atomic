@@ -4910,12 +4910,39 @@ mod tests {
     #[cfg(all(unix, feature = "cold-retry-spike"))]
     #[test]
     fn a_retained_host_handles_only_the_granted_request() {
+        async fn assert_denied(client: &Client, method: &str, params: Value, reason: &str) {
+            // Validate the body with the pinned protocol before sending it.
+            let request: ClientRequest = serde_json::from_value(json!({
+                "id": 1, "method": method, "params": &params,
+            }))
+            .unwrap_or_else(|error| panic!("invalid fixture request for {method}: {error}"));
+            assert_eq!(request.method_name(), method);
+            let Err(error) = client.request(method, params).await else {
+                panic!("{method} succeeded without a grant");
+            };
+            let error = error.to_string();
+            let prefix = format!("{method} failed: ");
+            let failure = error
+                .strip_prefix(prefix.as_str())
+                .unwrap_or_else(|| panic!("{method} did not return an RPC error: {error}"));
+            let failure: Value = serde_json::from_str(failure).expect("server RPC error");
+            assert_eq!(failure["code"], -32600, "{method}: {failure}");
+            assert_eq!(failure["message"], reason, "{method}: {failure}");
+        }
+
+        const UNAVAILABLE: &str = "request is unavailable on managed local transport";
+        const NO_GRANT: &str = "the retained Codex request has no Atomic grant";
+
         crate::testing::on_codex_runtime_with(|| async {
             let temp = tempfile::tempdir().expect("isolated fixture directory");
             let home = temp.path().canonicalize().expect("fixture home");
-            let model = FakeModel::start(vec![Reply::Text("authorized".into())])
-                .await
-                .expect("fixture model");
+            let release = home.join("finish-authorized-turn");
+            let model = FakeModel::start(vec![Reply::Gated {
+                file: release.clone(),
+                reply: Box::new(Reply::Text("authorized".into())),
+            }])
+            .await
+            .expect("fixture model");
             let endpoint = endpoint_of(&model);
             let paths = CodexPaths::without_helpers();
             let (server, records) = retained_host_fixture(&home, &endpoint, &paths).await;
@@ -4955,11 +4982,7 @@ mod tests {
                 .await
                 .expect_err("stale claim is refused at handling");
             assert!(format!("{refused:#}").contains("stale graph claim"));
-            let refused = previous
-                .request("turn/start", params.clone())
-                .await
-                .expect_err("an ordinary managed request has no grant");
-            assert!(format!("{refused:#}").contains("has no Atomic grant"));
+            assert_denied(&previous, "turn/start", params.clone(), NO_GRANT).await;
             assert_eq!(model.calls(), 0);
             let started = current
                 .request_managed(
@@ -4969,22 +4992,179 @@ mod tests {
                 )
                 .await
                 .expect("current claim is accepted");
-            assert_eq!(answer(&mut thread).await, "authorized");
+            let turn = started["turn"]["id"].as_str().expect("accepted turn id");
+            assert_eq!(started["turn"]["status"], "inProgress");
+            tokio::time::timeout(STOP_PATIENCE, async {
+                while model.calls() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the authorized turn reached the gated provider");
             assert_eq!(model.calls(), 1);
-            let refused = current
-                .request("turn/start", params)
+            thread
+                .flush_recorded_turn()
                 .await
-                .expect_err("the grant has already been consumed");
-            assert!(format!("{refused:#}").contains("has no Atomic grant"));
+                .expect("flush the active turn's input");
+            let rollout = thread
+                .thread
+                .rollout_path()
+                .expect("local retained rollout");
+            assert!(rollout.starts_with(&records));
+            let active = std::fs::read(&rollout).expect("read active turn transcript");
+            assert!(!active.is_empty());
+            let steer_input = "ungranted-steer-input";
+            for (method, body, reason) in [
+                (
+                    "turn/interrupt",
+                    json!({ "threadId": thread.id, "turnId": turn }),
+                    UNAVAILABLE,
+                ),
+                (
+                    "turn/steer",
+                    json!({
+                        "threadId": thread.id,
+                        "expectedTurnId": turn,
+                        "input": [{ "type": "text", "text": "the ungranted steer" }],
+                        "clientUserMessageId": steer_input,
+                    }),
+                    NO_GRANT,
+                ),
+                (
+                    "turn/settings/update",
+                    json!({ "threadId": thread.id, "turnId": turn, "model": "gpt-5.4" }),
+                    UNAVAILABLE,
+                ),
+            ] {
+                assert_denied(&previous, method, body, reason).await;
+            }
+            thread
+                .flush_recorded_turn()
+                .await
+                .expect("flush after the refused turn mutations");
+            assert_eq!(
+                std::fs::read(&rollout).expect("read active transcript"),
+                active
+            );
+            assert_eq!(
+                model.calls(),
+                1,
+                "only the granted turn reached the provider"
+            );
+
+            std::fs::write(release, b"").expect("finish the granted turn");
+            assert_eq!(answer(&mut thread).await, "authorized");
+            thread
+                .await_idle(STOP_PATIENCE)
+                .await
+                .expect("turn completed");
+            thread
+                .flush_recorded_turn()
+                .await
+                .expect("flush the completed turn");
+            assert_eq!(model.calls(), 1);
+
+            let read = json!({ "threadId": thread.id, "includeTurns": true });
+            let before = current
+                .request("thread/read", read.clone())
+                .await
+                .expect("read the completed thread");
+            assert_eq!(before["thread"]["id"], thread.id);
+            assert_eq!(thread.thread.config_snapshot().await.model, endpoint.model);
+            let transcript = std::fs::read(&rollout).expect("read completed transcript");
+            assert_denied(&current, "turn/start", params, NO_GRANT).await;
+            for (method, body, reason) in [
+                (
+                    "thread/archive",
+                    json!({ "threadId": thread.id }),
+                    UNAVAILABLE,
+                ),
+                (
+                    "thread/unarchive",
+                    json!({ "threadId": thread.id }),
+                    UNAVAILABLE,
+                ),
+                (
+                    "thread/delete",
+                    json!({ "threadId": thread.id }),
+                    UNAVAILABLE,
+                ),
+                (
+                    "thread/revert",
+                    json!({ "threadId": thread.id, "beforeTurnId": turn }),
+                    UNAVAILABLE,
+                ),
+                (
+                    "thread/inject_items",
+                    json!({
+                        "threadId": thread.id,
+                        "items": [{
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": "ungranted history" }],
+                        }],
+                    }),
+                    UNAVAILABLE,
+                ),
+                (
+                    "thread/settings/update",
+                    json!({ "threadId": thread.id, "model": "gpt-5.4" }),
+                    UNAVAILABLE,
+                ),
+                (
+                    "thread/name/set",
+                    json!({ "threadId": thread.id, "name": "ungranted name" }),
+                    NO_GRANT,
+                ),
+                (
+                    "thread/fork",
+                    json!({ "threadId": thread.id, "lastTurnId": turn }),
+                    UNAVAILABLE,
+                ),
+                ("thread/resume", json!({ "threadId": thread.id }), NO_GRANT),
+            ] {
+                assert_denied(&previous, method, body, reason).await;
+            }
+            thread
+                .flush_recorded_turn()
+                .await
+                .expect("flush after the refused thread mutations");
+            assert_eq!(thread.thread.config_snapshot().await.model, endpoint.model);
+            assert_eq!(
+                current
+                    .request("thread/read", read)
+                    .await
+                    .expect("read the same thread"),
+                before
+            );
+            let listed = current
+                .request("thread/loaded/list", json!({}))
+                .await
+                .expect("list the retained threads");
+            assert_eq!(listed["data"], json!([thread.id]));
+            assert_eq!(
+                std::fs::read(&rollout).expect("read the unchanged completed transcript"),
+                transcript
+            );
             let observed = server
                 .observe_turn(&thread.id, "the-reserved-input")
                 .await
                 .expect("read the retained turn")
                 .expect("find its one exact input");
-            assert_eq!(started["turn"]["id"], observed.turn_id);
+            assert_eq!(turn, observed.turn_id);
             assert_eq!(observed.status, HostedTurnStatus::Completed);
+            assert!(
+                server
+                    .observe_turn(&thread.id, steer_input)
+                    .await
+                    .expect("look for the refused steer")
+                    .is_none()
+            );
             assert_eq!(model.calls(), 1);
             thread.stop(STOP_PATIENCE).await.expect("stop thread");
+            drop(previous);
+            drop(current);
+            assert!(server.stop(STOP_PATIENCE).await);
         });
     }
 

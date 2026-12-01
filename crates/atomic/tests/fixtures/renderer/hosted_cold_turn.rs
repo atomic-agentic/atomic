@@ -478,13 +478,18 @@ async fn serve(
                     .await
                     .expect_err("denial must leave the recovered fork unmaterialized");
                     let read_error = format!("{unmaterialized:#}");
-                    assert!(
-                        read_error.contains("\"code\":-32600")
-                            && read_error.contains(&format!(
-                                "thread {} is not materialized yet; includeTurns is unavailable before first user message",
-                                witness.thread_id
-                            )),
-                        "{read_error}"
+                    let (_, response) = read_error
+                        .rsplit_once("thread/read failed: ")
+                        .expect("thread/read returned an RPC error");
+                    let response: Value =
+                        serde_json::from_str(response).expect("read the RPC error");
+                    assert_eq!(response["code"], -32600);
+                    assert_eq!(
+                        response["message"],
+                        format!(
+                            "thread {} is not materialized yet; includeTurns is unavailable before first user message",
+                            witness.thread_id
+                        )
                     );
                     let inherited = observe_retained_renderer_turn(
                         &observation_runtime,
