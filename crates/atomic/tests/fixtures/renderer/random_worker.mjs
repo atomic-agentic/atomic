@@ -16,17 +16,20 @@ const host = connectHostObjects(channel);
 const journal = process.env.JOURNAL;
 const allowed = Number(process.env.ALLOWED);
 const total = Number(process.env.TOTAL);
+const baseline = process.env.BASELINE === "true";
 const h = React.createElement;
 const blocked = new Promise(() => {});
 const layout = Promise.withResolvers();
 let callbacks = 0;
 let evaluations = 0;
+let proposal;
 
 function Computation({ effects }) {
   let sum = 0;
   for (let id = 1; id <= total; id++) {
     sum += step("value", async () => {
       if (id > allowed) await blocked;
+      if (proposal) await proposal;
       evaluations++;
       return id;
     }, { id });
@@ -70,8 +73,15 @@ function Agent() {
 await host.hello({ protocol: 1, worker: "random-worker" });
 const root = await openRoot(host, journal, Number(process.env.EPOCH), {
   retry: false,
+  ...(baseline ? { watchMs: 20 } : {}),
   onUncaughtError: layout.reject,
 });
+if (baseline) {
+  proposal = root.store.waitFor(
+    [{ name: journal }, { name: "ship" }],
+    "proposal",
+  );
+}
 root.render(h(Agent));
 const [settled] = await Promise.all([
   root.store.waitFor(settleKey([{ name: journal }]), "settle"),
@@ -79,9 +89,12 @@ const [settled] = await Promise.all([
 ]);
 await root.idle();
 const prompt = root.container.children.find((node) => node.kind === "prompt");
+const value = JSON.parse(prompt.children[0].text);
+root.unmount();
+await root.idle();
 channel.send({
   report: {
-    layout: JSON.parse(prompt.children[0].text),
+    layout: value,
     settled: settled.payload,
     callbacks,
     evaluations,
