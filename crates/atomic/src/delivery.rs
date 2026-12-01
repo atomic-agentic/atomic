@@ -252,7 +252,7 @@ pub(crate) async fn command(
             bail!("delivery run {id} did not open its human gate")
         }
         DeliveryCommand::Resume { run_id } => {
-            let rt = open_runtime(state).await?;
+            let mut rt = open_runtime(state).await?;
             let record = rt
                 .own_run_record(&run_id)
                 .await?
