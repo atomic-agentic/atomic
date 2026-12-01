@@ -11,7 +11,7 @@ import { useAgentState } from "atomic-renderer:///atomal/src/renderer/state.ts";
 
 const channel = globalThis.__atomicChannel;
 const host = connectHostObjects(channel);
-const journal = "renderer-recovery";
+const journal = process.env.JOURNAL ?? "renderer-recovery";
 const recovered = process.env.RECOVER === "true";
 const callback = process.env.CALLBACK;
 const loadTurns = Number(process.env.LOAD_TURNS ?? 0);
