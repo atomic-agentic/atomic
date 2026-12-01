@@ -4,7 +4,7 @@ name: CI
 'on':
   workflow_dispatch: null
 concurrency:
-  group: atomic-v04-m60-artifact-relay-${{ github.ref }}
+  group: atomic-v04-m60-compiler-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -14,36 +14,8 @@ env:
   CARGO_NET_RETRY: '10'
   CARGO_TERM_COLOR: never
 jobs:
-  native-artifact:
-    name: Native artifact retention and private state
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        persist-credentials: false
-    - uses: ./.github/actions/rust-setup
-      with:
-        target-cache: test
-        min-free-gib: '100'
-    - name: Verify exact acceptance selectors
-      run: |-
-        python3 scripts/controls-on.py
-        python3 scripts/check-codex-boundary.py
-        python3 scripts/acceptance.py m35a --check
-    - name: Verify the existing store and normal Atomic callers
-      run: |-
-        set -euo pipefail
-        cargo test --locked -p atomic-agentic-artifact --lib 2>&1 | tee "$RUNNER_TEMP/artifact-engine.log"
-        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/artifact-engine.log"
-        cargo test --locked -p atomic-agentic-core --lib -- artifact:: runtime::tests::a_store_held_while_ 2>&1 | tee "$RUNNER_TEMP/artifact-core.log"
-        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/artifact-core.log"
-        cargo test --locked -p atomic-agentic --test retention 2>&1 | tee "$RUNNER_TEMP/artifact-retention.log"
-        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/artifact-retention.log"
-    - name: Exercise the existing hold and sweep controls
-      run: scripts/controls-check.sh artifact-hold-dead artifact-hold-ordered artifact-hold-sweep
-  native-relay:
-    name: Native relay and Linux sandbox
+  native-compiler:
+    name: Native compiler service and replay identity
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -55,39 +27,28 @@ jobs:
         target-cache: test
         min-free-gib: '100'
         backends: 'true'
-    - name: Check standalone production features and the same relay tests
+    - name: Verify compiler assets, dependencies and controls
+      run: |-
+        python3 scripts/check-authoring-assets.py
+        python3 scripts/controls-on.py
+        python3 scripts/check-codex-boundary.py
+    - name: Run the original language services and Core worker tests
       run: |-
         set -euo pipefail
-        cargo check --locked -p atomic-agentic-network --lib
-        cargo test --locked -p atomic-agentic-network --lib 2>&1 | tee "$RUNNER_TEMP/relay.log"
-        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/relay.log"
-        cargo test --locked -p atomic-agentic-core --lib --features fake-model network::tests::only_a_commands_bridge_can_use_its_proxy -- --exact 2>&1 | tee "$RUNNER_TEMP/relay-core.log"
-        grep -Fxq 'test network::tests::only_a_commands_bridge_can_use_its_proxy ... ok' "$RUNNER_TEMP/relay-core.log"
-    - name: Verify the same relay through actual Linux execution
+        cargo check --locked -p atomic-agentic-compiler --lib
+        cargo test --locked -p atomic-agentic-compiler 2>&1 | tee "$RUNNER_TEMP/compiler-leaf.log"
+        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/compiler-leaf.log"
+        cargo test --locked -p atomic-agentic-core --lib -- compiler_host::tests atom::tests::a_partial_parse_fails_the_load_at_the_authored_line 2>&1 | tee "$RUNNER_TEMP/compiler-host.log"
+        grep -Fxq 'test atom::tests::a_partial_parse_fails_the_load_at_the_authored_line ... ok' "$RUNNER_TEMP/compiler-host.log"
+    - name: Verify the existing cache and replay identity contract
       run: |-
         set -euo pipefail
-        cargo test --locked -p atomic-agentic --features sandbox-tests --test exec_network --test exec_network_fds --test exec_network_relist --test exec_network_syn_drop 2>&1 | tee "$RUNNER_TEMP/relay-native.log"
-        test "$(grep -Ec '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/relay-native.log")" -eq 4
-    - name: Exercise the existing cross-package attribution control
-      run: scripts/controls-check.sh exec-relay-attribution
-  native-relay-macos:
-    name: Native relay and macOS Seatbelt
-    runs-on: macos-15
-    timeout-minutes: 90
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        persist-credentials: false
-    - uses: ./.github/actions/rust-setup
-      with:
-        target-cache: test
-    - name: Verify the original macOS timeout and bridge
-      run: |-
-        set -euo pipefail
-        cargo test --locked -p atomic-agentic-network --lib 2>&1 | tee "$RUNNER_TEMP/relay-macos-leaf.log"
-        grep -Fxq 'test relay::tests::on_macos_the_linger_is_read_from_keepinit ... ok' "$RUNNER_TEMP/relay-macos-leaf.log"
-        cargo test --locked -p atomic-agentic --features sandbox-tests --test exec_network_macos 2>&1 | tee "$RUNNER_TEMP/relay-macos.log"
-        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/relay-macos.log"
+        for test_name in a_run_started_on_another_helper_runtime_is_refused a_finished_helper_step_replays_on_another_helper_runtime; do
+          cargo test --locked -p atomic-agentic --features sandbox-tests --test pipeline "$test_name" -- --exact 2>&1 | tee "$RUNNER_TEMP/compiler-pipeline.log"
+          grep -Fxq "test $test_name ... ok" "$RUNNER_TEMP/compiler-pipeline.log"
+        done
+    - name: Exercise the original partial-parse acceptance control
+      run: scripts/controls-check.sh atom-compiler-complete-parse
   deny:
     name: Dependency policy
     runs-on: ubuntu-24.04
