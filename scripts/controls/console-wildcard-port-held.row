@@ -1,0 +1,1 @@
+console-wildcard-port-held|crates/atomic/src/console.rs|            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Ok(true),|            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {} // CONTROL_OFF|-p atomic-agentic --bins -- console::tests::a_socket_on_a_wildcard_address_holds_the_port

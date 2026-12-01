@@ -683,7 +683,7 @@ and resolution, all as text.
 
 | Flag | Effect |
 | --- | --- |
-| `--console-addr <127.0.0.1:port>` | Listen there instead; port `0` picks a free one. An address that is not loopback is refused (`console.addr_not_loopback`), and one another program holds stops `atomic serve` at once (`console.addr_in_use`), before it takes the execution lock |
+| `--console-addr <127.0.0.1:port>` | Listen there instead; port `0` picks a free one. An address that is not loopback is refused (`console.addr_not_loopback`), and one another program holds stops `atomic serve` at once (`console.addr_in_use`), before it takes the execution lock. On Linux, macOS and the BSDs the console checks the port across IPv4 and IPv6 before binding. A wildcard listener or a listener on the other loopback address makes that port busy. After the listener closes, the console can reuse the port immediately, including after browser traffic |
 | `--no-console` | Serve runs only; no console address is taken. It cannot be combined with `--console-addr` |
 
 Without `--console-addr`:

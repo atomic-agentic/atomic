@@ -130,11 +130,78 @@ impl BindError {
     }
 }
 
+/// Whether another socket holds the wildcard address, IPv4's or IPv6's, at
+/// `port`. std binds with SO_REUSEADDR, which on macOS and the BSDs lets the
+/// console bind 127.0.0.1:<port> while another program listens on
+/// *:<port>, and then take that program's loopback traffic; Linux refuses
+/// such a bind itself. So before binding, the console binds each wildcard
+/// address at the port, without listening, and lets it go: one already
+/// bound there makes the port busy. The probe sets SO_REUSEADDR as the real
+/// bind does, so connections an earlier console left in TIME_WAIT do not
+/// make the port busy. Port 0, any free port, holds nothing to probe. A
+/// machine with no IPv6 has no IPv6 wildcard to hold; any other failure is
+/// an error. A listener on loopback alone also holds the port for the
+/// console, even when it listens in the other address family. Windows
+/// sockets share ports by rules of their own.
+#[cfg(unix)]
+fn wildcard_holds(port: u16) -> std::io::Result<bool> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    if port == 0 {
+        return Ok(false);
+    }
+    for wildcard in [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+        SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), port),
+    ] {
+        let socket = match Socket::new(
+            Domain::for_address(wildcard),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        ) {
+            Ok(socket) => socket,
+            Err(e) if wildcard.is_ipv6() && no_ipv6(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        socket.set_reuse_address(true)?;
+        if wildcard.is_ipv6() {
+            // Only IPv6's own wildcard: the IPv4 one is probed above.
+            socket.set_only_v6(true)?;
+        }
+        match socket.bind(&wildcard.into()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Ok(true),
+            Err(e) if wildcard.is_ipv6() && no_ipv6(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
+/// Windows: see the Unix probe.
+#[cfg(not(unix))]
+fn wildcard_holds(_port: u16) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Whether `e` says this machine has no IPv6 to bind.
+#[cfg(unix)]
+fn no_ipv6(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EAFNOSUPPORT) | Some(libc::EADDRNOTAVAIL) | Some(libc::EPROTONOSUPPORT)
+    )
+}
+
 impl Console {
     /// Bind the console to `addr`, which must be a loopback address.
     pub fn bind(addr: SocketAddr) -> Result<Self, BindError> {
         if !addr.ip().is_loopback() {
             return Err(BindError::NotLoopback(addr));
+        }
+        match wildcard_holds(addr.port()) {
+            Ok(false) => {}
+            Ok(true) => return Err(BindError::InUse(addr)),
+            Err(e) => return Err(BindError::Other(addr, e)),
         }
         let listener = std::net::TcpListener::bind(addr).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {
@@ -682,6 +749,84 @@ fn content_type(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_on_a_wildcard_address_holds_the_port() {
+        let v4 = std::net::TcpListener::bind("0.0.0.0:0").expect("a wildcard listener");
+        let port = v4.local_addr().expect("its address").port();
+        assert!(wildcard_holds(port).expect("probed"), "*:{port} is held");
+        drop(v4);
+        assert!(
+            !wildcard_holds(port).expect("probed"),
+            "{port} is free again"
+        );
+        // IPv6's wildcard too, on a machine that has IPv6.
+        if let Ok(v6) = std::net::TcpListener::bind("[::]:0") {
+            let port = v6.local_addr().expect("its address").port();
+            assert!(wildcard_holds(port).expect("probed"), "[::]:{port} is held");
+        }
+        assert!(
+            !wildcard_holds(0).expect("probed"),
+            "port 0 is any free port"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_console_refuses_a_port_a_wildcard_listener_holds() {
+        let other = std::net::TcpListener::bind("0.0.0.0:0").expect("a wildcard listener");
+        let addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            other.local_addr().expect("its address").port(),
+        );
+        match Console::bind(addr) {
+            Err(BindError::InUse(refused)) => assert_eq!(refused, addr),
+            other => panic!("{addr} was not refused as in use: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listener_on_either_loopback_address_reserves_the_console_port() {
+        let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        for (held, wanted) in [(v6, v4), (v4, v6)] {
+            let listener = match std::net::TcpListener::bind((held, 0)) {
+                Ok(listener) => listener,
+                Err(e) if held.is_ipv6() && no_ipv6(&e) => {
+                    eprintln!("IPv6 loopback is unavailable: {e}");
+                    return;
+                }
+                Err(e) => panic!("cannot listen on {held}: {e}"),
+            };
+            let addr = SocketAddr::new(wanted, listener.local_addr().expect("its address").port());
+            match Console::bind(addr) {
+                Err(BindError::InUse(refused)) => assert_eq!(refused, addr),
+                other => panic!("the listener on {held} did not reserve {addr}: {other:?}"),
+            }
+            drop(listener);
+            let console = Console::bind(addr).expect("the released port is available");
+            assert_eq!(console.addr, addr);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_console_binds_its_port_again_after_traffic() {
+        use std::io::Read;
+        let first =
+            Console::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).expect("a console");
+        let addr = first.addr;
+        let mut client = std::net::TcpStream::connect(addr).expect("connected");
+        let (served, _) = first.listener.accept().await.expect("accepted");
+        // The console closes first, so its end of the connection waits in
+        // TIME_WAIT on the console's port.
+        drop(served);
+        assert_eq!(client.read(&mut [0u8; 1]).expect("read to the end"), 0);
+        drop(client);
+        drop(first);
+        let again = Console::bind(addr).expect("bound again at once");
+        assert_eq!(again.addr, addr);
+    }
 
     /// Every embedded file, by its path under the assets directory.
     fn embedded() -> Vec<&'static include_dir::File<'static>> {

@@ -1,0 +1,1 @@
+console-wildcard-probe-reuse|crates/atomic/src/console.rs|        socket.set_reuse_address(true)?;|        // CONTROL_OFF|-p atomic-agentic --bins -- console::tests::a_restarted_console_binds_its_port_again_after_traffic
