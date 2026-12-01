@@ -6197,6 +6197,7 @@ where
         endpoint,
         meter,
         guard,
+        sessions,
         first,
         move |answer, _| {
             let follow_up = next(answer);
@@ -6216,6 +6217,7 @@ pub(crate) async fn converse_with_turn_meters<F, Fut>(
     endpoint: &ModelEndpoint,
     meter: &Metering,
     guard: &StateGuard,
+    sessions: Option<&crate::runtime::SessionRoot>,
     first: &TurnSpec,
     mut next: F,
 ) -> anyhow::Result<(String, ThreadReport)>
