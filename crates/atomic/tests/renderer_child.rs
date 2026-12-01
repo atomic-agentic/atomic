@@ -1004,15 +1004,12 @@ mod hosted_journal {
         }
     }
 
-    pub(super) async fn start(
-        database: &Path,
-        expect_review_retirements: bool,
-    ) -> (Arc<Durare>, Lease) {
+    pub(super) async fn start(database: &Path, review_round: Option<u32>) -> (Arc<Durare>, Lease) {
         let mut retirements = Vec::new();
-        if expect_review_retirements {
+        if let Some(round) = review_round {
             // Fix CI removes the completed review and reviewer scopes as it renders the result.
             let root = json!({"name": CODEX_FIXTURE_JOURNAL});
-            let review = json!({"name": "review", "attempt": 0});
+            let review = json!({"name": "review", "attempt": round});
             let retired = json!({"name": "$retired"});
             retirements.extend([
                 json!([root, review, retired]),
@@ -1172,6 +1169,7 @@ enum HostedCase {
     FirstTurn,
     FixCiReview,
     FixCiLand,
+    FixCiRepair,
 }
 
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
@@ -1181,20 +1179,33 @@ const FIX_CI_REPLY: &str = r#"{"ok":false,"reasons":["The patch changes behavior
 
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 impl HostedCase {
+    fn review_round(self) -> Option<u32> {
+        match self {
+            Self::FirstTurn => None,
+            Self::FixCiReview | Self::FixCiLand => Some(0),
+            Self::FixCiRepair => Some(1),
+        }
+    }
+
     fn run(
         self,
         answer: impl FnMut(&Value) -> Result<Value, &'static str> + Send + 'static,
     ) -> Run {
         match self {
             Self::FirstTurn => run_codex_fixture(answer),
-            Self::FixCiReview | Self::FixCiLand => {
+            Self::FixCiReview | Self::FixCiLand | Self::FixCiRepair => {
                 const ENTRY: &str = "atomic-renderer:///fix-ci.mjs";
                 let graph: Value =
                     serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
                 let mut modules = graph["modules"].as_object().expect("modules").clone();
                 modules.insert(
                     ENTRY.into(),
-                    include_str!("fixtures/renderer/fix_ci.mjs").into(),
+                    format!(
+                        "const reviewRound = {};\n{}",
+                        self.review_round().expect("Fix CI review round"),
+                        include_str!("fixtures/renderer/fix_ci.mjs"),
+                    )
+                    .into(),
                 );
                 run_graph(ENTRY, modules, answer)
             }
@@ -1261,6 +1272,14 @@ fn fix_ci_lands_the_reviewed_tree_after_durable_operator_approval() {
 // needs_sandbox
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[test]
+fn fix_ci_repairs_merges_reviews_and_lands_the_exact_commit() {
+    support::require_sandbox();
+    exercise_hosted_renderer(HostedCase::FixCiRepair);
+}
+
+// needs_sandbox
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[test]
 fn codex_agent_retries_on_its_live_thread_after_a_failed_until_check() {
     support::require_sandbox();
     hosted_until::run();
@@ -1298,13 +1317,16 @@ fn exercise_hosted_renderer(case: HostedCase) {
     use atomic_durable::{DurableRuntime, renderer_journal::FoldPage};
     use atomic_exec::{Backend, LocalBackend};
     use atomic_graph::renderer_admission::{DispatchState, ObservedTurn, TurnAuthority};
+    use fix_ci_landing::{Landing, REPAIR_REPLY, Repair};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     let (model_name, model_output) = match case {
         HostedCase::FirstTurn => ("gpt-5", CODEX_FIXTURE_REPLY),
         HostedCase::FixCiReview => ("gpt-5-mini", FIX_CI_REPLY),
-        HostedCase::FixCiLand => ("gpt-5-mini", r#"{"ok":true,"reasons":[]}"#),
+        HostedCase::FixCiLand | HostedCase::FixCiRepair => {
+            ("gpt-5-mini", r#"{"ok":true,"reasons":[]}"#)
+        }
     };
     on_codex_runtime(async move {
         let scratch = Scratch(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -1320,21 +1342,34 @@ fn exercise_hosted_renderer(case: HostedCase) {
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_atomic"), &helper)
             .expect("test sandbox helper");
 
-        let model = FakeModel::start(vec![Reply::Text(model_output.into())])
+        let mut script = if case == HostedCase::FixCiRepair {
+            Repair::script()
+        } else {
+            Vec::new()
+        };
+        script.push(Reply::Text(model_output.into()));
+        let model = FakeModel::start(script)
             .await
             .expect("scripted local model endpoint");
         let backend = Backend::connect(LocalBackend::in_dir(root.join("scratch")))
             .expect("isolated execution backend");
         let database = root.join("journal.sqlite");
-        let (journal, lease) =
-            hosted_journal::start(&database, case != HostedCase::FirstTurn).await;
+        let (journal, lease) = hosted_journal::start(&database, case.review_round()).await;
         assert_eq!(lease.epoch, 1, "the captured fixture starts at epoch one");
-        let landing =
-            (case == HostedCase::FixCiLand).then(|| fix_ci_landing::Landing::fixture(&root));
+        let landing = match case {
+            HostedCase::FixCiLand => Some(Landing::fixture(&root)),
+            HostedCase::FixCiRepair => Some(Landing::pending()),
+            _ => None,
+        };
+        let mut repair = (case == HostedCase::FixCiRepair).then(|| Repair::fixture(&root));
         let operator = landing.clone().map(|landing| {
             let runtime = journal.clone();
             tokio::spawn(async move { landing.drive_operator(&runtime).await })
         });
+        let mut models = vec![model_name];
+        if repair.is_some() {
+            models.push("gpt-5");
+        }
         let budget = RunBudget::new(
             journal.ledger(),
             Arc::new(BudgetSettings {
@@ -1346,19 +1381,17 @@ fn exercise_hosted_renderer(case: HostedCase) {
                 ..BudgetSettings::default()
             }),
             &Budget::default(),
-            &[model_name],
+            &models,
         )
         .expect("host-owned turn budgets");
-        let atom = budget
-            .atom(&Budget::default(), model_name)
-            .expect("host-owned coder caps");
         let handle = tokio::runtime::Handle::current();
         let recorder = journal.clone();
         let codex_root = root.clone();
         let base_url = model.base_url();
         let delivery = landing.clone();
-        let run = tokio::task::spawn_blocking(move || {
-            case.run(move |call| {
+        let run =
+            tokio::task::spawn_blocking(move || {
+                case.run(move |call| {
                 let method = call["method"].as_str();
                 let params = &call["params"];
                 if method == Some("hello") {
@@ -1366,27 +1399,36 @@ fn exercise_hosted_renderer(case: HostedCase) {
                 }
                 assert_eq!(params["journal"], lease.item_id);
                 if method == Some("read") && case != HostedCase::FirstTurn {
-                    let value = if *params == json!({
-                        "journal": CODEX_FIXTURE_JOURNAL,
-                        "connector": "named",
-                        "name": "ci.junit-failures",
-                        "args": {"command": ["deno", "test", "--reporter=junit"]},
-                    }) {
+                    if let Some(reply) = repair.as_ref().and_then(|repair| repair.read(params)) {
+                        return Ok(reply);
+                    }
+                    let value = if *params
+                        == json!({
+                            "journal": CODEX_FIXTURE_JOURNAL,
+                            "connector": "named",
+                            "name": "ci.junit-failures",
+                            "args": {"command": ["deno", "test", "--reporter=junit"]},
+                        }) {
                         json!([])
-                    } else if *params == json!({
-                        "journal": CODEX_FIXTURE_JOURNAL,
-                        "connector": "named",
-                        "name": "git.diff",
-                        "args": {"against": "base"},
-                    }) {
-                        json!({ "text": delivery.as_ref().map_or(FIX_CI_DIFF, |landing| landing.diff.as_str()) })
-                    } else if let Some(landing) = &delivery && *params == json!({
-                        "journal": CODEX_FIXTURE_JOURNAL,
-                        "connector": "named",
-                        "name": "git.tree",
-                        "args": {},
-                    }) {
-                        json!(landing.tree)
+                    } else if *params
+                        == json!({
+                            "journal": CODEX_FIXTURE_JOURNAL,
+                            "connector": "named",
+                            "name": "git.diff",
+                            "args": {"against": "base"},
+                        })
+                    {
+                        json!({ "text": delivery.as_ref().map_or(FIX_CI_DIFF, Landing::diff) })
+                    } else if let Some(landing) = &delivery
+                        && *params
+                            == json!({
+                                "journal": CODEX_FIXTURE_JOURNAL,
+                                "connector": "named",
+                                "name": "git.tree",
+                                "args": {},
+                            })
+                    {
+                        json!(landing.tree())
                     } else {
                         return Err("unexpected Fix CI fixture read");
                     };
@@ -1394,7 +1436,9 @@ fn exercise_hosted_renderer(case: HostedCase) {
                 }
                 let (mut projection, steps) = handle.block_on(hosted_journal::project(&recorder));
                 if method == Some("fold") {
-                    if let Some(landing) = &delivery && handle.block_on(landing.publish_outcome(&recorder, &lease, &projection)) {
+                    if let Some(landing) = &delivery
+                        && handle.block_on(landing.publish_outcome(&recorder, &lease, &projection))
+                    {
                         projection = handle.block_on(hosted_journal::project(&recorder)).0;
                     }
                     if let Some(wait_ms) = params["waitMs"].as_u64() {
@@ -1402,15 +1446,41 @@ fn exercise_hosted_renderer(case: HostedCase) {
                     }
                     let page = serde_json::from_value::<FoldPage>(params["page"].clone())
                         .map_err(|_| "hosted fixture requires a paged fold")?;
-                    return projection.fold(lease.epoch, params["after"].as_u64(), Some(page), CHANNEL_MESSAGE_LIMIT)
+                    return projection
+                        .fold(
+                            lease.epoch,
+                            params["after"].as_u64(),
+                            Some(page),
+                            CHANNEL_MESSAGE_LIMIT,
+                        )
                         .map_err(|(_, reason)| reason);
                 }
                 assert_eq!(params["epoch"], lease.epoch);
                 if let Some(landing) = &delivery {
                     if method == Some("propose") {
-                        return Ok(handle.block_on(landing.propose(&recorder, &lease, &projection, call)));
+                        if let Some(repair) = &mut repair
+                            && params["tool"]["name"] == "git.merge"
+                        {
+                            return Ok(handle.block_on(repair.merge(
+                                landing,
+                                &recorder,
+                                &lease,
+                                &projection,
+                                call,
+                            )));
+                        }
+                        return Ok(handle.block_on(landing.propose(
+                            &recorder,
+                            &lease,
+                            &projection,
+                            call,
+                        )));
                     }
                     if method == Some("hold") {
+                        if let Some(reply) = Repair::merge_hold(params, &projection) {
+                            assert!(repair.is_some());
+                            return Ok(reply);
+                        }
                         return Ok(landing.hold(params, &projection));
                     }
                 }
@@ -1418,7 +1488,9 @@ fn exercise_hosted_renderer(case: HostedCase) {
 
                 // Reuse the scripted fixture's synthetic entry shape. Its view comes
                 // entirely from committed history, and replies are read after Durare commits.
-                let mut host = ScriptedHost { entries: projection.entries().to_vec() };
+                let mut host = ScriptedHost {
+                    entries: projection.entries().to_vec(),
+                };
                 let existing_entries = host.entries.len();
                 let completed = match method {
                     Some("append") => {
@@ -1426,27 +1498,72 @@ fn exercise_hosted_renderer(case: HostedCase) {
                         None
                     }
                     Some("turn") => {
-                        assert!(host.entries.iter().all(|entry| entry["kind"] != "turn"));
-                        assert_eq!(params["agent"]["sandbox"], "read-only");
-                        assert_eq!(params["agent"]["model"], model_name);
+                        assert!(!host.entries.iter().any(|entry|
+                            entry["kind"] == "turn" && entry["key"] == params["key"]));
+                        let worktree = if let Some(repair) = &repair
+                            && params["key"] == Repair::turn_key()
+                        {
+                            Some(repair.prepare(params))
+                        } else {
+                            None
+                        };
+                        let (turn_model, turn_output, sandbox, cwd, home) =
+                            if let Some(worktree) = &worktree {
+                                let home = codex_root.join("coder-home");
+                                std::fs::create_dir(&home).expect("private repair Codex home");
+                                assert_eq!(params["agent"]["sandbox"], "workspace-write");
+                                (
+                                    "gpt-5",
+                                    REPAIR_REPLY,
+                                    Sandbox::WorkspaceWrite,
+                                    worktree.path.clone(),
+                                    home,
+                                )
+                            } else {
+                                assert_eq!(params["agent"]["sandbox"], "read-only");
+                                assert!(params["agent"].get("worktree").is_none());
+                                (
+                                    model_name,
+                                    model_output,
+                                    Sandbox::ReadOnly,
+                                    codex_root.join("workspace"),
+                                    codex_root.join("codex-home"),
+                                )
+                            };
+                        assert_eq!(params["agent"]["model"], turn_model);
                         let step = hosted_journal::turn_input_step(&steps, &params["key"]);
                         let authority = TurnAuthority::new(
                             lease.clone(),
                             step.workflow_id.clone(),
                             projection,
                             params.clone(),
-                        ).expect("bind the turn to the live journal and graph lease");
-                        assert_eq!(handle.block_on(authority.dispatch_state(recorder.as_ref()))
-                            .expect("read pre-turn dispatch state"), None);
-                        let (meter, admitted) =
-                            budget.renderer_meter(&step, &atom, authority.clone(), recorder.clone());
+                        )
+                        .expect("bind the turn to the live journal and graph lease");
+                        assert_eq!(
+                            handle
+                                .block_on(authority.dispatch_state(recorder.as_ref()))
+                                .expect("read pre-turn dispatch state"),
+                            None
+                        );
+                        let atom = budget
+                            .atom(&Budget::default(), turn_model)
+                            .expect("host-owned model caps");
+                        let (meter, admitted) = budget.renderer_meter(
+                            &step,
+                            &atom,
+                            authority.clone(),
+                            recorder.clone(),
+                        );
                         let runtime = CodexRuntime {
-                            paths: CodexPaths::with_helpers(PathBuf::from(env!("CARGO_BIN_EXE_atomic")), helper.clone()),
-                            codex_home: codex_root.join("codex-home"),
-                            cwd: codex_root.join("workspace"),
+                            paths: CodexPaths::with_helpers(
+                                PathBuf::from(env!("CARGO_BIN_EXE_atomic")),
+                                helper.clone(),
+                            ),
+                            codex_home: home,
+                            cwd,
                             endpoint: ModelEndpoint {
                                 base_url: base_url.clone(),
-                                model: model_name.into(),
+                                model: turn_model.into(),
                                 api_key_env: None,
                                 sign_in: None,
                             },
@@ -1457,66 +1574,126 @@ fn exercise_hosted_renderer(case: HostedCase) {
                             caches: None,
                         };
                         let spec = TurnSpec {
-                            developer_instructions: Some(params["agent"]["instructions"].as_str()
-                                .expect("renderer instructions").to_owned()),
+                            developer_instructions: Some(
+                                params["agent"]["instructions"]
+                                    .as_str()
+                                    .expect("renderer instructions")
+                                    .to_owned(),
+                            ),
                             prompt: params["input"].as_str().expect("renderer input").to_owned(),
-                            sandbox: Sandbox::ReadOnly,
+                            sandbox,
                             ..TurnSpec::default()
                         };
                         let backend = backend.clone();
                         let inspection = runtime.clone();
                         // The hosted Codex turn runs on the dedicated runtime's large stacks.
-                        let task = handle.spawn(async move { run_turn_with_report(&runtime, &backend, &spec).await });
+                        let task = handle.spawn(async move {
+                            run_turn_with_report(&runtime, &backend, &spec).await
+                        });
                         let result = handle.block_on(task).expect("join the hosted Codex turn");
                         assert_eq!(admitted.decline(), None);
                         let (output, report) = result.expect("actual metered Codex turn");
-                        assert_eq!(output, model_output);
+                        assert_eq!(output, turn_output);
                         assert_eq!(report.turns, 1);
-                        let turn_id = report.last_turn_id.filter(|id| !id.is_empty())
+                        let turn_id = report
+                            .last_turn_id
+                            .filter(|id| !id.is_empty())
                             .expect("Codex reported its completed turn ID");
-                        let dispatch = handle.block_on(authority.dispatch_state(recorder.as_ref()))
+                        let dispatch = handle
+                            .block_on(authority.dispatch_state(recorder.as_ref()))
                             .expect("read the durable hosted dispatch marker");
                         let Some(DispatchState::MayHaveSent {
-                            attempt: 1, thread_id: dispatched_thread, input_id,
-                        }) = dispatch else {
-                            panic!("the hosted turn did not fence its first submission: {dispatch:?}");
+                            attempt: 1,
+                            thread_id: dispatched_thread,
+                            input_id,
+                        }) = dispatch
+                        else {
+                            panic!(
+                                "the hosted turn did not fence its first submission: {dispatch:?}"
+                            );
                         };
                         let thread_id = report.thread_id;
                         assert!(!thread_id.is_empty() && !input_id.is_empty());
-                        assert_eq!(thread_id, dispatched_thread, "the completed thread matches the dispatched thread");
-                        let attempts = handle.block_on(recorder.ledger().attempts(CODEX_FIXTURE_JOURNAL))
+                        assert_eq!(
+                            thread_id, dispatched_thread,
+                            "the completed thread matches the dispatched thread"
+                        );
+                        let attempts = handle
+                            .block_on(recorder.ledger().attempts(CODEX_FIXTURE_JOURNAL))
                             .expect("read the hosted usage ticket");
-                        let [attempt] = attempts.as_slice() else {
-                            panic!("expected exactly one hosted attempt: {attempts:#?}");
-                        };
-                        let observed = handle.block_on(observe_hosted_turn(&inspection, &thread_id, &input_id))
+                        let request = authority
+                            .request_id()
+                            .expect("fenced renderer usage request");
+                        let attempt = attempts
+                            .iter()
+                            .find(|attempt| attempt.request == request)
+                            .expect("read the exact turn's ledger attempt");
+                        let observed = handle
+                            .block_on(observe_hosted_turn(&inspection, &thread_id, &input_id))
                             .expect("read the hosted transcript after the thread stopped")
                             .expect("find the exact client input in its transcript");
                         assert_eq!(observed.turn_id, turn_id);
                         assert_eq!(observed.status, HostedTurnStatus::Completed);
-                        assert!(handle.block_on(observe_hosted_turn(&inspection, &thread_id, "unobserved-client-input"))
-                            .expect("inspect missing evidence without starting another turn").is_none());
+                        assert!(
+                            handle
+                                .block_on(observe_hosted_turn(
+                                    &inspection,
+                                    &thread_id,
+                                    "unobserved-client-input"
+                                ))
+                                .expect("inspect missing evidence without starting another turn")
+                                .is_none()
+                        );
                         let evidence = ObservedTurn {
                             attempt: attempt.attempt,
                             thread_id: observed.thread_id,
                             input_id: observed.input_id,
                             turn_id: observed.turn_id,
                         };
-                        assert!(handle.block_on(authority.record_observed_turn(recorder.as_ref(), &attempt.request, &evidence))
-                            .expect("record the reconciled turn under the current claim"));
-                        assert_eq!(handle.block_on(authority.dispatch_state(recorder.as_ref()))
-                            .expect("read the reconciled marker"), Some(DispatchState::Observed(evidence)));
-                        let (input, output_tokens) = attempt.usage.expect("recorded provider usage");
-                        assert_eq!((report.input_tokens, report.output_tokens), (input, output_tokens));
-                        host.complete_fixture_turn(params, &output, (&thread_id, &turn_id))?;
-                        host.entries.last_mut().expect("the hosted turn entry")["payload"]["usage"] =
-                            json!({"inputTokens": input, "outputTokens": output_tokens});
+                        assert!(
+                            handle
+                                .block_on(authority.record_observed_turn(
+                                    recorder.as_ref(),
+                                    &attempt.request,
+                                    &evidence
+                                ))
+                                .expect("record the reconciled turn under the current claim")
+                        );
+                        assert_eq!(
+                            handle
+                                .block_on(authority.dispatch_state(recorder.as_ref()))
+                                .expect("read the reconciled marker"),
+                            Some(DispatchState::Observed(evidence))
+                        );
+                        let (input, output_tokens) =
+                            attempt.usage.expect("recorded provider usage");
+                        assert_eq!(
+                            (report.input_tokens, report.output_tokens),
+                            (input, output_tokens)
+                        );
+                        let (base, commit) = if let Some(worktree) = worktree {
+                            let checkpoint =
+                                repair.as_mut().expect("repair state").checkpoint(&worktree);
+                            (checkpoint.base.as_str(), checkpoint.commit.as_str())
+                        } else {
+                            ("scripted-base", "scripted-commit")
+                        };
+                        host.record(
+                            params,
+                            json!({"key": params["key"], "kind": "turn", "payload": {
+                                "status": "completed", "threadId": thread_id, "turnId": turn_id,
+                                "baseCommit": base, "commit": commit, "output": output,
+                                "usage": {"inputTokens": input, "outputTokens": output_tokens},
+                            }}),
+                        );
                         Some((thread_id, turn_id))
                     }
                     _ => return Err("the hosted fixture does not serve this method"),
                 };
                 let entries = host.entries.split_off(existing_entries);
-                let reply = handle.block_on(hosted_journal::append(&recorder, &lease, call, before, entries));
+                let reply = handle.block_on(hosted_journal::append(
+                    &recorder, &lease, call, before, entries,
+                ));
                 if let Some((thread_id, turn_id)) = completed {
                     let recorded = &reply["entries"][0]["entry"]["payload"];
                     assert_eq!(recorded["threadId"], thread_id);
@@ -1526,9 +1703,9 @@ fn exercise_hosted_renderer(case: HostedCase) {
                     Ok(reply)
                 }
             })
-        })
-        .await
-        .expect("join renderer host");
+            })
+            .await
+            .expect("join renderer host");
         if let Some(operator) = operator {
             operator
                 .await
@@ -1536,8 +1713,7 @@ fn exercise_hosted_renderer(case: HostedCase) {
         }
         match case {
             HostedCase::FirstTurn => assert_completed_codex_fixture(&run),
-            HostedCase::FixCiReview => assert_fix_ci_result(&run, None),
-            HostedCase::FixCiLand => assert_fix_ci_result(&run, landing.as_ref()),
+            _ => assert_fix_ci_result(&run, landing.as_ref(), case),
         }
 
         let (projection, ledger) = hosted_journal::reopen_finished(journal, &database).await;
@@ -1576,20 +1752,46 @@ fn exercise_hosted_renderer(case: HostedCase) {
             .attempts(CODEX_FIXTURE_JOURNAL)
             .await
             .expect("read settled usage");
-        let [attempt] = attempts.as_slice() else {
-            panic!("one hosted attempt must survive completed replay: {attempts:#?}");
-        };
-        assert!(attempt.request.starts_with("renderer-turn:"), "{attempt:?}");
-        assert_eq!(attempt.model, model_name);
-        assert_eq!(attempt.attempt, 1);
-        assert_eq!(attempt.state, "settled");
-        assert_eq!(attempt.reserved.tokens, 256);
-        assert_eq!(attempt.usage, Some((1, 1)));
-        assert_eq!(attempt.charged.tokens, 2);
+        assert_eq!(attempts.len(), models.len(), "{attempts:#?}");
+        for turn_model in models {
+            let attempt = attempts
+                .iter()
+                .find(|attempt| attempt.model == turn_model)
+                .expect("turn metering survives completed replay");
+            let tokens = if case == HostedCase::FixCiRepair && turn_model == "gpt-5" {
+                2
+            } else {
+                1
+            };
+            assert!(attempt.request.starts_with("renderer-turn:"), "{attempt:?}");
+            assert_eq!(attempt.attempt, 1);
+            assert_eq!(attempt.state, "settled");
+            assert_eq!(attempt.reserved.tokens, 256);
+            assert_eq!(attempt.usage, Some((tokens, tokens)));
+            assert_eq!(attempt.charged.tokens, tokens * 2);
+        }
 
         let requests = model.requests();
-        let [request] = requests.as_slice() else {
-            panic!("the renderer should make exactly one model call: {requests:#?}");
+        let request = if case == HostedCase::FixCiRepair {
+            let [repair, tool_followup, review] = requests.as_slice() else {
+                panic!("expected a repair tool call, its follow-up, and one review: {requests:#?}");
+            };
+            assert_eq!(repair["model"], "gpt-5");
+            assert_eq!(tool_followup["model"], "gpt-5");
+            assert!(
+                repair["input"]
+                    .as_array()
+                    .expect("repair input")
+                    .iter()
+                    .any(|item| item["role"] == "user"
+                        && item.to_string().contains("expected fixture value 2"))
+            );
+            review
+        } else {
+            let [request] = requests.as_slice() else {
+                panic!("the renderer should make exactly one model call: {requests:#?}");
+            };
+            request
         };
         assert_eq!(
             request["model"], model_name,
@@ -1599,7 +1801,7 @@ fn exercise_hosted_renderer(case: HostedCase) {
         if case != HostedCase::FirstTurn {
             let review_diff = landing
                 .as_ref()
-                .map_or(FIX_CI_DIFF, |landing| landing.diff.trim_end());
+                .map_or(FIX_CI_DIFF, |landing| landing.diff().trim_end());
             let escaped = serde_json::to_string(review_diff).expect("encode the reviewed diff");
             let review_diff = &escaped[1..escaped.len() - 1];
             assert!(
@@ -1647,7 +1849,7 @@ fn exercise_hosted_renderer(case: HostedCase) {
 }
 
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
-fn assert_fix_ci_result(run: &Run, landing: Option<&fix_ci_landing::Landing>) {
+fn assert_fix_ci_result(run: &Run, landing: Option<&fix_ci_landing::Landing>, case: HostedCase) {
     let shown = format!("{:#?}\n{:?}\n{}", run.calls, run.report, run.stderr);
     assert!(run.status.success(), "{}: {shown}", run.status);
     let report = run.report.as_ref().expect("Fix CI renderer report");
@@ -1673,9 +1875,20 @@ fn assert_fix_ci_result(run: &Run, landing: Option<&fix_ci_landing::Landing>) {
         .calls
         .iter()
         .filter(|call| call["method"] == "read")
-        .map(|call| call["params"]["name"].as_str().expect("named Fix CI read"))
+        .map(|call| {
+            let params = &call["params"];
+            params["name"]
+                .as_str()
+                .or_else(|| params["connector"].as_str())
+                .expect("Fix CI read")
+        })
         .collect();
-    let mut expected = vec!["ci.junit-failures", "git.diff"];
+    let repaired = case == HostedCase::FixCiRepair;
+    let mut expected = vec!["ci.junit-failures"];
+    if repaired {
+        expected.extend(["files", "shell", "ci.junit-failures"]);
+    }
+    expected.push("git.diff");
     if landing.is_some() {
         expected.push("git.tree");
     }
@@ -1685,12 +1898,21 @@ fn assert_fix_ci_result(run: &Run, landing: Option<&fix_ci_landing::Landing>) {
         .iter()
         .filter(|call| call["method"] == "turn")
         .collect();
-    let [review] = turns.as_slice() else {
-        panic!("only the reviewer should call Codex: {shown}");
+    let review = if repaired {
+        let [repair, review] = turns.as_slice() else {
+            panic!("Fix CI should repair and review once: {shown}");
+        };
+        assert_eq!(repair["params"]["key"], fix_ci_landing::Repair::turn_key());
+        review
+    } else {
+        let [review] = turns.as_slice() else {
+            panic!("only the reviewer should call Codex: {shown}");
+        };
+        review
     };
     assert_eq!(
         review["params"]["key"],
-        json!([{"name": CODEX_FIXTURE_JOURNAL}, {"name": "review", "attempt": 0},
+        json!([{"name": CODEX_FIXTURE_JOURNAL}, {"name": "review", "attempt": case.review_round()},
             {"name": "reviewer"}, {"name": "$turn", "id": "1"}]),
         "{shown}",
     );
@@ -1699,7 +1921,7 @@ fn assert_fix_ci_result(run: &Run, landing: Option<&fix_ci_landing::Landing>) {
             .iter()
             .filter(|call| call["method"] == "propose")
             .count(),
-        landing.iter().count(),
+        landing.iter().count() + usize::from(repaired),
         "{shown}"
     );
 }
