@@ -7,14 +7,15 @@ rendering and sends requests from the commit phase. The host validates and
 authorizes each request independently of the phase the renderer says it is in.
 [Host contract](../src/host.ts#L1)
 
-**Verified** describes behavior in the current sources. **Proposed** describes
-the Rust implementation and decisions still to be tested. The SQLite reference
-implements negotiation, journal operations, claims, bead creation, durable
-timers, signal channels with per-reader cursors and lifecycle commands. Its
-dispatch table returns `unavailable` for unimplemented methods, including both
-connectors and turns. Its effect module is a stub in this tree. The executable
-reference behavior and the TypeScript interface together set the parity target.
-[Method dispatch](../src/refhost/sqlite_host.ts#L138), [Effects](../src/refhost/effects.ts#L9), [Timers](../src/refhost/timers.ts), [Signals](../src/refhost/signals.ts), [Commands](../src/refhost/commands.ts)
+**Verified** describes the current integration. **Proposed** marks work that
+still needs native coverage or production wiring. The TypeScript SQLite
+host is a test fixture for the wire contract. The native spike runs the
+same renderer in Atomic's embedded Deno child and uses Durare workflows,
+the graph lease, the hosted Codex path and Atomic's delivery ledger.
+The production dispatcher still needs to connect those components.
+[Native renderer](../../crates/atomic/tests/renderer_child.rs),
+[Durare and Codex integration](../../crates/atomic/tests/renderer_durare_recovery.rs),
+[Delivery crash fixture](../../crates/atomic/tests/delivery_recovery.rs)
 
 ## Process and channel
 
@@ -28,18 +29,17 @@ graph's dependency on durable-store types pointing in one direction and gives
 the new mode the same project identity and policy as the CLI.
 [Binary modules](../../crates/atomic/src/main.rs#L17), [Workspace](../../Cargo.toml#L4), [ExecutionBackend](../../crates/atomic-exec/src/lib.rs#L422)
 
-Start the renderer only after opening the project state and resolving the
-pinned renderer code and dependencies. Use a host-selected Deno executable and
-a prebuilt, versioned bundle or a read-only, prefilled dependency image. For
-the spike adapter, use `--cached-only`, no prompting, and at most the
-`NODE_ENV` environment grant React requires. The host clears the environment
-and passes an explicit allowlist. Platform confinement must also deny network,
-subprocesses, file writes and private reads, including the database, other
-beads' worktrees, credential stores and host/operator sockets. Agent code
-receives a deterministic render environment with clock and randomness
-guarded in the bootstrap. Verify that guard with hostile imports and direct
-global access before treating it as enforceable.
-[Renderer dependencies and environment](../README.md#L22), [React environment](../README.md#L34)
+**Verified.** `atomic __atomic-renderer` runs the captured module graph in
+the embedded Deno child. The native test parent starts it through
+`renderer_parent::spawn_prepared` over bounded private pipes. It supplies
+the bootstrap and explicit environment. For the production launcher,
+resolve pinned inputs from project state, layer the OS confinement over
+the embedded runtime and deny network, subprocesses, file writes and
+private reads, including the database, other beads' worktrees, credentials
+and operator sockets. Check determinism guards in the bootstrap with
+agent imports and direct global access.
+[Child entry](../../crates/atomic-core/src/renderer_child.rs),
+[Parent transport](../../crates/atomic-core/src/renderer_parent.rs)
 
 **Verified.** The compiler worker's `run_interactive` has bounded JSON-line
 IPC, separate pipe readers/writer and a cleared environment. Its
@@ -50,19 +50,12 @@ a child that exceeds the limit. macOS's `Supervisor::prepare` pairs with
 Linux's exec runner has a best-effort parent-death signal.
 [Compiler IPC](../../crates/atomic-core/src/compiler_process.rs#L40), [Unix session](../../crates/atomic-core/src/compiler_process.rs#L483), [Helper supervision](../../crates/atomic-core/src/helper_runtime/process.rs#L142), [macOS worker lifetime](../../crates/atomic-core/src/worker_lifetime.rs#L25), [Windows job](../../crates/atomic-core/src/windows_worker.rs#L27), [Linux parent death](../../crates/atomic-exec/src/process.rs#L2104)
 
-**Proposed.** Extract the applicable supervision primitives into a reusable
-child guard. The compiler's one-call deadline and the helper's specific child
-protocol need a persistent counterpart. Retain an actual child handle,
-bound startup and individual calls, and on shutdown stop, kill if needed and
-reap. Require a parent-loss watchdog that works for this child even if it is
-stuck. The macOS helper handshake needs a trusted launcher or equivalent
-because a stock Deno child lacks that handshake. Refuse launch where the
-required isolation or lifetime guarantees are unavailable. The embedded
-`deno_core` runs the existing compiler and captured helper workloads without
-`deno_runtime`. The renderer launch needs its own executable and package
-loading arrangement.
-The host links the workspace's one bundled SQLite and one V8.
-[Reference build](../../docs/reference/reference-build.md#v8), [Helper runtime](../../crates/atomic-core/src/helper_runtime.rs#L708)
+**Proposed.** Reuse the existing renderer transport and child guard for the
+production launcher. Exercise startup and call deadlines, kill and reap,
+and parent-loss shutdown within each platform's confinement. The host
+links the workspace's one bundled SQLite and one V8.
+[Parent transport](../../crates/atomic-core/src/renderer_parent.rs),
+[Reference build](../../docs/reference/reference-build.md)
 
 Use private inherited pipes with one UTF-8 JSON message per line. The
 bootstrap reserves its protocol writer and routes diagnostics to stderr.
@@ -92,62 +85,35 @@ openers have no explicit WAL setting. The reference explicitly verifies WAL
 and defaults to a five-second timeout.
 [Project database](../../crates/atomic-core/src/state.rs#L460), [Graph open](../../crates/atomic-graph/src/sqlite.rs#L207), [Migration open](../../crates/atomic-durable/src/store.rs#L1282), [Reference pragmas](../src/refhost/sqlite_host.ts#L155)
 
-**Proposed.** Add versioned entries to `atomic-durable::store::MIGRATIONS`
-via the existing SQLite and Postgres openers. Use the same SQLite file for
-the graph and host tables. Establish and verify WAL at open, enable foreign
-keys on each connection, set a 5,000 ms busy timeout for this mode on
-migration and serving connections, and choose `synchronous=FULL` for durable
-acknowledgements. Apply the settings coherently when graph and host share the
-file. WAL setup, migration, lock or commit failures surface as
-`unavailable` and leave the call free of a success reply.
-[Graph schema migration](../../crates/atomic-durable/src/store.rs#L250), [Postgres opener](../../crates/atomic-durable/src/store.rs#L1318), [SQLite migration transaction](../../crates/atomic-durable/src/store.rs#L1634)
+**Verified.** The native spike opens one SQLite file for Durare and
+graph state. Its fixed journal workflow receives each append
+as a keyed message, checks the full graph lease inside a Durare transaction,
+then records the admission. The renderer key identifies an entry, while
+Durare replays messages and transaction outputs in their original positions.
+The transaction advances the graph's journal head with the admission.
+`Projection::from_steps` reconstructs ordered entries and checkpoint
+watermarks for fold.
+[Durare workflow](../../crates/atomic/tests/renderer_durare_recovery.rs),
+[Graph lease validation](../../crates/atomic-graph/src/transactional_claim.rs#L529),
+[Journal projection](../../crates/atomic-durable/src/renderer_journal.rs)
 
-Proposed tables and constraints, with an `atomic_renderer_` prefix for new
-tables:
+**Proposed.** Base journal dispatch and recovery on that workflow and
+projection. Preserve the existing graph, gate, delivery and usage tables
+as the authorities for their respective writes. Add storage only where
+a renderer-specific contract needs a record that these paths cannot
+represent. Use the existing migration and transaction code for such records.
+The durability settings and lock behavior apply across all writers sharing
+the file. Propagate migration, lock and commit failures to the caller.
 
-| Table | Contents and indexes |
-| --- | --- |
-| `journals` | Journal ID, unique graph item FK, effect declarations, verified subject, pinned code version, budget reference and terminal JSON. Create a host-owned graph item also for a standalone root so lease checks have a single authority. |
-| `entries` | Database-assigned increasing seq, journal, canonical key, kind, JSON payload, epoch and optional answer seq. Index `(journal, seq)`. Partial uniqueness for `(journal, kind, key)` on read, settle, error and admission, and `(journal, answers)` on delivery. Require the answer to belong to the journal. |
-| `snapshots` | One row per journal with covered seq and folded JSON state. Keep the journal entries available to incremental readers and delivery checks. |
-| `effects`, `effect_intents` | Unique logical request `(journal, key)` and operation ID, frozen descriptor, stage, gate/provenance, hold deadline, dispatcher ownership and outcome. One charged intent per operation. Index tool and scope for counts, and tool, verified subject and intent time for the sliding window. |
-| `gate_links`, `outcomes` | Bind existing gate IDs to journal and request key, deadline and exact approval tuple. Keep unique outcome IDs and journal sequence links. Reuse the gate decision and credential tables. |
-| `timers` | Unique `(journal, key)`, original duration, absolute due time and fired entry. Index due rows. |
-| `messages`, `subscriptions` | Ordered messages per channel, authenticated sender and ingress identity. Per-scope subscription with fixed channel and last consumed cursor. Index subscriptions by channel. |
-| `commands`, `scope_state`, `mutexes` | Idempotent command records with output seq, effective scope state and unique named mutexes with owning scope and full lease identity. |
-| `turns`, `turn_attempts`, `codex_configs` | Unique logical turn key, frozen input and base checkpoint, execution attempts and durable candidates, terminal entry and immutable effective config. Reference existing usage reservations by request and attempt. |
-
-Use regular JSON text and checked decoding. SQLite can allocate sequences
-with an integer primary key and `AUTOINCREMENT`, as the reference does.
-Persist the graph lease fields in their existing tables. An epoch on a
-journal entry records history and carries no authority by itself.
-[Reference tables and indexes](../src/refhost/sqlite_host.ts#L159), [Existing lease and acquisition tables](../../crates/atomic-durable/src/store.rs#L250)
-
-Reuse the short `Tx`/control-transaction pattern in `atomic-durable`. Expose
-a host store constructor or transaction entry point independent of workflow
-execution. Extract in-transaction graph operations that take that same
-`Tx`. Current standalone graph methods own their transaction and can't be
-nested for this purpose. On SQLite, take `BEGIN IMMEDIATE`, load the journal
-and graph item, check the session's full lease against the current lease row,
-and write the journal and related state through that transaction. Verify
-before treating a duplicate as success. For host-owned completion, lock and
-read the current graph item to stamp the entry epoch and check the durable
-work record that authorizes the completion.
-[Graph transaction wrapper](../../crates/atomic-graph/src/sqlite.rs#L682), [Control transaction API](../../crates/atomic-durable/src/runtime.rs#L665), [Backend transaction implementation](../../crates/atomic-durable/src/runtime.rs#L1195), [Lease validation](../../crates/atomic-graph/src/transactional_claim.rs#L529), [Host entry epoch](../src/refhost/sqlite_host.ts#L269)
-
-Postgres should lock the journal's authoritative graph item and lease in a
-consistent order. Serialize cap admission across journals by locking a cap
-bucket for the relevant subject/tool or by using serializable transactions
-with retries. Use a journal-local order allocator under the journal lock so a
-later fold cannot skip an earlier allocated but later committed write. Read
-each fold in a consistent snapshot. SQLite polling and Postgres
-`LISTEN/NOTIFY` are wake-ups over persisted deadlines and cursors. Never hold
-a transaction across a wait, sandbox run, provider call, Git operation or
-outbound send. Use the durable runtime for fixed-order host jobs such as
-trigger intake, schedule dispatch and cleanup. Bead recovery follows
-claim, fold and render. Workflow waits use positional
-checkpoints, so timers and signals have their own host tables.
-[Workflow receive](../../crates/atomic-durable/src/runtime.rs#L571)
+Fence through the existing graph lease check before acknowledging a
+duplicate. Host-owned completions verify the persisted operation or
+attempt inside the transaction. They obtain the epoch from current graph
+authority. A recorded epoch by itself conveys no authority. Keep
+transactions short and end them before waiting for another process,
+running a sandbox, contacting a provider or sending an effect.
+[Control transactions](../../crates/atomic-durable/src/runtime.rs),
+[Delivery admission](../../crates/atomic-durable/src/delivery_effect.rs#L434),
+[Usage ledger](../../crates/atomic-durable/src/usage.rs)
 
 ## Journal
 
@@ -160,9 +126,9 @@ an eligible entry inserted earlier in the batch. An invalid entry rolls back
 the entire batch. For `read`, `settle`, `error` and `admission` return
 the first row for the kind and key. For `delivery`, return the first row
 for the answered seq. State always gets a new row. Duplicate replies include
-the recorded payload even when it differs. The Rust append path and key codec
-are new. Use the graph fence and the durable publisher's pattern of checking
-the fence before deduplication.
+the recorded payload even when it differs. The spike's append implementation
+validates the graph fence before deduplication. Production must verify the
+full wire key grammar and permitted kinds before admitting the batch.
 [Reference append](../src/refhost/sqlite_host.ts#L334), [Key codec](../src/keys.ts#L54), [Publication fence](../../crates/atomic-durable/src/publication.rs#L782)
 
 The renderer stages callback state writes as one `DeliveryPayload.sets`
@@ -172,26 +138,27 @@ and later keyed requests.
 
 ### `fold`
 
-Run due host work in its own short transactions and wake dispatchers
-without waiting for their sends. Read journal epoch, head,
-snapshot and ordered entries in one read transaction. Omitted `after`
-returns the latest stored snapshot and its suffix. A supplied `after`
-returns only later entries and omits the snapshot. An unclaimed journal
-reports epoch zero. An empty journal reports head zero. Closed journals
-remain readable. End each read before waiting. A monotonic deadline bounds
-the poll, and timed rechecks catch commits from other processes. The initial
-polling implementation can use the reference's up-to-25-ms cadence. This is
-a new read path over the durable store's read transaction helper.
-[Reference fold](../src/refhost/sqlite_host.ts#L388), [Read transaction API](../../crates/atomic-durable/src/runtime.rs#L673)
+**Verified.** The native fold reads committed Durare step outputs and uses
+their projected head as the horizon for paged reads. Continued pages use
+the same horizon. A reader folds an ordered prefix, then tails later
+entries past its cursor. An empty journal has head zero. The fold can read
+an already finished journal.
+[Journal projection](../../crates/atomic-durable/src/renderer_journal.rs),
+[Native fold and paging tests](../../crates/atomic/tests/renderer_durare_recovery.rs)
+
+**Proposed.** Keep due host work in its own short transactions and wake
+dispatchers independently of fold. End each read before waiting and bound
+the poll with a monotonic deadline. Test that append and heartbeat can
+proceed while a reader waits.
 
 ### `snapshot`
 
-In the write transaction verify caller authority and bound `upTo` by zero
-and the journal head. Upsert the snapshot as supplied. Protocol 1's reference
-allows replacement with a lower valid seq, so keep the ledger and document
-that a snapshot is the most recently stored checkpoint. A monotonic
-compaction watermark, or deletion of entries, needs its own contract.
-[Reference snapshot](../src/refhost/sqlite_host.ts#L414)
+**Verified.** The native spike validates the lease in the checkpoint
+transaction and persists the requested watermark only when it is within
+the journal head. The checkpoint marks a prefix of committed step outputs,
+which stay available for replay. Any compaction needs its own contract.
+[Checkpoint projection](../../crates/atomic-durable/src/renderer_journal.rs),
+[Native checkpoint recovery](../../crates/atomic/tests/renderer_durare_recovery.rs)
 
 ## Claims
 
@@ -338,26 +305,26 @@ expect a workflow for it.
 
 ### `setTimer`
 
-Insert the keyed timer and fixed `fireAt` in one fenced write transaction.
-A repeat returns the first deadline and `existing`.
-A due-work transaction locks the timer, verifies it is still pending, marks
-it fired and appends one `timer` entry under the current epoch. The timer
-schema, due query and poll wake-ups are new. Use the gate's persisted
-deadline/conditional expiry pattern. Host wall time determines due dates
-across restarts, while the fold timeout uses monotonic time.
-[Timer contract](../src/host.ts#L404), [Gate expiry transaction](../../crates/atomic-durable/src/gate.rs#L666)
+**Verified.** The spike maps a renderer timer to a durable `sleep` in a
+separate Durare workflow. A sibling can commit while the timer waits.
+Production wiring needs a stable request key and a recorded deadline.
+A repeat returns the first deadline. After waking, the host verifies
+the pending request and records one `timer` entry under current graph
+authority.
+[Timer contract](../src/host.ts#L404),
+[Durare wait fixture](../../crates/atomic/tests/renderer_durare_recovery.rs)
 
 ### `readSignals`
 
-In a fenced write transaction create or find the subscription by journal and
-key, verify the fixed channel and authorize the reader. Read committed
-messages after its cursor and write one `signal` entry and the new cursor
-together. Return its entry or `null`. A background scan and `post` use the
-same transition for later messages. Use the durable store's read/write
-transaction pattern. The message tables, per-channel sequence, enrollment
-and cursor updates are new. Define a new subscription to start at zero and
-retain its cursor across reclaims.
-[Signal register contract](../src/host.ts#L418), [Control transactions](../../crates/atomic-durable/src/runtime.rs#L1155)
+**Verified.** The spike maps a keyed signal subscription to a Durare
+`recv` in its own workflow so another scope can commit while it waits.
+The host records the signal delivery in the renderer journal. Production
+wiring must authorize the sender and reader, keep channel and cursor
+identity across reclaim, and record the delivery and cursor advance
+atomically. Use the existing message and transaction paths where they
+carry those invariants.
+[Signal contract](../src/host.ts#L418),
+[Durare receive fixture](../../crates/atomic/tests/renderer_durare_recovery.rs)
 
 ### Renderer `command`
 
@@ -404,8 +371,7 @@ trusted ingress identity on a separate channel.
   for active subscriptions, advancing their cursors atomically. For bounded
   fan-out, persist delivery work with the message and let each cursor
   transaction catch up. Reject a changed payload under an existing ingress
-  ID. For the new store, reuse the durable runtime's separation of a
-  persisted record and a keyed wake-up.
+  ID. Use the durable runtime's persisted record and keyed wake-up.
   [Signal sender contract](../src/host.ts#L603), [Keyed runtime send](../../crates/atomic-durable/src/runtime.rs#L651)
 - **Operator `command`.** Under a write transaction lock the target journal
   and current graph authority, authenticate the operator and record the
@@ -563,24 +529,21 @@ counts with an uninterrupted run.
   enrolled credentials that succeed on the operator path.
   [Shell self-approval test](../../crates/atomic/tests/self_approval.rs#L418)
 
-## First Rust changes
+## Native integration sequence
 
-1. Port wire DTOs, errors and key/number conformance vectors. Add a bounded
-   JSON-line adapter with `hello` and a shared test fixture.
-2. Add SQLite journal migrations and shared connection settings. Extract the
-   short host transaction API, then add graph creation and the fenced claims.
-3. Add append, fold and snapshot, with sub-process reclaim, stale-writer and
-   delivery tests before exposing renderer sessions.
-4. Extract child supervision and add the confined renderer launch. Exercise
-   shutdown, backpressure and separate renderer/host kills.
-5. Add the read registry and each connector with its own confinement tests.
-6. Add timer firing and then signal cursors, each with restart tests.
-7. Extract gate transactions and add authenticated asks and answers.
-8. Add effect proposals and cap admission. Follow with dispatch and
-   reconciliation against a durable fake sink.
-9. Add recorded lifecycle transitions and test command ordering against
-   a competing dispatch, claim release or mutex acquisition.
-10. Add the private persisted Codex start/fork adapter and cutoff test.
-    Connect worktree reset, metered attempts and fenced publication to `turn`.
-11. Add the mixed-workload crash suite, then port the storage suite to
-    Postgres with explicit locking and concurrent allocation checks.
+1. Connect the existing renderer transport to the confined launch path.
+   Verify startup, backpressure, deadlines and separate renderer/host kills.
+2. Connect append, fold and checkpoint dispatch to the Durare projection
+   and graph fence. Register the workflows before running recovery. Verify
+   wire validation, reclaim, stale writes and read-only replay.
+3. Connect timer, signal and read requests to the existing host capabilities.
+   Add the connector authorization and recovery tests for each request.
+4. Extend gate and delivery admission where renderer request identity,
+   effect caps or reconciliation require more data. Exercise the atomic
+   check and intent with a durable counting sink.
+5. Connect Codex attempts to the existing hosted turn runner, metered
+   attempts and fenced publication. Prove the persisted thread and
+   checkout cutoff and run the mixed-workload crash cases.
+6. Move the reference-host conformance cases to the native dispatcher.
+   Preserve their assertions before removing the reference host and its
+   test-only schema and adapters.
