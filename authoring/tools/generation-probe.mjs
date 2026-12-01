@@ -4,7 +4,7 @@ import { mkdtemp, cp, symlink, readFile, writeFile, rm, mkdir } from 'node:fs/pr
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { generate } from './generate.mjs';
+import { generate } from '../src/generate.mjs';
 import { probe } from './lsp-probe.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const temp = await mkdtemp(path.join(os.tmpdir(), 'atomic-schema-editor-'));

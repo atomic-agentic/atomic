@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { compile, render } from './renderer.mjs';
+import { compile, render } from '../src/renderer.mjs';
 import { contractsReport } from './contract-probe.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -18,11 +18,11 @@ function docker(args) {
 }
 const version = docker(['--version']).trim();
 const permissions = ['run', '--no-config', '--no-lock', '--node-modules-dir=manual', '--cached-only', '--allow-read=/spike', '--allow-env=TSC_*,NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV'];
-const actual = JSON.parse(docker([...permissions, 'src/cli.mjs']));
+const actual = JSON.parse(docker([...permissions, 'tools/cli.mjs']));
 const unit = await compile(path.join(root, 'fixtures/draft-reply.atom.astro'), { root });
 const input = JSON.parse(await readFile(path.join(root, 'fixtures/input.json'), 'utf8'));
 assert.deepEqual(actual, JSON.parse(JSON.stringify({ config: unit.config, ...render(unit, input) })));
-const actualContracts = JSON.parse(docker([...permissions, 'src/contract-probe.mjs']));
+const actualContracts = JSON.parse(docker([...permissions, 'tools/contract-probe.mjs']));
 assert.deepEqual(actualContracts, await contractsReport());
 const report = { version, image, identicalToNode: true, contractsIdenticalToNode: true, permissions: ['read project', 'TypeScript configuration environment variables'], network: false, ffi: false, subprocess: false };
 await mkdir(path.join(root, 'results'), { recursive: true });

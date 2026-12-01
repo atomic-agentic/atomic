@@ -144,7 +144,7 @@ test('contextual atoms require a verified snapshot for rendering and contract ex
   assert.equal(judgeScore(unit, 'quality', { verdicts: [{ met: true }] }, options), 1);
 });
 test('fresh host processes resume the same context despite new profile, environment and missing settings', async (t) => {
-  const stateDir = await state(t), script = path.join(root, 'src/context-cli.mjs');
+  const stateDir = await state(t), script = path.join(root, 'tools/context-cli.mjs');
   function run(args, region) {
     const result = spawnSync(process.execPath, [script, '--state-dir', stateDir, '--run-id', 'restart-context', ...args], { cwd: root, encoding: 'utf8', timeout: 20_000, env: { ...process.env, SUPPORT_REGION: region } });
     if (result.error) throw result.error;
@@ -175,7 +175,7 @@ test('SIGKILL after CONTEXT_COMMITTED preserves the original context on restart'
   child.kill('SIGKILL');
   const [, signal] = await exited;
   assert.equal(signal, 'SIGKILL');
-  const result = spawnSync(process.execPath, [path.join(root, 'src/context-cli.mjs'), '--state-dir', stateDir, '--run-id', 'killed-context-run', '--profile', 'prod'],
+  const result = spawnSync(process.execPath, [path.join(root, 'tools/context-cli.mjs'), '--state-dir', stateDir, '--run-id', 'killed-context-run', '--profile', 'prod'],
     { cwd: root, encoding: 'utf8', timeout: 20_000, env: { ...process.env, SUPPORT_REGION: 'after-kill' } });
   assert.equal(result.status, 0, result.stderr);
   const restored = JSON.parse(result.stdout);
