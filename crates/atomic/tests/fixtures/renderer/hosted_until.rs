@@ -115,6 +115,7 @@ pub(super) fn run() {
             meter: Metering::none(),
             guard: StateGuard::NoProjectState,
             caches: None,
+            sessions: None,
         };
         let database = root.join("journal.sqlite");
         let (journal, lease) = hosted_journal::start(&database, None).await;
