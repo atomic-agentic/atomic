@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { probe } from '../src/lsp-probe.mjs';
+import { probe } from '../tools/lsp-probe.mjs';
 
 const toolingRoot = fileURLToPath(new URL('../', import.meta.url));
 const serverPath = path.join(toolingRoot, 'node_modules/@astrojs/language-server/bin/nodeServer.js');

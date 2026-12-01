@@ -6,8 +6,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { checkpointContext, resolveContext, contextForStep } from './context.mjs';
-import { compile, render } from './renderer.mjs';
+import { checkpointContext, resolveContext, contextForStep } from '../src/context.mjs';
+import { compile, render } from '../src/renderer.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const { values } = parseArgs({ options: {
   profile: { type: 'string' }, 'run-id': { type: 'string' }, 'step-id': { type: 'string', default: 'draft' },

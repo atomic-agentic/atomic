@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { compile, validateOutput, judgeInput, judgeScore, aggregateScores } from './renderer.mjs';
+import { compile, validateOutput, judgeInput, judgeScore, aggregateScores } from '../src/renderer.mjs';
 
 export async function contractsReport() {
   const root = fileURLToPath(new URL('../', import.meta.url));

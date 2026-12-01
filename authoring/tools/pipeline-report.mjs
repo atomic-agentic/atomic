@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { generate } from './generate.mjs';
-import { compile, render, validateOutput, judgeInput, judgeScore, aggregateScores } from './renderer.mjs';
-import { readFile, path } from './platform.mjs';
+import { generate } from '../src/generate.mjs';
+import { compile, render, validateOutput, judgeInput, judgeScore, aggregateScores } from '../src/renderer.mjs';
+import { readFile, path } from '../src/platform.mjs';
 import { contextReport } from './context-report.mjs';
 
 export async function pipelineReport(root, stateDir) {

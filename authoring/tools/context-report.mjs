@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { readFile, path } from './platform.mjs';
-import { checkpointContext, resolveContext, contextForStep } from './context.mjs';
-import { compile, render, validateOutput, judgeInput, judgeScore } from './renderer.mjs';
+import { readFile, path } from '../src/platform.mjs';
+import { checkpointContext, resolveContext, contextForStep } from '../src/context.mjs';
+import { compile, render, validateOutput, judgeInput, judgeScore } from '../src/renderer.mjs';
 
 export async function contextReport(root, stateDir) {
   const host = JSON.parse(await readFile(path.join(root, 'fixtures/context/host.json'), 'utf8'));

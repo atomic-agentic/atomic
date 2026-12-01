@@ -5,7 +5,7 @@ import { mkdtemp, cp, readFile, writeFile, rm, mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
-import { compile, render } from './renderer.mjs';
+import { compile, render } from '../src/renderer.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const temp = await mkdtemp(path.join(os.tmpdir(), 'atomic-astro-format-'));

@@ -4,7 +4,7 @@ import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import ts from 'typescript';
-import { generate } from './generate.mjs';
+import { generate } from '../src/generate.mjs';
 import { probe } from './lsp-probe.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));

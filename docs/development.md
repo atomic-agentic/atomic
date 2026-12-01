@@ -1106,7 +1106,7 @@ needing `PyYAML`, `jsonschema` and `referencing`, which the development image do
 not carry: CI's Examples job installs them in a virtualenv with
 `pip install --no-deps --require-hashes -r tools/requirements.txt`, and runs the
 checker from there. The development image still carries
-Deno, for developer tooling only: `authoring/src/production-controls.mjs`, a probe
+Deno, for developer tooling only: `authoring/tools/production-controls.mjs`, a probe
 of the worker under Deno's own permissions, and the example code's own `deno test`.
 
 Contributors changing the interpreter or type checker rebuild the shipped assets.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { compile, render } from './renderer.mjs';
+import { compile, render } from '../src/renderer.mjs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 const file = path.resolve(process.argv[2] ?? 'fixtures/draft-reply.atom.astro');
