@@ -169,9 +169,9 @@ takes the same pair when it is built.
 
 | Command | Purpose | Planned stage |
 | --- | --- | --- |
-| `atomic model login` | Sign in with ChatGPT through Codex's login, for Codex atoms; `--device-auth` on a machine with no browser | v0.1 local, Linux |
-| `atomic model status` | Say who is signed in (the email masked), on which plan and where it is kept, never a token; creates nothing; `--json` for scripts | v0.1 local, Linux |
-| `atomic model logout` | Revoke the sign-in where the issuer allows, and forget it in both the keyring and the file store, saying what it found | v0.1 local, Linux |
+| `atomic model login` | Sign in with ChatGPT through Codex's login, for Codex atoms; `--device-auth` on a machine with no browser | v0.1 local on Linux, v0.3 on macOS |
+| `atomic model status` | Say who is signed in (the email masked), on which plan and where it is kept, never a token; creates nothing; `--json` for scripts | v0.1 local on Linux, v0.3 on macOS |
+| `atomic model logout` | Revoke the sign-in where the issuer allows, and forget it in both the keyring and the file store, saying what it found | v0.1 local on Linux, v0.3 on macOS |
 
 With no model endpoint configured, Codex atoms use the sign-in and
 `ATOMIC_MODEL`, ahead of a detected `OPENAI_API_KEY` or Ollama.
@@ -182,7 +182,7 @@ authentication](../getting-started/authentication.md).
 
 | Command or surface | Purpose | Planned stage |
 | --- | --- | --- |
-| `atomic gates enroll` | Enroll your operator credential for the project, from a terminal; `--replace` rotates it or replaces a lost one | v0.1 local, Linux |
+| `atomic gates enroll` | Enroll your operator credential for the project, from a terminal; `--replace` rotates it or replaces a lost one | v0.1 local on Linux, v0.3 on macOS |
 | `atomic gates list` | Inspect durable gates; on a shared store, only the project's runs' gates | v0.1 local |
 | `atomic gates approve <gate-id>` | Approve a recorded proposal as the local operator | v0.1 local |
 | `atomic gates reject <gate-id>` | Reject a recorded proposal as the local operator | v0.1 local |
@@ -233,7 +233,8 @@ directory readable by you only (`$ATOMIC_HOME/credentials`, or
 Credentialed decisions are available on Linux and macOS (see
 [availability](availability.md)); on macOS the keyring is the login keychain.
 
-While a process runs the project's work, `atomic gates approve`, `reject` and
+On macOS the gate commands record decisions in their own process. On Linux,
+while a process runs the project's work, `atomic gates approve`, `reject` and
 `answer` send the decision, with your credential, to the `atomic-admin`
 server that process serves on `admin.sock` in the project's private state,
 and that process records it and wakes the run. The credential goes only to
@@ -636,8 +637,8 @@ An approval never takes a command out of the atom's sandbox, or gives it more:
 
 An unattended atom, the default, never asks. Any process of the same user
 that reaches the socket can answer an attended atom's approval: on Linux and
-macOS no atom's command can, but your own other processes can. Gate decisions are not
-made there, and need atomic-admin's human credential.
+macOS no atom's command can, but your own other processes can. To decide a
+workflow gate, use the gate commands with the enrolled operator credential.
 
 ### The local console
 

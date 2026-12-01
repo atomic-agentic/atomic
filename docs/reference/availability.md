@@ -398,8 +398,9 @@ whose directory is elsewhere); a `!` command runs as the person, outside
 every sandbox. Run control (cancel, retry, fork, pause), taking an atom over
 and settling an unknown outcome are not on it yet, nor is a durable journal of
 its commands beyond the gate store's own. A server that cannot start is
-reported and the process goes on without it. It is not served on macOS or
-Windows until they keep an operator credential.
+reported and the process goes on without it. On macOS, the gate commands
+record decisions directly using the enrolled operator credential. Windows
+refuses credentialed gate decisions.
 
 Codex atoms can run on a ChatGPT sign-in (`atomic model login`, `model status`,
 `model logout`), kept in the OS keyring or the opt-in credential file store, on Linux
