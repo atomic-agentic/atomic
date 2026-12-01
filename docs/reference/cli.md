@@ -387,6 +387,12 @@ pinned release's publish time and refuses one newer than
 is no registry to read ages from, so it trusts the ages the lockfile was
 locked with: the lockfile is reviewed source, as the code is.
 
+Later runs trust the extracted files in `<atomic home>/deno/npm/` and
+load them without rechecking their contents against the lockfile. Anyone
+with write access to that cache can change the code a script imports.
+Restrict write access to the trusted accounts that run `atomic runtimes lock`
+or `atomic runtimes install` to provision packages.
+
 ## Diagrams
 
 | Command | Purpose | Planned stage |
