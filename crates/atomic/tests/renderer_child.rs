@@ -586,15 +586,23 @@ fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
         (
             "duplicate",
             "refused",
-            json!({"name": "shared"}),
+            Some(json!({"name": "shared"})),
             Some(
                 "two scopes with the key renderer-scopes/shared under one parent: give each its own name, id or key",
             ),
         ),
         (
+            "duplicate-agents",
+            "refused",
+            None,
+            Some(
+                "two scopes with the key renderer-scopes/team/review under one parent: give each its own name, id or key",
+            ),
+        ),
+        (
             "missing-attempt",
             "refused",
-            json!({"name": "triage"}),
+            Some(json!({"name": "triage"})),
             Some(
                 "the scope renderer-scopes/triage already finished and left the tree; a retry needs a new attempt",
             ),
@@ -602,7 +610,7 @@ fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
         (
             "new-attempt",
             "second",
-            json!({"name": "triage", "attempt": 1}),
+            Some(json!({"name": "triage", "attempt": 1})),
             None,
         ),
     ] {
@@ -650,9 +658,14 @@ fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
                 json!({"key": params["key"], "input": params["input"]})
             })
             .collect();
-        let mut expected = vec![json!({
-            "key": [{"name": JOURNAL}, scope, {"name": "send"}], "input": "first",
-        })];
+        let mut expected: Vec<_> = scope
+            .iter()
+            .map(|scope| {
+                json!({
+                    "key": [{"name": JOURNAL}, scope, {"name": "send"}], "input": "first",
+                })
+            })
+            .collect();
         if mode == "new-attempt" {
             expected.push(json!({
                 "key": [{"name": JOURNAL}, {"name": "triage", "attempt": 2}, {"name": "send"}],
@@ -660,6 +673,10 @@ fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
             }));
         }
         assert_eq!(proposals, expected, "{shown}");
+        assert!(
+            !run.calls.iter().any(|call| call["method"] == "turn"),
+            "{shown}"
+        );
 
         let appends: Vec<_> = run
             .calls
@@ -677,21 +694,35 @@ fn the_native_renderer_refuses_duplicate_scopes_and_requires_a_new_attempt() {
             .filter(|entry| entry["kind"] == "error")
             .collect();
         if let Some(message) = error {
-            assert_eq!(
-                errors,
-                [&json!({
-                    "key": [{"name": JOURNAL}, {"name": "$error"}],
-                    "kind": "error",
-                    "payload": {"name": "DuplicateKey", "message": message},
-                })],
-                "{shown}"
-            );
+            let mut error_keys = vec![json!([{"name": JOURNAL}, {"name": "$error"}])];
+            if mode == "duplicate-agents" {
+                error_keys.insert(
+                    0,
+                    json!([{"name": JOURNAL}, {"name": "team"}, {"name": "$error"}]),
+                );
+            }
+            let expected: Vec<_> = error_keys
+                .iter()
+                .map(|key| {
+                    json!({
+                        "key": key,
+                        "kind": "error",
+                        "payload": {"name": "DuplicateKey", "message": message},
+                    })
+                })
+                .collect();
+            assert_eq!(errors, expected.iter().collect::<Vec<_>>(), "{shown}");
         } else {
             assert!(errors.is_empty(), "{shown}");
         }
-        if mode != "duplicate" {
+        let retired = match mode {
+            "duplicate-agents" => Some(json!({"name": "team"})),
+            "missing-attempt" | "new-attempt" => scope,
+            _ => None,
+        };
+        if let Some(retired) = retired {
             let retirement = json!({
-                "key": [{"name": JOURNAL}, scope, {"name": "$retired"}],
+                "key": [{"name": JOURNAL}, retired, {"name": "$retired"}],
                 "kind": "admission",
                 "payload": {"retired": true},
             });
@@ -846,7 +877,7 @@ fn assert_completed_codex_fixture(run: &Run) {
 
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 mod hosted_journal {
-    use super::{CODEX_FIXTURE_JOURNAL, Value, json};
+    use super::{CODEX_FIXTURE_JOURNAL, HostedCase, Value, json};
     use atomic_core::renderer_child::CHANNEL_MESSAGE_LIMIT;
     use atomic_durable::{
         DurableError, DurableRuntime, Durare, StepInfo, StepRecord, WorkflowContext,
@@ -876,7 +907,10 @@ mod hosted_journal {
         entries: Vec<Value>,
     }
 
-    async fn write(ctx: impl WorkflowContext) -> atomic_durable::Result<()> {
+    async fn write(
+        ctx: impl WorkflowContext,
+        mut pending: Vec<(String, Value)>,
+    ) -> atomic_durable::Result<()> {
         loop {
             let request = ctx
                 .recv::<Append>(APPEND_TOPIC, WAIT)
@@ -886,9 +920,11 @@ mod hosted_journal {
                 })?;
             let run = ctx.workflow_id().to_owned();
             let lease = request.lease.clone();
-            let complete = request.entries.last().is_some_and(|entry| {
-                entry["kind"] == "settle"
-                    && entry["key"] == json!([{"name": run}, {"name": "$settle"}])
+            pending.retain(|(kind, key)| {
+                !request
+                    .entries
+                    .iter()
+                    .any(|entry| entry["kind"] == kind.as_str() && entry["key"] == *key)
             });
             let head = ctx
                 .transaction(APPEND, move |mut tx| {
@@ -923,7 +959,7 @@ mod hosted_journal {
                     })
                 })
                 .await?;
-            if complete {
+            if pending.is_empty() {
                 let up_to = head["head"].as_u64().expect("settled fixture head");
                 ctx.transaction(SNAPSHOT_OPERATION, move |mut tx| {
                     let lease = lease.clone();
@@ -938,7 +974,7 @@ mod hosted_journal {
         }
     }
 
-    pub(super) async fn start(database: &Path) -> (Arc<Durare>, Lease) {
+    pub(super) async fn start(database: &Path, case: HostedCase) -> (Arc<Durare>, Lease) {
         let graph = SqliteStore::open(database, SystemTime::now).expect("fixture graph store");
         graph
             .create_item(
@@ -961,10 +997,24 @@ mod hosted_journal {
         let mut runtime = Durare::sqlite(database)
             .await
             .expect("open the Durare journal");
-        runtime.register(CODEX_FIXTURE_JOURNAL, |ctx, ()| write(ctx));
+        let root = json!({"name": CODEX_FIXTURE_JOURNAL});
+        let mut completion = vec![("settle".to_owned(), json!([root, {"name": "$settle"}]))];
+        if case == HostedCase::FixCiReview {
+            // Fix CI removes the completed review and reviewer scopes as it renders the result.
+            let review = json!({"name": "review", "attempt": 0});
+            let retired = json!({"name": "$retired"});
+            completion.extend([
+                ("admission".to_owned(), json!([root, review, retired])),
+                (
+                    "admission".to_owned(),
+                    json!([root, review, {"name": "reviewer"}, retired]),
+                ),
+            ]);
+        }
+        runtime.register(CODEX_FIXTURE_JOURNAL, write);
         runtime.launch().await.expect("launch the journal writer");
         runtime
-            .start(CODEX_FIXTURE_JOURNAL, CODEX_FIXTURE_JOURNAL, ())
+            .start(CODEX_FIXTURE_JOURNAL, CODEX_FIXTURE_JOURNAL, completion)
             .await
             .expect("start the fixture workflow");
         (Arc::new(runtime), lease)
@@ -980,8 +1030,13 @@ mod hosted_journal {
         (projection, steps)
     }
 
-    pub(super) fn first_turn_step(steps: &[StepRecord]) -> StepInfo {
-        let input_key = json!([{"name": CODEX_FIXTURE_JOURNAL}, {"name": "coder"}, {"name": "$input", "id": "1"}]);
+    pub(super) fn turn_input_step(steps: &[StepRecord], turn_key: &Value) -> StepInfo {
+        let mut input_key = turn_key.clone();
+        let input = input_key
+            .as_array_mut()
+            .and_then(|segments| segments.last_mut())
+            .expect("the requested turn has a key");
+        input["name"] = json!("$input");
         let step = steps
             .iter()
             .find(|step| {
@@ -1067,11 +1122,49 @@ mod hosted_journal {
 }
 
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
-fn replay_finished_codex_fixture(projection: atomic_durable::renderer_journal::Projection) -> Run {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostedCase {
+    FirstTurn,
+    FixCiReview,
+}
+
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+const FIX_CI_DIFF: &str = "diff --git a/src/fixture.ts b/src/fixture.ts";
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+const FIX_CI_REPLY: &str = r#"{"ok":false,"reasons":["The patch changes behavior."]}"#;
+
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+impl HostedCase {
+    fn run(
+        self,
+        answer: impl FnMut(&Value) -> Result<Value, &'static str> + Send + 'static,
+    ) -> Run {
+        match self {
+            Self::FirstTurn => run_codex_fixture(answer),
+            Self::FixCiReview => {
+                const ENTRY: &str = "atomic-renderer:///fix-ci.mjs";
+                let graph: Value =
+                    serde_json::from_str(RENDERER_GRAPH).expect("the renderer graph is JSON");
+                let mut modules = graph["modules"].as_object().expect("modules").clone();
+                modules.insert(
+                    ENTRY.into(),
+                    include_str!("fixtures/renderer/fix_ci.mjs").into(),
+                );
+                run_graph(ENTRY, modules, answer)
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+fn replay_finished_codex_fixture(
+    case: HostedCase,
+    projection: atomic_durable::renderer_journal::Projection,
+) -> Run {
     use atomic_core::renderer_child::CHANNEL_MESSAGE_LIMIT;
     use atomic_durable::renderer_journal::FoldPage;
 
-    run_codex_fixture(move |call| {
+    case.run(move |call| {
         let params = &call["params"];
         match call["method"].as_str() {
             Some("hello") => Ok(json!({"protocol": 1, "host": "durare-replay-test"})),
@@ -1099,6 +1192,20 @@ fn replay_finished_codex_fixture(projection: atomic_durable::renderer_journal::P
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[test]
 fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
+    support::require_sandbox();
+    exercise_hosted_renderer(HostedCase::FirstTurn);
+}
+
+// needs_sandbox
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[test]
+fn fix_ci_rejects_the_patch_after_a_hosted_codex_review() {
+    support::require_sandbox();
+    exercise_hosted_renderer(HostedCase::FixCiReview);
+}
+
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+fn exercise_hosted_renderer(case: HostedCase) {
     use atomic_app::metering::RunBudget;
     use atomic_core::Sandbox;
     use atomic_core::budget::{Budget, BudgetSettings, CallBound};
@@ -1121,8 +1228,11 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
         }
     }
 
-    support::require_sandbox();
-    on_codex_runtime(async {
+    let (model_name, model_output) = match case {
+        HostedCase::FirstTurn => ("gpt-5", CODEX_FIXTURE_REPLY),
+        HostedCase::FixCiReview => ("gpt-5-mini", FIX_CI_REPLY),
+    };
+    on_codex_runtime(async move {
         let scratch = Scratch(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "atomic-renderer-codex-{:016x}",
             getrandom::u64().expect("fixture directory nonce")
@@ -1136,13 +1246,13 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_atomic"), &helper)
             .expect("test sandbox helper");
 
-        let model = FakeModel::start(vec![Reply::Text(CODEX_FIXTURE_REPLY.into())])
+        let model = FakeModel::start(vec![Reply::Text(model_output.into())])
             .await
             .expect("scripted local model endpoint");
         let backend = Backend::connect(LocalBackend::in_dir(root.join("scratch")))
             .expect("isolated execution backend");
         let database = root.join("journal.sqlite");
-        let (journal, lease) = hosted_journal::start(&database).await;
+        let (journal, lease) = hosted_journal::start(&database, case).await;
         assert_eq!(lease.epoch, 1, "the captured fixture starts at epoch one");
         let budget = RunBudget::new(
             journal.ledger(),
@@ -1155,24 +1265,44 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
                 ..BudgetSettings::default()
             }),
             &Budget::default(),
-            &["gpt-5"],
+            &[model_name],
         )
         .expect("host-owned turn budgets");
         let atom = budget
-            .atom(&Budget::default(), "gpt-5")
+            .atom(&Budget::default(), model_name)
             .expect("host-owned coder caps");
         let handle = tokio::runtime::Handle::current();
         let recorder = journal.clone();
         let codex_root = root.clone();
         let base_url = model.base_url();
         let run = tokio::task::spawn_blocking(move || {
-            run_codex_fixture(move |call| {
+            case.run(move |call| {
                 let method = call["method"].as_str();
                 let params = &call["params"];
                 if method == Some("hello") {
                     return Ok(json!({"protocol": 1, "host": "durare-hosted-test"}));
                 }
                 assert_eq!(params["journal"], lease.item_id);
+                if method == Some("read") && case == HostedCase::FixCiReview {
+                    let value = if *params == json!({
+                        "journal": CODEX_FIXTURE_JOURNAL,
+                        "connector": "named",
+                        "name": "ci.junit-failures",
+                        "args": {"command": ["deno", "test", "--reporter=junit"]},
+                    }) {
+                        json!([])
+                    } else if *params == json!({
+                        "journal": CODEX_FIXTURE_JOURNAL,
+                        "connector": "named",
+                        "name": "git.diff",
+                        "args": {"against": "base"},
+                    }) {
+                        json!({ "text": FIX_CI_DIFF })
+                    } else {
+                        return Err("unexpected Fix CI fixture read");
+                    };
+                    return Ok(json!({"connector": "named", "value": value}));
+                }
                 let (projection, steps) = handle.block_on(hosted_journal::project(&recorder));
                 let before = projection.head();
                 if method == Some("fold") {
@@ -1198,7 +1328,8 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
                     Some("turn") => {
                         assert!(host.entries.iter().all(|entry| entry["kind"] != "turn"));
                         assert_eq!(params["agent"]["sandbox"], "read-only");
-                        let step = hosted_journal::first_turn_step(&steps);
+                        assert_eq!(params["agent"]["model"], model_name);
+                        let step = hosted_journal::turn_input_step(&steps, &params["key"]);
                         let authority = TurnAuthority::new(
                             lease.clone(),
                             step.workflow_id.clone(),
@@ -1215,7 +1346,7 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
                             cwd: codex_root.join("workspace"),
                             endpoint: ModelEndpoint {
                                 base_url: base_url.clone(),
-                                model: "gpt-5".into(),
+                                model: model_name.into(),
                                 api_key_env: None,
                                 sign_in: None,
                             },
@@ -1240,7 +1371,7 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
                         let result = handle.block_on(task).expect("join the hosted Codex turn");
                         assert_eq!(admitted.decline(), None);
                         let (output, report) = result.expect("actual metered Codex turn");
-                        assert_eq!(output, CODEX_FIXTURE_REPLY);
+                        assert_eq!(output, model_output);
                         assert_eq!(report.turns, 1);
                         let turn_id = report.last_turn_id.filter(|id| !id.is_empty())
                             .expect("Codex reported its completed turn ID");
@@ -1299,12 +1430,16 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
         })
         .await
         .expect("join renderer host");
-        assert_completed_codex_fixture(&run);
+        match case {
+            HostedCase::FirstTurn => assert_completed_codex_fixture(&run),
+            HostedCase::FixCiReview => assert_rejected_fix_ci(&run),
+        }
 
         let (projection, ledger) = hosted_journal::reopen_finished(journal, &database).await;
-        let replay = tokio::task::spawn_blocking(move || replay_finished_codex_fixture(projection))
-            .await
-            .expect("join the replay renderer");
+        let replay =
+            tokio::task::spawn_blocking(move || replay_finished_codex_fixture(case, projection))
+                .await
+                .expect("join the replay renderer");
         let shown = format!(
             "{:#?}\n{:?}\n{}",
             replay.calls, replay.report, replay.stderr
@@ -1321,7 +1456,9 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
             "{shown}"
         );
         let mut expected = run.report.expect("first renderer report");
-        expected["callbacks"] = json!(0);
+        if case == HostedCase::FirstTurn {
+            expected["callbacks"] = json!(0);
+        }
         assert_eq!(replay.report, Some(expected), "{shown}");
 
         let attempts = ledger
@@ -1332,7 +1469,7 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
             panic!("one hosted attempt must survive completed replay: {attempts:#?}");
         };
         assert!(attempt.request.starts_with("renderer-turn:"), "{attempt:?}");
-        assert_eq!(attempt.model, "gpt-5");
+        assert_eq!(attempt.model, model_name);
         assert_eq!(attempt.attempt, 1);
         assert_eq!(attempt.state, "settled");
         assert_eq!(attempt.reserved.tokens, 256);
@@ -1344,10 +1481,33 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
             panic!("the renderer should make exactly one model call: {requests:#?}");
         };
         assert_eq!(
-            request["model"], "gpt-5",
+            request["model"], model_name,
             "the host used the fixture's model"
         );
         let input = request["input"].as_array().expect("model input items");
+        if case == HostedCase::FixCiReview {
+            assert!(
+                input.iter().any(|item| item["role"] == "developer"
+                    && item
+                        .to_string()
+                        .contains("Review the combined patch for regressions")),
+                "review instructions reached Codex as developer content: {input:#?}"
+            );
+            assert!(
+                input
+                    .iter()
+                    .any(|item| item["role"] == "user" && item.to_string().contains(FIX_CI_DIFF)),
+                "the staged diff reached Codex as user content: {input:#?}"
+            );
+            assert!(
+                input
+                    .iter()
+                    .filter(|item| item["role"] == "developer")
+                    .all(|item| !item.to_string().contains(FIX_CI_DIFF)),
+                "the staged diff must stay out of developer instructions"
+            );
+            return;
+        }
         assert!(
             input
                 .iter()
@@ -1368,4 +1528,53 @@ fn the_native_renderer_sends_its_first_turn_through_hosted_codex() {
             "the fenced input reached Codex in the user role: {input:#?}"
         );
     });
+}
+
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+fn assert_rejected_fix_ci(run: &Run) {
+    let shown = format!("{:#?}\n{:?}\n{}", run.calls, run.report, run.stderr);
+    assert!(run.status.success(), "{}: {shown}", run.status);
+    let report = run.report.as_ref().expect("Fix CI renderer report");
+    let output = json!({
+        "status": "rejected",
+        "reasons": ["The patch changes behavior."],
+    });
+    assert_eq!(report["rendered"], output, "{shown}");
+    assert_eq!(
+        report["settled"],
+        json!({"status": "done", "output": output}),
+        "{shown}",
+    );
+    for key in ["issues", "storeErrors", "uncaught"] {
+        assert_eq!(report[key], json!([]), "{shown}");
+    }
+    let reads: Vec<_> = run
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "read")
+        .map(|call| &call["params"]["name"])
+        .collect();
+    assert_eq!(
+        reads,
+        [&json!("ci.junit-failures"), &json!("git.diff")],
+        "{shown}"
+    );
+    let turns: Vec<_> = run
+        .calls
+        .iter()
+        .filter(|call| call["method"] == "turn")
+        .collect();
+    let [review] = turns.as_slice() else {
+        panic!("only the reviewer should call Codex: {shown}");
+    };
+    assert_eq!(
+        review["params"]["key"],
+        json!([{"name": CODEX_FIXTURE_JOURNAL}, {"name": "review", "attempt": 0},
+            {"name": "reviewer"}, {"name": "$turn", "id": "1"}]),
+        "{shown}",
+    );
+    assert!(
+        run.calls.iter().all(|call| call["method"] != "propose"),
+        "{shown}"
+    );
 }

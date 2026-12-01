@@ -2,6 +2,7 @@
   "inputs": {
     "atomal/deno.json": "24ddf7c961ff733fd7edbd4accfa447ea13c62f3758ae58a30b0d3f6129dc424",
     "atomal/deno.lock": "8967bc8861b6e4f8536a0eb2938a6853747622ede947887fb43ec87087eced06",
+    "atomal/examples/fix_ci/fix_ci.tsx": "d7cd7943004e6a5158786c6860193e51084bc4765d58f91a58617837684031a0",
     "atomal/src/channel/host_client.ts": "54aa9815daa774831778d1a6768cc1d787a08928a4690acc245a6ecd9816b35a",
     "atomal/src/channel/wire.ts": "82dbe35efd68b918e714dccb28b7fd1472030dbc2977d3c7c165fb483006a29f",
     "atomal/src/digest.ts": "bd68a72d8ed814c589ea88ffeebb7b7ba07ef758facdac19f62a44781d20024a",
@@ -10,6 +11,7 @@
     "atomal/src/renderer/advance.tsx": "e4fe4239e8fb86b601bfe60b7001faed1a069f52aaaec221080621fc5c584b30",
     "atomal/src/renderer/codex_agent.tsx": "cbe3505556401a606eeb3dd74e485ec5b3892493c74bef8a834bab9c3a490e5c",
     "atomal/src/renderer/codex_turns.ts": "f982677ad4c0121e1a18426303889e81dd1adeac09cdb0c8fc760bfcf7c4d7b1",
+    "atomal/src/renderer/containers.tsx": "9c23fd36bf19748bcee9e255d13098bf8a335bfa29b02abd6d7f6f2bbafdf741",
     "atomal/src/renderer/delivery.ts": "5c17b2defcaca170026354970c0a3365a5f4e0303ca8975117028c1f6fa4ab20",
     "atomal/src/renderer/elements.tsx": "469d97eba3229f91545e0221582167b03c8649543f100ae85790f77614574eb0",
     "atomal/src/renderer/error_boundary.tsx": "01532aba0115a4f704da9836f97a0a8edcb894aae3c32728a6b5564668427652",
@@ -25,11 +27,11 @@
     "atomal/src/renderer/scope_registry.ts": "d3f7c6df54cbdcbc106c14ffff2707683e25dbd43d6995da7d5201a57b127724",
     "atomal/src/renderer/state.ts": "4da3c2d55282f6dc34faf3286fa35c3827cfa52ad171f84d946a54deacaa03ec",
     "crates/atomic/tests/fixtures/renderer/agent.tsx": "ff7b3ac3b2648d38f79be9ddb054e6886540f29f35b6c3859483842bc7464268",
-    "crates/atomic/tests/fixtures/renderer/bundle.ts": "5a2abd61837239b3d2a49e39c78ecdfca854cc7dd159fc56d88f70cf9deafe61",
+    "crates/atomic/tests/fixtures/renderer/bundle.ts": "3306eccb04789b0eeca6c155509c99fa508758cbeebd7812e80561bf579a6771",
     "crates/atomic/tests/fixtures/renderer/codex_agent.tsx": "dd202ea8a76fef3d1c025bb0d8fcb9be8d6f584298b30b732b59a35d0b025d30"
   },
   "outputs": {
     "crates/atomic/tests/fixtures/renderer/react.mjs": "af4081986f38105d51680f24e76e8f1362f14cbe44f5e05adffc469042562ac2",
-    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "6070698b8bedc92fb2504e32b0f01ad6738d4dabf1abe8604934cce2a4571281"
+    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "f05d400e73ebeb13c15ed35b8f9cb9f3d167a324f16110195997ff9bdf902806"
   }
 }
