@@ -240,7 +240,8 @@ impl<'ast> Visit<'ast> for Parts<'_, '_> {
     }
 }
 
-pub(super) fn parse(text: &str) -> Value {
+/// Parse Astro source into the declarative renderer's AST and diagnostic JSON.
+pub fn parse(text: &str) -> Value {
     let arena = Allocator::default();
     let parsed = Parser::new(&arena, text, SourceType::astro()).parse_astro();
     let source = Source::new(text);
@@ -357,9 +358,9 @@ pub(super) fn parse(text: &str) -> Value {
     json!({"ast":{"type":"root","children":children},"diagnostics":diagnostics})
 }
 
-// The upstream converter maps generated to authored byte offsets. The TypeScript
-// checker addresses both strings in UTF-16. Preserve generated-only runs as null.
-pub(super) fn tsx(text: &str, filename: &str) -> Value {
+/// Convert Astro source to TSX and preserve generated-to-authored offsets in UTF-16.
+pub fn tsx(text: &str, filename: &str) -> Value {
+    // The upstream converter maps byte offsets. Preserve generated-only runs as null.
     let result = astro2tsx::convert_to_tsx(
         text,
         astro2tsx::ConvertOptions {

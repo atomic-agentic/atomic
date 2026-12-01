@@ -237,7 +237,7 @@ test captures when referenced.
 The helper capture is a digestible map of synthetic URLs to transpiled
 JavaScript with an entry. Its loader resolves captured modules and refuses
 dynamic imports. These are implementation patterns for the renderer.
-[oxc transpile](../../crates/atomic-core/src/compiler_host/typescript.rs#L47),
+[oxc transpile](../../crates/atomic-compiler/src/typescript.rs#L54),
 [helper graph](../../crates/atomic-core/src/helper_runtime.rs#L63),
 [helper loader](../../crates/atomic-core/src/helper_runtime.rs#L207).
 
@@ -415,9 +415,9 @@ replacement renderer and completed work is not repeated.
 | --- | --- | --- |
 | V8 flags and limits | [Core platform flags](../../third_party/deno/deno_core/runtime/setup.rs#L156), [compiler allocator and heap stop](../../crates/atomic-core/src/compiler_host.rs#L411) | Start with the linked build's standard V8 initialization. Accept no agent flags. Use per-isolate heap and backing-store limits, then tune the process budget from measured startup and steady-state footprint. Test heap exhaustion, backing-store exhaustion and a CPU spin separately. |
 | Capture cost per version | [Helper graph representation](../../crates/atomic-core/src/helper_runtime.rs#L63), [renderer package pins](../deno.lock#L32) | Measure bytes for verified inputs, emitted modules, maps and bootstrap, plus cold load time and peak resident memory. Share identical blobs across versions, cap graph size and reclaim blobs only when no live or resumable version references them. |
-| Stack traces | [oxc source maps](../../crates/atomic-core/src/compiler_host/typescript.rs#L76), [loader source map hooks](../../third_party/deno/deno_core/modules/loaders.rs#L209) | Compose MDX and TSX maps and serve them from captured bytes. Use logical source names and verify an exception points to the original file and column. Refuse external map fetches and keep absolute host paths out of diagnostics. |
+| Stack traces | [oxc source maps](../../crates/atomic-compiler/src/typescript.rs#L83), [loader source map hooks](../../third_party/deno/deno_core/modules/loaders.rs#L209) | Compose MDX and TSX maps and serve them from captured bytes. Use logical source names and verify an exception points to the original file and column. Refuse external map fetches and keep absolute host paths out of diagnostics. |
 | Startup snapshots | [Snapshot runtime option](../../third_party/deno/deno_core/runtime/jsruntime.rs#L599) | Measure re-exec to `hello` before adding snapshots. If beneficial, snapshot only the trusted, versioned prelude or fixed runtime assets. Bind the snapshot to the build and V8 pin, and initialize pipes, environment, the clock and graph after restore. |
-| Missing build pieces | [Embedded build inventory](../../docs/reference/reference-build.md#L36), [TS-only transpile](../../crates/atomic-core/src/compiler_host/typescript.rs#L47), [current command profile](../../crates/atomic-core/src/codex.rs#L4365) | Add the frozen resolver and integrity capture, CommonJS adaptation and host MDX lowering. Demonstrate the narrower OS read and subprocess policy and reliable launcher supervision on each enabled platform. Use the existing V8 linkage. |
+| Missing build pieces | [Embedded build inventory](../../docs/reference/reference-build.md#L36), [TS-only transpile](../../crates/atomic-compiler/src/typescript.rs#L54), [current command profile](../../crates/atomic-core/src/codex.rs#L4365) | Add the frozen resolver and integrity capture, CommonJS adaptation and host MDX lowering. Demonstrate the narrower OS read and subprocess policy and reliable launcher supervision on each enabled platform. Use the existing V8 linkage. |
 
 ## First changes
 

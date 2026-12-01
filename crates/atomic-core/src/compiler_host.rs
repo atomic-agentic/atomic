@@ -12,6 +12,7 @@
 //! filesystem (`compiler_host/host.js`). A worker that fails to start,
 //! exceeds a limit, or calls what the host does not provide fails its
 //! compile; nothing falls back to an external Deno.
+use atomic_compiler::{astro_parser, typescript};
 use deno_core::{
     JsRuntime, ModuleLoadOptions, ModuleLoadReferrer, ModuleLoadResponse, ModuleLoader,
     ModuleSource, ModuleSourceCode, ModuleSpecifier, ModuleType, PollEventLoopOptions,
@@ -22,11 +23,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-mod astro_parser;
 pub(crate) mod limits;
 #[cfg(test)]
 mod tests;
-mod typescript;
 
 /// The argument that makes the atomic binary serve one compiler call.
 pub const CHILD_ARG: &str = "__atomic-compiler";
@@ -35,6 +34,8 @@ pub const CHILD_ARG: &str = "__atomic-compiler";
 // are used.
 /// The bundled worker, built from `authoring/src`.
 pub(crate) static WORKER: &str = include_str!("../assets/worker.mjs");
+/// The frozen ES2022 standard library types supplied to the native checker.
+static ES2022_TYPES: &str = include_str!("../assets/typescript-es2022.json");
 /// What the worker may use of Deno, Node and the web platform.
 pub(crate) const HOST: &str = include_str!("compiler_host/host.js");
 
@@ -417,7 +418,7 @@ fn op_compiler_typescript(
     #[string] source: &str,
     #[string] extra: &str,
 ) -> Result<String, ModuleLoaderError> {
-    typescript::op(action, file, source, extra).map_err(ModuleLoaderError::generic)
+    typescript::op(action, file, source, extra, ES2022_TYPES).map_err(ModuleLoaderError::generic)
 }
 
 fn extension() -> deno_core::Extension {
