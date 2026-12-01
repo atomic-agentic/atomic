@@ -1083,7 +1083,12 @@ fn tool_call(item: &ResponseItem) -> Option<(String, bool)> {
 }
 
 #[cfg(all(unix, feature = "cold-retry-spike"))]
-type ManagedRequests = Arc<Mutex<HashMap<(u64, i64), (ClientRequest, ManagedPermit)>>>;
+type ManagedRequests = Arc<Mutex<HashMap<(u64, i64), (ClientRequest, ManagedGrant)>>>;
+
+// The first request may return before it enqueues. Only a proven-unsent
+// request can carry this still-unused grant to a replacement connection.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+type ManagedGrant = Arc<Mutex<Option<ManagedPermit>>>;
 
 #[cfg(all(unix, feature = "cold-retry-spike"))]
 enum ManagedPermit {
@@ -1165,7 +1170,8 @@ impl AtomHost {
         if &expected != request.request {
             return Err("the retained Codex request differs from its Atomic grant".into());
         }
-        Ok(permit)
+        let grant = permit.lock().expect("managed Codex grant").take();
+        grant.ok_or_else(|| "the retained Codex grant was already consumed".into())
     }
 }
 
@@ -1203,24 +1209,6 @@ impl AppServerHost for AtomHost {
                     ClientRequest::ThreadStart { .. } | ClientRequest::ThreadSetName { .. },
                     ManagedPermit::ThreadLifecycle,
                 ) => Ok(()),
-                (ClientRequest::ThreadResume { params, .. }, ManagedPermit::ThreadLifecycle) => {
-                    let thread = ThreadId::from_string(&params.thread_id).map_err(
-                        |_| "the retained Codex follow request has an invalid thread ID",
-                    )?;
-                    if self
-                        .started
-                        .lock()
-                        .expect("started Codex threads")
-                        .get(&thread)
-                        .and_then(Weak::upgrade)
-                        .is_none()
-                    {
-                        return Err(
-                            "the retained Codex follow request needs a live Atomic thread".into(),
-                        );
-                    }
-                    Ok(())
-                }
                 #[cfg(test)]
                 (ClientRequest::TurnSteer { .. }, ManagedPermit::FixtureInput) => Ok(()),
                 _ => Err("the retained Codex method is outside its Atomic grant".into()),
@@ -2721,22 +2709,24 @@ impl HostedThread {
         // `scripts/controls/hosted-renderer-turn-handoff.row` switches off this authorization.
         let handoff = meter.before_turn_dispatch(ticket, &self.id, &input_id, false);
         handoff.await?;
-        let managed = client.is_managed();
         #[cfg(all(unix, feature = "cold-retry-spike"))]
-        let mut started = if managed {
+        let grant = if client.is_managed() {
             let permit = retained_turn_permit(meter, ticket, &self.id, &input_id)?;
-            client
-                .request_managed("turn/start", params.clone(), permit)
-                .await
+            Some(Arc::new(Mutex::new(Some(permit))))
         } else {
-            client.request("turn/start", params.clone()).await
+            None
         };
-        #[cfg(not(all(unix, feature = "cold-retry-spike")))]
-        let mut started = client.request("turn/start", params.clone()).await;
-        // A socket that had already closed can be replaced and sent on once.
-        // A retained grant belongs to one exact connection and request.
-        if !managed
-            && let Err(e) = &started
+        let mut started = client
+            .request_using(
+                "turn/start",
+                params.clone(),
+                #[cfg(all(unix, feature = "cold-retry-spike"))]
+                grant.clone(),
+            )
+            .await;
+        // A request proven never to have enqueued can use its original grant
+        // on a new connection. A request which may have enqueued is only read.
+        if let Err(e) = &started
             && gone(e) == Some(false)
         {
             // `scripts/controls/hosted-turn-sent-anew.row` switches this off.
@@ -2744,7 +2734,13 @@ impl HostedThread {
             meter
                 .before_turn_dispatch(ticket, &self.id, &input_id, true)
                 .await?;
-            started = client.request("turn/start", params).await;
+            let retry = client.request_using(
+                "turn/start",
+                params,
+                #[cfg(all(unix, feature = "cold-retry-spike"))]
+                grant,
+            );
+            started = retry.await;
         }
         let id = match started {
             Ok(started) => started["turn"]["id"]
@@ -2803,10 +2799,9 @@ impl HostedThread {
         // connection observes the existing thread without waking it.
         #[cfg(all(unix, feature = "cold-retry-spike"))]
         if fresh.is_managed() && self._fork.is_none() {
-            fresh
-                .request_thread_lifecycle("thread/resume", json!({ "threadId": self.id }))
-                .await
-                .context("follow the retained source thread again")?;
+            bail!(
+                "the retained source lost its command connection before a private fork was opened"
+            );
         }
         *client = fresh;
         self.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -3000,28 +2995,45 @@ enum ManagedWrite {
 }
 
 impl ClientSink {
-    async fn send(&self, message: &Value) -> anyhow::Result<()> {
+    async fn send(&self, message: &Value) -> Result<(), Gone> {
         match self {
-            Self::Socket(sink) => {
-                sink.lock()
-                    .await
-                    .send(Message::Text(message.to_string().into()))
-                    .await?;
-            }
+            Self::Socket(sink) => sink
+                .lock()
+                .await
+                .send(Message::Text(message.to_string().into()))
+                .await
+                .map_err(|error| Gone {
+                    why: error.to_string(),
+                    sent: true,
+                }),
             #[cfg(all(unix, feature = "cold-retry-spike"))]
             Self::Managed(writes) => {
-                let message = serde_json::from_value(message.clone())?;
+                let message = serde_json::from_value(message.clone()).map_err(|error| Gone {
+                    why: error.to_string(),
+                    sent: false,
+                })?;
                 let (receipt, sent) = oneshot::channel();
                 writes
                     .send(ManagedWrite::Send(message, receipt))
                     .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("the managed Codex app-server connection closed")
+                    .map_err(|_| Gone {
+                        why: "the retained Codex connection closed before enqueue".into(),
+                        sent: false,
                     })?;
-                sent.await??;
+                // Only a returned transport rejection proves that the
+                // server did not receive the request. An ack lost after the
+                // handoff to the pump must still be reconciled as possibly sent.
+                sent.await
+                    .map_err(|error| Gone {
+                        why: error.to_string(),
+                        sent: true,
+                    })?
+                    .map_err(|error| Gone {
+                        why: error.to_string(),
+                        sent: false,
+                    })
             }
         }
-        Ok(())
     }
 }
 
@@ -3173,7 +3185,7 @@ impl Client {
             .connect()
             .await
             .context("register retained Codex client")?;
-        let connection_id = connection.connection_id();
+        let connection_id = connection.connection_id().0;
         let (sink, mut writes) = mpsc::channel(8);
         let replies: Replies = Arc::new(Mutex::new(Some(HashMap::new())));
         let reader = tokio::spawn({
@@ -3316,7 +3328,8 @@ impl Client {
         params: Value,
         permit: ManagedPermit,
     ) -> anyhow::Result<Value> {
-        self.request_using(method, params, Some(permit)).await
+        self.request_using(method, params, Some(Arc::new(Mutex::new(Some(permit)))))
+            .await
     }
 
     #[cfg(all(test, unix, feature = "cold-retry-spike"))]
@@ -3330,12 +3343,12 @@ impl Client {
         &self,
         method: &str,
         params: Value,
-        #[cfg(all(unix, feature = "cold-retry-spike"))] permit: Option<ManagedPermit>,
+        #[cfg(all(unix, feature = "cold-retry-spike"))] grant: Option<ManagedGrant>,
     ) -> anyhow::Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let message = json!({ "id": id, "method": method, "params": params });
         #[cfg(all(unix, feature = "cold-retry-spike"))]
-        let _pending = if let Some(permit) = permit {
+        let _pending = if let Some(grant) = grant {
             let (connection, requests) = self
                 .managed
                 .as_ref()
@@ -3345,7 +3358,7 @@ impl Client {
             requests
                 .lock()
                 .expect("managed Codex requests")
-                .insert(key, (expected, permit));
+                .insert(key, (expected, grant));
             Some(PendingManagedRequest {
                 request: key,
                 requests: Arc::clone(requests),
@@ -3368,10 +3381,9 @@ impl Client {
             if let Some(replies) = self.replies.lock().expect("app-server replies").as_mut() {
                 replies.remove(&id);
             }
-            // Some of it may have gone out.
             return Err(anyhow::Error::new(Gone {
                 why: format!("send {method} to the app-server: {e}"),
-                sent: true,
+                sent: e.sent,
             }));
         }
         #[cfg(all(test, unix, feature = "cold-retry-spike"))]
@@ -4587,6 +4599,279 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "cold-retry-spike"))]
+    async fn retained_fixture_anchor(
+        source: &mut HostedThread,
+    ) -> crate::testing::RecordedForkAnchor {
+        source
+            .await_idle(STOP_PATIENCE)
+            .await
+            .expect("source ready");
+        let input_id = "fixture-checkpoint-input";
+        let started = source
+            .client
+            .lock()
+            .await
+            .request_fixture_input(
+                "turn/start",
+                json!({
+                    "threadId": source.id,
+                    "input": [{ "type": "text", "text": "record this checkpoint" }],
+                    "clientUserMessageId": input_id,
+                }),
+            )
+            .await
+            .expect("record the source input");
+        assert_eq!(answer(source).await, "checkpoint");
+        source
+            .flush_recorded_turn()
+            .await
+            .expect("flush checkpoint");
+        crate::testing::RecordedForkAnchor {
+            thread_id: source.id.clone(),
+            turn_id: started["turn"]["id"]
+                .as_str()
+                .expect("checkpoint ID")
+                .into(),
+            input_id: input_id.into(),
+        }
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    fn a_retained_fork_resends_the_same_grant_only_when_the_first_connection_never_sent() {
+        use crate::usage::{Call, Limit, Meter, MeterError, MeterFuture, Release};
+
+        type Handoff = (Ticket, String, String);
+
+        #[derive(Default)]
+        struct Trace {
+            checks: Vec<(Handoff, bool)>,
+            issued: Vec<Handoff>,
+            handled: usize,
+        }
+
+        #[derive(Default)]
+        struct FixtureMeter(Arc<Mutex<Trace>>);
+
+        impl Meter for FixtureMeter {
+            fn admit(&self, call: Call) -> MeterFuture<'_, Ticket> {
+                Box::pin(async move {
+                    Ok(Ticket {
+                        request: "fixture-retained-fork:turn:0".into(),
+                        attempt: 3,
+                        model: call.model,
+                        admitted: std::time::Instant::now(),
+                        limit: Limit::default(),
+                        bounded_by: None,
+                        release: Release::default(),
+                    })
+                })
+            }
+
+            fn before_turn_dispatch<'a>(
+                &'a self,
+                ticket: &'a Ticket,
+                thread_id: &'a str,
+                input_id: &'a str,
+                known_unsent_retry: bool,
+            ) -> MeterFuture<'a, ()> {
+                Box::pin(async move {
+                    let handoff = (ticket.clone(), thread_id.to_owned(), input_id.to_owned());
+                    self.0
+                        .lock()
+                        .expect("trace")
+                        .checks
+                        .push((handoff, known_unsent_retry));
+                    Ok(())
+                })
+            }
+
+            fn turn_dispatch_grant(
+                &self,
+                ticket: &Ticket,
+                thread_id: &str,
+                input_id: &str,
+            ) -> Result<Option<TurnDispatchGrant>, MeterError> {
+                let handoff = (ticket.clone(), thread_id.to_owned(), input_id.to_owned());
+                self.0.lock().expect("trace").issued.push(handoff);
+                let trace = self.0.clone();
+                Ok(Some(Box::new(move || {
+                    Box::pin(async move {
+                        trace.lock().expect("trace").handled += 1;
+                        Ok(())
+                    })
+                })))
+            }
+
+            fn settle(&self, _: Ticket, _: Outcome) -> MeterFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        crate::testing::on_codex_runtime_with(|| async {
+            let temp = tempfile::tempdir().expect("isolated fixture directory");
+            let home = temp.path().canonicalize().expect("fixture home");
+            let model = FakeModel::start(vec![
+                Reply::Text("checkpoint".into()),
+                Reply::Text("sent on the replacement".into()),
+            ])
+            .await
+            .expect("fixture model");
+            let endpoint = endpoint_of(&model);
+            let paths = CodexPaths::without_helpers();
+            let (server, records) = retained_host_fixture(&home, &endpoint, &paths).await;
+            let mut config = new_config(&endpoint, &records, &home, paths.0)
+                .await
+                .expect("thread configuration");
+            kept_for_clients(&mut config);
+            let mut source = server
+                .start_thread(config.clone(), None, None, false, &[])
+                .await
+                .expect("source thread");
+            let anchor = retained_fixture_anchor(&mut source).await;
+            let mut fork = server
+                .fork_recorded(&anchor, config, None, &[], || Box::pin(async { Ok(()) }))
+                .await
+                .expect("open the private fork");
+            assert_ne!(fork.id, source.id);
+            fork.await_idle(STOP_PATIENCE).await.expect("fork ready");
+            let old_connection = {
+                let client = fork.client.lock().await;
+                let connection = client.managed.as_ref().expect("managed client").0;
+                client.cut().await;
+                assert!(
+                    client.closed(),
+                    "the first client is closed before submission"
+                );
+                connection
+            };
+            assert_eq!(
+                model.calls(),
+                1,
+                "only the source checkpoint called the model"
+            );
+
+            let fixture_meter = FixtureMeter::default();
+            let trace = fixture_meter.0.clone();
+            let meter = Metering::new(Arc::new(fixture_meter));
+            let (ticket, _) = meter
+                .admit(Call {
+                    index: 0,
+                    model: endpoint.model.clone(),
+                    input_bound: None,
+                    turn: true,
+                    work: false,
+                    longest: None,
+                })
+                .await
+                .expect("admit the first fork turn");
+            let ticket = ticket.expect("metered fixture turn");
+            let (turn, traffic) = TURN_START_TRAFFIC
+                .scope(Mutex::new(TurnStartTraffic::default()), async {
+                    let turn = fork
+                        .start_turn_metered(
+                            &TurnSpec {
+                                prompt: "send the recorded fork input once".into(),
+                                ..TurnSpec::default()
+                            },
+                            &meter,
+                            Some(&ticket),
+                        )
+                        .await
+                        .expect("the proven-unsent first submission must reconnect");
+                    let traffic = TURN_START_TRAFFIC.with(|traffic| {
+                        std::mem::take(&mut *traffic.lock().expect("turn/start traffic"))
+                    });
+                    (turn, traffic)
+                })
+                .await;
+            assert_eq!(traffic.sent, 1);
+            assert!(traffic.discarded.is_none());
+            assert_eq!(fork.reconnects(), 1);
+            let new_connection = fork
+                .client
+                .lock()
+                .await
+                .managed
+                .as_ref()
+                .expect("replacement managed client")
+                .0;
+            assert_ne!(old_connection, new_connection);
+            let input = {
+                let trace = trace.lock().expect("trace");
+                let [(initial, false), (retried, true)] = trace.checks.as_slice() else {
+                    panic!(
+                        "expected initial and exactly one known-unsent handoff: {:?}",
+                        trace.checks
+                    );
+                };
+                assert_eq!(initial, retried);
+                assert_eq!(initial.0, ticket);
+                assert_eq!(initial.1, fork.id);
+                assert!(!initial.2.is_empty());
+                assert_eq!(trace.issued.as_slice(), std::slice::from_ref(initial));
+                assert_eq!(trace.handled, 1);
+                initial.2.clone()
+            };
+            assert_eq!(answer(&mut fork).await, "sent on the replacement");
+            fork.flush_recorded_turn()
+                .await
+                .expect("flush the first fork turn");
+            let observed = server
+                .observe_turn(&fork.id, &input)
+                .await
+                .expect("inspect the retained transcript")
+                .expect("find the admitted input exactly once");
+            assert_eq!(observed.input_id, input);
+            assert_eq!(observed.turn_id, turn);
+            assert_eq!(observed.status, HostedTurnStatus::Completed);
+            assert_eq!(fork.turns(), [anchor.turn_id, turn]);
+            assert_eq!(model.calls(), 2, "one provider call for the fork");
+            fork.stop(STOP_PATIENCE).await.expect("stop the fork");
+            source.stop(STOP_PATIENCE).await.expect("stop the source");
+            assert!(server.stop(STOP_PATIENCE).await);
+        });
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    fn managed_send_distinguishes_rejection_from_a_lost_acknowledgment() {
+        crate::testing::on_codex_runtime_with(|| async {
+            let message = json!({ "method": "initialized" });
+            let (writes, reader) = mpsc::channel(1);
+            drop(reader);
+            let error = ClientSink::Managed(writes)
+                .send(&message)
+                .await
+                .unwrap_err();
+            assert!(!error.sent, "the pump never accepted the write");
+
+            let (writes, mut reader) = mpsc::channel(1);
+            let pump = tokio::spawn(async move {
+                let Some(ManagedWrite::Send(_, ack)) = reader.recv().await else {
+                    panic!("missing managed write");
+                };
+                let _ = ack.send(Err(std::io::ErrorKind::WouldBlock.into()));
+            });
+            let error = ClientSink::Managed(writes)
+                .send(&message)
+                .await
+                .unwrap_err();
+            assert!(!error.sent, "the server queue refused the write");
+            pump.await.unwrap();
+
+            let (writes, mut reader) = mpsc::channel::<ManagedWrite>(1);
+            let pump = tokio::spawn(async move { drop(reader.recv().await) });
+            let error = ClientSink::Managed(writes)
+                .send(&message)
+                .await
+                .unwrap_err();
+            assert!(error.sent, "loss of the acknowledgment is ambiguous");
+            pump.await.unwrap();
+        });
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
     #[test]
     fn a_retained_host_exposes_no_ordinary_socket() {
         crate::testing::on_codex_runtime_with(|| async {
@@ -4738,38 +5023,7 @@ mod tests {
                 prompt: prompt.into(),
                 ..TurnSpec::default()
             };
-            source
-                .await_idle(STOP_PATIENCE)
-                .await
-                .expect("source ready");
-            let source_input = "fixture-checkpoint-input";
-            let started = source
-                .client
-                .lock()
-                .await
-                .request_fixture_input(
-                    "turn/start",
-                    json!({
-                        "threadId": source.id,
-                        "input": [{ "type": "text", "text": "record this checkpoint" }],
-                        "clientUserMessageId": source_input,
-                    }),
-                )
-                .await
-                .expect("record the source input");
-            assert_eq!(answer(&mut source).await, "checkpoint");
-            source
-                .flush_recorded_turn()
-                .await
-                .expect("flush checkpoint");
-            let anchor = crate::testing::RecordedForkAnchor {
-                thread_id: source.id.clone(),
-                turn_id: started["turn"]["id"]
-                    .as_str()
-                    .expect("checkpoint ID")
-                    .into(),
-                input_id: source_input.into(),
-            };
+            let anchor = retained_fixture_anchor(&mut source).await;
             let mut fork = server
                 .fork_recorded(&anchor, config.clone(), None, &[], || {
                     Box::pin(async { Ok(()) })

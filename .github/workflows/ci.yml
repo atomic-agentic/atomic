@@ -106,6 +106,8 @@ jobs:
           for test_name in \
             a_retained_host_exposes_no_ordinary_socket \
             a_retained_host_handles_only_the_granted_request \
+            a_retained_fork_resends_the_same_grant_only_when_the_first_connection_never_sent \
+            managed_send_distinguishes_rejection_from_a_lost_acknowledgment \
             a_connection_cut_mid_turn_is_made_again_and_loses_nothing \
             a_stock_client_follows_before_the_scripted_turn_finishes; do
             qualified=codex::app_server::tests::$test_name
