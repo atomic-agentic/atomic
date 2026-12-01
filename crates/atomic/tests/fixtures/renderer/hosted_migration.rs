@@ -34,6 +34,7 @@ use std::{
 };
 
 const ENTRY: &str = "atomic-renderer:///migrate.mjs";
+const CHAOS_ENTRY: &str = "atomic-renderer:///migrate-chaos.mjs";
 const NOTE: &str = "Use Temporal.PlainDate for birthdays, not ZonedDateTime";
 const SKIPPED: &str = "@acme/legacy";
 const LEGACY_FILE: &str = "packages/legacy/source.ts";
@@ -100,10 +101,54 @@ fn fold(projection: &Projection, params: &Value) -> Result<Value, &'static str> 
 }
 
 fn renderer(answer: impl FnMut(&Value) -> Result<Value, &'static str> + Send + 'static) -> Run {
+    run_renderer(ENTRY, include_str!("migrate.mjs"), answer)
+}
+
+fn run_renderer(
+    entry: &str,
+    source: &str,
+    answer: impl FnMut(&Value) -> Result<Value, &'static str> + Send + 'static,
+) -> Run {
     let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("captured graph");
     let mut modules = graph["modules"].as_object().expect("modules").clone();
-    modules.insert(ENTRY.into(), include_str!("migrate.mjs").into());
-    super::run_graph(ENTRY, modules, answer)
+    modules.insert(entry.into(), source.into());
+    super::run_graph(entry, modules, answer)
+}
+
+fn replay_host(projection: Arc<Projection>) -> impl FnMut(&Value) -> Result<Value, &'static str> {
+    move |call| {
+        let params = &call["params"];
+        match call["method"].as_str() {
+            Some("hello") => Ok(json!({"protocol": 1, "host": "durare-migration-replay"})),
+            Some("fold") => fold(&projection, params),
+            Some("readSignals") => {
+                assert_steer_subscription(params);
+                Ok(json!({"recorded": null}))
+            }
+            _ => Err("replay must not execute a connector, turn, effect, command, or append"),
+        }
+    }
+}
+
+fn assert_read_only_replay(replay: &Run) {
+    assert!(
+        replay.status.success(),
+        "{}\n{:?}",
+        replay.stderr,
+        replay.calls
+    );
+    assert_eq!(
+        replay
+            .calls
+            .iter()
+            .filter(|call| call["method"] == "readSignals")
+            .count(),
+        1
+    );
+    assert!(replay.calls.iter().all(|call| matches!(
+        call["method"].as_str(),
+        Some("hello" | "fold" | "readSignals")
+    )));
 }
 
 fn script() -> Vec<Reply> {
@@ -447,42 +492,58 @@ pub(super) fn run() {
             assert!(request["input"].to_string().contains(NOTE));
         }
 
-        let replay = tokio::task::spawn_blocking(move || {
-            renderer(move |call| {
-                let params = &call["params"];
-                match call["method"].as_str() {
-                    Some("hello") => Ok(json!({"protocol": 1, "host": "durare-migration-replay"})),
-                    Some("fold") => fold(&projection, params),
-                    Some("readSignals") => {
-                        assert_steer_subscription(params);
-                        Ok(json!({"recorded": null}))
-                    }
-                    _ => {
-                        Err("replay must not execute a connector, turn, effect, command, or append")
-                    }
-                }
-            })
+        let expected_journal = json!(projection.entries());
+        let projection = Arc::new(projection);
+        let (replay, chaos) = tokio::task::spawn_blocking(move || {
+            let plain = renderer(replay_host(projection.clone()));
+            let chaos = run_renderer(
+                CHAOS_ENTRY,
+                include_str!("migrate_chaos.mjs"),
+                replay_host(projection),
+            );
+            (plain, chaos)
         })
         .await
-        .expect("join the migration replay");
-        assert!(replay.status.success(), "{}", replay.stderr);
-        assert_eq!(replay.report, Some(live_report));
-        assert_eq!(
-            replay
-                .calls
-                .iter()
-                .filter(|call| call["method"] == "readSignals")
-                .count(),
-            1
+        .expect("join both migration replays");
+        assert_read_only_replay(&replay);
+        assert_read_only_replay(&chaos);
+        assert_eq!(replay.report, Some(live_report.clone()));
+        let final_fold = chaos
+            .calls
+            .last()
+            .expect("fold the complete journal after chaos");
+        assert_eq!(final_fold["method"], "fold");
+        assert_eq!(final_fold["params"], json!({"journal":RUN,"after":0}));
+        let chaos = chaos.report.expect("migration commits under chaos");
+        assert_eq!(chaos["settled"], live_report["settled"]);
+        let layouts = chaos["rendered"]
+            .as_array()
+            .expect("committed migration layouts");
+        assert!(
+            layouts.len() >= 2 && layouts.iter().all(|layout| layout == &expected),
+            "{chaos}"
         );
-        assert!(replay.calls.iter().all(|call| matches!(
-            call["method"].as_str(),
-            Some("hello" | "fold" | "readSignals")
-        )));
+        assert_eq!(chaos["issues"], json!([]));
+        assert!(
+            chaos["remounts"].as_u64().is_some_and(|count| count >= 2),
+            "{chaos}"
+        );
+        assert!(
+            chaos["suspensions"].as_u64().is_some_and(|count| count > 0),
+            "{chaos}"
+        );
+        assert_eq!(chaos["entries"], expected_journal);
         assert_eq!(
             *sink.lock().expect("merge delivery log"),
             expected_deliveries
         );
-        assert_eq!(model.requests().len(), 4);
+        assert_eq!(model.requests(), requests);
+        assert_eq!(
+            ledger
+                .attempts(RUN)
+                .await
+                .expect("usage after both replays"),
+            attempts
+        );
     });
 }
