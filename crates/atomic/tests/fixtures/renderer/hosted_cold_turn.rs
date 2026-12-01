@@ -468,28 +468,34 @@ async fn serve(
                         format!("{refused:#}").contains("was taken over"),
                         "{refused:#}"
                     );
-                    // A history read on this thread waits behind turn/start in Codex.
-                    // Observe the lineage after the original request has released that queue.
-                    let inherited = observe_retained_renderer_turn(
+                    // The live fork already validated its inherited prefix before enqueue.
+                    // Once closed, Codex must still report that its first input never materialized.
+                    let unmaterialized = observe_retained_renderer_turn(
                         &observation_runtime,
                         &witness.thread_id,
+                        &witness.input_id,
+                    )
+                    .await
+                    .expect_err("denial must leave the recovered fork unmaterialized");
+                    let read_error = format!("{unmaterialized:#}");
+                    assert!(
+                        read_error.contains("\"code\":-32600")
+                            && read_error.contains(&format!(
+                                "thread {} is not materialized yet; includeTurns is unavailable before first user message",
+                                witness.thread_id
+                            )),
+                        "{read_error}"
+                    );
+                    let inherited = observe_retained_renderer_turn(
+                        &observation_runtime,
+                        &anchor.thread_id,
                         &anchor.input_id,
                     )
                     .await
-                    .expect("read the same recovered fork after its refused reply")
-                    .expect("the recovered fork retained its completed anchor");
+                    .expect("read the original retained checkpoint after the refusal")
+                    .expect("the source checkpoint remains recorded");
                     assert_eq!(inherited.status, HostedTurnStatus::Completed);
                     assert_eq!(inherited.turn_id, anchor.turn_id);
-                    assert!(
-                        observe_retained_renderer_turn(
-                            &observation_runtime,
-                            &witness.thread_id,
-                            &witness.input_id,
-                        )
-                        .await
-                        .expect("read the stale request's exact input")
-                        .is_none()
-                    );
                     assert_eq!(model.requests(), provider_requests);
                     assert_eq!(
                         fs::read_to_string(checkout.path.join(TRACKED)).expect("restored file"),
