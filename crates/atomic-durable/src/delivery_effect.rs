@@ -878,12 +878,11 @@ mod tests {
         }
     }
 
-    async fn exercise(ctx: DurareContext, approved: DeliveryPlan) -> Result<Vec<bool>> {
-        let mut results = vec![admit(&ctx, &approved, DeliverySlot::Push).await.is_err()];
-        let gate = GateSpec {
+    fn delivery_gate_spec(plan: &DeliveryPlan) -> Result<GateSpec> {
+        Ok(GateSpec {
             workflow: WORKFLOW.into(),
             title: GATE_TITLE.into(),
-            show: approved.gate_show(),
+            show: plan.gate_show(),
             evidence: vec![],
             approvers: gate::resolve(
                 GATE_STEP,
@@ -897,8 +896,12 @@ mod tests {
             timeout: None,
             on_timeout: OnTimeout::Reject,
             question: None,
-        };
-        gate::gate(&ctx, GATE_STEP, gate).await?;
+        })
+    }
+
+    async fn exercise(ctx: DurareContext, approved: DeliveryPlan) -> Result<Vec<bool>> {
+        let mut results = vec![admit(&ctx, &approved, DeliverySlot::Push).await.is_err()];
+        gate::gate(&ctx, GATE_STEP, delivery_gate_spec(&approved)?).await?;
         results.push(
             applied_receipt(&ctx, &approved, DeliverySlot::Push)
                 .await
@@ -1025,29 +1028,198 @@ mod tests {
         std::fs::remove_file(path).expect("remove delivery test store");
     }
 
+    const BOUND_EXCEEDED: &str = "shared delivery intent bound exceeded";
+
+    #[derive(Clone)]
+    struct IntentBound {
+        // An isolated fixture has two exact, host-supplied operation identities.
+        contenders: [(String, u64); 2],
+        max: u64,
+    }
+
+    impl IntentBound {
+        async fn admit(&self, ctx: &DurareContext, plan: &DeliveryPlan) -> Result<Admission> {
+            let bound = self.clone();
+            admit_checked(ctx, plan, DeliverySlot::Push, move |tx| {
+                let bound = bound.clone();
+                Box::pin(async move {
+                    let [(first, _), (second, _)] = &bound.contenders;
+                    // The current tentative intent is already in this transaction.
+                    // A pending intent counts even before its provider returns a receipt.
+                    let rows = tx
+                        .query_all(
+                            "SELECT provider_key FROM atomic_delivery_effects WHERE provider_key IN (?,?)",
+                            &[text(first), text(second)],
+                        )
+                        .await?;
+                    let mut total = 0;
+                    for row in rows {
+                        let stored = row.text("provider_key")?;
+                        let weight = bound
+                            .contenders
+                            .iter()
+                            .find_map(|(key, weight)| (key == &stored).then_some(*weight))
+                            .ok_or_else(|| refuse("intent is outside the fixture bound"))?;
+                        total += weight;
+                    }
+                    if total > bound.max {
+                        return Err(refuse(BOUND_EXCEEDED));
+                    }
+                    Ok(())
+                })
+            })
+            .await
+        }
+    }
+
+    async fn race_delivery_intents(weights: [u64; 2], max: u64) {
+        assert!(weights.iter().all(|weight| *weight <= max));
+        assert!(weights.iter().sum::<u64>() > max);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("current time follows Unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "atomic-delivery-bound-{}-{nonce}.db",
+            std::process::id()
+        ));
+        let database = Database::Sqlite(path.clone());
+        let (project, version) = ("delivery-test/stable-state-id", "delivery-bound-test");
+        let contenders = ["bound-first", "bound-second"].map(|run| {
+            let mut plan = plan();
+            plan.project = project.into();
+            plan.occurrence = run.into();
+            plan.push["ref"] = json!(format!("refs/heads/{run}"));
+            (run, plan)
+        });
+        let bound = IntentBound {
+            contenders: std::array::from_fn(|i| {
+                (contenders[i].1.key(DeliverySlot::Push), weights[i])
+            }),
+            max,
+        };
+        assert_ne!(bound.contenders[0].0, bound.contenders[1].0);
+
+        let credential = HumanCredential::new(Principal::local("owner"), "bound-test-secret");
+        let rendezvous = Arc::new(tokio::sync::Barrier::new(2));
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let mut runtimes = Vec::new();
+        for (run, _) in &contenders {
+            let mut rt = Durare::open(&database, Some(run), version, project)
+                .await
+                .expect("open independent delivery executor");
+            assert_eq!(rt.executor_id(), *run);
+            let (bound, meet, deliveries) = (bound.clone(), rendezvous.clone(), deliveries.clone());
+            rt.register(WORKFLOW, move |ctx: DurareContext, plan: DeliveryPlan| {
+                let (bound, meet, deliveries) = (bound.clone(), meet.clone(), deliveries.clone());
+                async move {
+                    let decision = gate::gate(&ctx, GATE_STEP, delivery_gate_spec(&plan)?).await?;
+                    assert!(
+                        decision.approved(),
+                        "each contender needs exact operator approval"
+                    );
+                    tokio::time::timeout(Duration::from_secs(15), meet.wait())
+                        .await
+                        .expect("both approved executors reach admission");
+                    let result = bound.admit(&ctx, &plan).await;
+                    // Do not send until both decisions finish, so the second
+                    // admission must see the first one's unreceipted intent.
+                    tokio::time::timeout(Duration::from_secs(15), meet.wait())
+                        .await
+                        .expect("both executors finish their admission transaction");
+                    match result {
+                        Ok(Admission::Dispatch { key }) => {
+                            assert_eq!(key, plan.key(DeliverySlot::Push));
+                            deliveries.fetch_add(1, Ordering::SeqCst);
+                            let receipt = json!({"provider_key": key, "request": plan.push});
+                            record_applied(&ctx, &plan, DeliverySlot::Push, &receipt).await?;
+                            assert_eq!(
+                                IntentBound { max: 0, ..bound }.admit(&ctx, &plan).await?,
+                                Admission::Applied { receipt },
+                                "a repeated admission only reads the recorded receipt",
+                            );
+                            Ok(Some(key))
+                        }
+                        Err(DurableError::Failed(error)) if error == BOUND_EXCEEDED => {
+                            assert!(matches!(
+                                bound.admit(&ctx, &plan).await,
+                                Err(DurableError::Failed(error)) if error == BOUND_EXCEEDED
+                            ));
+                            Ok(None)
+                        }
+                        other => panic!("unexpected delivery admission: {other:?}"),
+                    }
+                }
+            });
+            rt.launch().await.expect("launch delivery executor");
+            runtimes.push(rt);
+        }
+        gate::enroll(&runtimes[0], &credential)
+            .await
+            .expect("enroll the local operator");
+        for ((run, plan), rt) in contenders.iter().zip(&runtimes) {
+            rt.start(WORKFLOW, run, plan)
+                .await
+                .expect("start contender");
+            approve_delivery_gate(rt, &credential, run, &format!("approve-{run}")).await;
+        }
+        let mut winners = Vec::new();
+        for ((run, plan), rt) in contenders.iter().zip(&runtimes) {
+            let result: Option<String> =
+                tokio::time::timeout(Duration::from_secs(30), rt.result(run))
+                    .await
+                    .expect("delivery contender terminates")
+                    .expect("read contender outcome");
+            if let Some(key) = result {
+                assert_eq!(key, plan.key(DeliverySlot::Push));
+                winners.push(key);
+            }
+        }
+        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+        assert_eq!(winners.len(), 1);
+        let recorded = runtimes[0]
+            .control_transaction(|mut tx| {
+                Box::pin(async move {
+                    let rows = tx
+                        .query_all(
+                            "SELECT provider_key,receipt FROM atomic_delivery_effects",
+                            &[],
+                        )
+                        .await?;
+                    assert_eq!(rows.len(), 1, "the refused intent must roll back");
+                    let key = rows[0].text("provider_key")?;
+                    let receipt: Value = serde_json::from_str(&rows[0].text("receipt")?)
+                        .expect("decode the surviving provider receipt");
+                    assert_eq!(receipt["provider_key"], key);
+                    Ok(key)
+                })
+            })
+            .await
+            .expect("inspect the committed delivery ledger");
+        assert_eq!(winners, [recorded]);
+        for rt in runtimes {
+            rt.shutdown(Duration::from_secs(5))
+                .await
+                .expect("stop delivery executor");
+        }
+        std::fs::remove_file(path).expect("remove delivery test store");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approved_deliveries_racing_one_cap_dispatch_once() {
+        race_delivery_intents([1, 1], 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approved_deliveries_racing_one_weighted_total_dispatch_once() {
+        race_delivery_intents([2, 3], 3).await;
+    }
+
     async fn rename_probe(ctx: DurareContext, input: Value) -> Result<Value> {
         let plan: DeliveryPlan = serde_json::from_value(input["plan"].clone())
             .map_err(|_| refuse("invalid rename test plan"))?;
         let seed = input["seed"].as_bool() == Some(true);
-        let spec = GateSpec {
-            workflow: WORKFLOW.into(),
-            title: GATE_TITLE.into(),
-            show: plan.gate_show(),
-            evidence: vec![],
-            approvers: gate::resolve(
-                GATE_STEP,
-                None,
-                &Deployment::Local {
-                    operator: Principal::local("owner"),
-                },
-            )
-            .map_err(|error| refuse(&error.to_string()))?,
-            tier: Tier::High,
-            timeout: None,
-            on_timeout: OnTimeout::Reject,
-            question: None,
-        };
-        gate::gate(&ctx, GATE_STEP, spec).await?;
+        gate::gate(&ctx, GATE_STEP, delivery_gate_spec(&plan)?).await?;
         if seed {
             let old_key = plan.legacy_key(DeliverySlot::Push);
             let old_plan = serde_json::to_string(&plan)
@@ -1098,7 +1270,7 @@ mod tests {
         .await
     }
 
-    async fn approve_rename_gate(
+    async fn approve_delivery_gate(
         rt: &Durare,
         credential: &HumanCredential,
         run: &str,
@@ -1167,7 +1339,7 @@ mod tests {
                 )
                 .await
                 .expect("start pending legacy operation");
-            approve_rename_gate(
+            approve_delivery_gate(
                 &original,
                 &credential,
                 "rename-pending",
@@ -1292,7 +1464,7 @@ mod tests {
             )
             .await
             .expect("new delivery attempt");
-        approve_rename_gate(
+        approve_delivery_gate(
             &renamed,
             &credential,
             "rename-after-success",
@@ -1369,7 +1541,7 @@ mod tests {
             )
             .await
             .expect("start pending legacy operation");
-        approve_rename_gate(
+        approve_delivery_gate(
             &original,
             &credential,
             "shutdown-pending",
@@ -1422,7 +1594,7 @@ mod tests {
             )
             .await
             .expect("start unrelated pending operation");
-        approve_rename_gate(
+        approve_delivery_gate(
             &unrelated,
             &credential,
             "other-pending",
