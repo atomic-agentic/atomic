@@ -764,7 +764,7 @@ where
 
 /// Locate the existing private Codex records directory used by this fixture.
 #[cfg(all(unix, feature = "cold-retry-spike"))]
-pub fn retained_renderer_records(runtime: &CodexRuntime) -> anyhow::Result<PathBuf> {
+pub fn retained_renderer_records(runtime: &CodexRuntime) -> anyhow::Result<std::path::PathBuf> {
     crate::codex::retained_renderer_records(&runtime.guard, &runtime.endpoint)
 }
 
