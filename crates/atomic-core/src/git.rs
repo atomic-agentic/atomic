@@ -28,6 +28,7 @@
 //! git runs as a separate program, never linked, and is found only at fixed
 //! paths, never through `PATH`.
 
+use atomic_git::REPOSITORY_HARDENING as HARDENING;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -65,49 +66,6 @@ pub const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
 /// How much of git's error output is kept for an error message.
 const STDERR_BYTES: usize = 4096;
-
-/// Settings given on every command line. The command line beats every config
-/// file, the repository's own included, and git passes these on to any git it
-/// starts (a submodule's, say).
-const HARDENING: &[&str] = &[
-    // Programs git would run.
-    "core.hooksPath=/dev/null",
-    "core.fsmonitor=false",
-    "core.pager=cat",
-    "core.editor=/bin/false",
-    "sequence.editor=/bin/false",
-    "core.askPass=/bin/false",
-    "core.sshCommand=/bin/false",
-    "credential.helper=",
-    "gpg.program=/bin/false",
-    "gpg.ssh.program=/bin/false",
-    "gpg.x509.program=/bin/false",
-    "commit.gpgSign=false",
-    "tag.gpgSign=false",
-    "log.showSignature=false",
-    "core.attributesFile=/dev/null",
-    // Repository config can select a default merge driver even with no
-    // attributes. Use Git's built-in ordinary three-way text merge.
-    "merge.default=text",
-    "core.excludesFile=/dev/null",
-    // No network, and nothing that reaches into other repositories.
-    "protocol.allow=never",
-    "submodule.recurse=false",
-    "fetch.recurseSubmodules=false",
-    "diff.ignoreSubmodules=all",
-    "status.submoduleSummary=false",
-    // No background work and no surprises in what is read back.
-    "gc.auto=0",
-    "maintenance.auto=false",
-    "core.untrackedCache=false",
-    "core.splitIndex=false",
-    "core.quotePath=false",
-    "color.ui=never",
-    "advice.detachedHead=false",
-    // A worktree's record names it by absolute path, which atomic checks.
-    "worktree.useRelativePaths=false",
-    "i18n.logOutputEncoding=UTF-8",
-];
 
 /// Read a git's stderr on a thread of its own: the start of it is kept for
 /// an error message, and the rest drained so git never blocks on a full pipe.
@@ -373,34 +331,8 @@ impl Git {
     /// git with a cleared environment and the hardening settings, before any
     /// repository is named.
     fn base(&self) -> Command {
-        let mut command = Command::new(&self.program);
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", crate::codex::SHELL_HOME)
-            .env("LC_ALL", "C")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "/bin/false")
-            .env("SSH_ASKPASS", "/bin/false")
-            .env("GIT_SSH_COMMAND", "/bin/false")
-            .env("GIT_EDITOR", "/bin/false")
-            .env("GIT_SEQUENCE_EDITOR", "/bin/false")
-            // A list naming no real transport, so every one is refused.
-            .env("GIT_ALLOW_PROTOCOL", "none")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .env("GIT_PAGER", "cat")
-            .env("GIT_ADVICE", "0")
-            .arg("--no-pager")
-            .arg("--no-replace-objects")
-            .arg("--literal-pathspecs")
-            .arg("--no-lazy-fetch");
-        #[cfg(windows)]
-        command.env("PATH", r"C:\Program Files\Git\cmd;C:\Windows\System32");
+        let mut command =
+            atomic_git::repository_command_base(&self.program, crate::codex::SHELL_HOME);
         for setting in HARDENING {
             command.arg("-c").arg(setting);
         }
@@ -672,14 +604,11 @@ impl Repo {
         names.dedup();
         let mut overrides = (*self.overrides).clone();
         for name in names {
-            for (key, value) in [
-                ("clean", ""),
-                ("smudge", ""),
-                ("process", ""),
-                ("required", "false"),
-            ] {
-                overrides.push((format!("filter.{name}.{key}"), value.to_owned()));
-            }
+            overrides.extend(
+                atomic_git::disabled_filter_settings(&format!("filter.{name}"))
+                    .into_iter()
+                    .map(|(key, value)| (key, value.to_owned())),
+            );
         }
         // A repository can define a custom merge driver in its config and
         // select it from .gitattributes in the candidate tree. Refuse such a

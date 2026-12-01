@@ -83,6 +83,8 @@ tracing = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
 atomic-schema = { workspace = true }
 atomic-exec = { workspace = true }
+atomic-git = { workspace = true }
+atomic-redact = { workspace = true }
 codex-app-server = { workspace = true }
 # Codex's own remote client, which atomic_core::testing::stock attaches to a
 # hosted server as a stock `codex --remote` does; only with fake-model.

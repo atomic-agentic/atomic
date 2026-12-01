@@ -50,7 +50,6 @@ pub mod runtime;
 pub mod signin;
 pub mod spans;
 pub mod state;
-pub mod terminal;
 #[cfg(any(test, feature = "fake-model"))]
 pub mod testing;
 pub mod typed;
@@ -70,4 +69,5 @@ mod worker_lifetime;
 pub mod workflow;
 pub mod worktree;
 
+pub use atomic_redact::{log_line, terminal};
 pub use typed::{Approvals, Atom, AtomConfig, AtomError, AtomKind, MODEL_TIERS, Sandbox};

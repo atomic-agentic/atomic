@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "atomic-agentic-git"
+description = "Hardened Git command policies shared by Atomic's control plane and runners."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "atomic_git"
+
+[lints]
+workspace = true
