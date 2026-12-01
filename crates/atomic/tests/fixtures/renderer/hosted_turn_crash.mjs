@@ -16,7 +16,7 @@ const journal = "renderer-codex";
 const errors = [];
 const failed = Promise.withResolvers();
 await host.hello({ protocol: 1, worker: "hosted-turn-crash" });
-const root = await openRoot(host, journal, 1, {
+const root = await openRoot(host, journal, Number(process.env.EPOCH), {
   retry: false,
   watchMs: 20,
   onUncaughtError(error) {
