@@ -1,75 +1,109 @@
 # SPDX-License-Identifier: Apache-2.0
 
 name: CI
-
-on:
-  workflow_dispatch:
-
+'on':
+  workflow_dispatch: null
 concurrency:
-  group: atomic-v04-m60-redaction-${{ github.ref }}
+  group: atomic-v04-m60-artifact-relay-${{ github.ref }}
   cancel-in-progress: true
-
 permissions:
   contents: read
-
 env:
-  CARGO_INCREMENTAL: "0"
-  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_NET_RETRY: '10'
   CARGO_TERM_COLOR: never
-
 jobs:
-  native-redaction:
-    name: Native redaction and existing controls
+  native-artifact:
+    name: Native artifact retention and private state
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-setup
-        with:
-          target-cache: test
-          min-free-gib: "100"
-      - name: Verify relocation of the existing controls
-        run: |
-          python3 scripts/controls-on.py
-          python3 scripts/check-codex-boundary.py
-          scripts/controls-check-test.sh
-      - name: Run the extracted engine and the original Core and CLI tests
-        run: |
-          set -euo pipefail
-          cargo test --locked -p atomic-agentic-redact --lib 2>&1 | tee "${RUNNER_TEMP}/redact.log"
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "${RUNNER_TEMP}/redact.log"
-          for test_name in \
-            cassette::tests::cassette_redacts_bodies_but_replays_by_the_raw_request \
-            signin::tests::login_keeps_the_sign_in_the_issuer_gives_as_codex_restrictions_allow \
-            redact::tests::a_hook_that_wraps_atomics_is_replaced; do
-            cargo test --locked -p atomic-agentic-core --lib --features fake-model "$test_name" -- --exact 2>&1 | tee "${RUNNER_TEMP}/redact-core.log"
-            grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/redact-core.log"
-          done
-          cargo test --locked -p atomic-agentic --test log_lines every_log_line_goes_through_redaction -- --exact 2>&1 | tee "${RUNNER_TEMP}/redact-cli.log"
-          grep -Fxq 'test every_log_line_goes_through_redaction ... ok' "${RUNNER_TEMP}/redact-cli.log"
-          cargo test --locked -p atomic-agentic --bin atomic shown::tests::a_block_keeps_its_lines_and_tabs_and_escapes_the_rest -- --exact 2>&1 | tee "${RUNNER_TEMP}/redact-terminal.log"
-          grep -Fxq 'test shown::tests::a_block_keeps_its_lines_and_tabs_and_escapes_the_rest ... ok' "${RUNNER_TEMP}/redact-terminal.log"
-      - name: Exercise representative engine, panic and terminal mutations
-        run: scripts/controls-check.sh braced-esc redact-pair-text log-order console-link-terminal-safe signin-address-terminal panic-hook-replaced block-keeps-tabs
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: ./.github/actions/rust-setup
+      with:
+        target-cache: test
+        min-free-gib: '100'
+    - name: Verify exact acceptance selectors
+      run: |-
+        python3 scripts/controls-on.py
+        python3 scripts/check-codex-boundary.py
+        python3 scripts/acceptance.py m35a --check
+    - name: Verify the existing store and normal Atomic callers
+      run: |-
+        set -euo pipefail
+        cargo test --locked -p atomic-agentic-artifact --lib 2>&1 | tee "$RUNNER_TEMP/artifact-engine.log"
+        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/artifact-engine.log"
+        cargo test --locked -p atomic-agentic-core --lib -- artifact:: runtime::tests::a_store_held_while_ 2>&1 | tee "$RUNNER_TEMP/artifact-core.log"
+        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/artifact-core.log"
+        cargo test --locked -p atomic-agentic --test retention 2>&1 | tee "$RUNNER_TEMP/artifact-retention.log"
+        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/artifact-retention.log"
+    - name: Exercise the existing hold and sweep controls
+      run: scripts/controls-check.sh artifact-hold-dead artifact-hold-ordered artifact-hold-sweep
+  native-relay:
+    name: Native relay and Linux sandbox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: ./.github/actions/rust-setup
+      with:
+        target-cache: test
+        min-free-gib: '100'
+        backends: 'true'
+    - name: Check standalone production features and the same relay tests
+      run: |-
+        set -euo pipefail
+        cargo check --locked -p atomic-agentic-network --lib
+        cargo test --locked -p atomic-agentic-network --lib 2>&1 | tee "$RUNNER_TEMP/relay.log"
+        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/relay.log"
+        cargo test --locked -p atomic-agentic-core --lib --features fake-model network::tests::only_a_commands_bridge_can_use_its_proxy -- --exact 2>&1 | tee "$RUNNER_TEMP/relay-core.log"
+        grep -Fxq 'test network::tests::only_a_commands_bridge_can_use_its_proxy ... ok' "$RUNNER_TEMP/relay-core.log"
+    - name: Verify the same relay through actual Linux execution
+      run: |-
+        set -euo pipefail
+        cargo test --locked -p atomic-agentic --features sandbox-tests --test exec_network --test exec_network_fds --test exec_network_relist --test exec_network_syn_drop 2>&1 | tee "$RUNNER_TEMP/relay-native.log"
+        test "$(grep -Ec '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/relay-native.log")" -eq 4
+    - name: Exercise the existing cross-package attribution control
+      run: scripts/controls-check.sh exec-relay-attribution
+  native-relay-macos:
+    name: Native relay and macOS Seatbelt
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: ./.github/actions/rust-setup
+      with:
+        target-cache: test
+    - name: Verify the original macOS timeout and bridge
+      run: |-
+        set -euo pipefail
+        cargo test --locked -p atomic-agentic-network --lib 2>&1 | tee "$RUNNER_TEMP/relay-macos-leaf.log"
+        grep -Fxq 'test relay::tests::on_macos_the_linger_is_read_from_keepinit ... ok' "$RUNNER_TEMP/relay-macos-leaf.log"
+        cargo test --locked -p atomic-agentic --features sandbox-tests --test exec_network_macos 2>&1 | tee "$RUNNER_TEMP/relay-macos.log"
+        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/relay-macos.log"
   deny:
     name: Dependency policy
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: cargo-deny
-        run: |
-          deny=cargo-deny-0.21.0-x86_64-unknown-linux-musl
-          curl -fsSLo "${RUNNER_TEMP}/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.21.0/${deny}.tar.gz"
-          echo "a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903  ${RUNNER_TEMP}/deny.tar.gz" | sha256sum -c -
-          mkdir -p "${RUNNER_TEMP}/bin"
-          tar -xzf "${RUNNER_TEMP}/deny.tar.gz" -C "${RUNNER_TEMP}/bin" --strip-components=1 "${deny}/cargo-deny"
-          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
-      - name: Toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - name: Licences, bans and sources
-        run: cargo deny --locked check bans licenses sources
-      - name: Every release target in the graph
-        run: scripts/deny-targets-test.sh
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - name: cargo-deny
+      run: |
+        deny=cargo-deny-0.21.0-x86_64-unknown-linux-musl
+        curl -fsSLo "${RUNNER_TEMP}/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.21.0/${deny}.tar.gz"
+        echo "a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903  ${RUNNER_TEMP}/deny.tar.gz" | sha256sum -c -
+        mkdir -p "${RUNNER_TEMP}/bin"
+        tar -xzf "${RUNNER_TEMP}/deny.tar.gz" -C "${RUNNER_TEMP}/bin" --strip-components=1 "${deny}/cargo-deny"
+        echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
+    - name: Toolchain
+      run: rustup show active-toolchain || rustup toolchain install
+    - name: Licences, bans and sources
+      run: cargo deny --locked check bans licenses sources
+    - name: Every release target in the graph
+      run: scripts/deny-targets-test.sh
