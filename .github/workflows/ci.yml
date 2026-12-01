@@ -4,18 +4,47 @@ name: CI
 'on':
   workflow_dispatch: null
 concurrency:
-  group: atomic-v04-m60-compiler-${{ github.ref }}
+  group: atomic-v04-native-lint-redactor-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
 env:
+  CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
   CARGO_NET_RETRY: '10'
-  CARGO_TERM_COLOR: never
 jobs:
-  native-compiler:
-    name: Native compiler service and replay identity
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - id: setup
+      uses: ./.github/actions/rust-setup
+      with:
+        target-cache: check
+        warm: 'true'
+        warm-downloads: 'true'
+    - run: cargo fmt --all --check
+    - name: Clippy
+      id: clippy
+      if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    - name: Clippy with the test features
+      id: clippy-features
+      if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+      run: cargo clippy --workspace --all-targets --locked --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests
+        -- -D warnings
+    - name: Save the caches (main only)
+      if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.clippy.outcome
+        == 'success' && steps.clippy-features.outcome == 'success' }}
+      uses: ./.github/actions/rust-cache-save
+      with:
+        setup: ${{ toJSON(steps.setup.outputs) }}
+        cargo-home: 'true'
+  native-redaction:
+    name: Native redaction and existing controls
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -26,45 +55,26 @@ jobs:
       with:
         target-cache: test
         min-free-gib: '100'
-        backends: 'true'
-    - name: Verify compiler assets, dependencies and controls
-      run: |-
-        python3 scripts/check-authoring-assets.py
+    - name: Verify relocation of the existing controls
+      run: |
         python3 scripts/controls-on.py
         python3 scripts/check-codex-boundary.py
-    - name: Run the original language services and Core worker tests
-      run: |-
-        set -euo pipefail
-        cargo check --locked -p atomic-agentic-compiler --lib
-        cargo test --locked -p atomic-agentic-compiler 2>&1 | tee "$RUNNER_TEMP/compiler-leaf.log"
-        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/compiler-leaf.log"
-        cargo test --locked -p atomic-agentic-core --lib -- compiler_host::tests atom::tests::a_partial_parse_fails_the_load_at_the_authored_line 2>&1 | tee "$RUNNER_TEMP/compiler-host.log"
-        grep -Fxq 'test atom::tests::a_partial_parse_fails_the_load_at_the_authored_line ... ok' "$RUNNER_TEMP/compiler-host.log"
-    - name: Verify the existing cache and replay identity contract
-      run: |-
-        set -euo pipefail
-        for test_name in a_run_started_on_another_helper_runtime_is_refused a_finished_helper_step_replays_on_another_helper_runtime; do
-          cargo test --locked -p atomic-agentic --features sandbox-tests --test pipeline "$test_name" -- --exact 2>&1 | tee "$RUNNER_TEMP/compiler-pipeline.log"
-          grep -Fxq "test $test_name ... ok" "$RUNNER_TEMP/compiler-pipeline.log"
-        done
-    - name: Exercise the original partial-parse acceptance control
-      run: scripts/controls-check.sh atom-compiler-complete-parse
-  deny:
-    name: Dependency policy
-    runs-on: ubuntu-24.04
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - name: cargo-deny
+    - name: Run the extracted engine and the original Core and CLI tests
       run: |
-        deny=cargo-deny-0.21.0-x86_64-unknown-linux-musl
-        curl -fsSLo "${RUNNER_TEMP}/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.21.0/${deny}.tar.gz"
-        echo "a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903  ${RUNNER_TEMP}/deny.tar.gz" | sha256sum -c -
-        mkdir -p "${RUNNER_TEMP}/bin"
-        tar -xzf "${RUNNER_TEMP}/deny.tar.gz" -C "${RUNNER_TEMP}/bin" --strip-components=1 "${deny}/cargo-deny"
-        echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
-    - name: Toolchain
-      run: rustup show active-toolchain || rustup toolchain install
-    - name: Licences, bans and sources
-      run: cargo deny --locked check bans licenses sources
-    - name: Every release target in the graph
-      run: scripts/deny-targets-test.sh
+        set -euo pipefail
+        cargo test --locked -p atomic-agentic-redact --lib 2>&1 | tee "${RUNNER_TEMP}/redact.log"
+        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "${RUNNER_TEMP}/redact.log"
+        for test_name in \
+          cassette::tests::cassette_redacts_bodies_but_replays_by_the_raw_request \
+          signin::tests::login_keeps_the_sign_in_the_issuer_gives_as_codex_restrictions_allow \
+          redact::tests::a_hook_that_wraps_atomics_is_replaced; do
+          cargo test --locked -p atomic-agentic-core --lib --features fake-model "$test_name" -- --exact 2>&1 | tee "${RUNNER_TEMP}/redact-core.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/redact-core.log"
+        done
+        cargo test --locked -p atomic-agentic --test log_lines every_log_line_goes_through_redaction -- --exact 2>&1 | tee "${RUNNER_TEMP}/redact-cli.log"
+        grep -Fxq 'test every_log_line_goes_through_redaction ... ok' "${RUNNER_TEMP}/redact-cli.log"
+        cargo test --locked -p atomic-agentic --bin atomic shown::tests::a_block_keeps_its_lines_and_tabs_and_escapes_the_rest -- --exact 2>&1 | tee "${RUNNER_TEMP}/redact-terminal.log"
+        grep -Fxq 'test shown::tests::a_block_keeps_its_lines_and_tabs_and_escapes_the_rest ... ok' "${RUNNER_TEMP}/redact-terminal.log"
+    - name: Exercise representative engine, panic and terminal mutations
+      run: scripts/controls-check.sh braced-esc redact-pair-text log-order console-link-terminal-safe
+        signin-address-terminal panic-hook-replaced block-keeps-tabs
