@@ -676,6 +676,15 @@ fn stream(request: &Value, reply: &Reply) -> String {
 /// Run `f` on a runtime like the one Codex's entry point builds: worker
 /// threads with 16 MiB stacks, which Codex's turn needs.
 pub fn on_codex_runtime<F: std::future::Future<Output = ()> + Send + 'static>(f: F) {
+    on_codex_runtime_with(move || f);
+}
+
+/// Construct a fixture future inside the same large-stack thread that drives it.
+pub fn on_codex_runtime_with<F, Fut>(build: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
     const STACK: usize = 16 * 1024 * 1024;
     let result = std::thread::Builder::new()
         .stack_size(STACK)
@@ -685,7 +694,7 @@ pub fn on_codex_runtime<F: std::future::Future<Output = ()> + Send + 'static>(f:
                 .thread_stack_size(STACK)
                 .enable_all()
                 .build()
-                .map(|rt| rt.block_on(f))
+                .map(|rt| rt.block_on(build()))
         })
         .map(|t| t.join());
     match result {

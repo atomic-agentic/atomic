@@ -15,8 +15,9 @@ use atomic_core::{
     renderer_child::CHANNEL_MESSAGE_LIMIT,
     runtime::{Artifacts, CodexRuntime},
     testing::{
-        FakeModel, RecordedForkAnchor, Reply, observe_retained_renderer_turn, on_codex_runtime,
-        run_retained_renderer_conversation, verify_reaped_renderer_interrupt,
+        FakeModel, RecordedForkAnchor, Reply, observe_retained_renderer_turn,
+        on_codex_runtime_with, run_retained_renderer_conversation,
+        verify_reaped_renderer_interrupt,
     },
     usage::Metering,
     worktree::{Worktree, Worktrees},
@@ -479,7 +480,7 @@ async fn observe_before_kill(
 #[test]
 #[ignore = "subprocess holding the actual retained Atomic and Codex host"]
 fn cold_host_holder() {
-    on_codex_runtime(async {
+    on_codex_runtime_with(|| async {
         let root = PathBuf::from(std::env::var_os(CASE).expect("cold fixture root"));
         let config: FixtureConfig =
             serde_json::from_slice(&fs::read(root.join("fixture.json")).expect("fixture config"))
@@ -531,7 +532,7 @@ fn checked_file(trees: &Worktrees, commit: &str, expected: &str) {
 }
 
 pub(super) fn run() {
-    on_codex_runtime(async {
+    on_codex_runtime_with(|| async {
         let scratch = Scratch(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "atomic-cold-renderer-{:016x}",
             getrandom::u64().expect("fixture directory nonce")
