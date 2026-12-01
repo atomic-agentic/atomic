@@ -6062,10 +6062,9 @@ mod tests {
             let tree = worktrees
                 .prepare("fork", "turn", &commit)
                 .expect("restore checkpoint worktree");
-            let worktree = crate::git::Git::find()
-                .expect("git")
-                .discover(&tree.path)
-                .expect("restored repository");
+            let git = crate::git::Git::find().expect("git");
+            let checkout = git.checkout_at(&tree.path).expect("restored checkout");
+            let worktree = git.worktree(checkout.git_dir, &tree.path);
             assert_eq!(
                 worktree.resolve_commit("HEAD").expect("restored commit"),
                 commit
