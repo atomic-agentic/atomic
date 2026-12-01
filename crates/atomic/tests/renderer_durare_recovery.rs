@@ -650,6 +650,7 @@ async fn render(
         });
         let mut signal_published = false;
         let mut paused_first_turn = false;
+        let mut paged_projection: Option<(u64, Projection)> = None;
         process::run_graph(entry, modules, env, move |call| {
             handle.block_on(async {
                 let params = &call["params"];
@@ -683,12 +684,23 @@ async fn render(
                                     .map_err(|_| ("invalid", "Invalid renderer fold page"))
                             })
                             .transpose()?;
-                        project_journal(&runtime, &lease.item_id).await.fold(
-                            lease.epoch,
-                            after,
-                            page,
-                            CHANNEL_MESSAGE_LIMIT,
-                        )
+                        // A cursor pins the committed prefix for the whole page stream.
+                        // Load it on the first request, then release it at the end of that stream
+                        // so a later fold can see new Durare checkpoints.
+                        let through = page.and_then(|cursor| cursor.through);
+                        let projection = match paged_projection.take() {
+                            Some((horizon, projection)) if through == Some(horizon) => projection,
+                            _ => project_journal(&runtime, &lease.item_id).await,
+                        };
+                        let reply = projection.fold(lease.epoch, after, page, CHANNEL_MESSAGE_LIMIT)?;
+                        let end = reply["page"]["through"].as_u64();
+                        let next = reply["page"]["nextAfter"].as_u64();
+                        if let Some(end) = end
+                            && next.is_some_and(|next| next < end)
+                        {
+                            paged_projection = Some((end, projection));
+                        }
+                        Ok(reply)
                     }
                     Some("snapshot") => {
                         let receipt = format!("{}:{}", lease.epoch, call["id"]);
