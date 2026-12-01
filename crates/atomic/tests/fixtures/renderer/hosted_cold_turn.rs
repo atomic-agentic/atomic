@@ -942,13 +942,13 @@ fn run_case(stale: bool) {
         let (projection, _) = hosted_journal::project(&journal).await;
         assert_eq!(projection.entries(), prefix.as_slice());
         let head = projection.head();
-        let stale = live.lease.clone();
+        let former_lease = live.lease.clone();
         let refused = journal
             .control_transaction(move |mut tx| {
-                let stale = stale.clone();
-                Box::pin(
-                    async move { advance_journal_head(&mut tx, &stale, RUN, head, head + 1).await },
-                )
+                let former_lease = former_lease.clone();
+                Box::pin(async move {
+                    advance_journal_head(&mut tx, &former_lease, RUN, head, head + 1).await
+                })
             })
             .await;
         assert!(
