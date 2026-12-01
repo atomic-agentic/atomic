@@ -1929,16 +1929,6 @@ pub(super) fn kept_for_clients(config: &mut Config) {
     config.thread_unload_delay = UNFOLLOWED_GRACE;
 }
 
-/// Whether `turn`, as `thread/read` reports it, is the one whose user input
-/// atomic sent under `input_id` (`clientUserMessageId`).
-fn asks(turn: &Value, input_id: &str) -> bool {
-    turn["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|item| is_client_input(item, input_id))
-}
-
 fn is_client_input(item: &Value, input_id: &str) -> bool {
     item["type"] == "userMessage" && item["clientId"] == input_id
 }
@@ -2588,6 +2578,7 @@ impl HostedThread {
                 )
                 .await
                 .context("read the Codex thread again")?;
+            let matching_turn = observed_turn(&read, &self.id, input_id)?.map(|turn| turn.turn_id);
             let new: Vec<&Value> = read["thread"]["turns"]
                 .as_array()
                 .into_iter()
@@ -2606,7 +2597,7 @@ impl HostedThread {
                     "the turn was not seen to start within {RESYNC_PATIENCE:?}, and is not sent \
                      again"
                 ),
-                [turn] if asks(turn, input_id) => {
+                [turn] if turn["id"].as_str() == matching_turn.as_deref() => {
                     return turn["id"]
                         .as_str()
                         .map(str::to_owned)
