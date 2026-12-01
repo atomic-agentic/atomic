@@ -10,6 +10,7 @@
     "atomal/src/host.ts": "a2401d56dcbbde902f314cb5d462cc3328d5ba25b2e69f6d9d16a0b1f911dc25",
     "atomal/src/keys.ts": "a69cb3b5de83a673738a75c4683cae351ee91e5fddc0032c6f4453c8bc1e28e8",
     "atomal/src/renderer/advance.tsx": "e4fe4239e8fb86b601bfe60b7001faed1a069f52aaaec221080621fc5c584b30",
+    "atomal/src/renderer/chaos.tsx": "f883757461be30d4408f33ba8c27f5a1091fda42d6d01797f8169beb6f7d03b4",
     "atomal/src/renderer/codex_agent.tsx": "cbe3505556401a606eeb3dd74e485ec5b3892493c74bef8a834bab9c3a490e5c",
     "atomal/src/renderer/codex_turns.ts": "f982677ad4c0121e1a18426303889e81dd1adeac09cdb0c8fc760bfcf7c4d7b1",
     "atomal/src/renderer/containers.tsx": "9c23fd36bf19748bcee9e255d13098bf8a335bfa29b02abd6d7f6f2bbafdf741",
@@ -28,11 +29,11 @@
     "atomal/src/renderer/scope_registry.ts": "d3f7c6df54cbdcbc106c14ffff2707683e25dbd43d6995da7d5201a57b127724",
     "atomal/src/renderer/state.ts": "4da3c2d55282f6dc34faf3286fa35c3827cfa52ad171f84d946a54deacaa03ec",
     "crates/atomic/tests/fixtures/renderer/agent.tsx": "ff7b3ac3b2648d38f79be9ddb054e6886540f29f35b6c3859483842bc7464268",
-    "crates/atomic/tests/fixtures/renderer/bundle.ts": "04e185eeac132369ff3015214ffe492a6bf1712e9db90d973f1d9dbff73e8652",
+    "crates/atomic/tests/fixtures/renderer/bundle.ts": "c479f2834cc299dcb8690a4ab51b8f4699d610c6b8cc5013fd2fda7bdde4d0db",
     "crates/atomic/tests/fixtures/renderer/codex_agent.tsx": "dd202ea8a76fef3d1c025bb0d8fcb9be8d6f584298b30b732b59a35d0b025d30"
   },
   "outputs": {
     "crates/atomic/tests/fixtures/renderer/react.mjs": "af4081986f38105d51680f24e76e8f1362f14cbe44f5e05adffc469042562ac2",
-    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "4f94d8b7801cb8527acb8bcff746c8de807257bf45939983ecb6aa000b78704c"
+    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "64426d95506a7c705663ebab3ac4f4a8041e9357102f728bfe5fb28bed811ab5"
   }
 }
