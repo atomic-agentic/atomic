@@ -289,8 +289,9 @@ fn opening_a_store_sweeps_only_dead_stores_leftovers() {
     drop(again);
     // Old enough: the dead store's go, with its owner, and the live one's
     // stay.
-    let swept = LocalStore::open_locked_at(dir.clone(), dir.join("lock"), std::time::Duration::ZERO)
-        .expect("sweep");
+    let swept =
+        LocalStore::open_locked_at(dir.clone(), dir.join("lock"), std::time::Duration::ZERO)
+            .expect("sweep");
     assert!(!staged(&leftovers[0]), "the dead store's file was kept");
     assert!(!staged(&leftovers[1]), "an ownerless file was kept");
     assert!(staged(&leftovers[2]), "the live store's file was swept");

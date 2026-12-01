@@ -172,7 +172,10 @@ fn own_private_dir(dir: &Path) -> Result<(), ArtifactError> {
         source,
     };
     let refuse = |why: String| {
-        at_dir(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))
+        at_dir(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            why,
+        ))
     };
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

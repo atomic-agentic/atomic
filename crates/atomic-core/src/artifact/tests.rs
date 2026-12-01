@@ -12,7 +12,10 @@ fn assert_store_uses_lock(store: &LocalStore, lock: &Path) {
         .expect("open the expected lock file");
     file.try_lock().expect("take the expected lock");
     let artifact = ArtifactRef::from_digest(&"d".repeat(64)).expect("digest");
-    let result = store.clone().waiting_at_most(Duration::ZERO).hold(&artifact);
+    let result = store
+        .clone()
+        .waiting_at_most(Duration::ZERO)
+        .hold(&artifact);
     assert!(
         matches!(&result, Err(ArtifactError::Locked { path, waited })
             if path.as_path() == lock && waited.is_zero()),
@@ -39,12 +42,18 @@ fn a_projects_store_takes_its_lock_in_private_however_it_is_opened() {
     assert!(!root.join("lock").exists());
 
     let owners = private.join("artifact-owners");
-    assert_eq!(std::fs::read_dir(owners).expect("private owners").count(), 2);
+    assert_eq!(
+        std::fs::read_dir(owners).expect("private owners").count(),
+        2
+    );
     let artifact = ArtifactRef::from_digest(&"e".repeat(64)).expect("digest");
     let hold = by_path.hold(&artifact).expect("hold");
     assert!(by_project.held().expect("held").contains(&artifact));
     let held_dir = private.join("artifact-held");
-    assert_eq!(std::fs::read_dir(held_dir).expect("private holds").count(), 1);
+    assert_eq!(
+        std::fs::read_dir(held_dir).expect("private holds").count(),
+        1
+    );
     assert!(!root.join("artifact-owners").exists());
     assert!(!root.join("artifact-held").exists());
     drop(hold);
