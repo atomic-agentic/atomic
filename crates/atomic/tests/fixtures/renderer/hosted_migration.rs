@@ -333,7 +333,7 @@ pub(super) fn run() {
                         assert_eq!((report.input_tokens, report.output_tokens), (2, 2));
                         let commit = trees.commit(&worktree, pkg.reply, &Signature::default()).expect("checkpoint package turn");
                         assert_eq!(commit.base, *source);
-                        assert_eq!(trees.repo().parents(&commit.commit).expect("package parent"), [source.clone()]);
+                        assert_eq!(trees.repo().parents(&commit.commit).expect("package parent").as_slice(), std::slice::from_ref(source));
                         assert_committed_file(&trees, &commit.commit, TIME.file, TIME.fixed);
                         let billing = if pkg.name == BILLING.name { BILLING.fixed } else { IMPORT };
                         assert_committed_file(&trees, &commit.commit, BILLING.file, billing);

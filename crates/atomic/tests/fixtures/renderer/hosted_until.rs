@@ -277,7 +277,7 @@ pub(super) fn run() {
                             assert_eq!(file.path, MARKER);
                             let recorded = trees.repo().blob_by_id(&file.id).expect("read the committed repair");
                             assert_eq!(recorded, b"repaired\n");
-                            assert_eq!(trees.repo().parents(&commit.commit).expect("repair commit parent"), [commit.base.clone()]);
+                            assert_eq!(trees.repo().parents(&commit.commit).expect("repair commit parent").as_slice(), std::slice::from_ref(&commit.base));
                         }
                         host.record(params, json!({
                             "key": params["key"], "kind": "turn",
