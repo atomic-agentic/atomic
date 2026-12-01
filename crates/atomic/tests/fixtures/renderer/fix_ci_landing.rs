@@ -436,8 +436,9 @@ impl Repair {
             self.trees
                 .repo()
                 .parents(&checkpoint.commit)
-                .expect("parents of the repair commit"),
-            [self.base.clone()]
+                .expect("parents of the repair commit")
+                .as_slice(),
+            std::slice::from_ref(&self.base)
         );
         assert_eq!(
             committed_fixture(self.trees.repo(), &checkpoint.commit),
