@@ -1710,7 +1710,7 @@ impl Hosted {
                 config.experimental_thread_store = ThreadStoreConfig::Local;
             }
         }
-        let auth = server_auth(plan.endpoint, &config).await?;
+        let auth = server_auth(plan.endpoint, &config, hosting).await?;
         let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
             config.codex_self_exe.clone(),
             config.codex_linux_sandbox_exe.clone(),
@@ -2500,13 +2500,31 @@ fn thread_key() -> anyhow::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The authentication a server uses, as each thread's did before: the
-/// developer's own ChatGPT sign-in, kept apart from every project (see
-/// `crate::signin`), and never a key from the environment.
+/// Ordinary hosts use the developer's configured authentication, kept apart
+/// from every project (see `crate::signin`). Retained hosts use an anonymous
+/// manager for the loopback spike.
 async fn server_auth(
     endpoint: &ModelEndpoint,
     config: &Config,
+    hosting: Hosting,
 ) -> anyhow::Result<Arc<AuthManager>> {
+    match hosting {
+        Hosting::Memory => {}
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        Hosting::Retained => {
+            // Codex's stored-mode filter does not gate process-configured
+            // workload identity, which may exchange credentials at startup.
+            if codex_login::is_workload_identity_selected() {
+                bail!("the retained Codex host cannot run with workload identity configured");
+            }
+            return Ok(AuthManager::shared_from_config_with_auth_modes(
+                config,
+                /*enable_codex_api_key_env*/ false,
+                Vec::new(),
+            )
+            .await?);
+        }
+    }
     Ok(match &endpoint.sign_in {
         Some(sign_in) => Arc::new(
             AuthManager::new(
@@ -4596,6 +4614,121 @@ mod tests {
         .await
         .expect("private retained app-server");
         (server, records)
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    fn a_retained_host_does_not_use_ambient_credentials() {
+        use codex_protocol::shell_environment::OPENAI_FEDERATION_RULE_ID_ENV_VAR;
+        use codex_protocol::shell_environment::OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR;
+        use std::ffi::OsStr;
+
+        const CHILD: &str = "codex::app_server::tests::retained_auth_child";
+        crate::testing::on_codex_runtime(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listen for auth requests");
+            let auth_url = format!("http://{}", listener.local_addr().expect("auth address"));
+            let calls = Arc::new(AtomicU64::new(0));
+            let requests = Arc::clone(&calls);
+            let auth = tokio::spawn(async move {
+                let router = axum::Router::new().fallback(move || {
+                    requests.fetch_add(1, Ordering::Relaxed);
+                    async { axum::http::StatusCode::UNAUTHORIZED }
+                });
+                axum::serve(listener, router)
+                    .await
+                    .expect("fake auth server");
+            });
+
+            tokio::task::spawn_blocking(move || {
+                let removed: Vec<_> = PROXY_VARIABLES
+                    .iter()
+                    .copied()
+                    .chain([
+                        OPENAI_FEDERATION_RULE_ID_ENV_VAR,
+                        OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
+                    ])
+                    .collect();
+                let env = [
+                    (
+                        codex_login::CODEX_ACCESS_TOKEN_ENV_VAR,
+                        OsStr::new("at-fixture-invalid"),
+                    ),
+                    ("CODEX_AUTHAPI_BASE_URL", OsStr::new(&auth_url)),
+                ];
+                crate::testing::run_test_in_own_process_with(CHILD, &removed, &env);
+                crate::testing::run_test_in_own_process_with(
+                    CHILD,
+                    &removed,
+                    &[
+                        env[0],
+                        env[1],
+                        (OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR, OsStr::new("")),
+                    ],
+                );
+            })
+            .await
+            .expect("run isolated retained auth probes");
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                0,
+                "auth hydration was attempted"
+            );
+            auth.abort();
+        });
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    #[ignore = "started by the retained host auth test with an isolated environment"]
+    fn retained_auth_child() {
+        crate::testing::on_codex_runtime_with(|| async {
+            let temp = tempfile::tempdir().expect("isolated retained home");
+            let home = temp.path().canonicalize().expect("fixture home");
+            let model = FakeModel::start(vec![Reply::Text("checkpoint".into())])
+                .await
+                .expect("fixture model");
+            let endpoint = endpoint_of(&model);
+            let paths = CodexPaths::without_helpers();
+            if codex_login::is_workload_identity_selected() {
+                let config = new_config(&endpoint, &home, &home, paths.0)
+                    .await
+                    .expect("retained configuration");
+                let Err(error) = server_auth(&endpoint, &config, Hosting::Retained).await else {
+                    panic!("retained auth accepted workload identity");
+                };
+                assert_eq!(
+                    error.to_string(),
+                    "the retained Codex host cannot run with workload identity configured"
+                );
+                assert_eq!(model.calls(), 0);
+                return;
+            }
+            let (server, records) = retained_host_fixture(&home, &endpoint, &paths).await;
+            assert!(server.auth().auth().await.is_none());
+            assert!(!server.auth().has_external_auth());
+            let mut config = new_config(&endpoint, &records, &home, paths.0)
+                .await
+                .expect("thread configuration");
+            kept_for_clients(&mut config);
+            let mut source = server
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("source thread");
+            retained_fixture_anchor(&mut source).await;
+            assert_eq!(model.calls(), 1);
+            assert!(
+                model.headers()[0]
+                    .iter()
+                    .all(|(name, _)| name != "authorization")
+            );
+            source
+                .stop(STOP_PATIENCE)
+                .await
+                .expect("stop retained thread");
+            assert!(server.stop(STOP_PATIENCE).await);
+        });
     }
 
     #[cfg(all(unix, feature = "cold-retry-spike"))]
