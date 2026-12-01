@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{CODEX_FIXTURE_JOURNAL as RUN, RENDERER_GRAPH, Scratch, ScriptedHost, hosted_journal};
+use super::{
+    CODEX_FIXTURE_JOURNAL as RUN, RENDERER_GRAPH, Run, Scratch, ScriptedHost, hosted_journal,
+};
 use atomic_app::metering::RunBudget;
 use atomic_core::{
     Sandbox,
@@ -13,7 +15,10 @@ use atomic_core::{
     usage::Metering,
     worktree::Worktrees,
 };
-use atomic_durable::{DurableRuntime, renderer_journal::FoldPage};
+use atomic_durable::{
+    DurableRuntime, Durare,
+    renderer_journal::{FoldPage, Projection},
+};
 use atomic_exec::{Backend, LocalBackend};
 use atomic_graph::renderer_admission::TurnAuthority;
 use serde_json::{Value, json};
@@ -25,6 +30,29 @@ const MARKER: &str = "repair.txt";
 const FAILURE: &str = "fixture test failed: expected repair.txt to contain repaired";
 const FIRST: &str = "I have an initial approach.";
 const SECOND: &str = "The fixture repair is complete.";
+
+fn renderer(answer: impl FnMut(&Value) -> Result<Value, &'static str> + Send + 'static) -> Run {
+    const ENTRY: &str = "atomic-renderer:///codex-until.mjs";
+    let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("captured graph");
+    let mut modules = graph["modules"].as_object().expect("modules").clone();
+    modules.insert(ENTRY.into(), include_str!("codex_until.mjs").into());
+    super::run_graph(ENTRY, modules, answer)
+}
+
+fn fold(projection: &Projection, epoch: i64, params: &Value) -> Result<Value, &'static str> {
+    let page: Option<FoldPage> = params
+        .get("page")
+        .map(|page| serde_json::from_value(page.clone()).expect("fold page"));
+    let after = params["after"].as_u64();
+    if after == Some(projection.head())
+        && let Some(wait_ms) = params["waitMs"].as_u64()
+    {
+        std::thread::sleep(Duration::from_millis(wait_ms.min(5)));
+    }
+    projection
+        .fold(epoch, after, page, CHANNEL_MESSAGE_LIMIT)
+        .map_err(|(_, reason)| reason)
+}
 
 pub(super) fn fixture_worktrees(root: &Path, files: &[(&str, &str)]) -> (Worktrees, String) {
     let git = Git::find().expect("git");
@@ -152,15 +180,12 @@ pub(super) fn run() {
             .await
             .expect("run the hosted renderer conversation")
         });
+        let epoch = lease.epoch;
         let recorder = journal.clone();
         let executor = tokio::runtime::Handle::current();
         let child = tokio::task::spawn_blocking(move || {
-            const ENTRY: &str = "atomic-renderer:///codex-until.mjs";
-            let graph: Value = serde_json::from_str(RENDERER_GRAPH).expect("captured graph");
-            let mut modules = graph["modules"].as_object().expect("modules").clone();
-            modules.insert(ENTRY.into(), include_str!("codex_until.mjs").into());
             let mut previous: Option<Value> = None;
-            super::run_graph(ENTRY, modules, move |call| {
+            renderer(move |call| {
                 let params = &call["params"];
                 let method = call["method"].as_str();
                 if method == Some("hello") {
@@ -173,14 +198,7 @@ pub(super) fn run() {
                     entries: projection.entries().to_vec(),
                 };
                 match method {
-                    Some("fold") => {
-                        let page: Option<FoldPage> = params
-                            .get("page")
-                            .map(|page| serde_json::from_value(page.clone()).expect("fold page"));
-                        return projection
-                            .fold(lease.epoch, params["after"].as_u64(), page, CHANNEL_MESSAGE_LIMIT)
-                            .map_err(|(_, reason)| reason);
-                    }
+                    Some("fold") => return fold(&projection, lease.epoch, params),
                     Some("read") => {
                         assert_eq!(
                             params,
@@ -286,9 +304,11 @@ pub(super) fn run() {
         let (output, report) = session.await.expect("join the completed hosted session");
         assert_eq!(output, SECOND);
         assert_eq!(report.turns, 2);
-        let rendered = child.report.expect("renderer report");
+        let mut rendered = child.report.expect("renderer report");
         assert_eq!(rendered["errors"], json!([]), "{rendered}");
         assert_eq!(rendered["issues"], json!([]), "{rendered}");
+        assert_eq!(rendered["storeErrors"], json!([]), "{rendered}");
+        assert_eq!(rendered["callbacks"], 1, "{rendered}");
         assert_eq!(rendered["settled"]["status"], "done", "{rendered}");
         assert_eq!(
             rendered["settled"]["output"]["output"], SECOND,
@@ -326,6 +346,16 @@ pub(super) fn run() {
         assert_eq!(first["commit"], second["baseCommit"]);
         assert_eq!(second["turnId"].as_str(), report.last_turn_id.as_deref());
         assert_eq!(second["commit"], rendered["settled"]["output"]["commit"]);
+        let tree: Value = serde_json::from_str(
+            rendered["rendered"]
+                .as_str()
+                .expect("committed terminal prompt"),
+        )
+        .expect("decode the committed terminal prompt");
+        assert_eq!(
+            tree,
+            json!({"status": "done", "output": SECOND, "commit": second["commit"]})
+        );
         let attempts = ledger
             .attempts(RUN)
             .await
@@ -342,5 +372,49 @@ pub(super) fn run() {
             "two turns, with a tool call in the second"
         );
         assert!(requests[1]["input"].to_string().contains(FAILURE));
+
+        let entries = projection.entries().to_vec();
+        let replay = tokio::task::spawn_blocking(move || {
+            renderer(move |call| match call["method"].as_str() {
+                Some("hello") => Ok(json!({"protocol": 1, "host": "durare-until-replay"})),
+                Some("fold") => {
+                    let params = &call["params"];
+                    assert_eq!(params["journal"], RUN);
+                    fold(&projection, epoch, params)
+                }
+                _ => Err("completed until replay must use the journal only"),
+            })
+        })
+        .await
+        .expect("join replacement renderer");
+        assert!(replay.status.success(), "{}", replay.stderr);
+        let [hello, initial_fold, later @ ..] = replay.calls.as_slice() else {
+            panic!(
+                "replacement renderer did not open the journal: {:?}",
+                replay.calls
+            );
+        };
+        assert_eq!(hello["method"], "hello");
+        assert_eq!(initial_fold["method"], "fold");
+        assert_eq!(initial_fold["params"]["page"], json!({}));
+        assert!(
+            later.iter().all(|call| call["method"] == "fold"),
+            "{:?}",
+            replay.calls
+        );
+        rendered["callbacks"] = json!(0);
+        assert_eq!(replay.report, Some(rendered));
+
+        let reader = Durare::sqlite(&database)
+            .await
+            .expect("reopen after replay");
+        let (after, _) = hosted_journal::project(&reader).await;
+        assert_eq!(after.entries(), entries.as_slice());
+        assert_eq!(after.snapshot_up_to(), Some(after.head()));
+        assert_eq!(
+            ledger.attempts(RUN).await.expect("usage after replay"),
+            attempts
+        );
+        assert_eq!(model.requests(), requests, "replay sent no model request");
     });
 }
