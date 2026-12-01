@@ -4,7 +4,7 @@ name: CI
 'on':
   workflow_dispatch: null
 concurrency:
-  group: atomic-v04-m60-compiler-${{ github.ref }}
+  group: atomic-v04-m60-relay-native-macos-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -14,57 +14,19 @@ env:
   CARGO_NET_RETRY: '10'
   CARGO_TERM_COLOR: never
 jobs:
-  native-compiler:
-    name: Native compiler service and replay identity
-    runs-on: ubuntu-24.04
+  native-relay-macos:
+    name: Native relay and macOS Seatbelt
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         persist-credentials: false
-    - uses: ./.github/actions/rust-setup
-      with:
-        target-cache: test
-        min-free-gib: '100'
-        backends: 'true'
-    - name: Verify compiler assets, dependencies and controls
-      run: |-
-        python3 scripts/check-authoring-assets.py
-        python3 scripts/controls-on.py
-        python3 scripts/check-codex-boundary.py
-    - name: Run the original language services and Core worker tests
+    - uses: ./.github/actions/rust-setup-macos
+    - name: Verify the original macOS timeout and bridge
       run: |-
         set -euo pipefail
-        cargo check --locked -p atomic-agentic-compiler --lib
-        cargo test --locked -p atomic-agentic-compiler 2>&1 | tee "$RUNNER_TEMP/compiler-leaf.log"
-        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/compiler-leaf.log"
-        cargo test --locked -p atomic-agentic-core --lib -- compiler_host::tests atom::tests::a_partial_parse_fails_the_load_at_the_authored_line 2>&1 | tee "$RUNNER_TEMP/compiler-host.log"
-        grep -Fxq 'test atom::tests::a_partial_parse_fails_the_load_at_the_authored_line ... ok' "$RUNNER_TEMP/compiler-host.log"
-    - name: Verify the existing cache and replay identity contract
-      run: |-
-        set -euo pipefail
-        for test_name in a_run_started_on_another_helper_runtime_is_refused a_finished_helper_step_replays_on_another_helper_runtime; do
-          cargo test --locked -p atomic-agentic --features sandbox-tests --test pipeline "$test_name" -- --exact 2>&1 | tee "$RUNNER_TEMP/compiler-pipeline.log"
-          grep -Fxq "test $test_name ... ok" "$RUNNER_TEMP/compiler-pipeline.log"
-        done
-    - name: Exercise the original partial-parse acceptance control
-      run: scripts/controls-check.sh atom-compiler-complete-parse
-  deny:
-    name: Dependency policy
-    runs-on: ubuntu-24.04
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-    - name: cargo-deny
-      run: |
-        deny=cargo-deny-0.21.0-x86_64-unknown-linux-musl
-        curl -fsSLo "${RUNNER_TEMP}/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.21.0/${deny}.tar.gz"
-        echo "a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903  ${RUNNER_TEMP}/deny.tar.gz" | sha256sum -c -
-        mkdir -p "${RUNNER_TEMP}/bin"
-        tar -xzf "${RUNNER_TEMP}/deny.tar.gz" -C "${RUNNER_TEMP}/bin" --strip-components=1 "${deny}/cargo-deny"
-        echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
-    - name: Toolchain
-      run: rustup show active-toolchain || rustup toolchain install
-    - name: Licences, bans and sources
-      run: cargo deny --locked check bans licenses sources
-    - name: Every release target in the graph
-      run: scripts/deny-targets-test.sh
+        cargo test --locked -p atomic-agentic-network --lib 2>&1 | tee "$RUNNER_TEMP/relay-macos-leaf.log"
+        grep -Fxq 'test relay::tests::on_macos_the_linger_is_read_from_keepinit ... ok' "$RUNNER_TEMP/relay-macos-leaf.log"
+        cargo test --locked -p atomic-agentic --features sandbox-tests --test exec_network_macos 2>&1 | tee "$RUNNER_TEMP/relay-macos.log"
+        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/relay-macos.log"

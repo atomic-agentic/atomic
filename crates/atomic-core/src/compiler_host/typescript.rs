@@ -12,20 +12,13 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 /// One TypeScript service call: `action` on `source` (the file `file`), with
-/// `extra` its JSON options. Type-checking uses the host's bundled `es2022`
-/// library text. Returns the JSON answer, or why the call was refused.
-pub fn op(
-    action: &str,
-    file: &str,
-    source: &str,
-    extra: &str,
-    es2022: &str,
-) -> Result<String, String> {
+/// `extra` its JSON options. The JSON answer, or why the call was refused.
+pub(super) fn op(action: &str, file: &str, source: &str, extra: &str) -> Result<String, String> {
     match action {
         "parse" => parse(source),
         "transpile" => transpile(source, file, extra),
         "prepare" => prepare(source, file),
-        "check" => check(source, es2022),
+        "check" => check(source),
         _ => Err("unknown TypeScript operation".into()),
     }
 }
@@ -222,7 +215,7 @@ fn frozen_import_diagnostics(files: &BTreeMap<String, String>) -> Vec<Value> {
     errors
 }
 
-fn check(source: &str, es2022: &str) -> Result<String, String> {
+fn check(source: &str) -> Result<String, String> {
     use tsz_common::{CheckerOptions, options::checker::JsxMode};
     use tsz_core::{
         ModuleKind, ScriptTarget,
@@ -238,7 +231,8 @@ fn check(source: &str, es2022: &str) -> Result<String, String> {
         return Ok(json!(unresolved).to_string());
     }
     let bundled: BTreeMap<String, String> =
-        serde_json::from_str(es2022).map_err(|e| e.to_string())?;
+        serde_json::from_str(include_str!("../../assets/typescript-es2022.json"))
+            .map_err(|e| e.to_string())?;
     let libs: Vec<_> = bundled
         .into_iter()
         .map(|(name, source)| Arc::new(LibFile::from_source(name, source)))
@@ -307,7 +301,7 @@ mod tests {
             "/p/other.ts":"export type { C } from './missing';"
         });
         let errors: Vec<Value> =
-            serde_json::from_str(&check(&files.to_string(), "{}").expect("checker response"))
+            serde_json::from_str(&check(&files.to_string()).expect("checker response"))
                 .expect("diagnostics JSON");
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert_eq!(errors[0]["file"], "/p/atom.ts");
