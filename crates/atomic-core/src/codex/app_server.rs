@@ -4123,6 +4123,8 @@ mod tests {
             let model = FakeModel::start(vec![
                 Reply::Text("checkpoint".into()),
                 Reply::Text("recovered".into()),
+                Reply::Text("foreign".into()),
+                Reply::Text("matching".into()),
             ])
             .await
             .expect("fixture model");
@@ -4201,10 +4203,11 @@ mod tests {
                 .await
                 .cut_after_send
                 .store(true, Ordering::SeqCst);
+            let prompt = "run the first turn of this fork";
             let (retry, traffic) = TURN_START_TRAFFIC
                 .scope(Mutex::new(TurnStartTraffic::default()), async {
                     let retry = fork
-                        .start_turn(&spec("run the first turn of this fork"))
+                        .start_turn(&spec(prompt))
                         .await
                         .expect("reconcile the accepted start after its reply is lost");
                     let traffic = TURN_START_TRAFFIC.with(|traffic| {
@@ -4226,8 +4229,57 @@ mod tests {
                 .expect("find the input once");
             assert_eq!(observed.status, HostedTurnStatus::Completed);
             assert_eq!(observed.turn_id, retry);
-            assert_eq!(fork.turns(), [anchor.turn_id, retry]);
+            let known = [anchor.turn_id, retry];
+            assert_eq!(fork.turns(), known);
             assert_eq!(model.calls(), 2, "one model call for each input");
+
+            // An independent socket submits the same text. First only a
+            // foreign ID is visible. Then the requested ID is also visible,
+            // but the two unknown turns still make reconciliation ambiguous.
+            let other = Client::connect(&server.socket, Answers::Refuse)
+                .await
+                .expect("independent fixture client");
+            let expected_input = "fixture-matching-input";
+            for (input, reply, unknown) in [
+                ("fixture-foreign-input", "foreign", 1),
+                (expected_input, "matching", 2),
+            ] {
+                fork.await_idle(STOP_PATIENCE).await.expect("fork ready");
+                let started = other
+                    .request(
+                        "turn/start",
+                        json!({
+                            "threadId": fork.id,
+                            "input": [{ "type": "text", "text": prompt }],
+                            "clientUserMessageId": input,
+                        }),
+                    )
+                    .await
+                    .expect("independent client sends a turn");
+                assert_eq!(answer(&mut fork).await, reply);
+                fork.flush_recorded_turn()
+                    .await
+                    .expect("flush outside input");
+                let observed = server
+                    .observe_turn(&fork.id, input)
+                    .await
+                    .expect("inspect the retained transcript")
+                    .expect("find the outside input");
+                assert_eq!(started["turn"]["id"], observed.turn_id);
+                let client = fork.client.lock().await;
+                let refused = fork
+                    .started_unanswered(&client, expected_input)
+                    .await
+                    .expect_err("an unknown input or an ambiguous set of turns must be refused");
+                assert_eq!(
+                    refused.to_string(),
+                    format!(
+                        "the thread has {unknown} turn(s) atomic did not start, and none is taken for the one it sent"
+                    )
+                );
+                assert_eq!(fork.turns(), known);
+            }
+            assert_eq!(model.calls(), 4);
             fork.stop(STOP_PATIENCE).await.expect("stop the fork");
             source.stop(STOP_PATIENCE).await.expect("stop the source");
             assert!(server.stop(STOP_PATIENCE).await);
