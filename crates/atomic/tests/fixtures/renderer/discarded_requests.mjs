@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import React from "atomic-renderer:///npm/react.mjs";
 import { connectHostObjects } from "atomic-renderer:///atomal/src/channel/host_client.ts";
-import { Ask, Effect, Prompt, Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
+import { Ask, Cancel, Effect, Prompt, Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
 import { ErrorBoundary } from "atomic-renderer:///atomal/src/renderer/error_boundary.tsx";
 import { openRoot } from "atomic-renderer:///atomal/src/renderer/root.ts";
 import { settleKey } from "atomic-renderer:///atomal/src/renderer/runtime.ts";
@@ -29,6 +29,10 @@ function Requests({ id }) {
     null,
     h(Effect, { name: "send", id, tool, input: "discarded" }),
     h(Ask, { name: "confirm", id, question: "Confirm the effect?", about: { tool, input: "discarded" } }),
+    h(Cancel, {
+      scope: id === undefined ? "cancel-target" : { name: "cancel-target", id },
+      reason: "fixture cancel",
+    }),
   );
 }
 
