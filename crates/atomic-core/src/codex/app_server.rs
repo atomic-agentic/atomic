@@ -1372,7 +1372,12 @@ impl Hosted {
         plan: ServerPlan<'_>,
         hosting: Hosting,
     ) -> anyhow::Result<Arc<Self>> {
-        let key = server_key(plan.codex_home, plan.endpoint, hosting);
+        let identity = match hosting {
+            Hosting::Memory => plan.codex_home,
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            Hosting::Retained => plan.records.context("missing retained Codex records")?,
+        };
+        let key = server_key(identity, plan.endpoint, hosting);
         let starting = Arc::clone(
             STARTING
                 .lock()

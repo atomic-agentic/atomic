@@ -742,7 +742,7 @@ pub struct RecordedForkAnchor {
 /// Run a test conversation with Codex's own local thread store. An anchor
 /// forks the exact completed boundary with the host's runtime configuration.
 /// The fixture supplies the frozen policy, isolated checkout, and guarded
-/// meter. Its canonical Codex home must be inside its denied private state.
+/// meter. The records directory is inside its denied private state.
 #[cfg(all(unix, feature = "cold-retry-spike"))]
 pub async fn run_retained_renderer_conversation<F, Fut>(
     runtime: &CodexRuntime,
@@ -760,6 +760,12 @@ where
         next(answer, report.clone())
     })
     .await
+}
+
+/// Locate the existing private Codex records directory used by this fixture.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+pub fn retained_renderer_records(runtime: &CodexRuntime) -> anyhow::Result<PathBuf> {
+    crate::codex::retained_renderer_records(&runtime.guard, &runtime.endpoint)
 }
 
 /// Inspect an exact input in a private retained store after reopening it

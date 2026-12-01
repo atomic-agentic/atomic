@@ -16,7 +16,7 @@ use atomic_core::{
     runtime::{Artifacts, CodexRuntime},
     testing::{
         FakeModel, RecordedForkAnchor, Reply, observe_retained_renderer_turn,
-        on_codex_runtime_with, run_retained_renderer_conversation,
+        on_codex_runtime_with, retained_renderer_records, run_retained_renderer_conversation,
         verify_reaped_renderer_interrupt,
     },
     usage::Metering,
@@ -73,17 +73,13 @@ impl FixtureConfig {
             .expect("reopen the original fixture repository")
     }
 
-    fn codex_home(&self) -> PathBuf {
-        self.root.join("private/codex")
-    }
-
     fn runtime(&self, cwd: &Path) -> CodexRuntime {
         CodexRuntime {
             paths: CodexPaths::with_helpers(
                 env!("CARGO_BIN_EXE_atomic").into(),
                 self.root.join("bin/codex-linux-sandbox"),
             ),
-            codex_home: self.codex_home(),
+            codex_home: self.root.join("codex"),
             cwd: cwd.to_path_buf(),
             endpoint: ModelEndpoint {
                 base_url: self.endpoint.clone(),
@@ -109,7 +105,7 @@ impl FixtureConfig {
 struct LiveHolder {
     pid: u32,
     lease: Lease,
-    codex_home: PathBuf,
+    records: PathBuf,
     request: String,
     attempt: i64,
     thread_id: String,
@@ -459,7 +455,7 @@ async fn observe_before_kill(
     let live = LiveHolder {
         pid: std::process::id(),
         lease: lease.clone(),
-        codex_home: fs::canonicalize(&runtime.codex_home).expect("canonical live retained home"),
+        records: retained_renderer_records(runtime).expect("canonical live retained records"),
         request: authority.request_id().expect("exact live submission key"),
         attempt,
         thread_id: observed.thread_id,
@@ -539,7 +535,7 @@ pub(super) fn run() {
         )));
         fs::create_dir(&scratch.0).expect("create isolated fixture root");
         let root = fs::canonicalize(&scratch.0).expect("resolved fixture root");
-        for dir in ["bin", "state", "private", "private/codex"] {
+        for dir in ["bin", "state", "private", "codex"] {
             let path = root.join(dir);
             fs::create_dir(&path).expect("create fixture directory");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
@@ -660,8 +656,9 @@ pub(super) fn run() {
             "observation belongs to the original full graph lease"
         );
         assert_eq!(
-            live.codex_home,
-            fs::canonicalize(config.codex_home()).expect("canonical original Codex home")
+            live.records,
+            retained_renderer_records(&config.runtime(&config.root))
+                .expect("canonical original retained records")
         );
         let params: Value = serde_json::from_slice(
             &fs::read(config.root.join("stalled-request.json"))
@@ -801,9 +798,9 @@ pub(super) fn run() {
         );
         let runtime = config.runtime(&checkout.path);
         assert_eq!(
-            fs::canonicalize(&runtime.codex_home).expect("canonical replacement retained home"),
-            live.codex_home,
-            "cold observation must use the original holder's private Codex home"
+            retained_renderer_records(&runtime).expect("canonical replacement retained records"),
+            live.records,
+            "cold observation must use the original holder's private Codex records"
         );
         let anchor = RecordedForkAnchor {
             thread_id: field(&first, "threadId"),

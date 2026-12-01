@@ -6097,9 +6097,8 @@ pub async fn observe_hosted_turn(
 }
 
 #[cfg(all(unix, feature = "cold-retry-spike"))]
-fn retained_renderer_home(
+pub(crate) fn retained_renderer_records(
     guard: &StateGuard,
-    codex_home: &Path,
     endpoint: &ModelEndpoint,
 ) -> anyhow::Result<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
@@ -6108,15 +6107,16 @@ fn retained_renderer_home(
         bail!("the retained renderer store needs a project state denial");
     };
     let denied = std::fs::canonicalize(&private.private).context("resolve private state")?;
-    let home = std::fs::canonicalize(codex_home).context("resolve the per-bead Codex home")?;
+    let location = codex_records(guard)?.context("missing private Codex records")?;
+    let records = std::fs::canonicalize(&location).context("resolve the retained Codex records")?;
     anyhow::ensure!(
-        home.as_path() == codex_home && home != denied && home.starts_with(&denied),
-        "the retained Codex home must be a canonical directory inside denied state"
+        records == location && records != denied && records.starts_with(&denied),
+        "the retained Codex records must be a canonical directory inside denied state"
     );
-    let meta = std::fs::metadata(&home).context("inspect the retained Codex home")?;
+    let meta = std::fs::metadata(&records).context("inspect the retained Codex records")?;
     anyhow::ensure!(
         meta.is_dir() && meta.uid() == crate::state::effective_uid() && meta.mode() & 0o077 == 0,
-        "the retained Codex home must be an owner-only directory"
+        "the retained Codex records must be an owner-only directory"
     );
     let socket_dir =
         std::fs::canonicalize(&private.state_dir).context("resolve renderer socket directory")?;
@@ -6137,7 +6137,7 @@ fn retained_renderer_home(
             && endpoint.api_key_env.is_none(),
         "the retained renderer spike accepts only a loopback fixture provider without a credential"
     );
-    Ok(home)
+    Ok(records)
 }
 
 #[cfg(all(unix, feature = "cold-retry-spike"))]
@@ -6147,19 +6147,19 @@ pub(crate) async fn observe_retained_renderer_turn(
     input_id: &str,
 ) -> anyhow::Result<Option<HostedTurnObservation>> {
     let guard = &runtime.guard;
-    let home = retained_renderer_home(guard, &runtime.codex_home, &runtime.endpoint)?;
+    let records = retained_renderer_records(guard, &runtime.endpoint)?;
     let hosted = app_server::Hosted::for_hosting(
         app_server::ServerPlan {
             paths: &runtime.paths,
-            codex_home: &home,
-            records: Some(&home),
+            codex_home: &runtime.codex_home,
+            records: Some(&records),
             endpoint: &runtime.endpoint,
             instructions: Arc::new(NoHostInstructions),
-            socket_dir: socket_dir_of(guard, &home),
+            socket_dir: socket_dir_of(guard, &runtime.codex_home),
             guard,
             project: None,
             denied: &[],
-            windows_sockets_in: windows_sockets_in(guard, &home),
+            windows_sockets_in: windows_sockets_in(guard, &runtime.codex_home),
         },
         app_server::Hosting::Retained,
     )
@@ -6341,7 +6341,7 @@ where
             );
             (
                 app_server::Hosting::Retained,
-                Some(retained_renderer_home(guard, codex_home, &endpoint)?),
+                Some(retained_renderer_records(guard, &endpoint)?),
             )
         }
     };
