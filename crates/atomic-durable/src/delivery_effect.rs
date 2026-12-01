@@ -818,26 +818,69 @@ pub async fn record_applied<C: WorkflowContext>(
         receipt.clone(),
     );
     ctx.control_transaction(move |mut tx| {
-        let (run, project, plan, receipt) = (run.clone(), project.clone(), plan.clone(), receipt.clone());
+        let (run, project, plan, receipt) =
+            (run.clone(), project.clone(), plan.clone(), receipt.clone());
         Box::pin(async move {
-            authorize(&mut tx, &plan, &run, project.as_deref()).await?;
-            if receipt.as_object().is_none_or(|object| object.is_empty()) {
-                return Err(refuse("delivery requires a nonempty receipt"));
-            }
-            let receipt = receipt.to_string();
-            let effect = effect_row(&mut tx, &plan, slot)
-                .await?
-                .ok_or_else(|| refuse("delivery receipt has no matching intent"))?;
-            let changed = tx.execute(
-                "UPDATE atomic_delivery_effects SET receipt=? WHERE provider_key=? AND plan=? AND (receipt IS NULL OR receipt=?)",
-                &[text(&receipt), text(&effect.key), text(&effect.plan), text(&receipt)],
-            ).await?;
-            if changed != 1 {
-                return Err(refuse("delivery receipt has no matching intent or conflicts with its recorded outcome"));
-            }
-            Ok(())
+            record_receipt_in(
+                &mut tx,
+                &plan,
+                &run,
+                project.as_deref(),
+                slot,
+                None,
+                &receipt,
+            )
+            .await
         })
-    }).await
+    })
+    .await
+}
+
+/// Record the provider's matching receipt within an existing checkpoint transaction.
+/// The caller verifies the provider response and checks the current graph authority
+/// in that transaction before publishing the renderer outcome.
+pub async fn record_applied_in(
+    tx: &mut Tx<'_, '_>,
+    plan: &DeliveryPlan,
+    run: &str,
+    project: Option<&str>,
+    slot: DeliverySlot,
+    provider_key: &str,
+    receipt: &Value,
+) -> Result<()> {
+    record_receipt_in(tx, plan, run, project, slot, Some(provider_key), receipt).await
+}
+
+async fn record_receipt_in(
+    tx: &mut Tx<'_, '_>,
+    plan: &DeliveryPlan,
+    run: &str,
+    project: Option<&str>,
+    slot: DeliverySlot,
+    provider_key: Option<&str>,
+    receipt: &Value,
+) -> Result<()> {
+    authorize(tx, plan, run, project).await?;
+    if receipt.as_object().is_none_or(|object| object.is_empty()) {
+        return Err(refuse("delivery requires a nonempty receipt"));
+    }
+    let receipt = receipt.to_string();
+    let effect = effect_row(tx, plan, slot)
+        .await?
+        .ok_or_else(|| refuse("delivery receipt has no matching intent"))?;
+    if provider_key.is_some_and(|key| key != effect.key) {
+        return Err(refuse("delivery receipt has a different provider key"));
+    }
+    let changed = tx.execute(
+        "UPDATE atomic_delivery_effects SET receipt=? WHERE provider_key=? AND plan=? AND (receipt IS NULL OR receipt=?)",
+        &[text(&receipt), text(&effect.key), text(&effect.plan), text(&receipt)],
+    ).await?;
+    if changed != 1 {
+        return Err(refuse(
+            "delivery receipt has no matching intent or conflicts with its recorded outcome",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
