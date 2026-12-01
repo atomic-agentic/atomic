@@ -257,6 +257,98 @@ impl TurnAuthority {
         self.request_id_for(&self.params["key"])
     }
 
+    /// Authorize opening a retained fork at the completed anchor of this
+    /// frozen renderer request. The fork opens before its new usage ticket
+    /// exists, so authority comes from the live graph claim and old anchor.
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    pub async fn authorize_recorded_fork(
+        &self,
+        runtime: &atomic_durable::Durare,
+        thread_id: &str,
+        turn_id: &str,
+        input_id: &str,
+    ) -> Result<()> {
+        if [thread_id, turn_id, input_id]
+            .into_iter()
+            .any(str::is_empty)
+        {
+            return Err(invalid("recorded fork needs an exact hosted anchor"));
+        }
+        let authority = self.clone();
+        let (thread_id, turn_id, input_id) = (
+            thread_id.to_owned(),
+            turn_id.to_owned(),
+            input_id.to_owned(),
+        );
+        runtime
+            .control_transaction(move |mut tx| {
+                let (authority, thread_id, turn_id, input_id) = (
+                    authority.clone(),
+                    thread_id.clone(),
+                    turn_id.clone(),
+                    input_id.clone(),
+                );
+                Box::pin(async move {
+                    if !matches!(
+                        authority.current_state(&mut tx).await?,
+                        Some(TurnState::Ready)
+                    ) {
+                        return Err(invalid(
+                            "recorded fork needs a current ready renderer request",
+                        ));
+                    }
+                    let completed =
+                        check_frozen_request(authority.projection.entries(), &authority.params)?
+                            .ok_or_else(|| {
+                                invalid("recorded fork needs a completed renderer anchor")
+                            })?;
+                    authority.validate_interrupted_retry(&mut tx).await?;
+                    let payload = &completed["payload"];
+                    if payload["threadId"].as_str() != Some(thread_id.as_str())
+                        || payload["turnId"].as_str() != Some(turn_id.as_str())
+                        || payload["inputId"].as_str() != Some(input_id.as_str())
+                    {
+                        return Err(invalid(
+                            "recorded fork differs from the completed renderer anchor",
+                        ));
+                    }
+                    let request = authority.request_id_for(&completed["key"])?;
+                    let marker = read_dispatch_marker(&mut tx, &request).await?;
+                    let exact_handoff = match marker.as_deref().map(serde_json::from_str) {
+                        Some(Ok(DispatchMarker::MayHaveSent {
+                            acquisition,
+                            attempt,
+                            thread_id: thread,
+                            input_id: input,
+                        })) => {
+                            !acquisition.is_empty()
+                                && attempt > 0
+                                && thread == thread_id
+                                && input == input_id
+                        }
+                        Some(Ok(DispatchMarker::Observed {
+                            acquisition,
+                            observation,
+                        })) => {
+                            !acquisition.is_empty()
+                                && observation.is_complete()
+                                && observation.thread_id == thread_id
+                                && observation.turn_id == turn_id
+                                && observation.input_id == input_id
+                        }
+                        _ => false,
+                    };
+                    if !exact_handoff {
+                        return Err(invalid(
+                            "recorded fork has no matching durable hosted input",
+                        ));
+                    }
+                    Ok(())
+                })
+            })
+            .await
+    }
+
     fn request_id_for(&self, key: &Value) -> Result<String> {
         let segments = key
             .as_array()
@@ -479,7 +571,7 @@ impl TurnAuthority {
         {
             return Ok(false);
         }
-        check_frozen_request(self.projection.entries(), &self.params)?;
+        let _ = check_frozen_request(self.projection.entries(), &self.params)?;
         Ok(true)
     }
 
@@ -520,7 +612,7 @@ impl TurnAuthority {
         else {
             return Ok(());
         };
-        check_frozen_request(entries, &self.params)?;
+        let _ = check_frozen_request(entries, &self.params)?;
         let key = &previous["key"];
         let original_input = frozen_input(entries, key)
             .ok_or_else(|| invalid("interrupted renderer turn has no frozen input"))?;
@@ -619,6 +711,42 @@ impl TurnAuthority {
         input_id: &str,
         known_unsent_retry: bool,
     ) -> Result<Option<TurnDecline>> {
+        self.fence_dispatch(
+            runtime,
+            request,
+            attempt,
+            thread_id,
+            input_id,
+            known_unsent_retry,
+        )
+        .await
+    }
+
+    /// Revalidate the exact persisted handoff at managed-server handling time.
+    /// This rereads the current claim, command cursor and live reservation in
+    /// one control transaction. It leaves the recorded possible send intact.
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    pub async fn validate_pending_dispatch(
+        &self,
+        runtime: &impl DurableRuntime,
+        request: &str,
+        attempt: i64,
+        thread_id: &str,
+        input_id: &str,
+    ) -> Result<Option<TurnDecline>> {
+        self.fence_dispatch(runtime, request, attempt, thread_id, input_id, true)
+            .await
+    }
+
+    async fn fence_dispatch(
+        &self,
+        runtime: &impl DurableRuntime,
+        request: &str,
+        attempt: i64,
+        thread_id: &str,
+        input_id: &str,
+        require_pending: bool,
+    ) -> Result<Option<TurnDecline>> {
         if self.request_id()? != request
             || attempt <= 0
             || thread_id.is_empty()
@@ -655,8 +783,8 @@ impl TurnAuthority {
                     .map_err(|_| invalid("renderer turn has an unknown dispatch state"))?;
                 let acquisition = authority.lease.acquisition.clone();
                 let after = DispatchMarker::MayHaveSent { acquisition: acquisition.clone(), attempt, thread_id, input_id };
-                if (known_unsent_retry && marker != after)
-                    || (!known_unsent_retry && marker != (DispatchMarker::Reserved { acquisition }))
+                if (require_pending && marker != after)
+                    || (!require_pending && marker != (DispatchMarker::Reserved { acquisition }))
                 {
                     return Err(invalid("renderer turn already crossed or lost its dispatch reservation"));
                 }
@@ -664,7 +792,7 @@ impl TurnAuthority {
                 if !reservation_live {
                     return Err(invalid("renderer turn has no live dispatch reservation"));
                 }
-                if known_unsent_retry {
+                if require_pending {
                     return Ok(None);
                 }
                 let after = serde_json::to_string(&after).map_err(|error| invalid(error.to_string()))?;
@@ -738,7 +866,7 @@ impl TurnAuthority {
         } else {
             None
         };
-        check_frozen_request(entries, &self.params)?;
+        let _ = check_frozen_request(entries, &self.params)?;
         #[cfg(all(unix, feature = "cold-retry-spike"))]
         self.validate_interrupted_retry(tx).await?;
         let marker = serde_json::to_string(&DispatchMarker::Reserved {
@@ -788,7 +916,7 @@ fn frozen_input<'a>(entries: &'a [Value], turn_key: &Value) -> Option<&'a Value>
         .and_then(|entry| entry["payload"].get("value"))
 }
 
-fn check_frozen_request(entries: &[Value], params: &Value) -> Result<()> {
+fn check_frozen_request<'a>(entries: &'a [Value], params: &Value) -> Result<Option<&'a Value>> {
     let key = params["key"]
         .as_array()
         .ok_or_else(|| invalid("missing renderer turn key"))?;
@@ -820,7 +948,8 @@ fn check_frozen_request(entries: &[Value], params: &Value) -> Result<()> {
     };
     let spec = read(thread).ok_or_else(|| invalid("renderer turn has no frozen policy"))?;
     let input = read(input).ok_or_else(|| invalid("renderer turn has no frozen input"))?;
-    let anchor = earlier_turns.find(|entry| entry["payload"]["status"] == "completed").map(|entry| {
+    let completed = earlier_turns.find(|entry| entry["payload"]["status"] == "completed");
+    let anchor = completed.map(|entry| {
         let payload = &entry["payload"];
         if ["threadId", "turnId", "commit"].into_iter().any(|part| {
             payload[part].as_str().is_none_or(str::is_empty)
@@ -842,7 +971,7 @@ fn check_frozen_request(entries: &[Value], params: &Value) -> Result<()> {
         ));
     }
     check_context_hash(spec, input)?;
-    Ok(())
+    Ok(completed)
 }
 
 fn check_context_hash(spec: &Value, input: &Value) -> Result<()> {

@@ -218,6 +218,10 @@ pub enum MeterError {
 /// A boxed future, for the object-safe [`Meter`].
 pub type MeterFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, MeterError>> + Send + 'a>>;
 
+/// Revalidate an admitted turn in the retained server immediately before handling it.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+pub type TurnDispatchGrant = Box<dyn FnOnce() -> MeterFuture<'static, ()> + Send>;
+
 /// What admits and settles an atom's model calls.
 pub trait Meter: Send + Sync {
     /// Reserve `call`'s bound before it is dispatched, or refuse it.
@@ -234,6 +238,34 @@ pub trait Meter: Send + Sync {
     ) -> MeterFuture<'a, ()> {
         let _ = (ticket, thread_id, input_id, known_unsent_retry);
         Box::pin(async { Ok(()) })
+    }
+
+    /// Bind a single-use server check to the turn whose dispatch was marked durable.
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    fn turn_dispatch_grant(
+        &self,
+        ticket: &Ticket,
+        thread_id: &str,
+        input_id: &str,
+    ) -> Result<Option<TurnDispatchGrant>, MeterError> {
+        let _ = (ticket, thread_id, input_id);
+        Ok(None)
+    }
+
+    /// Check the durable authority to use an exact completed checkpoint as a fork source.
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    fn before_recorded_fork<'a>(
+        &'a self,
+        thread_id: &'a str,
+        turn_id: &'a str,
+        input_id: &'a str,
+    ) -> MeterFuture<'a, ()> {
+        let _ = (thread_id, turn_id, input_id);
+        Box::pin(async {
+            Err(MeterError::Unaccountable(
+                "the recorded Codex fork has no graph authority".into(),
+            ))
+        })
     }
 
     /// Settle `ticket` with how its call ended. Settling a ticket again
@@ -302,6 +334,35 @@ impl Metering {
                 "hosted Codex turn has no matching usage ticket".into(),
             )),
         }
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    pub(crate) fn turn_dispatch_grant(
+        &self,
+        ticket: Option<&Ticket>,
+        thread_id: &str,
+        input_id: &str,
+    ) -> Result<Option<TurnDispatchGrant>, MeterError> {
+        match (&self.0, ticket) {
+            (Some(meter), Some(ticket)) => meter.turn_dispatch_grant(ticket, thread_id, input_id),
+            _ => Ok(None),
+        }
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    pub(crate) async fn before_recorded_fork(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        input_id: &str,
+    ) -> Result<(), MeterError> {
+        self.0
+            .as_ref()
+            .ok_or_else(|| {
+                MeterError::Unaccountable("the recorded Codex fork has no meter".into())
+            })?
+            .before_recorded_fork(thread_id, turn_id, input_id)
+            .await
     }
 
     /// Record what the call of `ticket` has reported so far, if it is

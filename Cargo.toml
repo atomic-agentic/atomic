@@ -122,43 +122,43 @@ ctor = "=1.0.6"
 
 # Codex, at the revision in deps/codex.toml (scripts/codex-pin.sh checks it).
 # Only atomic-core may depend on these.
-codex-app-server = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-core-api = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-exec-server = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-http-client = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-config = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-core = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-windows-sandbox-service = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-windows-sandbox = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-extension-api = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-keyring-store = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-login = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-process-hardening = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
+codex-app-server = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-core-api = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-exec-server = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-http-client = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-config = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-core = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-windows-sandbox-service = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-windows-sandbox = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-extension-api = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-keyring-store = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-login = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-process-hardening = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
 # For the shell environment policy types codex-core-api does not re-export.
-codex-protocol = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
+codex-protocol = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
 # The proxy that limits an exec command declaring network access to its hosts.
-codex-network-proxy = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
+codex-network-proxy = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
 # Codex's terminal client, unforked, and the `-c` overrides its command line
 # takes (atomic_core::codex_client).
-codex-tui = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-utils-cli = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
+codex-tui = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-utils-cli = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
 # Codex's non-interactive mode, unforked (atomic_core::codex_client::exec), the
 # configuration it is checked against, the provider type that names atomic's
 # endpoint there, and the stages of Codex's features.
-codex-exec = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-model-provider-info = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-features = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
+codex-exec = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-model-provider-info = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-features = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
 # Hosting the app-server atoms run on, and atomic's own client of it.
-codex-app-server-protocol = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-uds = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-websocket-auth = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
+codex-app-server-protocol = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-uds = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-websocket-auth = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
 # Codex's own client of a remote app-server, which tests attach to atomic's
 # hosted server as a stock `codex --remote` does.
-codex-app-server-client = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
+codex-app-server-client = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
 # The Seatbelt policy that confines an exec command on macOS, and the path
 # type its requests take.
-codex-sandboxing = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
-codex-utils-path-uri = { git = "https://github.com/atomic-agentic/codex", rev = "232a8e0303d95701b22d4181d983c64a312348fe" }
+codex-sandboxing = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
+codex-utils-path-uri = { git = "https://github.com/atomic-agentic/codex", rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056" }
 
 # Codex is a large dependency; full debug info for every crate makes a debug
 # build tens of gigabytes. Keep line tables for atomic's own crates (enough for

@@ -37,6 +37,8 @@ use atomic_core::budget::{
     Budget, BudgetError, BudgetSettings, CallBound, Ceilings, LEAST_WORK, Level, Price, Resolved,
     check_work_room, resolve,
 };
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+use atomic_core::usage::TurnDispatchGrant;
 use atomic_core::usage::{
     Call, Exhausted, Limit, Meter, MeterError, MeterFuture, Metering, Outcome, Release, Ticket,
     Usage,
@@ -676,6 +678,10 @@ struct RendererAdmissionState {
     used: bool,
     decline: Option<TurnDecline>,
     ticket: Option<(String, i64)>,
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    pending_handoff: Option<(String, String)>,
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    handling_grant_issued: bool,
 }
 
 struct RendererMeter {
@@ -721,6 +727,40 @@ impl RendererAdmission {
                 "the dispatch ticket does not belong to this renderer turn meter".into(),
             ));
         }
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    fn record_handoff(&self, thread_id: &str, input_id: &str) -> Result<(), MeterError> {
+        self.0.lock().map_err(store)?.pending_handoff =
+            Some((thread_id.to_owned(), input_id.to_owned()));
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    fn issue_handling_grant(
+        &self,
+        ticket: &Ticket,
+        thread_id: &str,
+        input_id: &str,
+    ) -> Result<(), MeterError> {
+        self.check_ticket(ticket)?;
+        let mut state = self.0.lock().map_err(store)?;
+        if state
+            .pending_handoff
+            .as_ref()
+            .is_none_or(|(thread, input)| thread != thread_id || input != input_id)
+        {
+            return Err(MeterError::Unaccountable(
+                "the hosted handling grant requires the exact recorded turn handoff".into(),
+            ));
+        }
+        if state.handling_grant_issued {
+            return Err(MeterError::Unaccountable(
+                "the hosted handling grant was already issued for this turn".into(),
+            ));
+        }
+        state.handling_grant_issued = true;
         Ok(())
     }
 }
@@ -945,8 +985,76 @@ impl Meter for LedgerMeter {
                     "the renderer's turn authority declined hosted dispatch ({reason:?})"
                 )));
             }
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            renderer.admission.record_handoff(thread_id, input_id)?;
             Ok(())
         })
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    fn before_recorded_fork<'a>(
+        &'a self,
+        thread_id: &'a str,
+        turn_id: &'a str,
+        input_id: &'a str,
+    ) -> MeterFuture<'a, ()> {
+        Box::pin(async move {
+            let renderer = self.renderer.as_ref().ok_or_else(|| {
+                MeterError::Unaccountable("a recorded fork requires renderer turn authority".into())
+            })?;
+            renderer
+                .authority
+                .authorize_recorded_fork(renderer.runtime.as_ref(), thread_id, turn_id, input_id)
+                .await
+                .map_err(store)
+        })
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    fn turn_dispatch_grant(
+        &self,
+        ticket: &Ticket,
+        thread_id: &str,
+        input_id: &str,
+    ) -> Result<Option<TurnDispatchGrant>, MeterError> {
+        let Some(renderer) = &self.renderer else {
+            return Ok(None);
+        };
+        renderer
+            .admission
+            .issue_handling_grant(ticket, thread_id, input_id)?;
+        let admission = renderer.admission.clone();
+        let authority = renderer.authority.clone();
+        let runtime = renderer.runtime.clone();
+        let (request, attempt) = (ticket.request.clone(), ticket.attempt);
+        let (admitted_at, reserved_time) = (ticket.admitted, ticket.limit.time);
+        let (thread_id, input_id) = (thread_id.to_owned(), input_id.to_owned());
+        Ok(Some(Box::new(move || {
+            Box::pin(async move {
+                if let Some(reason) = authority
+                    .validate_pending_dispatch(
+                        runtime.as_ref(),
+                        &request,
+                        attempt,
+                        &thread_id,
+                        &input_id,
+                    )
+                    .await
+                    .map_err(store)?
+                {
+                    admission.record_decline(reason)?;
+                    return Err(MeterError::Unaccountable(format!(
+                        "the renderer's turn authority declined hosted handling ({reason:?})"
+                    )));
+                }
+                if reserved_time.is_some_and(|limit| admitted_at.elapsed() >= limit) {
+                    return Err(MeterError::Unaccountable(
+                        "the hosted turn reservation expired before server handling".into(),
+                    ));
+                }
+                Ok(())
+            })
+        })))
     }
 
     fn progress<'a>(&'a self, ticket: &'a Ticket, outcome: Outcome) -> MeterFuture<'a, ()> {
@@ -1127,7 +1235,15 @@ mod tests {
         }
     }
 
-    async fn renderer_turn(paused: bool) -> (Scratch, Arc<Durare>, StepInfo, TurnAuthority) {
+    async fn renderer_turn(
+        paused: bool,
+    ) -> (
+        Scratch,
+        Arc<Durare>,
+        StepInfo,
+        TurnAuthority,
+        atomic_graph::store::Lease,
+    ) {
         use atomic_durable::{DurableRuntime, StepRecord, renderer_journal::Projection};
         use atomic_graph::{
             renderer_admission::advance_journal_head,
@@ -1215,13 +1331,13 @@ mod tests {
             "key": [{"name": run}, {"name": "coder"}, {"name": "$turn", "id": "1"}],
             "agent": agent, "input": "work", "reserveTokens": 150,
         });
-        let authority = TurnAuthority::new(lease, run.clone(), projection, params)
+        let authority = TurnAuthority::new(lease.clone(), run.clone(), projection, params)
             .expect("renderer turn authority");
         let step = StepInfo {
             workflow_id: run,
             step_id: 2,
         };
-        (scratch, runtime, step, authority)
+        (scratch, runtime, step, authority, lease)
     }
 
     fn renderer_budget(runtime: &Durare) -> (RunBudget, Resolved, Call) {
@@ -1260,7 +1376,7 @@ mod tests {
     async fn guarded_meter_reserves_one_priced_ticket_and_settles_it() {
         use atomic_durable::DurableRuntime;
 
-        let (_scratch, runtime, step, authority) = renderer_turn(false).await;
+        let (_scratch, runtime, step, authority, _lease) = renderer_turn(false).await;
         let (budget, atom, call) = renderer_budget(&runtime);
         let (meter, decision) = budget.renderer_meter(&step, &atom, authority, runtime.clone());
         let duplicate = meter.clone();
@@ -1353,7 +1469,7 @@ mod tests {
     async fn a_guarded_meter_exposes_its_typed_pause_without_reserving_usage() {
         use atomic_durable::DurableRuntime;
 
-        let (_scratch, runtime, step, authority) = renderer_turn(true).await;
+        let (_scratch, runtime, step, authority, _lease) = renderer_turn(true).await;
         let (budget, atom, call) = renderer_budget(&runtime);
         let (meter, decision) = budget.renderer_meter(&step, &atom, authority, runtime.clone());
         assert!(matches!(
@@ -1373,6 +1489,160 @@ mod tests {
                 .expect("ledger")
                 .is_empty()
         );
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[tokio::test]
+    async fn a_hosted_handling_grant_rechecks_the_same_pending_turn_once() {
+        use atomic_durable::DurableRuntime;
+        use atomic_graph::{
+            renderer_admission::{DispatchState, advance_journal_head},
+            sqlite::SqliteStore,
+            store::{Actor, GraphStore},
+        };
+        use std::time::SystemTime;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Boundary {
+            Current,
+            HeadAdvanced,
+            ClaimReplaced,
+            ReservationSettled,
+        }
+
+        for boundary in [
+            Boundary::Current,
+            Boundary::HeadAdvanced,
+            Boundary::ClaimReplaced,
+            Boundary::ReservationSettled,
+        ] {
+            let (scratch, runtime, step, authority, lease) = renderer_turn(false).await;
+            let (budget, atom, mut call) = renderer_budget(&runtime);
+            call.longest = Some(Duration::from_secs(30));
+            let decision =
+                RendererAdmission(Arc::new(Mutex::new(RendererAdmissionState::default())));
+            let mut meter = budget.ledger_meter(&step, step.step_id, &atom);
+            meter.renderer = Some(RendererMeter {
+                authority: authority.clone(),
+                runtime: runtime.clone(),
+                admission: decision.clone(),
+            });
+            let ticket = meter
+                .admit(call)
+                .await
+                .expect("reserve the real renderer turn");
+            assert!(
+                meter
+                    .turn_dispatch_grant(&ticket, "thread", "input")
+                    .is_err()
+            );
+            meter
+                .before_turn_dispatch(&ticket, "thread", "input", false)
+                .await
+                .expect("keep the exact MayHaveSent before enqueue");
+            let pending = Some(DispatchState::MayHaveSent {
+                attempt: ticket.attempt,
+                thread_id: "thread".into(),
+                input_id: "input".into(),
+            });
+            assert_eq!(
+                authority
+                    .dispatch_state(runtime.as_ref())
+                    .await
+                    .expect("handoff state"),
+                pending
+            );
+            assert!(
+                meter
+                    .turn_dispatch_grant(&ticket, "other-thread", "input")
+                    .is_err()
+            );
+            assert!(
+                meter
+                    .turn_dispatch_grant(&ticket, "thread", "other-input")
+                    .is_err()
+            );
+            let mut wrong_attempt = ticket.clone();
+            wrong_attempt.attempt += 1;
+            assert!(
+                meter
+                    .turn_dispatch_grant(&wrong_attempt, "thread", "input")
+                    .is_err()
+            );
+            let grant = meter
+                .turn_dispatch_grant(&ticket, "thread", "input")
+                .expect("mint only the exact handoff's grant")
+                .expect("renderer handling is guarded");
+            assert!(
+                meter
+                    .turn_dispatch_grant(&ticket, "thread", "input")
+                    .is_err()
+            );
+
+            match boundary {
+                Boundary::Current => (),
+                Boundary::HeadAdvanced => runtime
+                    .control_transaction(move |mut tx| {
+                        let lease = lease.clone();
+                        Box::pin(async move {
+                            advance_journal_head(&mut tx, &lease, &lease.item_id, 2, 3).await
+                        })
+                    })
+                    .await
+                    .expect("advance the journal while the turn is queued"),
+                Boundary::ClaimReplaced => {
+                    let graph = SqliteStore::open(&scratch.0.join("meter.sqlite"), || {
+                        SystemTime::now() + Duration::from_secs(61)
+                    })
+                    .expect("open the same graph with the advanced clock");
+                    let replacement = graph
+                        .claim(
+                            Actor::agent("replacement"),
+                            "replacement".into(),
+                            step.workflow_id.clone(),
+                            Duration::from_secs(60),
+                        )
+                        .await
+                        .expect("reclaim after expiry")
+                        .expect("replacement claim");
+                    assert!(replacement.epoch > lease.epoch);
+                }
+                Boundary::ReservationSettled => meter
+                    .settle(ticket.clone(), Outcome::Unknown)
+                    .await
+                    .expect("settle an already queued usage attempt conservatively"),
+            }
+            let result = grant().await;
+            match boundary {
+                Boundary::Current => result.expect("the live exact attempt may be handled"),
+                Boundary::HeadAdvanced => {
+                    assert!(matches!(result, Err(MeterError::Unaccountable(_))));
+                    assert_eq!(decision.decline(), Some(TurnDecline::Refold));
+                }
+                Boundary::ClaimReplaced => assert!(
+                    matches!(result, Err(MeterError::Store(message)) if message.contains("taken over"))
+                ),
+                Boundary::ReservationSettled => assert!(
+                    matches!(result, Err(MeterError::Store(message)) if message.contains("no live dispatch reservation"))
+                ),
+            }
+            assert!(
+                meter
+                    .turn_dispatch_grant(&ticket, "thread", "input")
+                    .is_err(),
+                "consumption in {boundary:?} never authorizes another request"
+            );
+            if !matches!(boundary, Boundary::ClaimReplaced) {
+                assert_eq!(
+                    authority
+                        .dispatch_state(runtime.as_ref())
+                        .await
+                        .expect("handoff state"),
+                    pending,
+                    "handling in {boundary:?} must leave the possible-send marker unchanged"
+                );
+            }
+        }
     }
 
     /// A plan's prices are held to the table here: none below it, and under

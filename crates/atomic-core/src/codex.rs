@@ -6520,8 +6520,20 @@ where
     let mut thread = match &start {
         #[cfg(all(unix, feature = "cold-retry-spike"))]
         ConversationStart::Retained(Some(anchor)) => {
+            let fork_meter = meter.clone();
+            let checkpoint = anchor.clone();
             hosted
-                .fork_recorded(anchor, config, tools, &write_roots)
+                .fork_recorded(anchor, config, tools, &write_roots, move || {
+                    Box::pin(async move {
+                        fork_meter
+                            .before_recorded_fork(
+                                &checkpoint.thread_id,
+                                &checkpoint.turn_id,
+                                &checkpoint.input_id,
+                            )
+                            .await
+                    })
+                })
                 .await?
         }
         ConversationStart::Fresh => {

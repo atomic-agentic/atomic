@@ -84,3 +84,23 @@ jobs:
           cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/first-fork-reply.log"
           grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/first-fork-reply.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/first-fork-reply.log"
+      - name: Recheck the durable graph and exact admission when Codex handles a request
+        run: |
+          set -euo pipefail
+          test_name=metering::tests::a_hosted_handling_grant_rechecks_the_same_pending_turn_once
+          cargo test -p atomic-agentic --locked --features cold-retry-spike --lib -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/managed-meter.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/managed-meter.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/managed-meter.log"
+      - name: Verify retained transport authorization and ordinary socket compatibility
+        run: |
+          set -euo pipefail
+          for test_name in \
+            a_retained_host_exposes_no_ordinary_socket \
+            a_retained_host_handles_only_the_granted_request \
+            a_connection_cut_mid_turn_is_made_again_and_loses_nothing \
+            a_stock_client_follows_before_the_scripted_turn_finishes; do
+            qualified=codex::app_server::tests::$test_name
+            cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$qualified" 2>&1 | tee "${RUNNER_TEMP}/managed-request.log"
+            grep -Fxq "test $qualified ... ok" "${RUNNER_TEMP}/managed-request.log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/managed-request.log"
+          done

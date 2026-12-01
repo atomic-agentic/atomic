@@ -2,11 +2,11 @@
 
 //! Atoms as threads on Codex's app-server, hosted in atomic's own process.
 //!
-//! Each Codex home a process runs atoms in gets one app-server, started with
-//! Codex's own entry point on a Unix socket in the project's private Codex
-//! records (or, with no project state, in the Codex home), and atomic reaches
-//! it over the socket as every other client does: a stock `codex --remote`
-//! attached to the same socket sees the same threads. The process that holds
+//! An ordinary hosted app-server uses Codex's own entry point on a Unix socket
+//! in the project's private Codex records (or, with no project state, in the
+//! Codex home). A stock `codex --remote` attached to the same socket sees the
+//! same threads. The retained renderer spike starts an embedded connector
+//! without a listener. The process that holds
 //! the project's execution lock also names its server by the project's own
 //! link, [`APP_SERVER_LINK`], where such a client finds it. An attended
 //! thread's command and file-change approvals are left to such a client: the
@@ -36,13 +36,19 @@
 use super::atomic_mcp::{AtomicMcp, Binding};
 use super::*;
 use crate::codex::locked_permissions;
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+use crate::usage::TurnDispatchGrant;
 use codex_app_server::{
     AppServerExit, AppServerHost, AppServerHostHandle, AppServerRuntimeOptions, AppServerTransport,
     PluginStartupTasks, RemoteControlStartupMode, ThreadApproval,
 };
 #[cfg(all(unix, feature = "cold-retry-spike"))]
-use codex_app_server::{HostForkedThread, HostRecordedFork};
+use codex_app_server::{HostForkedThread, HostRecordedFork, HostRecordedForkGrant};
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+use codex_app_server::{ManagedLocalConnector, ManagedLocalOperationGrant, ManagedLocalRequest};
 use codex_app_server_protocol::ThreadStartParams;
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+use codex_app_server_protocol::{ClientRequest, JSONRPCMessage, RequestId};
 #[cfg(all(unix, feature = "cold-retry-spike"))]
 use codex_core_api::StartThreadOptions;
 use codex_core_api::{CodexThread, Op};
@@ -86,6 +92,7 @@ struct TurnStartTraffic {
 tokio::task_local! {
     /// The fixture measures submissions across both the old and new sockets.
     static TURN_START_TRAFFIC: Mutex<TurnStartTraffic>;
+    static FIXTURE_TURN: ();
 }
 
 /// How long the server has to start listening.
@@ -132,12 +139,7 @@ const THREAD_STOPPED: &str = "the Codex thread stopped while the turn ran";
 /// handlers of its own, so atomic keeps its own handling of SIGINT, SIGTERM
 /// and SIGHUP.
 pub(super) struct Hosted {
-    /// The real socket, in Codex's own socket directory.
-    socket: PathBuf,
-    /// Where the socket is advertised by its own name,
-    /// `app-server-<pid>-<n>.sock`: a link to [`Hosted::socket`], or on
-    /// Windows the socket itself.
-    advertised: PathBuf,
+    transport: HostedTransport,
     host: Arc<AtomHost>,
     server: tokio::task::JoinHandle<std::io::Result<AppServerExit>>,
     runtime: Arc<ServerRuntime>,
@@ -146,6 +148,17 @@ pub(super) struct Hosted {
     /// given atomic tools fails, and the server is not tried again while
     /// this one runs.
     atomic_mcp: Result<Arc<AtomicMcp>, String>,
+}
+
+enum HostedTransport {
+    Socket {
+        /// The real socket, in Codex's own socket directory.
+        socket: PathBuf,
+        /// Where this socket is advertised by its own name.
+        advertised: PathBuf,
+    },
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    Managed(ManagedLocalConnector),
 }
 
 /// Which server a turn uses: its Codex home, and the sign-in's own home
@@ -436,6 +449,9 @@ fn is_app_server_greeting(initialized: &Value) -> bool {
 /// cannot be made is said and left: it is how other clients find the
 /// server, and atomic's own never uses it.
 fn publish(dir: &Path, hosted: &Arc<Hosted>) {
+    let Some((socket, _)) = hosted.socket_paths() else {
+        return;
+    };
     let mut advertised = ADVERTISED.lock().expect("advertised servers");
     // `scripts/controls/app-server-link-holder.row` switches this off.
     let Some(named) = advertised.get_or_insert_with(HashMap::new).get_mut(dir) else {
@@ -448,7 +464,7 @@ fn publish(dir: &Path, hosted: &Arc<Hosted>) {
     if running {
         return;
     }
-    match link_as(dir, &hosted.socket) {
+    match link_as(dir, socket) {
         Ok(()) => *named = Some(Arc::downgrade(hosted)),
         Err(e) => crate::log_line!(
             "atomic: warning: cannot name the app-server {} in {}: {e}; other clients find it only \
@@ -1066,6 +1082,35 @@ fn tool_call(item: &ResponseItem) -> Option<(String, bool)> {
     }
 }
 
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+type ManagedRequests = Arc<Mutex<HashMap<(u64, i64), (ClientRequest, ManagedPermit)>>>;
+
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+enum ManagedPermit {
+    ThreadLifecycle,
+    Turn(TurnDispatchGrant),
+    #[cfg(test)]
+    FixtureInput,
+}
+
+// An unhandled request loses its permit when its caller times out, is cancelled,
+// or learns that the connection has closed.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+struct PendingManagedRequest {
+    request: (u64, i64),
+    requests: ManagedRequests,
+}
+
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+impl Drop for PendingManagedRequest {
+    fn drop(&mut self) {
+        self.requests
+            .lock()
+            .expect("managed Codex requests")
+            .remove(&self.request);
+    }
+}
+
 /// atomic as the app-server's host.
 pub(super) struct AtomHost {
     /// The server's own configuration.
@@ -1092,13 +1137,97 @@ pub(super) struct AtomHost {
     sessions: Sessions,
     #[cfg(all(unix, feature = "cold-retry-spike"))]
     recorded_fork: Option<Mutex<Option<HostRecordedFork>>>,
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    managed_requests: ManagedRequests,
     /// The threads a test lets be forked, which atomic otherwise refuses
     /// (see `thread_reload_refused`).
     #[cfg(test)]
     forkable: Mutex<std::collections::HashSet<ThreadId>>,
 }
 
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+impl AtomHost {
+    fn take_managed_request(
+        &self,
+        request: &ManagedLocalRequest<'_>,
+    ) -> Result<ManagedPermit, String> {
+        let RequestId::Integer(id) = request.request.id() else {
+            return Err("the retained Codex request has no Atomic request ID".into());
+        };
+        let pending = self
+            .managed_requests
+            .lock()
+            .expect("managed Codex requests")
+            .remove(&(request.connection_id, *id));
+        let Some((expected, permit)) = pending else {
+            return Err("the retained Codex request has no Atomic grant".into());
+        };
+        if &expected != request.request {
+            return Err("the retained Codex request differs from its Atomic grant".into());
+        }
+        Ok(permit)
+    }
+}
+
 impl AppServerHost for AtomHost {
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    fn prepare_managed_local_turn_start<'a>(
+        &'a self,
+        request: ManagedLocalRequest<'a>,
+    ) -> futures_util::future::BoxFuture<'a, Result<ManagedLocalOperationGrant, String>> {
+        Box::pin(async move {
+            if !matches!(request.request, ClientRequest::TurnStart { .. }) {
+                return Err("the retained Codex turn grant requires turn/start".into());
+            }
+            let grant: ManagedLocalOperationGrant = match self.take_managed_request(&request)? {
+                ManagedPermit::Turn(check) => Box::new(|| {
+                    Box::pin(async move { check().await.map_err(|error| error.to_string()) })
+                }),
+                #[cfg(test)]
+                ManagedPermit::FixtureInput => Box::new(|| Box::pin(async { Ok(()) })),
+                _ => return Err("the retained Codex turn has no dispatch grant".into()),
+            };
+            Ok(grant)
+        })
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    fn authorize_managed_local_request<'a>(
+        &'a self,
+        request: ManagedLocalRequest<'a>,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let permit = self.take_managed_request(&request)?;
+            match (request.request, permit) {
+                (
+                    ClientRequest::ThreadStart { .. } | ClientRequest::ThreadSetName { .. },
+                    ManagedPermit::ThreadLifecycle,
+                ) => Ok(()),
+                (ClientRequest::ThreadResume { params, .. }, ManagedPermit::ThreadLifecycle) => {
+                    let thread = ThreadId::from_string(&params.thread_id).map_err(
+                        |_| "the retained Codex follow request has an invalid thread ID",
+                    )?;
+                    if self
+                        .started
+                        .lock()
+                        .expect("started Codex threads")
+                        .get(&thread)
+                        .and_then(Weak::upgrade)
+                        .is_none()
+                    {
+                        return Err(
+                            "the retained Codex follow request needs a live Atomic thread".into(),
+                        );
+                    }
+                    Ok(())
+                }
+                #[cfg(test)]
+                (ClientRequest::TurnSteer { .. }, ManagedPermit::FixtureInput) => Ok(()),
+                _ => Err("the retained Codex method is outside its Atomic grant".into()),
+            }
+        })
+    }
+
     fn config(&self) -> Option<Config> {
         Some(self.config.clone())
     }
@@ -1352,6 +1481,35 @@ impl Hosted {
             .cloned()
     }
 
+    fn socket_paths(&self) -> Option<(&Path, &Path)> {
+        match &self.transport {
+            HostedTransport::Socket { socket, advertised } => Some((socket, advertised)),
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            HostedTransport::Managed(_) => None,
+        }
+    }
+
+    #[cfg(any(test, feature = "fake-model"))]
+    fn socket(&self) -> &Path {
+        self.socket_paths().expect("ordinary app-server socket").0
+    }
+
+    #[cfg(test)]
+    fn advertised_socket(&self) -> &Path {
+        self.socket_paths().expect("ordinary app-server socket").1
+    }
+
+    async fn connect(&self, answers: Answers) -> anyhow::Result<Client> {
+        match &self.transport {
+            HostedTransport::Socket { socket, .. } => Client::connect(socket, answers).await,
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            HostedTransport::Managed(connector) => {
+                Client::connect_managed(connector, Arc::clone(&self.host.managed_requests), answers)
+                    .await
+            }
+        }
+    }
+
     /// Read a recorded turn without following or loading the target thread.
     pub(super) async fn observe_turn(
         &self,
@@ -1363,7 +1521,7 @@ impl Hosted {
             bail!("missing recorded Codex client input id");
         }
         tokio::time::timeout(RESYNC_PATIENCE, async {
-            let client = Client::connect(&self.socket, Answers::Refuse).await?;
+            let client = self.connect(Answers::Refuse).await?;
             let read = client
                 .request(
                     "thread/read",
@@ -1468,6 +1626,9 @@ impl Hosted {
     /// Remove the project links that name this server, its own link and
     /// its socket.
     fn forget_files(&self) {
+        let Some((socket, _own_link)) = self.socket_paths() else {
+            return;
+        };
         {
             let mut advertised = ADVERTISED.lock().expect("advertised servers");
             for (dir, named) in advertised.iter_mut().flatten() {
@@ -1476,22 +1637,16 @@ impl Hosted {
                     .is_some_and(|named| std::ptr::eq(named.as_ptr(), self))
                 {
                     *named = None;
-                    remove_link_to(&dir.join(APP_SERVER_LINK), &self.socket);
+                    remove_link_to(&dir.join(APP_SERVER_LINK), socket);
                 }
             }
         }
         #[cfg(unix)]
-        remove_link_to(&self.advertised, &self.socket);
-        remove_socket(&self.socket);
+        remove_link_to(_own_link, socket);
+        remove_socket(socket);
     }
 
-    async fn start(
-        plan: &ServerPlan<'_>,
-        hosting: Hosting,
-        n: u64,
-        runtime: Arc<ServerRuntime>,
-    ) -> anyhow::Result<Self> {
-        let home = plan.records.unwrap_or(plan.codex_home);
+    async fn prepare_socket(plan: &ServerPlan<'_>, n: u64) -> anyhow::Result<PathBuf> {
         // The socket's link sits in the project's state directory, which no
         // denial walks: the real socket it points at is in the directory
         // Codex's sandbox masks, and a denial of anything in there leaves
@@ -1518,6 +1673,21 @@ impl Hosted {
             Err(e) => return Err(stale_socket_unseen(e, &socket)),
         }
         forget_dead_servers(socket_dir).await;
+        Ok(socket)
+    }
+
+    async fn start(
+        plan: &ServerPlan<'_>,
+        hosting: Hosting,
+        n: u64,
+        runtime: Arc<ServerRuntime>,
+    ) -> anyhow::Result<Self> {
+        let home = plan.records.unwrap_or(plan.codex_home);
+        let socket = match hosting {
+            Hosting::Memory => Some(Self::prepare_socket(plan, n).await?),
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            Hosting::Retained => None,
+        };
         // The server's own configuration, built for no thread: a thread
         // started without atomic's key, by another client, gets nothing of
         // an atom's settings.
@@ -1579,6 +1749,8 @@ impl Hosted {
             sessions,
             #[cfg(all(unix, feature = "cold-retry-spike"))]
             recorded_fork: (hosting == Hosting::Retained).then(|| Mutex::new(None)),
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            managed_requests: Arc::default(),
             #[cfg(test)]
             forkable: Mutex::new(std::collections::HashSet::new()),
         });
@@ -1593,6 +1765,42 @@ impl Hosted {
             )),
             ..AppServerRuntimeOptions::default()
         };
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        if hosting == Hosting::Retained {
+            let (ready, connector) = oneshot::channel();
+            let mut server = tokio::spawn(codex_app_server::run_main_with_managed_local_transport(
+                plan.paths.0.clone(),
+                server_overrides(&host.config),
+                codex_config::LoaderOverrides::default(),
+                /*strict_config*/ false,
+                /*default_analytics_enabled*/ false,
+                SessionSource::Cli,
+                options,
+                ready,
+            ));
+            let connector = tokio::select! {
+                ready = tokio::time::timeout(START_PATIENCE, connector) => match ready {
+                    Ok(Ok(connector)) => connector,
+                    Ok(Err(_)) => {
+                        let exit = (&mut server).await;
+                        bail!("retained Codex app-server stopped before it registered: {exit:?}");
+                    }
+                    Err(_) => {
+                        server.abort();
+                        bail!("retained Codex app-server did not register within {START_PATIENCE:?}");
+                    }
+                },
+                exit = &mut server => bail!("retained Codex app-server stopped before it registered: {exit:?}"),
+            };
+            return Ok(Self {
+                transport: HostedTransport::Managed(connector),
+                host,
+                server,
+                runtime,
+                atomic_mcp,
+            });
+        }
+        let socket = socket.expect("ordinary app-server socket");
         let transport = AppServerTransport::UnixSocket {
             socket_path: AbsolutePathBuf::from_absolute_path(&socket)
                 .context("resolve the app-server socket")?,
@@ -1638,7 +1846,7 @@ impl Hosted {
         let advertised = socket.clone();
         #[cfg(unix)]
         let socket = match std::fs::read_link(&socket) {
-            Ok(real) => socket_dir.join(real),
+            Ok(real) => socket.with_file_name(real),
             // Not a link: the socket itself.
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => socket,
             Err(e) => {
@@ -1650,8 +1858,7 @@ impl Hosted {
             }
         };
         Ok(Self {
-            socket,
-            advertised,
+            transport: HostedTransport::Socket { socket, advertised },
             host,
             server,
             runtime,
@@ -1725,9 +1932,9 @@ impl Hosted {
         } else {
             Answers::Refuse
         };
-        let client = Client::connect(&self.socket, answers).await?;
+        let client = self.connect(answers).await?;
         let started = client
-            .request(
+            .request_thread_lifecycle(
                 "thread/start",
                 json!({ "config": { THREAD_KEY: key }, "ephemeral": false }),
             )
@@ -1814,8 +2021,8 @@ impl Hosted {
         })
     }
 
-    /// Fork through one retained completed input using the server's in-process
-    /// handle. Socket clients never receive a reload exception.
+    /// Fork through one retained completed input on the server's private handle.
+    /// The grant checks the graph again when Codex reaches the prepared fork.
     #[cfg(all(unix, feature = "cold-retry-spike"))]
     pub(super) async fn fork_recorded(
         self: &Arc<Self>,
@@ -1823,6 +2030,7 @@ impl Hosted {
         config: Config,
         tools: Option<Binding>,
         roots: &[PathBuf],
+        authorize: impl FnOnce() -> crate::usage::MeterFuture<'static, ()> + Send + 'static,
     ) -> anyhow::Result<HostedThread> {
         let observation = self
             .observe_turn(&anchor.thread_id, &anchor.input_id)
@@ -1852,12 +2060,26 @@ impl Hosted {
         .await
         .context("the private recorded-fork handle did not become ready")?;
         let expected = config.clone();
+        let destination = expected.cwd.to_path_buf();
+        let boundary = anchor.turn_id.clone();
+        let grant: HostRecordedForkGrant = Box::new(move |target| {
+            Box::pin(async move {
+                if target.source != source
+                    || target.completed_turn_id != boundary
+                    || target.destination != destination
+                {
+                    return Err("Codex prepared a different source, checkpoint or worktree".into());
+                }
+                authorize().await.map_err(|error| error.to_string())
+            })
+        });
         let fork = tokio::time::timeout(
             REQUEST_PATIENCE,
-            fork.fork_through_completed_turn(
+            fork.fork_through_completed_turn_authorized(
                 source,
                 anchor.turn_id.clone(),
                 StartThreadOptions::new(config),
+                grant,
             ),
         )
         .await
@@ -1880,7 +2102,7 @@ impl Hosted {
             "the retained fork did not preserve the host's runtime policy"
         );
         let answers = Answers::Refuse;
-        let client = Client::connect(&self.socket, answers).await?;
+        let client = self.connect(answers).await?;
         let mut thread = self.bind_thread(id.to_string(), client, answers, tools, false, roots)?;
         thread._fork = Some(fork);
         // Capture the inherited prefix before any new input can be sent. A lost
@@ -2469,6 +2691,11 @@ impl HostedThread {
     /// Start a turn; returns its id.
     #[cfg(test)]
     pub(super) async fn start_turn(&self, spec: &TurnSpec) -> anyhow::Result<String> {
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        return FIXTURE_TURN
+            .scope((), self.start_turn_metered(spec, &Metering::none(), None))
+            .await;
+        #[cfg(not(all(unix, feature = "cold-retry-spike")))]
         self.start_turn_metered(spec, &Metering::none(), None).await
     }
 
@@ -2494,10 +2721,22 @@ impl HostedThread {
         // `scripts/controls/hosted-renderer-turn-handoff.row` switches off this authorization.
         let handoff = meter.before_turn_dispatch(ticket, &self.id, &input_id, false);
         handoff.await?;
+        let managed = client.is_managed();
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        let mut started = if managed {
+            let permit = retained_turn_permit(meter, ticket, &self.id, &input_id)?;
+            client
+                .request_managed("turn/start", params.clone(), permit)
+                .await
+        } else {
+            client.request("turn/start", params.clone()).await
+        };
+        #[cfg(not(all(unix, feature = "cold-retry-spike")))]
         let mut started = client.request("turn/start", params.clone()).await;
-        // Never sent, on a connection that had closed: sent, once, on a new
-        // one.
-        if let Err(e) = &started
+        // A socket that had already closed can be replaced and sent on once.
+        // A retained grant belongs to one exact connection and request.
+        if !managed
+            && let Err(e) = &started
             && gone(e) == Some(false)
         {
             // `scripts/controls/hosted-turn-sent-anew.row` switches this off.
@@ -2533,11 +2772,11 @@ impl HostedThread {
     /// changes nothing when sent twice comes here: `turn/start` never does.
     async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let mut client = self.client.lock().await;
-        match client.request(method, params.clone()).await {
+        match client.request_thread_method(method, params.clone()).await {
             // `scripts/controls/hosted-request-resent.row` switches this off.
             Err(lost) if gone(&lost).is_some() => {
                 self.reconnect(&mut client).await?;
-                client.request(method, params).await
+                client.request_thread_method(method, params).await
             }
             answered => answered,
         }
@@ -2548,14 +2787,27 @@ impl HostedThread {
     /// a running thread), so that the server keeps it loaded and sends it
     /// what it sends the thread's clients.
     async fn reconnect(&self, client: &mut Client) -> anyhow::Result<()> {
-        let fresh = Client::connect(&self.hosted.socket, self.answers)
+        let fresh = self
+            .hosted
+            .connect(self.answers)
             .await
             .context("connect to the app-server again")?;
-        // `scripts/controls/hosted-thread-followed-again.row` switches this off.
-        fresh
-            .request("thread/resume", json!({ "threadId": self.id }))
-            .await
-            .context("follow the Codex thread again")?;
+        if !fresh.is_managed() {
+            // `scripts/controls/hosted-thread-followed-again.row` switches this off.
+            fresh
+                .request("thread/resume", json!({ "threadId": self.id }))
+                .await
+                .context("follow the Codex thread again")?;
+        }
+        // The private fork handle keeps its thread loaded. Its replacement
+        // connection observes the existing thread without waking it.
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        if fresh.is_managed() && self._fork.is_none() {
+            fresh
+                .request_thread_lifecycle("thread/resume", json!({ "threadId": self.id }))
+                .await
+                .context("follow the retained source thread again")?;
+        }
         *client = fresh;
         self.reconnects.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -2734,17 +2986,116 @@ const LEFT_FOR_PEOPLE: &[&str] = &[
 ];
 type Replies = Arc<Mutex<Option<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>>;
 
-/// atomic's connection to a hosted server: JSON-RPC over WebSocket over the
-/// Unix socket, as `codex --remote unix://…` speaks it. A task reads every
+enum ClientSink {
+    Socket(Arc<tokio::sync::Mutex<SplitSink<Socket, Message>>>),
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    Managed(mpsc::Sender<ManagedWrite>),
+}
+
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+enum ManagedWrite {
+    Send(JSONRPCMessage, oneshot::Sender<std::io::Result<()>>),
+    #[cfg(test)]
+    Close,
+}
+
+impl ClientSink {
+    async fn send(&self, message: &Value) -> anyhow::Result<()> {
+        match self {
+            Self::Socket(sink) => {
+                sink.lock()
+                    .await
+                    .send(Message::Text(message.to_string().into()))
+                    .await?;
+            }
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            Self::Managed(writes) => {
+                let message = serde_json::from_value(message.clone())?;
+                let (receipt, sent) = oneshot::channel();
+                writes
+                    .send(ManagedWrite::Send(message, receipt))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!("the managed Codex app-server connection closed")
+                    })?;
+                sent.await??;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Route a received JSON-RPC message to its pending request, or return an
+/// approval refusal to send back. Notifications never own Atomic's state.
+fn client_reply(message: Value, replies: &Replies, answers: Answers) -> Option<Value> {
+    match (message.get("id"), message.get("method")) {
+        (Some(id), None) => {
+            let id = id.as_i64()?;
+            let reply = match message.get("error") {
+                Some(error) => Err(error.to_string()),
+                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            let waiting = replies
+                .lock()
+                .expect("app-server replies")
+                .as_mut()
+                .and_then(|r| r.remove(&id));
+            if let Some(waiting) = waiting {
+                let _ = waiting.send(reply);
+            }
+            None
+        }
+        (Some(id), Some(method)) => {
+            if answers == Answers::LeaveApprovals
+                && method
+                    .as_str()
+                    .is_some_and(|m| LEFT_FOR_PEOPLE.contains(&m))
+            {
+                return None;
+            }
+            Some(json!({
+                "id": id,
+                "error": {
+                    "code": -32000,
+                    "message": "atomic answers no request from the app-server"
+                }
+            }))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+fn retained_turn_permit(
+    meter: &Metering,
+    ticket: Option<&Ticket>,
+    thread_id: &str,
+    input_id: &str,
+) -> anyhow::Result<ManagedPermit> {
+    #[cfg(test)]
+    if FIXTURE_TURN.try_with(|_| ()).is_ok() {
+        return Ok(ManagedPermit::FixtureInput);
+    }
+    let grant = meter
+        .turn_dispatch_grant(ticket, thread_id, input_id)?
+        .context("the retained Codex turn has no admitted graph grant")?;
+    Ok(ManagedPermit::Turn(grant))
+}
+
+/// Atomic's JSON-RPC connection to Codex. Ordinary servers use the same
+/// WebSocket transport as `codex --remote unix://…`. Retained servers use
+/// the process-local embedding connector. A task reads every
 /// frame, so the server never waits on atomic to take its notifications;
 /// it passes each reply to its request and drops the notifications, and
 /// answers every request the server makes of atomic with a refusal, but for
 /// an attended thread's approvals (see [`Answers`]).
 struct Client {
-    sink: Arc<tokio::sync::Mutex<SplitSink<Socket, Message>>>,
+    sink: ClientSink,
     replies: Replies,
     next: AtomicI64,
     reader: tokio::task::JoinHandle<()>,
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    managed: Option<(u64, ManagedRequests)>,
     /// Close the connection once the next request's answer has come,
     /// before it is read, as a connection the server drops loses it.
     #[cfg(test)]
@@ -2795,63 +3146,83 @@ impl Client {
                     let Ok(message) = serde_json::from_str::<Value>(&text) else {
                         continue;
                     };
-                    match (message.get("id"), message.get("method")) {
-                        (Some(id), None) => {
-                            let Some(id) = id.as_i64() else { continue };
-                            let reply = match message.get("error") {
-                                Some(error) => Err(error.to_string()),
-                                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-                            };
-                            let waiting = replies
-                                .lock()
-                                .expect("app-server replies")
-                                .as_mut()
-                                .and_then(|r| r.remove(&id));
-                            if let Some(waiting) = waiting {
-                                let _ = waiting.send(reply);
-                            }
-                        }
-                        (Some(id), Some(method)) => {
-                            // An unattended thread asks for no approval
-                            // (see `approval_policy`), so one sent on its
-                            // connection is refused like any request.
-                            if answers == Answers::LeaveApprovals
-                                && method
-                                    .as_str()
-                                    .is_some_and(|m| LEFT_FOR_PEOPLE.contains(&m))
-                            {
-                                continue;
-                            }
-                            let refusal = json!({
-                                "id": id,
-                                "error": {
-                                    "code": -32000,
-                                    "message": "atomic answers no request from the app-server"
-                                }
-                            });
-                            let _ = sink
-                                .lock()
-                                .await
-                                .send(Message::Text(refusal.to_string().into()))
-                                .await;
-                        }
-                        // A notification: nothing atomic keeps depends on it.
-                        _ => {}
+                    if let Some(refusal) = client_reply(message, &replies, answers) {
+                        let _ = sink
+                            .lock()
+                            .await
+                            .send(Message::Text(refusal.to_string().into()))
+                            .await;
                     }
                 }
                 // Closed: every request still waiting fails.
                 replies.lock().expect("app-server replies").take();
             }
         });
-        let client = Self {
+        Self::new(ClientSink::Socket(sink), replies, reader)
+            .initialize(&socket.display().to_string())
+            .await
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    async fn connect_managed(
+        connector: &ManagedLocalConnector,
+        requests: ManagedRequests,
+        answers: Answers,
+    ) -> anyhow::Result<Self> {
+        let mut connection = connector
+            .connect()
+            .await
+            .context("register retained Codex client")?;
+        let connection_id = connection.connection_id();
+        let (sink, mut writes) = mpsc::channel(8);
+        let replies: Replies = Arc::new(Mutex::new(Some(HashMap::new())));
+        let reader = tokio::spawn({
+            let replies = Arc::clone(&replies);
+            async move {
+                loop {
+                    tokio::select! {
+                        outgoing = connection.receive() => {
+                            let Some(outgoing) = outgoing else { break };
+                            let Ok(message) = serde_json::to_value(outgoing) else { continue };
+                            if let Some(refusal) = client_reply(message, &replies, answers)
+                                && let Ok(refusal) = serde_json::from_value(refusal)
+                            {
+                                let _ = connection.send(refusal);
+                            }
+                        }
+                        write = writes.recv() => match write {
+                            Some(ManagedWrite::Send(message, sent)) => {
+                                let _ = sent.send(connection.send(message));
+                            }
+                            #[cfg(test)]
+                            Some(ManagedWrite::Close) => break,
+                            None => break,
+                        }
+                    }
+                }
+                replies.lock().expect("app-server replies").take();
+            }
+        });
+        let mut client = Self::new(ClientSink::Managed(sink), replies, reader);
+        client.managed = Some((connection_id, requests));
+        client.initialize("the managed local transport").await
+    }
+
+    fn new(sink: ClientSink, replies: Replies, reader: tokio::task::JoinHandle<()>) -> Self {
+        Self {
             sink,
             replies,
             next: AtomicI64::new(1),
             reader,
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            managed: None,
             #[cfg(test)]
             cut_after_send: std::sync::atomic::AtomicBool::new(false),
-        };
-        let initialized = client
+        }
+    }
+
+    async fn initialize(self, target: &str) -> anyhow::Result<Self> {
+        let initialized = self
             .request(
                 "initialize",
                 json!({
@@ -2864,13 +3235,10 @@ impl Client {
         // What Codex's app-server answers: its user agent and home. Anything
         // else that answers there is no app-server.
         if !is_app_server_greeting(&initialized) {
-            bail!(
-                "what answers at {} is not Codex's app-server",
-                socket.display()
-            );
+            bail!("what answers at {target} is not Codex's app-server");
         }
-        client.notify("initialized").await?;
-        Ok(client)
+        self.notify("initialized").await?;
+        Ok(self)
     }
 
     /// Whether the connection has closed: its reader has seen it end.
@@ -2883,7 +3251,15 @@ impl Client {
     /// until its reader has seen it close.
     #[cfg(test)]
     async fn cut(&self) {
-        let _ = self.sink.lock().await.close().await;
+        match &self.sink {
+            ClientSink::Socket(sink) => {
+                let _ = sink.lock().await.close().await;
+            }
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            ClientSink::Managed(sink) => {
+                let _ = sink.send(ManagedWrite::Close).await;
+            }
+        }
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while !self.closed() && std::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2893,16 +3269,90 @@ impl Client {
     async fn notify(&self, method: &str) -> anyhow::Result<()> {
         let message = json!({ "method": method });
         self.sink
-            .lock()
-            .await
-            .send(Message::Text(message.to_string().into()))
+            .send(&message)
             .await
             .with_context(|| format!("send {method} to the app-server"))
     }
 
-    /// Send one request and wait for its reply.
+    fn is_managed(&self) -> bool {
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        return self.managed.is_some();
+        #[cfg(not(all(unix, feature = "cold-retry-spike")))]
+        false
+    }
+
+    async fn request_thread_method(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        if method == "thread/name/set" && self.is_managed() {
+            return self.request_thread_lifecycle(method, params).await;
+        }
+        self.request(method, params).await
+    }
+
+    async fn request_thread_lifecycle(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        if self.is_managed() {
+            return self
+                .request_managed(method, params, ManagedPermit::ThreadLifecycle)
+                .await;
+        }
+        self.request(method, params).await
+    }
+
     async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.request_using(
+            method,
+            params,
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    async fn request_managed(
+        &self,
+        method: &str,
+        params: Value,
+        permit: ManagedPermit,
+    ) -> anyhow::Result<Value> {
+        self.request_using(method, params, Some(permit)).await
+    }
+
+    #[cfg(all(test, unix, feature = "cold-retry-spike"))]
+    async fn request_fixture_input(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        self.request_managed(method, params, ManagedPermit::FixtureInput)
+            .await
+    }
+
+    /// Send one request and wait for its reply.
+    async fn request_using(
+        &self,
+        method: &str,
+        params: Value,
+        #[cfg(all(unix, feature = "cold-retry-spike"))] permit: Option<ManagedPermit>,
+    ) -> anyhow::Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let message = json!({ "id": id, "method": method, "params": params });
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        let _pending = if let Some(permit) = permit {
+            let (connection, requests) = self
+                .managed
+                .as_ref()
+                .context("no managed Codex connection")?;
+            let expected = serde_json::from_value::<ClientRequest>(message.clone())?;
+            let key = (*connection, id);
+            requests
+                .lock()
+                .expect("managed Codex requests")
+                .insert(key, (expected, permit));
+            Some(PendingManagedRequest {
+                request: key,
+                requests: Arc::clone(requests),
+            })
+        } else {
+            None
+        };
         let (tx, rx) = oneshot::channel();
         match self.replies.lock().expect("app-server replies").as_mut() {
             Some(replies) => replies.insert(id, tx),
@@ -2913,13 +3363,7 @@ impl Client {
                 }));
             }
         };
-        let message = json!({ "id": id, "method": method, "params": params });
-        let sent = self
-            .sink
-            .lock()
-            .await
-            .send(Message::Text(message.to_string().into()))
-            .await;
+        let sent = self.sink.send(&message).await;
         if let Err(e) = sent {
             if let Some(replies) = self.replies.lock().expect("app-server replies").as_mut() {
                 replies.remove(&id);
@@ -2980,8 +3424,14 @@ impl Drop for Client {
     fn drop(&mut self) {
         self.reader.abort();
         // Closing the socket unsubscribes atomic from its threads.
-        if let Ok(mut sink) = self.sink.try_lock() {
-            let _ = sink.close().now_or_never();
+        match &self.sink {
+            ClientSink::Socket(sink) => {
+                if let Ok(mut sink) = sink.try_lock() {
+                    let _ = sink.close().now_or_never();
+                }
+            }
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            ClientSink::Managed(_) => {}
         }
     }
 }
@@ -3036,7 +3486,7 @@ pub async fn person_shell_command(
         use_profile: false,
     };
     let mut thread = hosted.start_thread(config, None, None, false, &[]).await?;
-    let client = Client::connect(&hosted.socket, Answers::Refuse).await?;
+    let client = Client::connect(hosted.socket(), Answers::Refuse).await?;
     client
         .request(
             "thread/shellCommand",
@@ -3298,7 +3748,7 @@ mod tests {
             let home = scratch("unknown-key");
             let model = FakeModel::start(Vec::new()).await.expect("fake model");
             let hosted = hosted(&home, &model).await;
-            let client = Client::connect(&hosted.socket, Answers::Refuse)
+            let client = Client::connect(hosted.socket(), Answers::Refuse)
                 .await
                 .expect("a client");
             let refused = client
@@ -3356,7 +3806,7 @@ mod tests {
             .expect("one turn");
             assert_eq!(answer, "pong");
             let hosted = hosted(&home, &model).await;
-            let client = Client::connect(&hosted.socket, Answers::Refuse)
+            let client = Client::connect(hosted.socket(), Answers::Refuse)
                 .await
                 .expect("a client");
             let read = client
@@ -3694,7 +4144,7 @@ mod tests {
                 );
             }
             let hosted = hosted(&home, &model).await;
-            let client = Client::connect(&hosted.socket, Answers::Refuse)
+            let client = Client::connect(hosted.socket(), Answers::Refuse)
                 .await
                 .expect("a client");
             let upload = client
@@ -3919,7 +4369,7 @@ mod tests {
                 .start_thread(config, Some(binding), None, false, &[])
                 .await
                 .expect("a thread");
-            let client = Client::connect(&hosted.socket, Answers::Refuse)
+            let client = Client::connect(hosted.socket(), Answers::Refuse)
                 .await
                 .expect("a client");
             let call = |server: &'static str| {
@@ -3979,10 +4429,10 @@ mod tests {
             let project_link = home.join(APP_SERVER_LINK);
             assert_eq!(
                 std::fs::read_link(&project_link).expect("the project's link"),
-                server.socket
+                server.socket()
             );
-            assert!(std::fs::symlink_metadata(&server.advertised).is_ok());
-            let client = Client::connect(&server.socket, Answers::Refuse)
+            assert!(std::fs::symlink_metadata(server.advertised_socket()).is_ok());
+            let client = Client::connect(server.socket(), Answers::Refuse)
                 .await
                 .expect("a client");
             client
@@ -4003,9 +4453,13 @@ mod tests {
                 asked.is_err(),
                 "the connection outlived the server: {asked:?}"
             );
-            let connected = codex_uds::UnixStream::connect(&server.socket).await;
+            let connected = codex_uds::UnixStream::connect(server.socket()).await;
             assert!(connected.is_err(), "something answers at the socket");
-            for gone in [&server.socket, &server.advertised, &project_link] {
+            for gone in [
+                server.socket(),
+                server.advertised_socket(),
+                project_link.as_path(),
+            ] {
                 assert!(
                     matches!(
                         std::fs::symlink_metadata(gone),
@@ -4097,20 +4551,164 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "cold-retry-spike"))]
+    async fn retained_host_fixture(
+        home: &Path,
+        endpoint: &ModelEndpoint,
+        paths: &CodexPaths,
+    ) -> (Arc<Hosted>, PathBuf) {
+        let state_dir = home.join("state");
+        let private = home.join("private");
+        std::fs::create_dir(&state_dir).expect("socket directory");
+        std::fs::create_dir(&private).expect("private directory");
+        let guard = StateGuard::Deny(PrivateState {
+            state_dir: state_dir.clone(),
+            private,
+            also: Vec::new(),
+        });
+        let records = retained_renderer_records(&guard, endpoint).expect("retained records");
+        let server = Hosted::for_hosting(
+            ServerPlan {
+                paths,
+                codex_home: &records,
+                records: Some(&records),
+                endpoint,
+                instructions: Arc::new(NoHostInstructions),
+                socket_dir: &state_dir,
+                guard: &guard,
+                project: None,
+                denied: &[],
+                windows_sockets_in: &records,
+            },
+            Hosting::Retained,
+        )
+        .await
+        .expect("private retained app-server");
+        (server, records)
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    fn a_retained_host_exposes_no_ordinary_socket() {
+        crate::testing::on_codex_runtime_with(|| async {
+            let temp = tempfile::tempdir().expect("isolated fixture directory");
+            let home = temp.path().canonicalize().expect("fixture home");
+            let model = FakeModel::start(Vec::new()).await.expect("fixture model");
+            let endpoint = endpoint_of(&model);
+            let paths = CodexPaths::without_helpers();
+            let (server, _) = retained_host_fixture(&home, &endpoint, &paths).await;
+            assert!(server.running(), "the retained Codex host is running");
+            let client = server
+                .connect(Answers::Refuse)
+                .await
+                .expect("open the embedded retained connection");
+            let listed = client
+                .request("thread/loaded/list", json!({}))
+                .await
+                .expect("the retained Codex server handles normal RPCs");
+            assert_eq!(listed["data"], json!([]));
+            let entries: Vec<_> = std::fs::read_dir(home.join("state"))
+                .expect("read the retained socket directory")
+                .map(|entry| entry.expect("read socket directory entry").file_name())
+                .filter(|name| {
+                    name.to_string_lossy().starts_with(SOCKET_PREFIX) || name == APP_SERVER_LINK
+                })
+                .collect();
+            drop(client);
+            assert!(server.stop(STOP_PATIENCE).await);
+            assert!(
+                entries.is_empty(),
+                "ordinary Codex sockets were visible while the retained host ran: {entries:?}"
+            );
+        });
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    fn a_retained_host_handles_only_the_granted_request() {
+        crate::testing::on_codex_runtime_with(|| async {
+            let temp = tempfile::tempdir().expect("isolated fixture directory");
+            let home = temp.path().canonicalize().expect("fixture home");
+            let model = FakeModel::start(vec![Reply::Text("authorized".into())])
+                .await
+                .expect("fixture model");
+            let endpoint = endpoint_of(&model);
+            let paths = CodexPaths::without_helpers();
+            let (server, records) = retained_host_fixture(&home, &endpoint, &paths).await;
+            let mut config = new_config(&endpoint, &records, &home, paths.0)
+                .await
+                .expect("thread configuration");
+            kept_for_clients(&mut config);
+            let mut thread = server
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("source thread");
+            let previous = server
+                .connect(Answers::Refuse)
+                .await
+                .expect("previous client");
+            let current = server
+                .connect(Answers::Refuse)
+                .await
+                .expect("current client");
+            let params = json!({
+                "threadId": thread.id,
+                "input": [{ "type": "text", "text": "the reserved input" }],
+                "clientUserMessageId": "the-reserved-input",
+            });
+            let same_call = current.next.load(Ordering::Relaxed);
+            assert_eq!(same_call, previous.next.load(Ordering::Relaxed));
+            let refused = previous
+                .request_managed(
+                    "turn/start",
+                    params.clone(),
+                    ManagedPermit::Turn(Box::new(|| {
+                        Box::pin(async {
+                            Err(crate::usage::MeterError::Store("stale graph claim".into()))
+                        })
+                    })),
+                )
+                .await
+                .expect_err("stale claim is refused at handling");
+            assert!(format!("{refused:#}").contains("stale graph claim"));
+            let refused = previous
+                .request("turn/start", params.clone())
+                .await
+                .expect_err("an ordinary managed request has no grant");
+            assert!(format!("{refused:#}").contains("has no Atomic grant"));
+            assert_eq!(model.calls(), 0);
+            let started = current
+                .request_managed(
+                    "turn/start",
+                    params.clone(),
+                    ManagedPermit::Turn(Box::new(|| Box::pin(async { Ok(()) }))),
+                )
+                .await
+                .expect("current claim is accepted");
+            assert_eq!(answer(&mut thread).await, "authorized");
+            assert_eq!(model.calls(), 1);
+            let refused = current
+                .request("turn/start", params)
+                .await
+                .expect_err("the grant has already been consumed");
+            assert!(format!("{refused:#}").contains("has no Atomic grant"));
+            let observed = server
+                .observe_turn(&thread.id, "the-reserved-input")
+                .await
+                .expect("read the retained turn")
+                .expect("find its one exact input");
+            assert_eq!(started["turn"]["id"], observed.turn_id);
+            assert_eq!(observed.status, HostedTurnStatus::Completed);
+            assert_eq!(model.calls(), 1);
+            thread.stop(STOP_PATIENCE).await.expect("stop thread");
+        });
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
     #[test]
     fn a_retained_fork_recovers_its_first_turn_after_the_start_reply_is_lost() {
         crate::testing::on_codex_runtime_with(|| async {
             let temp = tempfile::tempdir().expect("isolated fixture directory");
             let home = temp.path().canonicalize().expect("fixture home");
-            let state_dir = home.join("state");
-            let private = home.join("private");
-            std::fs::create_dir(&state_dir).expect("socket directory");
-            std::fs::create_dir(&private).expect("private directory");
-            let guard = StateGuard::Deny(PrivateState {
-                state_dir: state_dir.clone(),
-                private,
-                also: Vec::new(),
-            });
             let steer_gate = home.join("allow-steered-turn");
             let model = FakeModel::start(vec![
                 Reply::Text("checkpoint".into()),
@@ -4126,25 +4724,8 @@ mod tests {
             .await
             .expect("fixture model");
             let endpoint = endpoint_of(&model);
-            let records = retained_renderer_records(&guard, &endpoint).expect("retained records");
             let paths = CodexPaths::without_helpers();
-            let server = Hosted::for_hosting(
-                ServerPlan {
-                    paths: &paths,
-                    codex_home: &records,
-                    records: Some(&records),
-                    endpoint: &endpoint,
-                    instructions: Arc::new(NoHostInstructions),
-                    socket_dir: &state_dir,
-                    guard: &guard,
-                    project: None,
-                    denied: &[],
-                    windows_sockets_in: &records,
-                },
-                Hosting::Retained,
-            )
-            .await
-            .expect("private retained app-server");
+            let (server, records) = retained_host_fixture(&home, &endpoint, &paths).await;
             let mut config = new_config(&endpoint, &records, &home, paths.0)
                 .await
                 .expect("thread configuration");
@@ -4166,7 +4747,7 @@ mod tests {
                 .client
                 .lock()
                 .await
-                .request(
+                .request_fixture_input(
                     "turn/start",
                     json!({
                         "threadId": source.id,
@@ -4190,7 +4771,9 @@ mod tests {
                 input_id: source_input.into(),
             };
             let mut fork = server
-                .fork_recorded(&anchor, config.clone(), None, &[])
+                .fork_recorded(&anchor, config.clone(), None, &[], || {
+                    Box::pin(async { Ok(()) })
+                })
                 .await
                 .expect("fork at the exact private checkpoint");
             assert_ne!(fork.id, source.id);
@@ -4233,7 +4816,8 @@ mod tests {
             // An independent socket submits the same text. First only a
             // foreign ID is visible. Then the requested ID is also visible,
             // but the two unknown turns still make reconciliation ambiguous.
-            let other = Client::connect(&server.socket, Answers::Refuse)
+            let other = server
+                .connect(Answers::Refuse)
                 .await
                 .expect("independent fixture client");
             let expected_input = "fixture-matching-input";
@@ -4243,7 +4827,7 @@ mod tests {
             ] {
                 fork.await_idle(STOP_PATIENCE).await.expect("fork ready");
                 let started = other
-                    .request(
+                    .request_fixture_input(
                         "turn/start",
                         json!({
                             "threadId": fork.id,
@@ -4283,7 +4867,7 @@ mod tests {
             // start reply, then steer that exact active turn with the same ID
             // before letting the provider complete it.
             let mut sibling = server
-                .fork_recorded(&anchor, config, None, &[])
+                .fork_recorded(&anchor, config, None, &[], || Box::pin(async { Ok(()) }))
                 .await
                 .expect("fork a sibling at the recorded checkpoint");
             sibling
@@ -4296,7 +4880,7 @@ mod tests {
                     let client = sibling.client.lock().await;
                     client.cut_after_send.store(true, Ordering::SeqCst);
                     let lost = client
-                        .request(
+                        .request_fixture_input(
                             "turn/start",
                             json!({
                                 "threadId": sibling.id,
@@ -4327,7 +4911,7 @@ mod tests {
             .await
             .expect("first model call of the sibling turn is gated");
             let steered = other
-                .request(
+                .request_fixture_input(
                     "turn/steer",
                     json!({
                         "threadId": sibling.id,
@@ -4462,7 +5046,7 @@ mod tests {
                 .await
                 .expect("idle, read on a connection made again");
             assert_eq!(thread.reconnects(), 1);
-            let other = Client::connect(&hosted.socket, Answers::Refuse)
+            let other = Client::connect(hosted.socket(), Answers::Refuse)
                 .await
                 .expect("another client");
             // A turn sent on a connection that had closed goes on a new one.
@@ -4530,7 +5114,7 @@ mod tests {
                 .start_thread(config, None, None, false, &[])
                 .await
                 .expect("a thread");
-            let other = Client::connect(&hosted.socket, Answers::Refuse)
+            let other = Client::connect(hosted.socket(), Answers::Refuse)
                 .await
                 .expect("another client");
             other
@@ -4583,7 +5167,7 @@ mod tests {
                 .await
                 .expect("idle, read on a connection made again");
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let other = Client::connect(&hosted.socket, Answers::Refuse)
+            let other = Client::connect(hosted.socket(), Answers::Refuse)
                 .await
                 .expect("another client");
             let loaded = other
@@ -4609,7 +5193,7 @@ mod tests {
             let model = FakeModel::start(Vec::new()).await.expect("fake model");
             let hosted = hosted(&home, &model).await;
             *keep.lock().expect("started") =
-                Some((hosted.socket.clone(), Arc::clone(&hosted.runtime)));
+                Some((hosted.socket().to_path_buf(), Arc::clone(&hosted.runtime)));
         });
         let (socket, runtime) = started.lock().expect("started").take().expect("a server");
         let thread = runtime.thread.lock().expect("server thread").take();
@@ -4679,7 +5263,7 @@ mod tests {
             let server = hosted_denying(dir.path(), &model).await;
             let state = dir.path().join("state");
             assert!(server.stop(STOP_PATIENCE).await, "the server stopped");
-            assert_eq!(server.advertised.parent(), Some(state.as_path()));
+            assert_eq!(server.advertised_socket().parent(), Some(state.as_path()));
         });
     }
 
@@ -4691,7 +5275,7 @@ mod tests {
             let model = FakeModel::start(Vec::new()).await.expect("fake model");
             let dir = scratch("keyless-no-project");
             let hosted = hosted_denying(&dir, &model).await;
-            let client = Client::connect(&hosted.socket, Answers::Refuse)
+            let client = Client::connect(hosted.socket(), Answers::Refuse)
                 .await
                 .expect("a client");
             let refused = client
@@ -5062,7 +5646,7 @@ mod tests {
             let home = scratch("reload");
             let model = FakeModel::start(Vec::new()).await.expect("fake model");
             let hosted = hosted(&home, &model).await;
-            let client = Client::connect(&hosted.socket, Answers::Refuse)
+            let client = Client::connect(hosted.socket(), Answers::Refuse)
                 .await
                 .expect("a client");
             let started = client
@@ -5090,7 +5674,7 @@ mod tests {
             let _atom = hosted
                 .atomic_tools(Arc::new(OneTool))
                 .expect("an atom's binding");
-            let client = Client::connect(&hosted.socket, Answers::Refuse)
+            let client = Client::connect(hosted.socket(), Answers::Refuse)
                 .await
                 .expect("a client");
             let started = client
@@ -5998,7 +6582,7 @@ mod tests {
             let home = scratch("account");
             let model = FakeModel::start(Vec::new()).await.expect("fake model");
             let server = hosted(&home, &model).await;
-            let client = StockClient::attach(&server.socket).await;
+            let client = StockClient::attach(server.socket()).await;
             let account = client
                 .request("account/read", json!({ "refreshToken": false }))
                 .await;
@@ -6059,7 +6643,7 @@ mod tests {
             let link = kept.join(APP_SERVER_LINK);
             assert_eq!(
                 std::fs::read_link(&link).expect("the project's link"),
-                server.socket
+                server.socket()
             );
             assert!(server.named_by_link(&kept));
             app_server_answers(&link, Duration::from_secs(30))
@@ -6373,7 +6957,7 @@ mod tests {
         assert_eq!(model.calls(), 2, "one model call per completed turn");
 
         // A fork at turn one, and a turn on it.
-        let client = Client::connect(&server.socket, Answers::Refuse)
+        let client = Client::connect(server.socket(), Answers::Refuse)
             .await
             .expect("a client");
         let calls = model.calls();
@@ -6448,7 +7032,7 @@ mod tests {
                 hosted(&home, &model).await
             }
         };
-        let client = Client::connect(&resumed.socket, Answers::Refuse)
+        let client = Client::connect(resumed.socket(), Answers::Refuse)
             .await
             .expect("a client");
         if store == Store::Disk {
@@ -6485,7 +7069,7 @@ mod tests {
         if store == Store::Memory {
             lose(&resumed).await;
             let fresh = hosted(&home, &model).await;
-            let client = Client::connect(&fresh.socket, Answers::Refuse)
+            let client = Client::connect(fresh.socket(), Answers::Refuse)
                 .await
                 .expect("a client");
             let lost = fork_at(&fresh, &client, &source_id, &two, None)
@@ -6748,10 +7332,10 @@ mod tests {
                 .expect("homes kept on disk")
                 .push(home.clone());
             let server = hosted(&home, &model).await;
-            let client = Client::connect(&server.socket, Answers::Refuse)
+            let client = Client::connect(server.socket(), Answers::Refuse)
                 .await
                 .expect("a client");
-            let guest = Client::connect(&server.socket, Answers::Refuse)
+            let guest = Client::connect(server.socket(), Answers::Refuse)
                 .await
                 .expect("a separate public client");
             let observed = server
