@@ -343,7 +343,7 @@ fn the_renderer_package_runs_an_agent_in_the_child_against_a_scripted_host() {
 }
 
 #[test]
-fn the_native_renderer_discards_uncommitted_effects_and_asks() {
+fn the_native_renderer_discards_uncommitted_requests() {
     let run = run_request_visibility("discard");
     let shown = format!("{:?}\n{}\n{:#?}", run.report, run.stderr, run.calls);
     assert!(run.status.success(), "{shown}");
@@ -401,7 +401,7 @@ fn the_native_renderer_keeps_hidden_requests_in_force_through_reveal() {
         .collect();
     assert_eq!(calls.first(), Some(&"hello"), "{shown}");
     calls[1..].sort_unstable();
-    assert_eq!(calls, ["hello", "ask", "propose"], "{shown}");
+    assert_eq!(calls, ["hello", "ask", "command", "propose"], "{shown}");
     assert!(
         run.calls[reveal + 1..].iter().all(|call| {
             call["method"] == "fold" || (call["method"] == "hold" && call["params"]["held"] == true)
@@ -451,6 +451,11 @@ fn the_native_renderer_holds_requests_removed_by_an_error_boundary() {
     );
     assert_eq!(
         calls.iter().filter(|call| *call == "ask").count(),
+        1,
+        "{shown}"
+    );
+    assert_eq!(
+        calls.iter().filter(|call| *call == "command").count(),
         1,
         "{shown}"
     );
@@ -531,6 +536,8 @@ fn the_native_renderer_separates_requests_remounted_under_new_keys() {
         [
             ("ask", "confirm", "first"),
             ("ask", "confirm", "second"),
+            ("command", "cancel-target", "first"),
+            ("command", "cancel-target", "second"),
             ("hold", "confirm", "first"),
             ("hold", "send", "first"),
             ("propose", "send", "first"),
@@ -568,6 +575,20 @@ fn run_request_visibility(visibility: &str) -> Run {
         json!({"NODE_ENV": "production", "REQUEST_VISIBILITY": visibility}),
         move |call| match call["method"].as_str() {
             Some("ask") => Ok(json!({"status": "new", "gateId": "fixture-open-ask"})),
+            Some("command") => {
+                let params = &call["params"];
+                assert_eq!(params["command"], "cancel");
+                assert_eq!(params["reason"], "fixture cancel");
+                assert_eq!(params["key"][1]["name"], "cancel-target");
+                let entry = host.record(
+                    params,
+                    json!({
+                        "key": params["key"], "kind": "command",
+                        "payload": {"command": "cancel", "reason": "fixture cancel", "from": "renderer"},
+                    }),
+                );
+                Ok(json!({"entry": entry, "existing": false}))
+            }
             _ => host
                 .answer(call)
                 .map_err(|message| ("unavailable", message)),
