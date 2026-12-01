@@ -1,5 +1,7 @@
 // Repair failing tests in separate worktrees, review the combined changes, and ask before landing.
 
+/** @jsxImportSource react */
+
 import type { ReactNode } from "react";
 import { z } from "zod";
 import type { Json, ToolRef } from "../../src/host.ts";

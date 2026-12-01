@@ -84,6 +84,7 @@ const PACKAGE_MODULES: Record<string, PackageModule> = {
 const FIXTURE = "crates/atomic/tests/fixtures/renderer";
 const ENTRY = `${FIXTURE}/agent.tsx`;
 const CODEX_ENTRY = `${FIXTURE}/codex_agent.tsx`;
+const FIX_CI = "atomal/examples/fix_ci/fix_ci.tsx";
 const SOURCES = "atomal/src";
 
 const cache = Deno.env.get("DENO_DIR");
@@ -192,7 +193,7 @@ async function walk(dir: string, out: string[]): Promise<void> {
     else if (/\.tsx?$/.test(entry.name) && !/_test\.tsx?$/.test(entry.name)) out.push(path);
   }
 }
-const sources = [ENTRY, CODEX_ENTRY];
+const sources = [ENTRY, CODEX_ENTRY, FIX_CI];
 await walk(SOURCES, sources);
 sources.sort();
 const outdir = await Deno.makeTempDir();
@@ -217,7 +218,7 @@ try {
   const packages = new Set<string>();
   const used = new Map<string, Set<string>>();
   // The Durare recovery fixture also exercises Advance through this captured graph.
-  const pending = [ENTRY, CODEX_ENTRY, "atomal/src/renderer/advance.tsx"];
+  const pending = [ENTRY, CODEX_ENTRY, FIX_CI, "atomal/src/renderer/advance.tsx"];
   while (pending.length > 0) {
     const path = pending.pop()!;
     const url = SCHEME + path;
