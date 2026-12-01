@@ -18,13 +18,16 @@ use atomic_core::{
     usage::Call,
 };
 use atomic_durable::{
-    DurableRuntime, Durare,
+    DurableError, DurableRuntime, Durare,
     renderer_journal::{FoldPage, Projection},
 };
 use atomic_exec::{Backend, LocalBackend};
 use atomic_graph::{
-    renderer_admission::{DispatchState, ObservedTurn, TurnAuthority, TurnDecline},
-    store::Lease,
+    renderer_admission::{
+        DispatchState, ObservedTurn, TurnAuthority, TurnDecline, advance_journal_head,
+    },
+    sqlite::SqliteStore,
+    store::{Actor, GraphStore, Lease},
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -34,9 +37,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 const ENTRY: &str = "atomic-renderer:///hosted-turn-crash.mjs";
@@ -64,6 +67,19 @@ fn modules() -> Map<String, Value> {
     let mut modules = graph["modules"].as_object().expect("modules").clone();
     modules.insert(ENTRY.into(), include_str!("hosted_turn_crash.mjs").into());
     modules
+}
+
+fn environment(epoch: i64) -> Value {
+    json!({"NODE_ENV": "production", "EPOCH": epoch.to_string()})
+}
+
+fn run_renderer(
+    epoch: i64,
+    mut answer: impl FnMut(&Value) -> Result<Value, &'static str> + Send + 'static,
+) -> process::Run {
+    process::run_graph(ENTRY, modules(), environment(epoch), move |call| {
+        answer(call).map_err(|message| ("unavailable", message))
+    })
 }
 
 fn fold(projection: &Projection, epoch: i64, params: &Value) -> Result<Value, &'static str> {
@@ -96,7 +112,7 @@ async fn append(
 /// Drive the first renderer through the frozen input append and keep its
 /// outstanding turn request unanswered while the host starts Codex.
 async fn start_renderer(journal: &Durare, lease: &Lease) -> (RendererTransport, Value) {
-    let mut child = process::spawn_graph(ENTRY, modules(), json!({"NODE_ENV": "production"}))
+    let mut child = process::spawn_graph(ENTRY, modules(), environment(lease.epoch))
         .await
         .expect("start the first renderer");
     loop {
@@ -177,9 +193,15 @@ pub(super) fn run() {
         let backend = Backend::connect(LocalBackend::in_dir(root.join("scratch")))
             .expect("local execution backend");
         let database = root.join("journal.sqlite");
-        let (journal, lease) = hosted_journal::start(&database, None).await;
-        let epoch = lease.epoch;
-        assert_eq!(epoch, 1);
+        let start = SystemTime::now();
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let clock = elapsed.clone();
+        let graph = SqliteStore::open(&database, move || {
+            start + Duration::from_secs(clock.load(Ordering::Relaxed))
+        })
+        .expect("open the graph on the Durare journal database");
+        let (journal, lease) = hosted_journal::start_with_graph(&database, &graph, vec![]).await;
+        assert_eq!(lease.epoch, 1);
         let budget = RunBudget::new(
             journal.ledger(),
             Arc::new(BudgetSettings {
@@ -325,6 +347,51 @@ pub(super) fn run() {
             prefix.as_slice()
         );
 
+        let claim_replacement = || {
+            graph.claim(
+                Actor::agent("fixture-replacement"),
+                "fixture-replacement".into(),
+                RUN.into(),
+                hosted_journal::LEASE_TTL,
+            )
+        };
+        assert_eq!(
+            claim_replacement()
+                .await
+                .expect("try while the claim is live"),
+            None
+        );
+        elapsed.store(hosted_journal::LEASE_TTL.as_secs() + 1, Ordering::Relaxed);
+        let replacement_lease = claim_replacement()
+            .await
+            .expect("reclaim the expired graph lease")
+            .expect("acquire a replacement graph lease");
+        assert_eq!(replacement_lease.item_id, lease.item_id);
+        assert_ne!(replacement_lease.claimant, lease.claimant);
+        assert_ne!(replacement_lease.acquisition, lease.acquisition);
+        assert!(replacement_lease.epoch > lease.epoch);
+
+        let stale = authority
+            .begin_dispatch(journal.as_ref(), &request, 1, thread_id, input_id, false)
+            .await
+            .expect_err("the old holder cannot authorize dispatch after takeover");
+        assert!(matches!(stale, DurableError::Parked { scope: Some(scope), .. } if scope == RUN));
+        let prior_head = u64::try_from(prefix.len()).expect("the checkpoint head");
+        let stale = journal
+            .control_transaction(move |mut tx| {
+                let lease = lease.clone();
+                Box::pin(async move {
+                    advance_journal_head(&mut tx, &lease, RUN, prior_head, prior_head + 1).await
+                })
+            })
+            .await
+            .expect_err("the old holder cannot advance the journal after takeover");
+        assert!(matches!(stale, DurableError::Parked { scope: Some(scope), .. } if scope == RUN));
+
+        let lease = replacement_lease;
+        let epoch = lease.epoch;
+        let mut recovered_params = params;
+        recovered_params["epoch"] = json!(epoch);
         let deliveries = Arc::new(AtomicUsize::new(0));
         let sink = deliveries.clone();
         let recorder = journal.clone();
@@ -335,7 +402,7 @@ pub(super) fn run() {
         let executor = tokio::runtime::Handle::current();
         let child = tokio::task::spawn_blocking(move || {
             let mut hosted = Some(hosted);
-            super::run_graph(ENTRY, modules(), move |call| executor.block_on(async {
+            run_renderer(epoch, move |call| executor.block_on(async {
                 let current = &call["params"];
                 let method = call["method"].as_str();
                 if method == Some("hello") {
@@ -356,7 +423,7 @@ pub(super) fn run() {
                     }
                     Some("turn") => {
                         let hosted = hosted.take().expect("only one replacement turn request");
-                        assert_eq!(current, &params);
+                        assert_eq!(current, &recovered_params);
                         assert_eq!(projection.entries(), before_replacement.as_slice());
                         let step = hosted_journal::turn_input_step(&steps, &current["key"]);
                         let replacement = TurnAuthority::new(lease.clone(), RUN.into(), projection, current.clone())
@@ -484,6 +551,12 @@ pub(super) fn run() {
         let report = child.report.expect("replacement report");
         let (projection, ledger) = hosted_journal::reopen_finished(journal, &database).await;
         assert_eq!(&projection.entries()[..prefix.len()], prefix.as_slice());
+        assert!(
+            projection.entries()[prefix.len()..]
+                .iter()
+                .all(|entry| entry["epoch"] == epoch),
+            "only the replacement epoch recorded new entries"
+        );
         let turns: Vec<_> = projection
             .entries()
             .iter()
@@ -523,14 +596,10 @@ pub(super) fn run() {
 
         let before_replay = projection.entries().to_vec();
         let replay = tokio::task::spawn_blocking(move || {
-            super::run_graph(ENTRY, modules(), move |call| {
-                match call["method"].as_str() {
-                    Some("hello") => {
-                        Ok(json!({"protocol": 1, "host": "durare-hosted-crash-replay"}))
-                    }
-                    Some("fold") => fold(&projection, epoch, &call["params"]),
-                    _ => Err("a completed hosted turn only reads the journal on replay"),
-                }
+            run_renderer(epoch, move |call| match call["method"].as_str() {
+                Some("hello") => Ok(json!({"protocol": 1, "host": "durare-hosted-crash-replay"})),
+                Some("fold") => fold(&projection, epoch, &call["params"]),
+                _ => Err("a completed hosted turn only reads the journal on replay"),
             })
         })
         .await
