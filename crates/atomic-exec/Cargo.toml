@@ -18,7 +18,6 @@ name = "atomic_exec"
 workspace = true
 
 [dependencies]
-atomic-git = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

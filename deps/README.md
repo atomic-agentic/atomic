@@ -75,6 +75,11 @@ when the pin moves.
 
 ### Adding a Codex crate
 
+`atomic-agentic-core` is the only Atomic workspace crate that directly consumes
+Codex crates. The pin check verifies those direct workspace dependencies with
+`scripts/check-codex-boundary.py`. The Cargo deny rules check allowed direct
+parents for the packages they restrict.
+
 A Codex crate atomic has not used before can bring dependencies `Cargo.lock`
 does not hold yet, and cargo resolves them to their newest releases rather
 than to Codex's. `scripts/lock-check.sh` lists each one ("is not in Codex's

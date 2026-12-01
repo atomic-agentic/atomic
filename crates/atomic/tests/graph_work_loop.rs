@@ -122,74 +122,72 @@ fn git(project: &Path, args: &[&str]) -> String {
         .into()
 }
 
-async fn cli(root: &Path, project: &Path, url: &str, args: &[&str]) -> Output {
-    let (root, project, url, args) = (
-        root.to_owned(),
-        project.to_owned(),
-        url.to_owned(),
-        args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
-    );
-    tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_atomic"))
-            .args(args)
-            .current_dir(project)
-            .env("HOME", root.join("home"))
-            .env("ATOMIC_HOME", root.join("state-home"))
-            .env("ATOMIC_CREDENTIAL_STORE", "file")
-            .env("USER", "graph-cli-test")
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("ATOMIC_DETECT_OLLAMA_ADDR", "127.0.0.1:9")
-            .env("ATOMIC_MODEL_BASE_URL", url)
-            .env("ATOMIC_MODEL", "synthetic")
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("OPENAI_BASE_URL")
-            .stdin(Stdio::null())
-            .output()
-            .expect("atomic command")
-    })
-    .await
-    .expect("CLI worker")
+fn cli_command(root: &Path, project: &Path, url: &str) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_atomic"));
+    command
+        .current_dir(project)
+        .env("HOME", root.join("home"))
+        .env("ATOMIC_HOME", root.join("state-home"))
+        .env("ATOMIC_CREDENTIAL_STORE", "file")
+        .env("USER", "graph-cli-test")
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("ATOMIC_DETECT_OLLAMA_ADDR", "127.0.0.1:9")
+        .env("ATOMIC_MODEL_BASE_URL", url)
+        .env("ATOMIC_MODEL", "synthetic")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("OPENAI_BASE_URL")
+        .stdin(Stdio::null());
+    command
 }
 
-/// A serve refusal should exit promptly. Reap an accidentally admitted
-/// server in the removed-control run so the controls row never hangs.
+async fn cli(root: &Path, project: &Path, url: &str, args: &[&str]) -> Output {
+    cli_command(root, project, url)
+        .args(args)
+        .output()
+        .await
+        .expect("atomic command")
+}
+
+/// Wait for the refusal to exit. If the control admitted a long-running
+/// server, stop and reap it before reporting what the process printed.
 async fn cli_serve_with_limit(root: &Path, project: &Path, url: &str) -> Output {
-    let (root, project, url) = (root.to_owned(), project.to_owned(), url.to_owned());
-    tokio::task::spawn_blocking(move || {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_atomic"))
-            .args(["--json", "serve", "--no-console"])
-            .current_dir(project)
-            .env("HOME", root.join("home"))
-            .env("ATOMIC_HOME", root.join("state-home"))
-            .env("ATOMIC_CREDENTIAL_STORE", "file")
-            .env("USER", "graph-cli-test")
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("ATOMIC_DETECT_OLLAMA_ADDR", "127.0.0.1:9")
-            .env("ATOMIC_MODEL_BASE_URL", url)
-            .env("ATOMIC_MODEL", "synthetic")
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("OPENAI_BASE_URL")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("serve process");
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            if child.try_wait().expect("serve status").is_some() {
-                return child.wait_with_output().expect("serve output");
-            }
-            if std::time::Instant::now() >= deadline {
-                child.kill().expect("stop mistakenly admitted serve");
-                return child
-                    .wait_with_output()
-                    .expect("reap mistakenly admitted serve");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    })
-    .await
-    .expect("serve worker")
+    use tokio::io::AsyncReadExt;
+
+    let mut child = cli_command(root, project, url)
+        .args(["--json", "serve", "--no-console"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("serve process");
+    let mut out = child.stdout.take().expect("serve stdout");
+    let mut err = child.stderr.take().expect("serve stderr");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let output = async {
+        tokio::try_join!(
+            child.wait(),
+            out.read_to_end(&mut stdout),
+            err.read_to_end(&mut stderr),
+        )
+    };
+    let Ok(result) = tokio::time::timeout(Duration::from_secs(60), output).await else {
+        child
+            .kill()
+            .await
+            .expect("stop and reap mistakenly admitted serve");
+        panic!(
+            "timed out waiting for serve refusal: stdout={} stderr={}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+    };
+    let (status, _, _) = result.expect("serve status and output");
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 #[track_caller]

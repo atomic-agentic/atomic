@@ -1,18 +1,17 @@
 # atomal: the renderer spike
 
-This directory is a spike, not a product. It tests the model the next Atomic runtime rests on: agents written
-as React components and run by a custom React renderer, where each turn of an agent is one render-and-commit
-cycle and every result is recorded in a journal, so a run survives its process.
+This directory holds the v0.4 renderer spike. Agents are written as React components and run by a custom
+renderer. Each turn is one render-and-commit cycle. The host records results in a journal so a run can
+resume after a process exits.
 
-The spike is written in TypeScript and runs under plain `deno`. It has two halves that meet at one interface:
+The TypeScript renderer and its fixtures can run under plain `deno`. The renderer and host meet at one interface.
 
 - **The renderer** runs React and agent code. It has no network, file-write or subprocess permission of its
   own. Render is pure; requests (effects, asks, claims, cancels) are issued only from the commit phase, never
   while a render that may be thrown away is in progress.
 - **The host** owns everything that touches the world: the journal, claims and leases, the effect ledger,
-  timers, signals, read connectors and Codex turns. This directory carries a reference host on SQLite, so the
-  behaviour can be tested across real processes. The production host is Rust, and the same tests are meant to
-  run against it.
+  timers, signals, read connectors and Codex turns. The SQLite reference host is a conformance fixture
+  for testing the shared protocol across processes.
 
 `src/host.ts` is that interface. Every argument and result is a JSON value, so the same calls run in one
 process or over a local channel between two. Read it before anything else here.
@@ -42,5 +41,7 @@ shim that defines it. A renderer child started with no permissions at all cannot
 
 ## Status
 
-Nothing here is promoted into Atomic as it stands. Code from the spike moves into the runtime only where it
-meets the repository's own standards; the rest is rebuilt.
+The [native renderer tests](../crates/atomic/tests/renderer_child.rs) run the renderer in Atomic's embedded
+Deno child. The [native recovery tests](../crates/atomic/tests/renderer_durare_recovery.rs) use the existing
+Durare adapter and graph leases to exercise journal recovery. The Rust integration harness drives these
+tests. Wiring the renderer into the production host is separate work.

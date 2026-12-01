@@ -8,7 +8,6 @@ members = [
     "crates/atomic-core",
     "crates/atomic-durable",
     "crates/atomic-exec",
-    "crates/atomic-git",
     "crates/atomic-graph",
     "crates/atomic-schema",
 ]
@@ -32,7 +31,6 @@ atomic-atoms = { path = "crates/atomic-atoms", package = "atomic-agentic-atoms" 
 atomic-core = { path = "crates/atomic-core", package = "atomic-agentic-core" }
 atomic-durable = { path = "crates/atomic-durable", package = "atomic-agentic-durable" }
 atomic-exec = { path = "crates/atomic-exec", package = "atomic-agentic-exec" }
-atomic-git = { path = "crates/atomic-git", package = "atomic-agentic-git" }
 atomic-graph = { path = "crates/atomic-graph", package = "atomic-agentic-graph" }
 atomic-schema = { path = "crates/atomic-schema", package = "atomic-agentic-schema" }
 

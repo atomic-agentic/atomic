@@ -1144,6 +1144,7 @@ mod tests {
         assert_ne!(bound.contenders[0].0, bound.contenders[1].0);
 
         let credential = HumanCredential::new(Principal::local("owner"), "bound-test-secret");
+        let (start_race, ready) = tokio::sync::watch::channel(false);
         let rendezvous = Arc::new(tokio::sync::Barrier::new(2));
         let deliveries = Arc::new(AtomicUsize::new(0));
         let mut runtimes = Vec::new();
@@ -1153,14 +1154,20 @@ mod tests {
                 .expect("open independent delivery executor");
             assert_eq!(rt.executor_id(), *run);
             let (bound, meet, deliveries) = (bound.clone(), rendezvous.clone(), deliveries.clone());
+            let ready = ready.clone();
             rt.register(WORKFLOW, move |ctx: DurareContext, plan: DeliveryPlan| {
                 let (bound, meet, deliveries) = (bound.clone(), meet.clone(), deliveries.clone());
+                let mut ready = ready.clone();
                 async move {
                     let decision = gate::gate(&ctx, GATE_STEP, delivery_gate_spec(&plan)?).await?;
                     assert!(
                         decision.approved(),
                         "each contender needs exact operator approval"
                     );
+                    ready
+                        .wait_for(|ready| *ready)
+                        .await
+                        .expect("the fixture recorded both operator approvals");
                     tokio::time::timeout(Duration::from_secs(15), meet.wait())
                         .await
                         .expect("both approved executors reach admission");
@@ -1206,6 +1213,11 @@ mod tests {
                 .expect("start contender");
             approve_delivery_gate(rt, &credential, run, &format!("approve-{run}")).await;
         }
+        // Gate setup can take longer than the admission rendezvous. Release
+        // both contenders only after both exact approval decisions are durable.
+        start_race
+            .send(true)
+            .expect("start the approved admission race");
         let mut winners = Vec::new();
         for ((run, plan), rt) in contenders.iter().zip(&runtimes) {
             let result: Option<String> =

@@ -1,1 +1,0 @@
-quiescence-git-hardening|crates/atomic-git/src/lib.rs|        for setting in [DISABLE_FSMONITOR, DISABLE_HOOKS, DISABLE_PAGER] {|        for setting in [DISABLE_FSMONITOR, DISABLE_HOOKS, DISABLE_PAGER].into_iter().skip(1) {|-p atomic-agentic-exec --lib the_worktree_check_runs_nothing_the_worktree_configures

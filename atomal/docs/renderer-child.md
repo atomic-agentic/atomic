@@ -1,20 +1,27 @@
 # Embedded renderer child
 
-This is a design for `atomic __atomic-renderer`. **Verified** paragraphs
-describe the repository as it stands. **Proposed** paragraphs specify the
-child and its host adapter.
+`atomic __atomic-renderer` is Atomic's private renderer entry point. The
+native integration harness runs it and exercises journal recovery through
+Durare. **Verified** paragraphs describe existing code and fixtures.
+**Proposed** paragraphs specify the remaining production host wiring and
+child requirements.
+[Native recovery tests](../../crates/atomic/tests/renderer_durare_recovery.rs).
 
 ## Process and confinement
 
 **Verified.** The build links one V8 (152.2.0) and embeds `deno_core` 0.413.0
-through `deno_v8` 0.5.0 for the compiler and helpers. The build uses the core
-without `deno_runtime` or its I/O extensions. The binary dispatches private
+through `deno_v8` 0.5.0. The capability-free renderer child uses
+`deno_core` with a small dedicated extension. Existing script execution
+uses the separate `deno_runtime` integration. The binary dispatches private
 engine arguments before parsing its regular CLI. The compiler resolves its
-executable with `current_exe`, and the shared dispatcher handles
-`__atomic-compiler` and `__atomic-helper`.
+executable with `current_exe`. The shared compiler dispatcher handles
+`__atomic-compiler` and `__atomic-helper`, and the renderer has its own
+dispatcher.
 [Reference build](../../docs/reference/reference-build.md#L28),
 [vendored bindings](../../third_party/deno/README.md#L24),
-[binary dispatch](../../crates/atomic/src/main.rs#L294),
+[binary dispatch](../../crates/atomic/src/main.rs#L325),
+[renderer runtime](../../crates/atomic-core/src/renderer_child.rs),
+[script runtime dependencies](../../crates/atomic-core/Cargo.toml#L132),
 [compiler command](../../crates/atomic-core/src/compiler_host.rs#L56),
 [compiler and helper dispatch](../../crates/atomic-core/src/compiler_host.rs#L67).
 
@@ -31,10 +38,9 @@ module graph even when other reads require permission.
 [literal and computed import test](../src/channel/channel_test.ts#L80).
 
 **Proposed.** After opening project state and resolving the bead's pinned
-graph, the Rust host re-execs its own absolute binary with
-`__atomic-renderer`. Add that argument to the existing dispatcher and put the
-V8 entry point and persistent child supervisor behind `atomic-core`. Give
-the child private stdin, stdout and stderr pipes, a neutral working directory
+graph, the production Rust host re-execs its own absolute binary through
+the existing `__atomic-renderer` entry point in `atomic-core`. Give the
+child private stdin, stdout and stderr pipes, a neutral working directory
 and a cleared OS environment. Only explicitly selected, non-secret native
 supervision metadata may be inherited. Pass the graph and JavaScript
 configuration through the bootstrap stream. Start V8 only after confinement and
