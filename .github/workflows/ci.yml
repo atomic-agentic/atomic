@@ -5,45 +5,165 @@ name: CI
 on:
   workflow_dispatch:
 
+concurrency:
+  group: atomic-v04-codex-wire-compatibility-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: never
-  CARGO_INCREMENTAL: "0"
-  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-  CARGO_NET_RETRY: "10"
-
 jobs:
-  cold-retry:
-    name: Native model wire residency across two hosted processes
+
+  codex-ordinary-residency:
+    name: Codex residency on ordinary ${{ matrix.probe }} traffic
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        probe: [model and search, auth]
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: codex-upstream/codex-rs
+    env:
+      CODEX_RESIDENCY_REV: 585f195d5d6808115e9706c4945a09db675221b8
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_NET_RETRY: "10"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TERM_COLOR: never
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the exact Codex revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: atomic-agentic/codex
+          ref: ${{ env.CODEX_RESIDENCY_REV }}
+          path: codex-upstream
           persist-credentials: false
-      - uses: ./.github/actions/rust-setup
-        with:
-          target-cache: test
-          min-free-gib: "100"
-          backends: "true"
-      - name: Verify pins and fixtures
-        run: |
-          scripts/codex-pin.sh check
-          scripts/forks-check.sh
-          scripts/lock-check.sh
-          python3 scripts/check-renderer-fixture.py
-
-
-      - name: Verify retained credential isolation and per-process wire headers
+      - name: Verify source and prepare the runner
+        shell: bash
         run: |
           set -euo pipefail
-          for test_name in \
-            a_retained_host_does_not_use_ambient_credentials \
-            hosted_residency_follows_each_isolated_process_on_the_model_wire; do
-            qualified=codex::app_server::tests::$test_name
-            cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$qualified" 2>&1 | tee "$RUNNER_TEMP/residency-wire.log"
-            grep -Fxq "test $qualified ... ok" "$RUNNER_TEMP/residency-wire.log"
-            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/residency-wire.log"
-          done
+          test "$(git rev-parse HEAD)" = "$CODEX_RESIDENCY_REV"
+          test -f app-server/tests/suite/v2/residency.rs
+          test -f cli/tests/cloud_config.rs
+          available_gib() { df --output=avail -BG . | tail -1 | tr -dc '0-9'; }
+          if (( $(available_gib) < 35 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          fi
+          df -h .
+          if (( $(available_gib) < 25 )); then
+            echo "::error::The standalone Codex build needs at least 25 GiB free"
+            exit 1
+          fi
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config libcap-dev libssl-dev libdbus-1-dev bubblewrap
+          rustup show active-toolchain || rustup toolchain install 1.95.0
+          rustc --version
+      - name: Restore Codex's cargo downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: codex-managed-residency-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('codex-upstream/codex-rs/Cargo.lock', 'codex-upstream/codex-rs/rust-toolchain.toml') }}
+      - name: Align disposable Codex workspace lock versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The fork set workspace.package.version but retained upstream's 0.0.0 lock entries.
+          python3 - <<'PYTHON'
+          import copy
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          def read(path):
+              return tomllib.loads(Path(path).read_text())
+
+          version = read("Cargo.toml")["workspace"]["package"]["version"]
+          assert version == "0.169.0", version
+          manifests = subprocess.check_output(
+              ["git", "ls-files", "-z", "--", "Cargo.toml", "*/Cargo.toml"]
+          ).decode().split("\0")
+          inherited = {
+              package["name"]
+              for path in manifests if path
+              if (package := read(path).get("package", {})).get("version") == {"workspace": True}
+          }
+
+          lock = Path("Cargo.lock")
+          original = lock.read_text()
+          expected = copy.deepcopy(tomllib.loads(original))
+          workspace = [entry for entry in expected["package"] if "source" not in entry]
+          assert len(workspace) == len(inherited) == 173
+          assert {entry["name"] for entry in workspace} == inherited
+          assert all(entry["version"] == "0.0.0" for entry in workspace)
+          for entry in workspace:
+              entry["version"] = version
+
+          def update(match):
+              return (
+                  match[1] + f'version = "{version}"'
+                  if match[2] in inherited and match[3] is None
+                  else match[0]
+              )
+
+          pattern = (
+              r'(?m)^(\[\[package\]\]\nname = "([^"]+)"\n)'
+              r'version = "0\.0\.0"(?:(\nsource = "[^"]+"))?'
+          )
+          corrected = re.sub(pattern, update, original)
+          assert tomllib.loads(corrected) == expected, "unexpected dependency delta"
+          lock.write_text(corrected)
+          print(f"Aligned {len(workspace)} workspace package versions to {version}; external entries unchanged")
+          PYTHON
+          test "$(git diff --name-only)" = codex-rs/Cargo.lock
+          git diff --check -- Cargo.lock
+          git diff --stat -- Cargo.lock
+
+      - name: Verify trusted residency on real ordinary traffic
+        env:
+          PROBE: ${{ matrix.probe }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CODEX_SANDBOX_NETWORK_DISABLED CODEX_APP_SERVER_DISABLE_MANAGED_CONFIG
+          unset CODEX_ACCESS_TOKEN CODEX_API_KEY OPENAI_API_KEY
+          unset OPENAI_IDENTITY_TOKEN_FILE OPENAI_FEDERATION_RULE_ID
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+          export NO_PROXY=127.0.0.1,localhost,::1
+          export no_proxy="$NO_PROXY"
+
+          run_case() {
+            local package=$1 target=$2 name=$3 log="$RUNNER_TEMP/codex-wire-$1-${3##*::}.log"
+            local -a selector=(--test "$target")
+            if [ "$target" = lib ]; then
+              selector=(--lib)
+            fi
+            cargo test --locked -p "$package" "${selector[@]}" "$name" -- --exact --nocapture 2>&1 | tee "$log"
+            grep -Fxq "test $name ... ok" "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+            if grep -Fq 'skipping cloud-managed subprocess' "$log"; then
+              echo "The trusted policy fixture skipped on this runner: $name" >&2
+              exit 1
+            fi
+          }
+
+          case "$PROBE" in
+            'model and search')
+              run_case codex-app-server all suite::v2::residency::managed_residency_overrides_provider_headers::http
+              run_case codex-app-server all suite::v2::residency::managed_residency_overrides_provider_headers::websocket
+              run_case codex-app-server all suite::v2::web_search::routing::standalone_web_search_uses_workspace_routing::us_cr_routes_search
+              run_case codex-app-server all suite::v2::web_search::routing::standalone_web_search_uses_workspace_routing::unconstrained_rejects_redirect_and_bounds_error_output
+              ;;
+            auth)
+              run_case codex-cli cloud_config startup_config_sign_out_reloads_policy_without_starting_runtime
+              run_case codex-login lib auth::default_client::tests::test_create_client_sets_default_headers
+              ;;
+          esac
