@@ -482,14 +482,21 @@ fn real_main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
         flush_spans().await;
-        // Exit here, not by returning, when a command was still running:
-        // its thread waits for the exit, and the runtime would wait for it.
-        if atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("atomic: {what}")) > 0 {
-            std::process::exit(0);
-        }
+        finish_successful_command();
         Ok(())
     })
 }
+
+fn finish_successful_command() {
+    let _stopped =
+        atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("atomic: {what}"));
+    // A blocking worker can park during shutdown even with no groups left.
+    // Returning would make the runtime wait for that worker.
+    std::process::exit(0); // cli-shutdown-without-groups
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod shutdown_tests;
 
 /// Bare `atomic` in a project is `atomic serve` with the console, and says
 /// so if another process is executing the project's runs. In a directory
