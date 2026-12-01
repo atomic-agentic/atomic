@@ -93,6 +93,7 @@
 //! room is given back once its last connection has let go.
 
 use anyhow::Context as _;
+use atomic_network::relay;
 use codex_network_proxy::{
     NetworkDecision, NetworkPolicyDecider, NetworkPolicyDeciderFuture, NetworkPolicyRequest,
     NetworkProxy, NetworkProxyConfig, NetworkProxyConstraints, NetworkProxyHandle,
@@ -104,7 +105,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 mod bridge;
-mod relay;
 
 pub use relay::{CONNECT_TIMEOUT, DEFAULT_CONNECTIONS_PER_COMMAND, MAX_CONNECTIONS_PER_COMMAND};
 
@@ -810,10 +810,14 @@ impl Proxies {
             running.relay.addr(),
             &relay_token,
         )?;
-        let admission =
-            running
-                .relay
-                .admit(relay_token, codex_token, self.per_command, Box::new(room))?;
+        let mut proxy_frame = Vec::new();
+        codex_network_proxy::write_attribution_frame(&mut proxy_frame, &codex_token)?;
+        let admission = running.relay.admit(
+            relay_token,
+            proxy_frame.into_boxed_slice(),
+            self.per_command,
+            Box::new(room),
+        )?;
         let lease: Lease = Arc::new(Leased {
             _admission: admission,
             _scope: scope,

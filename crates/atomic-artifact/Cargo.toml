@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "atomic-agentic-artifact"
+description = "Content-addressed artifact storage for Atomic."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "atomic_artifact"
+
+[lints]
+workspace = true
+
+[features]
+# Enables zero retention grace for Atomic's test fixtures.
+fake-model = []
+
+[dependencies]
+atomic-schema = { workspace = true }
+getrandom = { workspace = true }
+serde = { workspace = true }
+# Keep the same JSON semantics when the store is built without Atomic Core.
+serde_json = { workspace = true, features = ["arbitrary_precision", "float_roundtrip", "preserve_order", "raw_value"] }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }

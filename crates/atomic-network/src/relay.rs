@@ -54,7 +54,7 @@ pub const MAX_CONNECTIONS_PER_COMMAND: u32 = 128;
 /// Maximum new connections per command during one kernel connect lifetime,
 /// relative to its simultaneous connection limit. A proxy connection that
 /// finishes may still leave two secondary address dials running in rama.
-pub(super) const CONNECTIONS_PER_LINGER: u32 = 8;
+pub const CONNECTIONS_PER_LINGER: u32 = 8;
 
 /// How long the relay waits for the proxy to accept a connection, and how
 /// long a connection's first request may go unanswered before it is closed.
@@ -79,11 +79,11 @@ const MAX_TOKEN: usize = 128;
 /// The name of the threads the relays run on. The end of a command waits
 /// for its connections to let go ([`Admission`]), which would hold up the
 /// relay it waits for if it ran on one of them.
-pub(super) const RUNTIME_THREAD: &str = "atomic-network-proxy";
+pub const RUNTIME_THREAD: &str = "atomic-network-proxy";
 
 /// The relay's timeouts.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Timeouts {
+pub struct Timeouts {
     /// The relay's own dial to the proxy, and the wait for a connection's
     /// first answer.
     pub(super) connect: Duration,
@@ -94,8 +94,8 @@ pub(super) struct Timeouts {
 
 impl Timeouts {
     /// [`CONNECT_TIMEOUT`], and the kernel's connect timeout as this
-    /// machine sets it ([`kernel_connect_lifetime`]).
-    pub(super) fn production() -> Self {
+    /// machine sets it.
+    pub fn production() -> Self {
         Self {
             connect: CONNECT_TIMEOUT,
             linger: kernel_connect_lifetime(),
@@ -195,9 +195,8 @@ pub(super) fn connect_lifetime(syn_retries: Option<String>) -> Duration {
 
 /// A command the relay admits connections for.
 struct Admitted {
-    /// The token the relay opens the command's connections to the proxy
-    /// with.
-    codex_token: String,
+    /// The host's encoded attribution frame for the upstream proxy.
+    proxy_frame: Box<[u8]>,
     /// One for each connection the command may hold.
     permits: Arc<Semaphore>,
     /// Bounds secondary address dials that may outlive answered connections.
@@ -230,7 +229,7 @@ impl Shared {
 }
 
 /// A relay listening on this machine's loopback interface.
-pub(super) struct Relay {
+pub struct Relay {
     addr: SocketAddr,
     shared: Arc<Shared>,
     accept: tokio::task::JoinHandle<()>,
@@ -244,7 +243,7 @@ impl Drop for Relay {
 
 /// A command's admission to a relay: its token admits connections until
 /// this drops.
-pub(super) struct Admission {
+pub struct Admission {
     shared: Arc<Shared>,
     token: String,
     ended: Option<watch::Sender<()>>,
@@ -257,9 +256,8 @@ pub(super) struct Admission {
 /// One the proxy has not let go of by then keeps the room.
 ///
 /// The wait sleeps the thread. An admission is held only in the lease
-/// [`super::Proxies::prepare`] returns, which a command holds until its
-/// `ExecutionBackend::run`, a blocking call made off the async runtime,
-/// returns; and a relay's own tasks hold the command they admit, never its
+/// the host returns. The command holds it until the blocking backend call
+/// returns. A relay's own tasks hold the command they admit, never its
 /// admission. Should one still end on a relay's own thread, it does not
 /// wait, since the relay could not let go while it did.
 const RELEASE_WAIT: Duration = Duration::from_secs(1);
@@ -298,7 +296,7 @@ impl Drop for Admission {
 impl Relay {
     /// Start a relay in front of the proxy at `codex`, on the current
     /// runtime.
-    pub(super) async fn start(codex: SocketAddr, timeouts: Timeouts) -> anyhow::Result<Self> {
+    pub async fn start(codex: SocketAddr, timeouts: Timeouts) -> anyhow::Result<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -315,17 +313,17 @@ impl Relay {
     }
 
     /// Where the relay listens.
-    pub(super) fn addr(&self) -> SocketAddr {
+    pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// Admit the command whose bridge sends `token`, opening its
-    /// connections to the proxy with `codex_token`, at most `limit` at once,
-    /// and keeping `keep` until the last of them has let go.
-    pub(super) fn admit(
+    /// Admit the command whose bridge sends `token`, opening its connections
+    /// to the proxy with the host's encoded `proxy_frame`, at most `limit`
+    /// at once, and keeping `keep` until the last of them has let go.
+    pub fn admit(
         &self,
         token: String,
-        codex_token: String,
+        proxy_frame: Box<[u8]>,
         limit: u32,
         keep: Box<dyn std::any::Any + Send + Sync>,
     ) -> anyhow::Result<Admission> {
@@ -336,7 +334,7 @@ impl Relay {
         );
         let (ended, receiver) = watch::channel(());
         let admitted = Arc::new(Admitted {
-            codex_token,
+            proxy_frame,
             permits: Arc::new(Semaphore::new(limit as usize)),
             opened: Mutex::new(VecDeque::new()),
             rate_limit: (limit * CONNECTIONS_PER_LINGER) as usize,
@@ -413,12 +411,8 @@ async fn serve(shared: Arc<Shared>, mut front: TcpStream) {
     else {
         return;
     };
-    let mut frame = Vec::with_capacity(FRAME_MAGIC.len() + 2 + MAX_TOKEN);
-    if codex_network_proxy::write_attribution_frame(&mut frame, &admitted.codex_token).is_err() {
-        return;
-    }
     if !matches!(
-        tokio::time::timeout(connect, codex.write_all(&frame)).await,
+        tokio::time::timeout(connect, codex.write_all(&admitted.proxy_frame)).await,
         Ok(Ok(()))
     ) {
         return;

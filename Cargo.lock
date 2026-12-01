@@ -745,6 +745,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "atomic-agentic-artifact"
+version = "0.3.0"
+dependencies = [
+ "atomic-agentic-schema",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "atomic-agentic-atoms"
 version = "0.3.0"
 dependencies = [
@@ -762,8 +775,10 @@ dependencies = [
  "anyhow",
  "astro2tsx",
  "async-trait",
+ "atomic-agentic-artifact",
  "atomic-agentic-exec",
  "atomic-agentic-git",
+ "atomic-agentic-network",
  "atomic-agentic-redact",
  "atomic-agentic-schema",
  "axum",
@@ -905,6 +920,15 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "tokio",
+]
+
+[[package]]
+name = "atomic-agentic-network"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "libc",
  "tokio",
 ]
 

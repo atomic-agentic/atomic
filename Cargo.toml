@@ -4,12 +4,14 @@
 resolver = "3"
 members = [
     "crates/atomic",
+    "crates/atomic-artifact",
     "crates/atomic-atoms",
     "crates/atomic-core",
     "crates/atomic-durable",
     "crates/atomic-exec",
     "crates/atomic-git",
     "crates/atomic-graph",
+    "crates/atomic-network",
     "crates/atomic-redact",
     "crates/atomic-schema",
 ]
@@ -29,12 +31,14 @@ publish = false
 [workspace.dependencies]
 # Packages are named atomic-agentic-*, the project's name on crates.io; these
 # aliases keep the short names in code (`use atomic_core::...`).
+atomic-artifact = { path = "crates/atomic-artifact", package = "atomic-agentic-artifact" }
 atomic-atoms = { path = "crates/atomic-atoms", package = "atomic-agentic-atoms" }
 atomic-core = { path = "crates/atomic-core", package = "atomic-agentic-core" }
 atomic-durable = { path = "crates/atomic-durable", package = "atomic-agentic-durable" }
 atomic-exec = { path = "crates/atomic-exec", package = "atomic-agentic-exec" }
 atomic-git = { path = "crates/atomic-git", package = "atomic-agentic-git" }
 atomic-graph = { path = "crates/atomic-graph", package = "atomic-agentic-graph" }
+atomic-network = { path = "crates/atomic-network", package = "atomic-agentic-network" }
 atomic-redact = { path = "crates/atomic-redact", package = "atomic-agentic-redact" }
 atomic-schema = { path = "crates/atomic-schema", package = "atomic-agentic-schema" }
 
