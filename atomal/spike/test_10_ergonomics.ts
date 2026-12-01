@@ -236,19 +236,36 @@ function observeMigration() {
   return { element: createElement(ObservedMigration), rendersPerCommit };
 }
 
-function migrationSettle(host: ExampleHost, key: Key): JournalEntry | undefined {
-  return host.journalEntries(migration).find((entry) => entry.kind === "settle" && keyEquals(entry.key, key));
+function migrationEntry(host: ExampleHost, key: Key, kind: JournalEntry["kind"]): JournalEntry | undefined {
+  return host.journalEntries(migration).find((entry) => entry.kind === kind && keyEquals(entry.key, key));
 }
 
-async function runMigrationUntil(host: ExampleHost, key: Key): Promise<void> {
+function migrationSettle(host: ExampleHost, key: Key): JournalEntry | undefined {
+  return migrationEntry(host, key, "settle");
+}
+
+function packageRetirements(name: string): Key[] {
+  const pkg = [...migrationScope, { name: "packages" }, { name }];
+  return [[], ["check"], ["merge"], ["migrate"], ["migrate", "migrator"]].map((parts) => [
+    ...pkg,
+    ...parts.map((name) => ({ name })),
+    { name: "$retired" },
+  ]);
+}
+
+async function runMigrationUntil(host: ExampleHost, key: Key, retired: Key[]): Promise<void> {
   const errors: unknown[] = [];
   const root = createRoot(host, migration, 1, { watchMs: 5, onUncaughtError: (error) => errors.push(error) });
   const observed = observeMigration();
+  // Settlement can precede the parent commit that removes a completed package.
+  // Wait for those removals before stopping the root, whose teardown leaves scopes replayable.
+  const complete = () =>
+    migrationSettle(host, key) && retired.every((key) => migrationEntry(host, key, "admission"));
   try {
     root.render(observed.element);
     const deadline = performance.now() + 15_000;
     while (
-      !migrationSettle(host, key) && errors.length === 0 && root.store.errors.length === 0 &&
+      !complete() && errors.length === 0 && root.store.errors.length === 0 &&
       root.issues.length === 0 && performance.now() < deadline
     ) {
       await new Promise((resolve) => setTimeout(resolve, 5));
@@ -259,7 +276,10 @@ async function runMigrationUntil(host: ExampleHost, key: Key): Promise<void> {
   }
   assertEquals([...errors, ...root.store.errors], []);
   assertEquals(root.issues, []);
-  assert(migrationSettle(host, key), `migration did not settle ${JSON.stringify(key)} before the deadline`);
+  assert(
+    complete(),
+    `migration did not settle and retire its scopes for ${JSON.stringify(key)} before the deadline`,
+  );
   assertEquals(observed.rendersPerCommit, [1]);
 }
 
@@ -268,10 +288,14 @@ spike(10, "Example 2 under chaos with unsuppressed lint", async () => {
   assert(paths.length > 0, "expected migration example files");
   await assertUnsuppressedLint(paths);
 
+  const timeRetirements = packageRetirements("@acme/time");
   const plainHost = steeredMigrationHost();
   let plain: string[];
   try {
-    await runMigrationUntil(plainHost, migrationResult);
+    await runMigrationUntil(plainHost, migrationResult, [
+      ...timeRetirements,
+      ...packageRetirements("@acme/billing"),
+    ]);
     assertEquals(migrationSettle(plainHost, migrationResult)?.payload, {
       status: "done",
       output: {
@@ -292,7 +316,7 @@ spike(10, "Example 2 under chaos with unsuppressed lint", async () => {
     const host = steeredMigrationHost(recover);
     try {
       if (recover) {
-        await runMigrationUntil(host, firstPackage);
+        await runMigrationUntil(host, firstPackage, timeRetirements);
         assertEquals(host.sink.merged, ["@acme/time"], "only the first package merged before recovery");
         assertEquals(
           migrationSettle(host, migrationResult),
