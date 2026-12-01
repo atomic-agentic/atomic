@@ -9,8 +9,8 @@
 //
 // How a result travels: a settled scope with an `onDone` has it delivered once, through the root's
 // delivery function, against its `settle` entry, with the entry's `output`. A settled scope without an
-// `onDone` passes its result up: it appends the same settlement under the enclosing scope's settle
-// key. A container's children are the exception: the container owns their `onDone`, and they never
+// `onDone` passes its result up by appending the same settlement if the enclosing scope is still
+// unsettled. A container's children are the exception: the container owns their `onDone`, and they never
 // pass their result up.
 //
 // What a settled scope renders afterwards: nothing new. Its content stays in the tree but is hidden,
@@ -137,7 +137,7 @@ export function ScopeNode({ scope, parent, onDone, onError, passUp, children }: 
     if (onDone !== undefined) {
       const output = (settled.payload as unknown as SettlePayload).output;
       runtime.deliver(settled, () => onDone(output)).catch(fail);
-    } else if (passUp) {
+    } else if (passUp && settlementOf(runtime, parent) === undefined) {
       settle(runtime, parent, passedOn(settled)).catch(fail);
     }
   }, [registered, settled, onDone, passUp]);

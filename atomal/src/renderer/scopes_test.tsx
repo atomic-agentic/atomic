@@ -360,6 +360,39 @@ Deno.test("a scope without onDone passes its result up to the enclosing scope, u
   await root.idle();
 });
 
+Deno.test("a recovered scope passes its result up only while the parent needs a settlement", async () => {
+  const host = new FakeHost();
+  const uncaught: unknown[] = [];
+  const result = { status: "done", output: "recorded repair", commit: "repair-commit" };
+  const parent = settleKey(k());
+  host.hostAppend("j", { key: settleKey(k("repair")), kind: "settle", payload: result });
+
+  host.setEpoch("j", 2);
+  const recovered = await openRoot(host, "j", 2, options(uncaught));
+  recovered.render(<Scope name="repair" />);
+  await settle(recovered);
+  assertEquals(host.requests("append"), [{
+    journal: "j",
+    epoch: 2,
+    entries: [{ key: parent, kind: "settle", payload: result }],
+  }]);
+  assertEquals(recovered.store.first(parent, "settle")?.payload, result);
+  recovered.unmount();
+  await recovered.idle();
+
+  host.setEpoch("j", 3);
+  const before = host.calls.length;
+  const replay = await openRoot(host, "j", 3, options(uncaught));
+  replay.render(<Scope name="repair" />);
+  await settle(replay);
+  assertEquals(replay.store.first(parent, "settle")?.payload, result);
+  replay.unmount();
+  await replay.idle();
+  assertEquals(host.calls.slice(before).map(({ method }) => method), ["fold"]);
+  assertEquals(uncaught, []);
+  assertEquals(replay.store.errors, []);
+});
+
 // ---------------------------------------------------------------------------------------------------
 // <Sequence>
 
