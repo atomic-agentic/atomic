@@ -15,6 +15,13 @@ use process::Run;
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[path = "fixtures/renderer/fix_ci_landing.rs"]
 mod fix_ci_landing;
+#[cfg(all(
+    target_os = "linux",
+    feature = "sandbox-tests",
+    feature = "cold-retry-spike"
+))]
+#[path = "fixtures/renderer/hosted_cold_turn.rs"]
+mod hosted_cold_turn;
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[path = "fixtures/renderer/hosted_migration.rs"]
 mod hosted_migration;
@@ -1344,6 +1351,18 @@ fn codex_agent_retries_on_its_live_thread_after_a_failed_until_check() {
 fn renderer_sigkill_preserves_an_active_hosted_codex_turn() {
     support::require_sandbox();
     hosted_turn_crash::run();
+}
+
+// needs_sandbox
+#[cfg(all(
+    target_os = "linux",
+    feature = "sandbox-tests",
+    feature = "cold-retry-spike"
+))]
+#[test]
+fn a_renderer_retries_the_exact_turn_after_the_atomic_codex_host_is_killed() {
+    support::require_sandbox();
+    hosted_cold_turn::run();
 }
 
 // needs_sandbox

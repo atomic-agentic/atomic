@@ -17,7 +17,7 @@ const failed = Promise.withResolvers();
 const committed = Promise.withResolvers();
 let callbacks = 0;
 await host.hello({ protocol: 1, worker: "codex-until" });
-const root = await openRoot(host, journal, 1, {
+const root = await openRoot(host, journal, Number(process.env.EPOCH ?? "1"), {
   retry: false,
   watchMs: 20,
   onUncaughtError(error) {
