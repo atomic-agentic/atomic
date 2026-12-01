@@ -9,6 +9,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command as AsyncCommand};
 
 const SLOTS: [&str; 3] = ["push", "pull_request", "enqueue"];
@@ -24,6 +25,9 @@ const SELECTED_APPLY_LIMIT: Duration = Duration::from_secs(75);
 // Each provider call has 30 seconds and the CLI also needs time for checkpoints.
 const RECOVERY_LIMIT: Duration = Duration::from_secs(135);
 const REPLAY_LIMIT: Duration = Duration::from_secs(20);
+// A pending delivery can inspect its unresolved slot again before reaching the
+// recorded park. Allow one 30-second provider call and CLI startup/teardown.
+const PARK_REPLAY_LIMIT: Duration = Duration::from_secs(45);
 const REAP_LIMIT: Duration = Duration::from_secs(5);
 const PROVIDER_DRAIN_LIMIT: Duration = Duration::from_secs(15);
 const COMPETING_CLI_LIMIT: Duration = Duration::from_secs(15);
@@ -50,18 +54,36 @@ fn start(mut command: Command) -> Child {
         .expect("start isolated delivery command")
 }
 
-async fn output(child: Child, case: &str, stage: &str, limit: Duration) -> Output {
+async fn output(mut child: Child, case: &str, stage: &str, limit: Duration) -> Output {
     let pid = child.id();
     let start = Instant::now();
-    tokio::time::timeout(limit, child.wait_with_output())
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "{case} {stage}: CLI {pid:?} exceeded {limit:?} (elapsed {:?})",
-                start.elapsed()
-            )
-        })
-        .unwrap_or_else(|error| panic!("{case} {stage}: reap CLI {pid:?}: {error}"))
+    let mut out = child.stdout.take().expect("piped delivery stdout");
+    let mut err = child.stderr.take().expect("piped delivery stderr");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let captured = tokio::time::timeout(limit, async {
+        tokio::try_join!(
+            child.wait(),
+            out.read_to_end(&mut stdout),
+            err.read_to_end(&mut stderr)
+        )
+    })
+    .await;
+    match captured {
+        Ok(Ok((status, _, _))) => Output {
+            status,
+            stdout,
+            stderr,
+        },
+        Ok(Err(error)) => panic!("{case} {stage}: capture CLI {pid:?}: {error}"),
+        Err(_) => panic!(
+            "{case} {stage}: CLI {pid:?} exceeded {limit:?} (elapsed {:?}, exit {:?})\nstdout: {}\nstderr: {}",
+            start.elapsed(),
+            child.try_wait(),
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        ),
+    }
 }
 
 fn successful(output: Output, case: &str, stage: &str) -> Vec<u8> {
@@ -197,7 +219,7 @@ async fn delivery_intents(runtime: &Durare) -> Vec<DeliveryIntent> {
         .read_transaction(|mut tx| {
             Box::pin(async move {
                 tx.query_all(
-                    "SELECT provider_key, receipt, plan, gate_id FROM atomic_delivery_effects",
+                    "SELECT provider_key, receipt, plan, gate_id FROM atomic_delivery_effects ORDER BY provider_key",
                     &[],
                 )
                 .await?
@@ -379,8 +401,13 @@ async fn trial(case: &str, selected: usize, delay: Duration) -> bool {
         }
     }
 
+    let (stage, limit) = if parked {
+        ("replay durable outcome_unknown park", PARK_REPLAY_LIMIT)
+    } else {
+        ("replay completed delivery result", REPLAY_LIMIT)
+    };
     assert_eq!(
-        resume(root, case, "replay recovered result or park", REPLAY_LIMIT).await,
+        resume(root, case, stage, limit).await,
         recovered,
         "a second resume must reproduce the terminal result or park"
     );
@@ -388,6 +415,11 @@ async fn trial(case: &str, selected: usize, delay: Duration) -> bool {
         wire_applies(dir),
         calls,
         "a second resume must not issue another provider Apply"
+    );
+    assert_eq!(
+        delivery_intents(runtime).await,
+        rows,
+        "{case} {stage} changed durable intents or receipts"
     );
     parked
 }
