@@ -19,6 +19,7 @@ const OPERATION: &str = "random-worker-fixture-effect";
 
 enum Mode {
     Arm,
+    Baseline,
     Kill {
         worker: Option<Worker>,
         delay: Duration,
@@ -34,6 +35,27 @@ fn effect_key() -> Value {
 
 fn effect_tool() -> Value {
     json!({"name": "sink", "binding": "random-worker-fixture"})
+}
+
+fn outcome_payload() -> Value {
+    json!({"status": "done", "outcomeId": OPERATION, "value": "accepted"})
+}
+
+async fn record_outcome(runtime: &Durare, lease: &Lease) {
+    let outcome = json!({"kind": "outcome", "key": effect_key(), "payload": outcome_payload()});
+    let reply = send(
+        runtime,
+        Request::append("campaign-fixture-sink".into(), lease.clone(), vec![outcome]),
+    )
+    .await;
+    let [record] = reply
+        .entries
+        .as_deref()
+        .expect("record one fixture outcome")
+    else {
+        panic!("expected one fixture outcome")
+    };
+    assert!(!record.existing);
 }
 
 fn read_key(id: u64) -> Value {
@@ -94,6 +116,7 @@ async fn renderer(
 ) -> Option<Value> {
     let phase = match mode {
         Mode::Arm => "arm",
+        Mode::Baseline => "baseline",
         Mode::Kill { .. } => "kill",
         Mode::ReadAll => "read-all",
         Mode::Finish => "finish",
@@ -107,12 +130,14 @@ async fn renderer(
         ENTRY,
         modules.clone(),
         json!({"NODE_ENV": "production", "JOURNAL": RUN, "EPOCH": lease.epoch.to_string(),
-            "ALLOWED": allowed.to_string(), "TOTAL": KILLS.to_string()}),
+            "ALLOWED": allowed.to_string(), "TOTAL": KILLS.to_string(),
+            "BASELINE": matches!(mode, Mode::Baseline).to_string()}),
     )
     .await
     .expect("start the campaign's native renderer");
     let mut report = None;
     let mut deliberate_cut = false;
+    let mut armed = false;
     while let Some(frame) = reader.receive().await.expect("read native renderer RPC") {
         let call: Value = serde_json::from_str(&frame).expect("decode native renderer RPC");
         if let Some(value) = call.get("report") {
@@ -130,6 +155,9 @@ async fn renderer(
         let result = match method {
             "hello" => json!({"protocol": 1, "host": "random-worker-fixture"}),
             "fold" => {
+                if let Some(wait) = params["waitMs"].as_u64() {
+                    tokio::time::sleep(Duration::from_millis(wait.min(20))).await;
+                }
                 let page = params.get("page").map(|page| {
                     serde_json::from_value::<FoldPage>(page.clone()).expect("fold page")
                 });
@@ -149,7 +177,7 @@ async fn renderer(
                     json!({"journal": RUN, "epoch": lease.epoch,
                     "key": effect_key(), "tool": effect_tool(), "input": "fixture delivery"})
                 );
-                if matches!(mode, Mode::Arm) {
+                if matches!(mode, Mode::Arm | Mode::Baseline) && !armed {
                     let input_hash =
                         format!("sha256:{:x}", Sha256::digest(params["input"].to_string()));
                     let pending = json!({"kind": "proposal", "key": effect_key(),
@@ -167,18 +195,26 @@ async fn renderer(
                         panic!("expected one proposal")
                     };
                     assert!(!row.existing);
-                    deliberate_cut = true;
-                    break;
-                }
-                let stage = if matches!(mode, Mode::Finish) {
-                    "done"
+                    armed = true;
+                    if matches!(mode, Mode::Arm) {
+                        deliberate_cut = true;
+                        break;
+                    }
+                    json!({"status": "new", "stage": "proposed", "operationId": OPERATION})
                 } else {
-                    "proposed"
-                };
-                json!({"status": "existing", "stage": stage, "operationId": OPERATION})
+                    let stage = if matches!(mode, Mode::Finish) {
+                        "done"
+                    } else {
+                        "proposed"
+                    };
+                    json!({"status": "existing", "stage": stage, "operationId": OPERATION})
+                }
             }
             "hold" => {
-                assert!(matches!(mode, Mode::Finish), "unexpected hold {call}");
+                assert!(
+                    matches!(mode, Mode::Baseline | Mode::Finish),
+                    "unexpected hold {call}"
+                );
                 assert_eq!(params["key"], effect_key());
                 assert_eq!(params["held"], true);
                 json!({"stage": "done"})
@@ -213,11 +249,14 @@ async fn renderer(
                 let recorded = reply
                     .entries
                     .expect("current lease records the renderer append");
-                if matches!(mode, Mode::ReadAll)
-                    && entries.iter().any(|entry| entry["key"] == read_key(KILLS))
-                {
-                    deliberate_cut = true;
-                    break;
+                if entries.iter().any(|entry| entry["key"] == read_key(KILLS)) {
+                    if matches!(mode, Mode::ReadAll) {
+                        deliberate_cut = true;
+                        break;
+                    }
+                    if matches!(mode, Mode::Baseline) {
+                        record_outcome(runtime, lease).await;
+                    }
                 }
                 json!({"entries": recorded})
             }
@@ -278,32 +317,31 @@ async fn finish(
         check_prefix(durable_projection(runtime).await.entries()),
         KILLS
     );
-    let outcome = json!({"kind": "outcome", "key": effect_key(),
-        "payload": {"status": "done", "outcomeId": OPERATION, "value": "accepted"}});
-    let reply = send(
-        runtime,
-        Request::append("campaign-fixture-sink".into(), lease.clone(), vec![outcome]),
-    )
-    .await;
-    let [delivered] = reply
-        .entries
-        .as_deref()
-        .expect("record one fixture outcome")
-    else {
-        panic!("one fixture outcome")
-    };
-    assert!(!delivered.existing);
+    record_outcome(runtime, lease).await;
     let report = renderer(modules, runtime, lease, KILLS, Mode::Finish)
         .await
         .expect("terminal renderer report");
+    let entries = assert_terminal(runtime, worker, &report, 0).await;
+    (report, entries)
+}
+
+async fn assert_terminal(
+    runtime: &Durare,
+    worker: Worker,
+    report: &Value,
+    evaluations: u64,
+) -> Vec<Value> {
     assert_worker_finished(worker.output().await);
     let entries = durable_projection(runtime).await.entries().to_vec();
     assert_eq!(entries.len() as u64, KILLS + 4);
-    let tail = &entries[(KILLS + 1) as usize..];
-    assert_eq!(tail[0], delivered.entry);
+    let (prefix, tail) = entries.split_at((KILLS + 1) as usize);
+    assert_eq!(check_prefix(prefix), KILLS);
+    assert_eq!(tail[0]["kind"], "outcome");
+    assert_eq!(tail[0]["key"], effect_key());
+    assert_eq!(tail[0]["payload"], outcome_payload());
     assert_eq!(tail[1]["kind"], "delivery");
     assert_eq!(tail[1]["key"], effect_key());
-    assert_eq!(tail[1]["answers"], delivered.entry["seq"]);
+    assert_eq!(tail[1]["answers"], tail[0]["seq"]);
     assert_eq!(
         tail[1]["payload"]["sets"],
         json!([{"key": [{"name": RUN}, {"name": "$state", "id": "effects"}], "value": 1}])
@@ -312,12 +350,12 @@ async fn finish(
     assert_eq!(tail[2]["key"], json!([{"name": RUN}, {"name": "$settle"}]));
     let value = json!({"sum": KILLS * (KILLS + 1) / 2, "effects": 1});
     assert_eq!(
-        report,
+        *report,
         json!({"layout": value, "settled": {"status": "done", "output": value},
-        "callbacks": 1, "evaluations": 0, "issues": [], "storeErrors": []})
+        "callbacks": 1, "evaluations": evaluations, "issues": [], "storeErrors": []})
     );
     assert_eq!(tail[2]["payload"], report["settled"]);
-    (report, entries)
+    entries
 }
 
 async fn campaign() {
@@ -415,13 +453,12 @@ async fn campaign() {
     let worker = Worker::start(&baseline.0, Scenario::Baseline, false);
     running(&runtime).await;
     ready(&runtime, &lease).await;
-    assert!(
-        renderer(&modules, &runtime, &lease, 0, Mode::Arm)
-            .await
-            .is_none()
-    );
-    let (uninterrupted, baseline_journal) = finish(&modules, &runtime, &lease, worker).await;
-    assert_eq!(recovered, uninterrupted);
+    let uninterrupted = renderer(&modules, &runtime, &lease, KILLS, Mode::Baseline)
+        .await
+        .expect("the uninterrupted renderer commits its own proposal and final layout");
+    let baseline_journal = assert_terminal(&runtime, worker, &uninterrupted, KILLS).await;
+    assert_eq!(recovered["layout"], uninterrupted["layout"]);
+    assert_eq!(recovered["settled"], uninterrupted["settled"]);
     let without_epoch = |entries: Vec<Value>| -> Vec<Value> {
         entries
             .into_iter()
