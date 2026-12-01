@@ -26,7 +26,7 @@ const root = await openRoot(host, journal, 1, {
 root.render(createElement(FixCI), committed.resolve);
 let timer;
 const settled = await Promise.race([
-  // The review and reviewer scopes retire when the rejection is rendered.
+  // The review and reviewer scopes retire when the verdict leaves the review phase.
   Promise.all([
     root.store.waitFor(settleKey(rootKey), "settle"),
     root.store.waitFor([...reviewKey, { name: "$retired" }], "admission"),
