@@ -17,7 +17,7 @@ const renders = [];
 const commits = [];
 const uncaught = [];
 
-function Requests() {
+function Requests({ id }) {
   renders.push("requests");
   React.useLayoutEffect(() => {
     commits.push("requests");
@@ -27,8 +27,8 @@ function Requests() {
   return h(
     React.Fragment,
     null,
-    h(Effect, { name: "send", tool, input: "discarded" }),
-    h(Ask, { name: "confirm", question: "Confirm the effect?", about: { tool, input: "discarded" } }),
+    h(Effect, { name: "send", id, tool, input: "discarded" }),
+    h(Ask, { name: "confirm", id, question: "Confirm the effect?", about: { tool, input: "discarded" } }),
   );
 }
 
@@ -99,6 +99,13 @@ if (visibility === "hide-and-reveal") {
   await commit(visible.promise, "initial requests");
   root.render(boundary(true));
   settled = await root.store.waitFor(settleKey([{ name: journal }]), "settle");
+} else if (visibility === "new-key") {
+  root.render(h(Requests, { key: "first", id: "first" }));
+  await commit(visible.promise, "first requests");
+  visible = Promise.withResolvers();
+  root.render(h(Requests, { key: "second", id: "second" }));
+  await commit(visible.promise, "replacement requests");
+  await host.hello({ protocol: 1, worker: "fixture-remounted" });
 } else {
   root.render(tree(true));
   await commit(fallback.promise, "Suspense fallback");
