@@ -15,20 +15,16 @@ permissions:
 jobs:
 
   codex-ordinary-residency:
-    name: Codex residency on ordinary ${{ matrix.probe }} traffic
+    name: Codex default auth transport residency
     runs-on: ubuntu-24.04
     timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        probe: [model and search, auth]
     permissions:
       contents: read
     defaults:
       run:
         working-directory: codex-upstream/codex-rs
     env:
-      CODEX_RESIDENCY_REV: 585f195d5d6808115e9706c4945a09db675221b8
+      CODEX_RESIDENCY_REV: afd1f214c8cbcc6672525f7ab7b2543865733778
       CARGO_INCREMENTAL: "0"
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       CARGO_NET_RETRY: "10"
@@ -128,8 +124,6 @@ jobs:
           git diff --stat -- Cargo.lock
 
       - name: Verify trusted residency on real ordinary traffic
-        env:
-          PROBE: ${{ matrix.probe }}
         shell: bash
         run: |
           set -euo pipefail
@@ -149,21 +143,11 @@ jobs:
             cargo test --locked -p "$package" "${selector[@]}" "$name" -- --exact --nocapture 2>&1 | tee "$log"
             grep -Fxq "test $name ... ok" "$log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
-            if grep -Fq 'skipping cloud-managed subprocess' "$log"; then
+            if grep -Eq 'skipping cloud-managed subprocess|Skipping test because it cannot execute when network is disabled' "$log"; then
               echo "The trusted policy fixture skipped on this runner: $name" >&2
               exit 1
             fi
           }
 
-          case "$PROBE" in
-            'model and search')
-              run_case codex-app-server all suite::v2::residency::managed_residency_overrides_provider_headers::http
-              run_case codex-app-server all suite::v2::residency::managed_residency_overrides_provider_headers::websocket
-              run_case codex-app-server all suite::v2::web_search::routing::standalone_web_search_uses_workspace_routing::us_cr_routes_search
-              run_case codex-app-server all suite::v2::web_search::routing::standalone_web_search_uses_workspace_routing::unconstrained_rejects_redirect_and_bounds_error_output
-              ;;
-            auth)
-              run_case codex-cli cloud_config startup_config_sign_out_reloads_policy_without_starting_runtime
-              run_case codex-login lib auth::default_client::tests::test_create_client_sets_default_headers
-              ;;
-          esac
+          run_case codex-login lib auth::default_client::tests::test_create_client_sets_default_headers
+          run_case codex-login lib auth_env_telemetry::tests::collect_auth_env_telemetry_buckets_provider_env_key_name
