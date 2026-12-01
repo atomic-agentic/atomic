@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: atomic-v04-native-dispatcher-${{ github.ref }}
+  group: atomic-v04-m60-cleanup-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -19,8 +19,8 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  crash:
-    name: Native dispatcher recovery
+  native-git:
+    name: Native shared Git policy
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -28,9 +28,56 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           target-cache: test
-          backends: "true"
-      - name: Crash suite
+          min-free-gib: "100"
+      - name: Verify authoring assets and workspace package boundaries
+        run: |
+          python3 scripts/check-authoring-assets.py
+          python3 scripts/check-codex-boundary.py
+          python3 scripts/controls-on.py
+      - name: Core and exec Git behavior
         run: |
           set -euo pipefail
-          scripts/test-shards.py run crash 2>&1 | tee "${RUNNER_TEMP}/dispatcher-crash.log"
-          grep -F 'test delivery_reclaim::a_killed_delivery_dispatcher_is_reconciled_under_the_same_renewed_claim ... ok' "${RUNNER_TEMP}/dispatcher-crash.log"
+          cargo test --locked -p atomic-agentic-core --test git_safety
+          cargo test --locked -p atomic-agentic-core --lib git::tests::every_command_is_hardened -- --exact
+          cargo test --locked -p atomic-agentic-exec --lib quiescence::tests
+  sqlite-cap:
+    name: SQLite cap races without Postgres
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/rust-setup
+        with:
+          target-cache: test
+      - name: Run exact cap tests with full diagnostics
+        run: |
+          env -u ATOMIC_TEST_DATABASE_URL RUST_BACKTRACE=1 cargo test --locked -p atomic-agentic-durable --features postgres-tests --lib delivery_effect::tests::approved_deliveries_racing_ -- --nocapture
+      - name: Diagnose the package under the missing-backend test workload
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          env -u ATOMIC_TEST_DATABASE_URL RUST_BACKTRACE=1 cargo test --locked -p atomic-agentic-durable --features postgres-tests --lib 2>&1 | tee "${RUNNER_TEMP}/durable-no-postgres.log"
+          status=${PIPESTATUS[0]}
+          test "$status" -eq 101
+          grep -F 'test delivery_effect::tests::approved_deliveries_racing_one_cap_dispatch_once ... ok' "${RUNNER_TEMP}/durable-no-postgres.log" &&
+          grep -F 'test delivery_effect::tests::approved_deliveries_racing_one_weighted_total_dispatch_once ... ok' "${RUNNER_TEMP}/durable-no-postgres.log" &&
+          grep -F 'ATOMIC_TEST_DATABASE_URL is not set' "${RUNNER_TEMP}/durable-no-postgres.log"
+  deny:
+    name: Dependency policy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: cargo-deny
+        run: |
+          deny=cargo-deny-0.21.0-x86_64-unknown-linux-musl
+          curl -fsSLo "${RUNNER_TEMP}/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.21.0/${deny}.tar.gz"
+          echo "a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903  ${RUNNER_TEMP}/deny.tar.gz" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/bin"
+          tar -xzf "${RUNNER_TEMP}/deny.tar.gz" -C "${RUNNER_TEMP}/bin" --strip-components=1 "${deny}/cargo-deny"
+          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Licences, bans and sources
+        run: cargo deny --locked check bans licenses sources
+      - name: Every release target in the graph
+        run: scripts/deny-targets-test.sh
