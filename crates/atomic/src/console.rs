@@ -766,6 +766,12 @@ mod tests {
 
     #[test]
     fn a_path_names_one_embedded_file_or_nothing() {
+        assert!(matches!(
+            lookup("/styles/global.css"),
+            Found::File(_, "text/css; charset=utf-8")
+        ));
+        assert!(matches!(lookup("/modules/App.tsx"), Found::Module(_)));
+
         for path in [
             "",
             "runs/",
@@ -776,6 +782,10 @@ mod tests {
             "/runs//",
             "/runs/./",
             "/runs/.",
+            // The embedded file lookup would normalize these aliases.
+            "/styles/./global.css",
+            "/styles//global.css",
+            "/modules/./App.tsx",
             "/%2e%2e/index.html",
             "/index.html%00",
             "/_astro\\x.js",

@@ -4,42 +4,46 @@ name: CI
 'on':
   workflow_dispatch: null
 concurrency:
-  group: atomic-v04-current-console-macos-${{ github.ref }}
+  group: atomic-v04-console-path-control-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
 env:
-  CARGO_INCREMENTAL: '0'
+  CARGO_INCREMENTAL: '1'
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
   CARGO_NET_RETRY: '10'
   CARGO_TERM_COLOR: never
+  ATOMIC_TEST_PRIVATE_TMP: '1'
 jobs:
-  native-console-macos:
-    name: Native console and Durare recovery (macOS)
-    runs-on: macos-15
-    timeout-minutes: 90
+  console-path-control:
+    name: Console path control and native lookup tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         persist-credentials: false
-    - uses: ./.github/actions/rust-setup-macos
-    - name: Verify the console and native Durare restart paths with default features
+    - uses: ./.github/actions/rust-setup
+      with:
+        target-cache: test
+    - name: Prepare V8 build output for the default test features
+      run: rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*
+    - name: Require the control to distinguish the bundled path aliases
       run: |
         set -euo pipefail
-        cargo test --locked -p atomic-agentic --no-fail-fast --test console_cli --test renderer_durare_recovery 2>&1 | tee "$RUNNER_TEMP/console-recovery.log"
-        for witness in \
-          every_console_page_and_what_it_loads_comes_from_the_binary \
-          the_console_shows_only_the_projects_committed_renderer_records \
-          a_killed_and_resumed_run_shows_in_the_console_as_runs_show_prints_it \
-          renderer_reads_offline_signals_once_in_order_after_durare_restart \
-          renderer_does_not_redeliver_a_committed_effect_result_after_worker_death \
-          native_renderer_recovers_one_thousand_turns_with_and_without_checkpoint
-        do
-          grep -Fxq "test $witness ... ok" "$RUNNER_TEMP/console-recovery.log"
-        done
-    - name: Verify macOS process-tree shutdown
-      if: ${{ !cancelled() }}
+        scripts/controls-check.sh console-plain-paths 2>&1 | tee "$RUNNER_TEMP/console-control.log"
+        grep -Fxq 'ok console-plain-paths: its test fails with the control off and passes with it on' "$RUNNER_TEMP/console-control.log"
+        git diff --exit-code -- crates/atomic/src/console.rs
+    - name: Verify the console lookup test group with the control restored
       run: |
         set -euo pipefail
-        cargo test --locked -p atomic-agentic-exec --test stop_all_macos 2>&1 | tee "$RUNNER_TEMP/process-shutdown.log"
-        grep -Fxq 'test stopping_ends_every_descendant_a_command_started_before_it_returns ... ok' "$RUNNER_TEMP/process-shutdown.log"
+        cargo test --locked -p atomic-agentic --bin atomic console::tests:: 2>&1 | tee "$RUNNER_TEMP/console-lookup.log"
+        grep -Fxq 'test console::tests::a_path_names_one_embedded_file_or_nothing ... ok' "$RUNNER_TEMP/console-lookup.log"
+        grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/console-lookup.log"
+    - name: Show captured Cargo diagnostics if the mutation check failed
+      if: ${{ failure() }}
+      run: |
+        log=target/controls-check-console-plain-paths.log
+        if [ -f "$log" ]; then
+          tail -100 "$log"
+        fi

@@ -1,9 +1,12 @@
 # Reference build
 
-The v0.4 integration branch is based on the v0.3 release merge
-`48fbdf81e9526d80cc25d0bc251c598c3a0da693`. This baseline carries Atomic's
-existing graph, durable runtime, and Codex pin. The native renderer and
-recovery qualification uses those same dependencies.
+The v0.4 integration branch started from the v0.3 release merge
+`48fbdf81e9526d80cc25d0bc251c598c3a0da693` and includes the source commit
+tagged [v0.3.0](https://github.com/atomic-agentic/atomic/releases/tag/v0.3.0),
+`ed7b23a446e011e3459d685cff30e62d082f73e8`. The published tag includes the
+final PTY exit-output fix. Both commits have the same workspace dependency
+pins. The native renderer and recovery tests use the Codex, durare, SQLite,
+and V8 pins below.
 
 ## Toolchain and forks
 
@@ -35,10 +38,17 @@ locked but unbuilt alternative behind the disabled `quickjs` feature.
 The Astro compiler worker and captured helpers use `deno_core` `0.413.0`
 through the vendored `deno_v8` `0.5.0` binding layer. Atomic carries both
 crates under `third_party/deno` with the changes that move them onto
-`v8` `152.2.0`. The embedded build uses `deno_core` without
-`deno_runtime` or its I/O extensions.
+`v8` `152.2.0`. The compiler and helper isolates omit Deno's runtime I/O
+extensions. On Unix, `exec.script` uses the embedded, permission-checked
+`deno_runtime` `0.268.0` on the same V8.
 [Cargo.toml](../../Cargo.toml), [Cargo.lock](../../Cargo.lock),
 [third_party/deno/README.md](../../third_party/deno/README.md).
+
+The v0.4 native renderer uses a separate `deno_core` isolate with Atomic's
+host channel. The React console renders its page shells through the
+existing captured helper.
+[Renderer child](../../crates/atomic-core/src/renderer_child.rs),
+[Console pages](../../crates/atomic/src/console/web.rs).
 
 ## SQLite
 
