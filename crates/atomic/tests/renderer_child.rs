@@ -13,6 +13,9 @@ mod process;
 use process::Run;
 
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[path = "fixtures/renderer/hosted_migration.rs"]
+mod hosted_migration;
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[path = "fixtures/renderer/hosted_until.rs"]
 mod hosted_until;
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
@@ -1002,6 +1005,24 @@ mod hosted_journal {
         database: &Path,
         expect_review_retirements: bool,
     ) -> (Arc<Durare>, Lease) {
+        let mut retirements = Vec::new();
+        if expect_review_retirements {
+            // Fix CI removes the completed review and reviewer scopes as it renders the result.
+            let root = json!({"name": CODEX_FIXTURE_JOURNAL});
+            let review = json!({"name": "review", "attempt": 0});
+            let retired = json!({"name": "$retired"});
+            retirements.extend([
+                json!([root, review, retired]),
+                json!([root, review, {"name": "reviewer"}, retired]),
+            ]);
+        }
+        start_with_retirements(database, retirements).await
+    }
+
+    pub(super) async fn start_with_retirements(
+        database: &Path,
+        retirements: Vec<Value>,
+    ) -> (Arc<Durare>, Lease) {
         let graph = SqliteStore::open(database, SystemTime::now).expect("fixture graph store");
         graph
             .create_item(
@@ -1026,18 +1047,11 @@ mod hosted_journal {
             .expect("open the Durare journal");
         let root = json!({"name": CODEX_FIXTURE_JOURNAL});
         let mut completion = vec![("settle".to_owned(), json!([root, {"name": "$settle"}]))];
-        if expect_review_retirements {
-            // Fix CI removes the completed review and reviewer scopes as it renders the result.
-            let review = json!({"name": "review", "attempt": 0});
-            let retired = json!({"name": "$retired"});
-            completion.extend([
-                ("admission".to_owned(), json!([root, review, retired])),
-                (
-                    "admission".to_owned(),
-                    json!([root, review, {"name": "reviewer"}, retired]),
-                ),
-            ]);
-        }
+        completion.extend(
+            retirements
+                .into_iter()
+                .map(|key| ("admission".to_owned(), key)),
+        );
         runtime.register(CODEX_FIXTURE_JOURNAL, write);
         runtime.launch().await.expect("launch the journal writer");
         runtime
@@ -1237,6 +1251,14 @@ fn fix_ci_rejects_the_patch_after_a_hosted_codex_review() {
 fn codex_agent_retries_on_its_live_thread_after_a_failed_until_check() {
     support::require_sandbox();
     hosted_until::run();
+}
+
+// needs_sandbox
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[test]
+fn migration_uses_hosted_codex_and_replays_from_durare() {
+    support::require_sandbox();
+    hosted_migration::run();
 }
 
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
