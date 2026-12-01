@@ -13,11 +13,12 @@ use atomic_core::{
     codex::{CodexPaths, HostedTurnStatus, ModelEndpoint, PrivateState, StateGuard, TurnSpec},
     git::{Git, Signature},
     renderer_child::CHANNEL_MESSAGE_LIMIT,
+    renderer_parent::Termination,
     runtime::{Artifacts, CodexRuntime},
     testing::{
-        FakeModel, RecordedForkAnchor, Reply, observe_retained_renderer_turn,
-        on_codex_runtime_with, retained_renderer_records, run_retained_renderer_conversation,
-        verify_reaped_renderer_interrupt,
+        FakeModel, RecordedForkAnchor, Reply, gate_retained_dispatch,
+        observe_retained_renderer_turn, on_codex_runtime_with, retained_renderer_records,
+        run_retained_renderer_conversation, verify_reaped_renderer_interrupt,
     },
     usage::Metering,
     worktree::{Worktree, Worktrees},
@@ -42,7 +43,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 const ENTRY: &str = "atomic-renderer:///codex-until.mjs";
 const CASE: &str = "ATOMIC_TEST_COLD_RENDERER_ROOT";
@@ -156,7 +157,10 @@ async fn fold(projection: &Projection, epoch: i64, params: &Value) -> Value {
         .expect("serve the ordered Durare fold")
 }
 
-async fn renderer(epoch: i64, mut answer: impl AsyncFnMut(&Value) -> Value) -> Value {
+async fn renderer(
+    epoch: i64,
+    mut answer: impl AsyncFnMut(&Value) -> Option<Value>,
+) -> Option<Value> {
     let mut child = process::spawn_graph(
         ENTRY,
         modules(),
@@ -175,7 +179,15 @@ async fn renderer(epoch: i64, mut answer: impl AsyncFnMut(&Value) -> Value) -> V
         if let Some(report) = call.get("report") {
             break report.clone();
         }
-        let result = answer(&call).await;
+        let Some(result) = answer(&call).await else {
+            child.process.cancel();
+            let exited = tokio::time::timeout(WAIT, child.process.wait())
+                .await
+                .expect("reap refused renderer in time")
+                .expect("reap refused renderer");
+            assert_eq!(exited.termination, Termination::Cancelled);
+            return None;
+        };
         child
             .writer
             .send(&json!({"id":call["id"],"result":result}))
@@ -184,7 +196,7 @@ async fn renderer(epoch: i64, mut answer: impl AsyncFnMut(&Value) -> Value) -> V
     };
     let exited = child.process.wait().await.expect("reap native renderer");
     assert!(exited.status.success(), "{}", exited.stderr);
-    report
+    Some(report)
 }
 
 fn entry_key(kind: &str, id: &str, retry: bool) -> Value {
@@ -226,7 +238,8 @@ async fn serve(
     trees: &Worktrees,
     mut checkout: Worktree,
     retry: Option<Retry>,
-) -> Value {
+    stale_model: Option<&FakeModel>,
+) -> Option<Value> {
     let backend = Backend::connect(LocalBackend::in_dir(
         config.root.join(format!("scratch-{}", lease.epoch)),
     ))
@@ -257,7 +270,7 @@ async fn serve(
     });
     let (commands, mut requests) = mpsc::channel::<(TurnSpec, Metering)>(1);
     let (completed, mut reports) = mpsc::unbounded_channel();
-    let conversation = tokio::spawn(async move {
+    let mut conversation = Some(tokio::spawn(async move {
         let (first, meter) = requests.recv().await.expect("the first authorized request");
         runtime.meter = meter;
         let requests = Arc::new(Mutex::new(requests));
@@ -276,8 +289,7 @@ async fn serve(
             },
         )
         .await
-        .expect("run the host-owned retained conversation")
-    });
+    }));
     let mut cause = None;
     let mut turns = 0;
     let final_report = renderer(lease.epoch, async |call: &Value| {
@@ -287,7 +299,7 @@ async fn serve(
         let mut host = ScriptedHost {
             entries: projection.entries().to_vec(),
         };
-        match call["method"].as_str() {
+        Some(match call["method"].as_str() {
             Some("hello") => json!({"protocol":1,"host":"durare-cold-retry"}),
             Some("fold") => fold(&projection, lease.epoch, params).await,
             Some("append") => {
@@ -349,6 +361,22 @@ async fn serve(
                 let request = authority.request_id().expect("durable turn identity");
                 let (meter, metered) =
                     budget.renderer_meter(&step, &atom, authority.clone(), journal.clone());
+                let (meter, handling) = if stale_model.is_some() {
+                    let (reached, witness) = oneshot::channel();
+                    let (release, continue_grant) = oneshot::channel();
+                    let meter = gate_retained_dispatch(meter, move |witness| async move {
+                        reached
+                            .send(witness)
+                            .expect("publish the queued turn identity");
+                        tokio::time::timeout(WAIT, continue_grant)
+                            .await
+                            .expect("the native reclaim completed during the held grant")
+                            .expect("release the original graph check");
+                    });
+                    (meter, Some((witness, release)))
+                } else {
+                    (meter, None)
+                };
                 let spec = TurnSpec {
                     developer_instructions: Some(field(&params["agent"], "instructions")),
                     prompt: field(params, "input"),
@@ -359,6 +387,144 @@ async fn serve(
                     .send((spec, meter))
                     .await
                     .expect("send the authorized turn to the retained host");
+                if let Some((witness, release)) = handling {
+                    let witness = tokio::time::timeout(WAIT, witness)
+                        .await
+                        .expect("Codex dequeues the managed turn before reclaim")
+                        .expect("held real grant");
+                    assert_eq!(witness.request, request);
+                    assert_eq!(
+                        request_identity(&authority, &journal).await,
+                        (
+                            witness.attempt,
+                            witness.thread_id.clone(),
+                            witness.input_id.clone()
+                        )
+                    );
+                    let anchor = &retry
+                        .as_ref()
+                        .expect("the holder has a recovered fork")
+                        .anchor;
+                    assert_ne!(witness.thread_id, anchor.thread_id);
+                    let inherited = observe_retained_renderer_turn(
+                        &observation_runtime,
+                        &witness.thread_id,
+                        &anchor.input_id,
+                    )
+                    .await
+                    .expect("read the same recovered fork while its grant is held")
+                    .expect("the recovered fork retained its completed anchor");
+                    assert_eq!(inherited.status, HostedTurnStatus::Completed);
+                    assert_eq!(inherited.turn_id, anchor.turn_id);
+                    assert!(!conversation.as_ref().expect("old host task").is_finished());
+                    let model = stale_model.expect("the stale case has a counting provider");
+                    let provider_requests = model.requests();
+                    assert_eq!(
+                        provider_requests.len(),
+                        4,
+                        "the pending turn never reached the model"
+                    );
+                    let attempts = journal
+                        .ledger()
+                        .attempts(RUN)
+                        .await
+                        .expect("reserved attempts");
+                    let pending = attempts
+                        .iter()
+                        .find(|row| {
+                            row.request == witness.request && row.attempt == witness.attempt
+                        })
+                        .expect("the queued retry has its exact reservation");
+                    assert_eq!(pending.state, "reserved");
+                    assert_eq!(pending.usage, None);
+                    let (before, _) = hosted_journal::project(&journal).await;
+
+                    let graph = SqliteStore::open(&config.database(), || {
+                        SystemTime::now() + Duration::from_secs(242)
+                    })
+                    .expect("open the same graph beyond the recovered holder's expiry");
+                    let replacement = tokio::time::timeout(
+                        WAIT,
+                        graph.claim(
+                            Actor::agent("after-queued"),
+                            "after-queued".into(),
+                            RUN.into(),
+                            Duration::from_secs(120),
+                        ),
+                    )
+                    .await
+                    .expect("reclaim while the original grant is held")
+                    .expect("reclaim the bead with the old private request outstanding")
+                    .expect("take over the old graph claim");
+                    assert_eq!(replacement.epoch, lease.epoch + 1);
+                    assert_ne!(replacement.acquisition, lease.acquisition);
+                    let mut old = conversation.take().expect("old host task");
+                    assert!(
+                        !old.is_finished(),
+                        "the original managed request is still live"
+                    );
+                    release
+                        .send(())
+                        .expect("let the original request execute its actual grant");
+                    let refused = match tokio::time::timeout(WAIT, &mut old).await {
+                        Ok(result) => result.expect("join the still-live old host"),
+                        Err(_) => {
+                            old.abort();
+                            panic!("the original managed connection did not receive its reply");
+                        }
+                    }
+                    .expect_err("the stale request must be refused");
+                    assert!(
+                        format!("{refused:#}").contains("was taken over"),
+                        "{refused:#}"
+                    );
+                    assert!(
+                        observe_retained_renderer_turn(
+                            &observation_runtime,
+                            &witness.thread_id,
+                            &witness.input_id,
+                        )
+                        .await
+                        .expect("read the stale request's exact input")
+                        .is_none()
+                    );
+                    assert_eq!(model.requests(), provider_requests);
+                    assert_eq!(
+                        fs::read_to_string(checkout.path.join(TRACKED)).expect("restored file"),
+                        "first complete\n"
+                    );
+                    assert!(!checkout.path.join(UNTRACKED).exists());
+                    let (after, _) = hosted_journal::project(&journal).await;
+                    assert_eq!(after.entries(), before.entries());
+                    let mut current = params.clone();
+                    current["epoch"] = json!(replacement.epoch);
+                    let replacement_authority =
+                        TurnAuthority::new(replacement, RUN.into(), after, current)
+                            .expect("inspect the same frozen request from the current claim");
+                    assert_eq!(
+                        request_identity(&replacement_authority, &journal).await,
+                        (witness.attempt, witness.thread_id, witness.input_id)
+                    );
+                    let settled = journal
+                        .ledger()
+                        .attempts(RUN)
+                        .await
+                        .expect("verify paid attempts");
+                    assert_eq!(
+                        settled.len(),
+                        attempts.len(),
+                        "no second attempt was acquired"
+                    );
+                    let retained = settled
+                        .iter()
+                        .find(|row| row.request == request && row.attempt == pending.attempt)
+                        .expect("the exact possible-send attempt remains");
+                    assert_eq!(retained.reserved, pending.reserved);
+                    assert_eq!(retained.usage, None);
+                    assert!(retained.charged.tokens >= pending.charged.tokens);
+                    assert_ne!(retained.state, "released");
+                    return None;
+                }
                 if retry.is_none() && turns == 2 {
                     observe_before_kill(config, &journal, &lease, &authority, &observation_runtime)
                         .await;
@@ -415,7 +581,7 @@ async fn serve(
                 json!({"status":"started"})
             }
             _ => panic!("unexpected cold fixture call: {call}"),
-        }
+        })
     })
     .await;
     assert!(
@@ -424,9 +590,12 @@ async fn serve(
     );
     assert_eq!(turns, 1);
     drop(commands);
-    conversation
-        .await
-        .expect("join replacement Codex conversation");
+    if let Some(conversation) = conversation {
+        conversation
+            .await
+            .expect("join replacement Codex conversation")
+            .expect("run the host-owned retained conversation");
+    }
     final_report
 }
 
@@ -490,12 +659,13 @@ fn cold_host_holder() {
         let checkout = trees
             .prepare(RUN, "before-kill", &config.base)
             .expect("original worktree");
-        serve(
+        let _ = serve(
             &config,
             journal,
             config.original_lease.clone(),
             &trees,
             checkout,
+            None,
             None,
         )
         .await;
@@ -528,6 +698,17 @@ fn checked_file(trees: &Worktrees, commit: &str, expected: &str) {
 }
 
 pub(super) fn run() {
+    run_case(false);
+}
+
+// needs_sandbox
+#[test]
+fn a_reclaimed_managed_turn_is_refused_before_mutating_the_recovered_fork() {
+    super::support::require_sandbox();
+    run_case(true);
+}
+
+fn run_case(stale: bool) {
     on_codex_runtime_with(|| async {
         let scratch = Scratch(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "atomic-cold-renderer-{:016x}",
@@ -873,8 +1054,14 @@ pub(super) fn run() {
             &trees,
             checkout,
             Some(Retry { anchor, params }),
+            stale.then_some(&model),
         )
         .await;
+        if stale {
+            assert!(report.is_none(), "the stale renderer cannot settle");
+            return;
+        }
+        let report = report.expect("the current renderer settles normally");
         let database = config.database();
         let (projection, ledger) = hosted_journal::reopen_finished(journal, &database).await;
         assert!(projection.entries().starts_with(&prefix));
@@ -969,10 +1156,13 @@ pub(super) fn run() {
 }
 
 async fn replay(projection: &Projection, epoch: i64) -> Value {
-    renderer(epoch, async |call: &Value| match call["method"].as_str() {
-        Some("hello") => json!({"protocol":1,"host":"cold-turn-replay"}),
-        Some("fold") => fold(projection, epoch, &call["params"]).await,
-        _ => panic!("completed renderer replay attempted live work: {call}"),
+    renderer(epoch, async |call: &Value| {
+        Some(match call["method"].as_str() {
+            Some("hello") => json!({"protocol":1,"host":"cold-turn-replay"}),
+            Some("fold") => fold(projection, epoch, &call["params"]).await,
+            _ => panic!("completed renderer replay attempted live work: {call}"),
+        })
     })
     .await
+    .expect("pure replay reaches a layout")
 }

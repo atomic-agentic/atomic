@@ -299,6 +299,12 @@ impl Metering {
         Self(Some(meter))
     }
 
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    pub(crate) fn into_fixture_meter(self) -> Arc<dyn Meter> {
+        self.0
+            .expect("a retained turn fixture requires a real meter")
+    }
+
     /// Whether calls are accounted.
     pub fn is_metered(&self) -> bool {
         self.0.is_some()

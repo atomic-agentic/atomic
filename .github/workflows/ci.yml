@@ -43,6 +43,15 @@ jobs:
           cargo test -p atomic-agentic --locked --features sandbox-tests,cold-retry-spike --test renderer_child -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/cold-renderer.log"
           grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/cold-renderer.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/cold-renderer.log"
+      - name: Refuse a recovered fork request after its live graph owner is replaced
+        env:
+          ATOMIC_TEST_PRIVATE_TMP: "1"
+        run: |
+          set -euo pipefail
+          test_name=hosted_cold_turn::a_reclaimed_managed_turn_is_refused_before_mutating_the_recovered_fork
+          cargo test -p atomic-agentic --locked --features sandbox-tests,cold-retry-spike --test renderer_child -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/stale-managed.log"
+          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/stale-managed.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/stale-managed.log"
       - name: Reclaim the live hosted turn under a different graph lease
         env:
           ATOMIC_TEST_PRIVATE_TMP: "1"

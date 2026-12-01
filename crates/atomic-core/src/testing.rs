@@ -739,6 +739,107 @@ pub struct RecordedForkAnchor {
     pub input_id: String,
 }
 
+/// The durable request bound to the real grant at the Codex handling boundary.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+#[derive(Debug)]
+pub struct RetainedDispatchWitness {
+    /// Durable request ID.
+    pub request: String,
+    /// Paid attempt number.
+    pub attempt: i64,
+    /// Exact managed Codex thread.
+    pub thread_id: String,
+    /// Exact Codex client input ID.
+    pub input_id: String,
+}
+
+/// Pause a fixture at the first real retained grant. The callback only
+/// orders the test. The original one-use grant still makes the decision.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+pub fn gate_retained_dispatch<F, Fut>(meter: Metering, gate: F) -> Metering
+where
+    F: FnOnce(RetainedDispatchWitness) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    use crate::usage::{Call, Meter, MeterError, MeterFuture, Outcome, Ticket, TurnDispatchGrant};
+
+    struct GatedMeter<F> {
+        original: Arc<dyn Meter>,
+        gate: Mutex<Option<F>>,
+    }
+
+    impl<F, Fut> Meter for GatedMeter<F>
+    where
+        F: FnOnce(RetainedDispatchWitness) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        fn admit(&self, call: Call) -> MeterFuture<'_, Ticket> {
+            self.original.admit(call)
+        }
+
+        fn before_turn_dispatch<'a>(
+            &'a self,
+            ticket: &'a Ticket,
+            thread_id: &'a str,
+            input_id: &'a str,
+            known_unsent_retry: bool,
+        ) -> MeterFuture<'a, ()> {
+            self.original
+                .before_turn_dispatch(ticket, thread_id, input_id, known_unsent_retry)
+        }
+
+        fn before_recorded_fork<'a>(
+            &'a self,
+            thread_id: &'a str,
+            turn_id: &'a str,
+            input_id: &'a str,
+        ) -> MeterFuture<'a, ()> {
+            self.original
+                .before_recorded_fork(thread_id, turn_id, input_id)
+        }
+
+        fn turn_dispatch_grant(
+            &self,
+            ticket: &Ticket,
+            thread_id: &str,
+            input_id: &str,
+        ) -> Result<Option<TurnDispatchGrant>, MeterError> {
+            let grant = self
+                .original
+                .turn_dispatch_grant(ticket, thread_id, input_id)?;
+            let Some(grant) = grant else { return Ok(None) };
+            let Some(gate) = self.gate.lock().expect("retained fixture gate").take() else {
+                return Ok(Some(grant));
+            };
+            let witness = RetainedDispatchWitness {
+                request: ticket.request.clone(),
+                attempt: ticket.attempt,
+                thread_id: thread_id.to_owned(),
+                input_id: input_id.to_owned(),
+            };
+            Ok(Some(Box::new(move || {
+                Box::pin(async move {
+                    gate(witness).await;
+                    grant().await
+                })
+            })))
+        }
+
+        fn settle(&self, ticket: Ticket, outcome: Outcome) -> MeterFuture<'_, ()> {
+            self.original.settle(ticket, outcome)
+        }
+
+        fn progress<'a>(&'a self, ticket: &'a Ticket, outcome: Outcome) -> MeterFuture<'a, ()> {
+            self.original.progress(ticket, outcome)
+        }
+    }
+
+    Metering::new(Arc::new(GatedMeter {
+        original: meter.into_fixture_meter(),
+        gate: Mutex::new(Some(gate)),
+    }))
+}
+
 /// Run a test conversation with Codex's own local thread store. An anchor
 /// forks the exact completed boundary with the host's runtime configuration.
 /// The fixture supplies the frozen policy, isolated checkout, and guarded
