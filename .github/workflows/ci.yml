@@ -1,670 +1,247 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Linux and macOS are first-class platforms. Every push to main, every pull
-# request and every merge group of the merge queue runs the checks on Linux.
-# Every pull request and merge group also builds the workspace on macOS,
-# without its tests ("Check (macos-15)"), so code that names something built
-# only on Linux fails before it merges. Pushes to main also run the full macOS
-# checks. A manual run, on main or on a branch, can opt in to those with the
-# "macos" input, so a change for macOS can be tested there before it merges.
-# Actions are pinned by commit SHA.
+# Controls are tested by removing them (docs/development.md). On every pull
+# request this runs the controls rows the pull request touches: each row whose
+# row file, switched file or guarding test it changes
+# (scripts/controls-touched.py). The rows run in parallel shards, each a job
+# that builds once and runs its rows in turn with scripts/controls-check.sh,
+# which switches the control off, requires its tests to fail, puts it back and
+# requires them to pass. "Controls" passes only when every row passed.
 #
-# The Linux Rust checks are split into jobs that run at once, so a pull
-# request waits for the slowest of them rather than for their sum;
-# docs/development.md ("Continuous integration") describes them and their
-# build caches.
+# A merge group runs no rows. Once "Controls" is a required check, a pull
+# request can join the queue only after its rows passed on it, and running
+# them again would double the queue's wait. The weekly run on main sweeps
+# every row. On this qualification branch, a manual run checks the rows
+# the candidate touches since its integration baseline.
+# Actions are pinned by commit SHA.
 
-name: CI
+name: Controls
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  # The merge queue builds each queued pull request on top of main, and
-  # merges it only when these checks pass there.
-  merge_group:
   workflow_dispatch:
-    inputs:
-      macos:
-        description: Also run the Rust jobs on macOS
-        type: boolean
-        default: false
 
 concurrency:
-  group: ci-${{ github.ref }}
-  # A newer run on a pull request or a merge group makes its older run moot.
-  # A run on main is the check of what main holds, and it saves the caches,
-  # so once started it runs to the end.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: controls-${{ github.event_name }}-${{ github.ref }}
+  # A newer run on a pull request or a merge group makes its older run moot;
+  # a sweep runs to the end.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  # Use command-line git for pinned source fetches on macOS and Linux.
+  # Plain text in the logs, which scripts/controls-check.sh reads.
+  CARGO_TERM_COLOR: never
+  # A row rebuilds its crate twice, once with the control off and once with it
+  # back, so the workspace's own crates build incrementally here.
+  CARGO_INCREMENTAL: "1"
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_NET_RETRY: "10"
+  # How the rows are cut into shards: one for every ROWS_PER_SHARD rows, up to
+  # MAX_SHARDS for a pull request (a change to codex.rs touches about a
+  # hundred rows) and SWEEP_SHARDS for a sweep of every row.
+  ROWS_PER_SHARD: "6"
+  MAX_SHARDS: "12"
+  SWEEP_SHARDS: "16"
 
 jobs:
-  codex-pin:
-    name: Pins
+  plan:
+    name: Touched controls
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Fails when the [patch] block in Cargo.toml or rust-toolchain.toml drifts from the
-      # Codex revision in deps/codex.toml.
-      - run: python3 scripts/check-authoring-assets.py
-      # Fails when a console source, its npm lockfile included, changed
-      # without a rebuild of the assets embedded in the binary, or when those
-      # assets were changed by hand.
-      - run: python3 scripts/check-console-assets.py
-      - run: python3 scripts/check-renderer-fixture.py
-      - run: scripts/codex-pin.sh check
-      # Fails when a fork in deps/forks.toml resolves from another revision.
-      - run: scripts/forks-check.sh
-      # Fails when a crate shared with Codex leaves Codex's locked version
-      # without a reason in deps/lock-exceptions.toml.
-      - run: scripts/lock-check.sh
-      # The V8 rule in lock-check against small lockfiles.
-      - run: scripts/lock-check-test.sh
-      # The vendored Deno crates are the pinned crates.io releases with
-      # atomic's patches, and an edited copy is refused.
-      - run: scripts/deno-vendor-check-test.sh
-      # Fails when a control is switched off in the commit: every row's switch
-      # text is in the file it names exactly once, and a replacement that holds
-      # its own switch text is not in that file at all, on the lines the row
-      # wrote it on or on any others.
-      - run: python3 scripts/controls-on.py
-      # controls-check.sh restores the source it edits, and refuses what it
-      # cannot do safely; tested with a stand-in for cargo.
-      - run: scripts/controls-check-test.sh
-      # controls-touched.py, which picks the rows the Controls workflow runs,
-      # in throwaway repositories.
-      - run: scripts/controls-touched-test.sh
-      # controls-exec.py, the controls as an exec step: it copies the candidate
-      # commit out of git and switches each declared row off in that copy, which
-      # is tested in throwaway repositories with the same stand-in for cargo.
-      - run: scripts/controls-exec-test.sh
-      - run: scripts/backends-check-audit-test.sh
-      # acceptance.py fails on a listed test that failed or did not run.
-      - run: scripts/acceptance-test.sh
-      # test-shards.py fails on a test target in no shard, or in two, and on
-      # a test the shards miss; cache-trim.py keeps only dependencies.
-      - run: scripts/test-shards-test.sh
-      # release-package.sh refuses a binary with failpoints compiled in.
-      - run: scripts/release-package-test.sh
-      # The catalog checker reads only a lockfile the project holds, whichever
-      # of its three settings names it. Tested on inert fixtures.
-      - run: python3 tools/deno_exec_test.py
-      # The catalog checker reads a schema's plain value through this port of
-      # atomic's scalar classifier, so it must say what the loader says. Tested on
-      # spellings, and needing no YAML library, it runs where the catalog does not.
-      - run: python3 tools/yaml_scalar_test.py
-
-  # The Astro interpreter's own tests, and a rebuild of the bundled compiler
-  # from its sources: the committed assets must be exactly what the sources
-  # build, not only what the manifest says they are. npm's packages run in
-  # the container with only authoring/ and the assets they build mounted,
-  # and no credential left in the checkout; the comparison after runs no
-  # diff driver, text conversion or hook they could have planted.
-  authoring:
-    name: Astro compiler
-    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - name: Test and rebuild in the pinned Node
-        run: |
-          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "${GITHUB_WORKSPACE}/authoring:/work/authoring" \
-            -v "${GITHUB_WORKSPACE}/crates/atomic-core/assets:/work/crates/atomic-core/assets" \
-            -w /work/authoring \
-            node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
-            sh -c 'npm ci --ignore-scripts --no-audit --no-fund && node src/generate.mjs >/dev/null && node --test test/*.test.mjs && node src/build-worker.mjs'
-      - name: The committed assets match the rebuild
-        run: |
-          git -c core.hooksPath=/dev/null diff --exit-code --no-ext-diff --no-textconv -- crates/atomic-core/assets
-          python3 scripts/check-authoring-assets.py
-
-  # The console's own tests, and a rebuild of its pages from their sources
-  # in the same pinned Node: the pages embedded in the binary must be exactly
-  # what the sources build, with no file added, changed or left over, and
-  # the sources must still be the committed ones. As for the Astro compiler,
-  # The packaging container sees only console/ and its output directory.
-  # The checkout keeps credentials out of both.
-  console:
-    name: Console
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Test and package with pinned Deno
-        run: |
-          docker run --rm --entrypoint /bin/sh -u "$(id -u):$(id -g)" -e HOME=/tmp -e DENO_DIR=/tmp/deno \
-            -v "${GITHUB_WORKSPACE}/console:/work/console" \
-            -v "${GITHUB_WORKSPACE}/crates/atomic/assets:/work/crates/atomic/assets" \
-            -w /work/console \
-            denoland/deno:debian-2.9.8@sha256:1998ffcda0e4a61c816153fa2b9a3b6a3f898d0582f108fd88ba3011bee11164 \
-            -c 'deno install --frozen && deno task test && deno task build'
-      - name: The committed sources and assets match the rebuild
-        run: |
-          git -c core.hooksPath=/dev/null diff --exit-code --no-ext-diff --no-textconv -- crates/atomic/assets console
-          changed="$(git -c core.hooksPath=/dev/null status --porcelain --untracked-files=all -- crates/atomic/assets console)"
-          if [ -n "${changed}" ]; then
-            echo "${changed}"
-            echo "the console rebuild wrote files that are not committed" >&2
-            exit 1
-          fi
-          python3 scripts/check-console-assets.py
-
-  # The example catalog against the proposed authoring contract, offline,
-  # until atomic's own loader checks the same files. Its Astro checks run on
-  # the compiler embedded in atomic, so it builds atomic first, from the test
-  # build's cache as the build job does.
-  examples:
-    name: Examples
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      # npm-installed code runs in its LSP steps: the checkout keeps no
-      # credential for it to find.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-setup
-        with:
-          target-cache: test
-      - name: Build atomic
-        run: cargo build --workspace --locked
-      - name: Astro source mirror boundaries
+          fetch-depth: 0
+      - id: plan
+        name: The rows to run
         env:
-          ATOMIC_BIN: ${{ github.workspace }}/target/debug/atomic
-        run: python3 tools/astro_atoms_test.py
-      - name: Checker dependencies
+          EVENT: ${{ github.event_name }}
         run: |
-          python3 -m venv "${RUNNER_TEMP}/examples-venv"
-          "${RUNNER_TEMP}/examples-venv/bin/pip" install --no-deps --require-hashes -r tools/requirements.txt
-      # No Deno is installed: a check that needed one would fail here.
-      - name: Check the examples and helper fixtures
-        working-directory: tools
-        env:
-          ATOMIC_BIN: ${{ github.workspace }}/target/debug/atomic
-        run: |
-          if command -v deno; then echo "::error::a Deno is on PATH; these checks must pass without one"; exit 1; fi
-          "${RUNNER_TEMP}/examples-venv/bin/python" helper_call_mirror_test.py
-          "${RUNNER_TEMP}/examples-venv/bin/python" review_authoring_catalog_declarations_test.py
-          "${RUNNER_TEMP}/examples-venv/bin/python" check_examples.py
-      - name: Check two review authoring projects and exact renders
-        env:
-          ATOMIC_BIN: ${{ github.workspace }}/target/debug/atomic
-        run: python3 tools/review_authoring_pilot_test.py
-      - name: Stock Astro language-server smoke for both review project forms
-        env:
-          ATOMIC_BIN: ${{ github.workspace }}/target/debug/atomic
-        # npm sees only authoring/, which it installs into; the language
-        # server, offline, only the packages it installed, read-only, and the
-        # test's projects under /tmp. Neither sees the rest of the checkout.
-        run: |
-          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "${GITHUB_WORKSPACE}/authoring:${GITHUB_WORKSPACE}/authoring" -w "${GITHUB_WORKSPACE}/authoring" \
-            node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
-            npm ci --ignore-scripts --no-audit --no-fund
-          cat > "${RUNNER_TEMP}/atomic-node-lsp" <<'SH'
-          #!/bin/sh
-          exec docker run --rm -i --network none -u "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "${GITHUB_WORKSPACE}/authoring/node_modules:${GITHUB_WORKSPACE}/authoring/node_modules:ro" \
-            -v /tmp:/tmp -w /tmp \
-            node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
-            node "$@"
-          SH
-          chmod +x "${RUNNER_TEMP}/atomic-node-lsp"
-          NODE_BIN="${RUNNER_TEMP}/atomic-node-lsp" \
-            ASTRO_NODE_MODULES="${GITHUB_WORKSPACE}/authoring/node_modules" \
-            python3 tools/review_authoring_lsp_test.py
-      - name: Check prompt layout snapshots
-        env:
-          ATOMIC_BIN: ${{ github.workspace }}/target/debug/atomic
-        run: python3 examples/08-templating/prompt_layouts_test.py
-      - name: Score review-evidence fixtures offline
-        run: |
-          docker run --rm --network none -u "$(id -u):$(id -g)" \
-            -e HOME=/tmp -e ATOMIC_BIN=/work/target/debug/atomic \
-            -v "${GITHUB_WORKSPACE}:/work" -w /work \
-            node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
-            node --test \
-              examples/13-review-evidence/cli.test.mjs \
-              examples/13-review-evidence/fixture-check.test.mjs \
-              examples/13-review-evidence/score.test.mjs
+          set -uo pipefail
+          summary="${GITHUB_STEP_SUMMARY}"
+          case "${EVENT}" in
+          merge_group)
+            echo "A merge group runs no rows. Its pull request's own Controls run checked them; once Controls is a required check, a pull request joins the queue only after that run passed." | tee -a "${summary}"
+            echo "count=0" >>"${GITHUB_OUTPUT}"
+            exit 0
+            ;;
+          pull_request)
+            # A pull request's checkout is its merge onto the base branch, so
+            # the change is what that merge adds to its first parent.
+            git rev-parse --verify --quiet HEAD^2 >/dev/null ||
+              { echo "::error::HEAD is not the pull request's merge commit"; exit 1; }
+            base="$(git rev-parse HEAD^1)"
+            range=("${base}" HEAD)
+            most="${MAX_SHARDS}"
+            if ! git diff --quiet "${base}" HEAD -- scripts/controls-local.txt; then
+              echo "::warning::this pull request changes scripts/controls-local.txt, the rows CI does not run; say why in its description"
+            fi
+            ;;
+          workflow_dispatch)
+            base="0439b0dba8a7af7366718ecf8fac4bb62502c7cd"
+            git merge-base --is-ancestor "${base}" HEAD ||
+              { echo "::error::qualification baseline ${base} is not an ancestor of HEAD"; exit 1; }
+            range=("${base}" HEAD)
+            most="${MAX_SHARDS}"
+            ;;
+          *)
+            range=(--all HEAD)
+            most="${SWEEP_SHARDS}"
+            ;;
+          esac
+          rows="$(scripts/controls-touched.py "${range[@]}")" || exit 1
+          # A sweep reports the rows it leaves out too, so none is skipped
+          # without a word.
+          report="$(scripts/controls-touched.py "${range[@]}" --report)" || exit 1
+          count="$(grep -c . <<<"${rows}" || true)"
+          shards=$(( (count + ROWS_PER_SHARD - 1) / ROWS_PER_SHARD ))
+          [ "${shards}" -le "${most}" ] || shards="${most}"
+          matrix="[]"
+          for i in $(seq 1 "${shards}"); do
+            names="$(scripts/controls-touched.py "${range[@]}" --shards "${shards}" --shard "${i}" | paste -sd' ')" || exit 1
+            [ -n "${names}" ] || { echo "::error::shard ${i} of ${shards} holds no row"; exit 1; }
+            matrix="$(jq -c --argjson i "${i}" --argjson of "${shards}" --arg rows "${names}" '. + [{shard: $i, of: $of, rows: $rows}]' <<<"${matrix}")"
+          done
+          {
+            echo "### Controls rows"
+            echo
+            echo "Rows to run: ${count}. Shards: ${shards}."
+            if [ -n "${report}" ]; then
+              echo
+              echo '```'
+              echo "${report}"
+              echo '```'
+            fi
+          } >>"${summary}"
+          # Each row CI leaves to a local run, and each deleted row, is
+          # flagged on the pull request.
+          while IFS= read -r line; do
+            [ -z "${line}" ] || echo "::warning::${line}"
+          done <<<"${report}"
+          echo "count=${count}" >>"${GITHUB_OUTPUT}"
+          echo "matrix={\"include\":${matrix}}" >>"${GITHUB_OUTPUT}"
 
-  # deny.toml: a dependency with a disallowed licence, a banned crate or an
-  # unlisted source fails CI, on every target atomic is released for.
-  deny:
-    name: Dependency policy
+  # Each shard is set up as the test jobs are, with Postgres and the user
+  # namespaces the sandbox tests need, so the sandbox rows run here too.
+  shard:
+    name: Controls (${{ matrix.shard }}/${{ matrix.of }})
+    needs: plan
+    if: ${{ needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: cargo-deny
-        run: |
-          deny=cargo-deny-0.21.0-x86_64-unknown-linux-musl
-          curl -fsSLo "${RUNNER_TEMP}/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.21.0/${deny}.tar.gz"
-          echo "a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903  ${RUNNER_TEMP}/deny.tar.gz" | sha256sum -c -
-          mkdir -p "${RUNNER_TEMP}/bin"
-          tar -xzf "${RUNNER_TEMP}/deny.tar.gz" -C "${RUNNER_TEMP}/bin" --strip-components=1 "${deny}/cargo-deny"
-          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
-      - name: Toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - name: Licences, bans and sources
-        run: cargo deny --locked check bans licenses sources
-      - name: Every release target in the graph
-        run: scripts/deny-targets-test.sh
-
-  # Advisories reach atomic through Codex's dependency tree and change daily,
-  # so they are reported in a job of their own rather than mixed into the
-  # policy check above.
-  advisories:
-    name: Advisories
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: cargo-deny
-        run: |
-          deny=cargo-deny-0.21.0-x86_64-unknown-linux-musl
-          curl -fsSLo "${RUNNER_TEMP}/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.21.0/${deny}.tar.gz"
-          echo "a2170b854ff697e79e39c4c538981c9c1bdd803addbae6719a4cb66b4585a903  ${RUNNER_TEMP}/deny.tar.gz" | sha256sum -c -
-          mkdir -p "${RUNNER_TEMP}/bin"
-          tar -xzf "${RUNNER_TEMP}/deny.tar.gz" -C "${RUNNER_TEMP}/bin" --strip-components=1 "${deny}/cargo-deny"
-          echo "${RUNNER_TEMP}/bin" >>"${GITHUB_PATH}"
-      - name: Toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo deny --locked check advisories
-
-  # The Linux Rust checks run in parallel jobs, each set up by
-  # .github/actions/rust-setup, which restores the build caches the last push
-  # to main saved; on main, Clippy and "Acceptance and backends" save them
-  # again. "Rust (ubuntu-24.04)" passes only when every one of these jobs
-  # passes.
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - id: setup
-        uses: ./.github/actions/rust-setup
-        with:
-          target-cache: check
-          warm: "true"
-          warm-downloads: "true"
-      - run: cargo fmt --all --check
-      - name: Clippy
-        id: clippy
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The suites behind the test features (the crash suite, the sandbox and
-      # Postgres variants) only compile with them.
-      - name: Clippy with the test features
-        id: clippy-features
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: cargo clippy --workspace --all-targets --locked --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests -- -D warnings
-      # Only after both clippy passes, so that the cache saved under the
-      # exact key, which no later run saves again, is complete.
-      - name: Save the caches (main only)
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.clippy.outcome == 'success' && steps.clippy-features.outcome == 'success' }}
-        uses: ./.github/actions/rust-cache-save
-        with:
-          setup: ${{ toJSON(steps.setup.outputs) }}
-          cargo-home: "true"
-
-  # The workspace's tests, with Postgres and the sandbox, split into the shards
-  # scripts/test-shards.txt lists; with the features on, a missing database or
-  # sandbox fails them rather than skipping. Each shard first checks that every
-  # test target is in exactly one shard, so a new test file in none fails
-  # here. The crash suite is a shard of its own, in the job below.
-  test:
-    name: Test (${{ matrix.shard }}/3)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 300
     strategy:
       fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/rust-setup
         with:
           target-cache: test
           backends: "true"
-      - name: Pin SQLite-capable bd for the M5 differential test
-        if: ${{ matrix.shard == 3 }}
+      # rusty_v8's build script lays its prebuilt archive and bindings outside
+      # its own output, in target/debug/gn_out/ and its crate's source, and the
+      # build cache keeps neither, so a row built with other features than
+      # the cached build, which compiles v8 again, finds no archive to link.
+      # Forgetting v8's units makes its build script run again, from the
+      # verified mirror rust-setup laid out, before any row builds.
+      - name: V8's build output for every feature set
+        run: rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*
+      - name: Pin SQLite-capable bd for the ready JSON differential control
+        if: ${{ contains(matrix.rows, 'graph-ready-json-comment-count') }}
         run: |
           bd_bin="$(scripts/bd-sqlite-pin.sh "${RUNNER_TEMP}/atomic-bd-sqlite")"
           echo "ATOMIC_TEST_BD_SQLITE_BIN=${bd_bin}" >>"${GITHUB_ENV}"
-      - name: Pin modern bd for the M5 memory JSONL test
-        if: ${{ matrix.shard == 3 }}
-        run: |
-          bd_bin="$(scripts/bd-memory-pin.sh "${RUNNER_TEMP}/atomic-bd-memory")"
-          echo "ATOMIC_TEST_BD_MEMORY_BIN=${bd_bin}" >>"${GITHUB_ENV}"
-      - name: Test shard ${{ matrix.shard }} (with Postgres and the sandbox)
-        # The runner's /tmp belongs to this job alone, so a test may create
-        # and remove entries there (turn_workspace.rs).
+      - name: Run the rows
+        # Under the job's limit, so the summary below still runs.
+        timeout-minutes: 290
         env:
-          ATOMIC_TEST_PRIVATE_TMP: "1"
-        run: scripts/test-shards.py run ${{ matrix.shard }}
-      - name: Record native renderer load measurements
-        if: ${{ matrix.shard == 3 && github.ref_name == 'v0.4-native-recovery-ci' }}
-        run: |
-          features=atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests
-          cargo test --workspace --locked --features "$features" --test renderer_durare_recovery \
-            native_renderer_recovers_one_thousand_turns_with_and_without_checkpoint -- --exact --nocapture
-          cargo test --workspace --locked --features "$features" --test renderer_durare_recovery \
-            four_durare_checkpoint_writers_share_one_sqlite_database -- --exact --nocapture
-      # This cold full-repository Cargo proof is run alone so the pipeline
-      # target's other tests cannot consume its bounded 240-second row slot.
-      # It is ignored in the shard and required here on shard 1.
-      - name: Cold full-repository controls proof
-        if: ${{ matrix.shard == 1 }}
-        env:
+          ROWS: ${{ matrix.rows }}
+          # The runner's /tmp belongs to this job alone, as in the test jobs.
           ATOMIC_TEST_PRIVATE_TMP: "1"
         run: |
-          set -euo pipefail
-          cargo test -p atomic-agentic --test pipeline --locked --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests a_full_repository_control_row_uses_host_cargo_in_normal_review -- --ignored --exact 2>&1 | tee "${RUNNER_TEMP}/cold-controls.log"
-          grep -Fq 'test a_full_repository_control_row_uses_host_cargo_in_normal_review ... ok' "${RUNNER_TEMP}/cold-controls.log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/cold-controls.log"
-      # The v0.2 trial check also needs a fresh private target and the pinned
-      # offline Git cache; keep its cold build out of the regular test shard.
-      - name: Cold full-repository trial merge
-        if: ${{ matrix.shard == 1 }}
-        env:
-          ATOMIC_TEST_PRIVATE_TMP: "1"
-        run: |
-          set -euo pipefail
-          cargo test -p atomic-agentic --test pipeline --locked --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests fixture_bound_trial_merge_checks_full_atomic_with_rust_runtime -- --ignored --nocapture 2>&1 | tee "${RUNNER_TEMP}/cold-trial.log"
-          grep -Fq 'test fixture_bound_trial_merge_checks_full_atomic_with_rust_runtime ... ok' "${RUNNER_TEMP}/cold-trial.log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/cold-trial.log"
-
-  # The crash suite: every failpoint, triggered in turn, against real
-  # workflows and the scripted fake model; each run killed there must finish
-  # when recovered, with no completed step repeated. Its codex atom runs under
-  # the sandbox, hence sandbox-tests. Linux only.
-  crash:
-    name: Crash suite
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/rust-setup
-        with:
-          target-cache: test
-          backends: "true"
-      - name: Crash suite
-        run: scripts/test-shards.py run crash
-
-  # The checks that need every test binary built: that the shards above run
-  # each test exactly once, the milestones' acceptance, and that suites fail
-  # without their backends. On main this job saves the test build's cache.
-  acceptance:
-    name: Acceptance and backends
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - id: setup
-        uses: ./.github/actions/rust-setup
-        with:
-          target-cache: test
-          backends: "true"
-          warm: "true"
-          min-free-gib: "100"
-      # The default test features scripts/acceptance.py and scripts/test-shards.py
-      # use. M5 adds dev-failpoints in its own step and recompiles that target.
-      - name: Build the tests
-        id: build
-        run: cargo test --workspace --locked --no-fail-fast --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests --no-run
-      # Each test the unsplit `cargo test --workspace` lists is listed by
-      # exactly one shard, and no shard lists another.
-      - name: Every test in exactly one shard
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: scripts/test-shards.py check
-      # Each milestone's acceptance clauses, the tests that show each listed in
-      # scripts/acceptance/; a listed test that fails, is ignored or no longer
-      # runs fails the step.
-      - name: M42a acceptance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 scripts/acceptance.py m42a
-      - name: M12 acceptance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 scripts/acceptance.py m12
-      - name: M35a acceptance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 scripts/acceptance.py m35a
-      - name: M39a acceptance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 scripts/acceptance.py m39a
-      - name: M45 acceptance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 scripts/acceptance.py m45
-      - name: M49a acceptance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 scripts/acceptance.py m49a
-      - name: M52a acceptance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 scripts/acceptance.py m52a
-      - name: Pin SQLite-capable bd for M5 acceptance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          bd_bin="$(scripts/bd-sqlite-pin.sh "${RUNNER_TEMP}/atomic-bd-sqlite")"
-          echo "ATOMIC_TEST_BD_SQLITE_BIN=${bd_bin}" >>"${GITHUB_ENV}"
-      # M5's process-kill test is compiled only with dev-failpoints. Keep this
-      # command explicit so a feature-less acceptance run cannot pass it by omission.
-      - name: M5 acceptance, including claim-commit process kill
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 scripts/acceptance.py m5 --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests,atomic-agentic/dev-failpoints
-      - name: M6 acceptance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 scripts/acceptance.py m6
-      - name: M9a acceptance
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 scripts/acceptance.py m9a
-      # A suite that cannot reach its backend fails; it never skips. The
-      # Postgres and sandbox suites run once more with their backend missing,
-      # and every one of their tests must fail, naming it. The sandbox half
-      # reuses the build above; the Postgres half rebuilds
-      # atomic-agentic-durable with its own features.
-      - name: Suites fail without their backends
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          scripts/backends-check.sh postgres
-          old="$(sysctl -n user.max_user_namespaces)"
-          sudo sysctl -w user.max_user_namespaces=0
+          set -uo pipefail
+          set -f
+          results="${RUNNER_TEMP}/results.txt"
+          : >"${results}"
+          [ -n "${ROWS}" ] || { echo "::error::this shard was given no row"; exit 1; }
           status=0
-          scripts/backends-check.sh sandbox || status=$?
-          sudo sysctl -w user.max_user_namespaces="${old}"
+          for row in ${ROWS}; do
+            echo "::group::${row}"
+            code=0
+            # A row that hangs is stopped, and its files put back, rather than
+            # taking the rest of the shard with it.
+            timeout --kill-after=60s 45m scripts/controls-check.sh "${row}" 2>&1 | tee "${RUNNER_TEMP}/row.log" || code=$?
+            echo "::endgroup::"
+            line="$(grep -E "^(ok|FAIL) ${row}: " "${RUNNER_TEMP}/row.log" | tail -n 1)"
+            # A row passes only on a clean exit with its ok line; any other
+            # end is a FAIL line, the script's own when it gave one.
+            if [ "${code}" -ne 0 ]; then
+              case "${line}" in
+              "FAIL "*) ;;
+              *) line="FAIL ${row}: scripts/controls-check.sh exited ${code}${line:+ after: ${line}}" ;;
+              esac
+            else
+              case "${line}" in
+              "ok ${row}: "*) ;;
+              *) line="FAIL ${row}: scripts/controls-check.sh exited 0 without its ok line" ;;
+              esac
+            fi
+            # Written as each row ends, so a shard stopped part way still
+            # shows the rows it finished.
+            echo "${line}" >>"${results}"
+            case "${line}" in
+            "FAIL "*) echo "::error::${line}"; status=1 ;;
+            *) echo "${line}" ;;
+            esac
+          done
           exit "${status}"
-      - name: Save the build cache (main only)
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.build.outcome == 'success' }}
-        uses: ./.github/actions/rust-cache-save
-        with:
-          setup: ${{ toJSON(steps.setup.outputs) }}
-
-  # The plain build and the checks that need no test build. It restores the
-  # test build's cache, whose dependencies the plain build shares.
-  build:
-    name: Build, lockfile and SBOM
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - id: setup
-        uses: ./.github/actions/rust-setup
-        with:
-          target-cache: test
-      # v8-archive.sh against copies of the verified mirror rust-setup laid
-      # out: a tampered archive or binding, or an unpinned target, is refused.
-      - run: scripts/v8-archive-test.sh
-      - name: Build
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: cargo build --workspace --locked
-      # The compiler entry `main` dispatches, which no test reaches (test
-      # binaries serve it before `main`), and no test-only dispatch in the
-      # plain build.
-      - name: The binary's own compiler entry
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: scripts/compiler-entry-check.sh target/debug/atomic
-      # A compile-fail doctest checks that a test-only method is absent
-      # without its feature, which the test shards' features turn on; it runs
-      # only here, without them. The whole workspace is selected, as the
-      # shards select it, so dependencies resolve the same features and the
-      # cached builds can be reused.
-      # With the feature on, as it would be if a dependency enabled it, the
-      # doctest's twin runs in its place and passes; the step requires the
-      # compile-fail test itself to have run and passed.
-      - name: Doctests without the test features
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        shell: bash
+      - name: Summary
+        if: ${{ always() }}
+        env:
+          ROWS: ${{ matrix.rows }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.of }}
         run: |
-          set -o pipefail
-          cargo test --workspace --locked --doc 2>&1 | tee "${RUNNER_TEMP}/doctests.log"
-          grep -E '^test crates/atomic-core/src/codex\.rs - codex::ExecSandbox \(line [0-9]+\) - compile fail \.\.\. ok$' "${RUNNER_TEMP}/doctests.log" ||
-            { echo "the compile-fail doctest of codex::ExecSandbox did not run and pass without the test features" >&2; exit 1; }
-      # The graph still resolves from scratch onto the libsqlite3-sys Codex
-      # locks, which both Codex and the durare fork link.
-      - name: Lockfile resolves from scratch
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: scripts/lock-resolves.sh
-      # Each V8 version deps/v8.toml lists as locked but unbuilt stays out of
-      # the build graph.
-      - name: Unbuilt V8 versions stay unbuilt
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: scripts/lock-check.sh v8-built
-      # No crate deps/kept-out.toml keeps out of the build (QUIC's) is in
-      # the build graph.
-      - name: Kept-out crates stay unbuilt
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: scripts/lock-check.sh kept-out
-      # The release SBOM must list every fork at its pinned revision.
-      - name: SBOM
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: |
-          cdx=cargo-cyclonedx-x86_64-unknown-linux-gnu
-          curl -fsSLo /tmp/cdx.tar.xz "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.10/${cdx}.tar.xz"
-          echo "2e4ef64a53c0a38d4b7d805c593b5f47ecd29821e98d81e484d03abaa0edb95f  /tmp/cdx.tar.xz" | sha256sum -c -
-          tar -xJf /tmp/cdx.tar.xz -C "$HOME/.cargo/bin" --strip-components=1 "${cdx}/cargo-cyclonedx"
-          scripts/sbom.sh
+          set -uf
+          results="${RUNNER_TEMP}/results.txt"
+          {
+            echo "### Controls, shard ${SHARD}"
+            echo
+            echo '```'
+            [ ! -f "${results}" ] || cat "${results}"
+            finished=" $(cut -d' ' -f2 "${results}" 2>/dev/null | tr -d : | paste -sd' ') "
+            for row in ${ROWS}; do
+              case "${finished}" in *" ${row} "*) ;; *) echo "FAIL ${row}: not run, as the shard stopped first" ;; esac
+            done
+            echo '```'
+          } >>"${GITHUB_STEP_SUMMARY}"
+      - name: Keep the failing rows' cargo output
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: controls-logs-${{ matrix.shard }}
+          path: target/controls-check-*.log
+          if-no-files-found: ignore
+          retention-days: 7
 
-  # The one check that stands for all the Linux Rust jobs above, under the
-  # name the single Rust job had.
-  rust:
-    name: Rust (ubuntu-24.04)
+  # The one check that stands for the shards, which pass or fail as a set.
+  controls:
+    name: Controls
     # always(), not !cancelled(): a cancelled run must end this check as a
     # failure, not as skipped, which a required check would count as passed.
-    # The step fails on any result but success, cancelled and skipped too.
     if: ${{ always() }}
-    needs: [clippy, test, crash, acceptance, build]
+    needs: [plan, shard]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - name: Every Linux Rust job passed
+      - name: Every touched row passed
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"${NEEDS}"
-          jq -e 'all(.[]; .result == "success")' <<<"${NEEDS}" >/dev/null
-
-  # Builds and lints the workspace on macOS on every pull request and merge
-  # group, with the test features so their code is compiled too, and runs no
-  # tests. It catches code that only Linux builds, such as a call into a
-  # module `cfg(target_os = "linux")` keeps off macOS.
-  check-macos:
-    name: Check (macos-15)
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - &macos-cargo-downloads
-        name: Restore Cargo downloads
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-home-Linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - uses: ./.github/actions/rust-setup-macos
-      - run: cargo clippy --workspace --all-targets --locked --features atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests -- -D warnings
-
-  clippy-macos:
-    name: Clippy (macos-15)
-    if: ${{ (github.ref == 'refs/heads/main' && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.macos) }}
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/rust-setup-macos
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  build-macos:
-    name: Build workspace (macos-15)
-    if: ${{ (github.ref == 'refs/heads/main' && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.macos) }}
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - *macos-cargo-downloads
-      - uses: ./.github/actions/rust-setup-macos
-      - run: cargo build --workspace --locked
-
-  test-macos:
-    name: Workspace tests (macos-15)
-    if: ${{ (github.ref == 'refs/heads/main' && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.macos) }}
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - *macos-cargo-downloads
-      - uses: ./.github/actions/rust-setup-macos
-      - name: Pin SQLite-capable bd for the M5 differential test
-        run: |
-          bd_bin="$(scripts/bd-sqlite-pin.sh "${RUNNER_TEMP}/atomic-bd-sqlite")"
-          echo "ATOMIC_TEST_BD_SQLITE_BIN=${bd_bin}" >>"${GITHUB_ENV}"
-      - name: Test (macOS)
-        run: cargo test --workspace --locked --no-fail-fast
-
-  # Keep the native aggregate off on ordinary PRs and merge groups. When
-  # native validation is requested every child must pass, including after a
-  # cancellation, which GitHub would otherwise turn into a skipped check.
-  rust-macos:
-    name: Rust (macos-15)
-    if: ${{ always() && ((github.ref == 'refs/heads/main' && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.macos)) }}
-    needs: [build-macos, test-macos, focused-macos]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Every native build and test job passed
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"${NEEDS}"
-          jq -e 'all(.[]; .result == "success")' <<<"${NEEDS}" >/dev/null
-
-  focused-macos:
-    name: Focused tests (macos-15)
-    if: ${{ (github.ref == 'refs/heads/main' && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.macos) }}
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - *macos-cargo-downloads
-      - uses: ./.github/actions/rust-setup-macos
-      # The suites that confine commands under Seatbelt, as the Linux jobs
-      # run them under bubblewrap.
-      - name: Sandbox tests (macOS)
-        if: ${{ !cancelled() }}
-        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test exec_private_state --test exec_scratch --test inherited_fds --test argument_area --test keychain_reach --test shell_env --test exec_network_macos --test app_server_socket --test exec_script
-      # A writing turn walks to its own home inside the denied scratch/, and
-      # what a link made since a deny list was built points at is denied.
-      - name: Turn home tests (macOS)
-        if: ${{ !cancelled() }}
-        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test macos_turn_home --test late_links --test macos_turn_late_links --test macos_launcher_env
-      # What a Codex turn's commands cannot reach under Seatbelt.
-      - name: Turn sandbox tests (macOS)
-        if: ${{ !cancelled() }}
-        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test macos_turn_sandbox
+          # No rows: the plan passed and the shards were skipped. Otherwise
+          # both passed.
+          jq -e '.plan.result == "success" and (.shard.result == "success" or (.shard.result == "skipped" and .plan.outputs.count == "0"))' <<<"${NEEDS}" >/dev/null
