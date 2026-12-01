@@ -13,7 +13,12 @@
 //! records every call, so durability and repair tests can assert exactly how
 //! many model calls were made.
 
+use crate::codex::{ThreadReport, TurnSpec};
+use crate::runtime::CodexRuntime;
+use crate::typed::AtomError;
+use crate::usage::Metering;
 use serde_json::{Value, json};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -687,6 +692,28 @@ pub fn on_codex_runtime<F: std::future::Future<Output = ()> + Send + 'static>(f:
         Ok(Err(panic)) => std::panic::resume_unwind(panic),
         Err(e) => panic!("could not start the thread: {e}"),
     }
+}
+
+/// Run a renderer fixture on one hosted thread and execution workspace.
+///
+/// The first turn uses the runtime's meter. After each settled turn, the
+/// callback receives the completed turn's identity and cumulative report.
+/// Each follow-up supplies its prompt, output schema and freshly bound meter.
+/// The thread keeps the workspace and policy established by the first turn.
+pub async fn run_hosted_renderer_conversation<F, Fut>(
+    runtime: &CodexRuntime,
+    backend: &atomic_exec::Backend,
+    first: &TurnSpec,
+    mut next: F,
+) -> Result<(String, ThreadReport), AtomError>
+where
+    F: FnMut(String, ThreadReport) -> Fut,
+    Fut: Future<Output = Option<(TurnSpec, Metering)>>,
+{
+    crate::runtime::run_conversation_with_reports(runtime, backend, first, move |answer, report| {
+        next(answer, report.clone())
+    })
+    .await
 }
 
 /// `backend` with nothing denied to its workspaces' commands, and in every

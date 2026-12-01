@@ -5678,7 +5678,40 @@ pub(crate) async fn converse_async<F, Fut>(
 ) -> anyhow::Result<(String, ThreadReport)>
 where
     F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Option<TurnSpec>>,
+    Fut: Future<Output = Option<TurnSpec>>,
+{
+    converse_with_turn_meters(
+        paths,
+        codex_home,
+        cwd,
+        endpoint,
+        meter,
+        guard,
+        first,
+        move |answer, _| {
+            let follow_up = next(answer);
+            async move { follow_up.await.map(|spec| (spec, meter.clone())) }
+        },
+    )
+    .await
+}
+
+/// Run the same hosted conversation, with a new meter supplied for each follow-up.
+/// The callback runs after the completed turn's usage is settled.
+#[allow(clippy::too_many_arguments)] // each is one thing every thread needs
+pub(crate) async fn converse_with_turn_meters<F, Fut>(
+    paths: &CodexPaths,
+    codex_home: &Path,
+    cwd: &Path,
+    endpoint: &ModelEndpoint,
+    meter: &Metering,
+    guard: &StateGuard,
+    first: &TurnSpec,
+    mut next: F,
+) -> anyhow::Result<(String, ThreadReport)>
+where
+    F: FnMut(String, &ThreadReport) -> Fut,
+    Fut: Future<Output = Option<(TurnSpec, Metering)>>,
 {
     let spec = first;
     #[cfg(windows)]
@@ -5881,6 +5914,7 @@ where
     let thread_id = thread.id.clone();
 
     let mut current = spec.clone();
+    let mut meter = meter.clone();
     let mut report = ThreadReport {
         thread_id,
         ..ThreadReport::default()
@@ -5917,7 +5951,7 @@ where
         // A turn is cut off when its reserved time runs out; a failed or cut
         // off turn still reports the usage seen before it stopped.
         let mut recorder = ProgressLog {
-            meter,
+            meter: &meter,
             ticket: ticket.as_ref(),
             seen,
             recorded: seen,
@@ -5989,8 +6023,11 @@ where
             Err(e) => break Err(e),
             Ok((answer, turn_id)) => {
                 report.last_turn_id = Some(turn_id);
-                match next(answer.clone()).await {
-                    Some(follow_up) => current = follow_up,
+                match next(answer.clone(), &report).await {
+                    Some((follow_up, next_meter)) => {
+                        current = follow_up;
+                        meter = next_meter;
+                    }
                     None => break Ok((answer, report.clone())),
                 }
             }
