@@ -67,6 +67,16 @@ jobs:
           grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/hosted-fork.log"
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/hosted-fork.log"
 
+      - name: Refuse foreign and duplicate client identities
+        run: |
+          set -euo pipefail
+          legacy=codex::app_server::tests::a_turn_atomic_did_not_send_is_not_taken_for_its_own
+          unique=codex::app_server::a_hosted_observation_requires_one_exact_client_input
+          for test_name in "$legacy" "$unique"; do
+            cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/client-input.log"
+            grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/client-input.log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/client-input.log"
+          done
       - name: Recover the first accepted fork turn when its reply is lost
         run: |
           set -euo pipefail
