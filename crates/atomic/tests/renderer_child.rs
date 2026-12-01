@@ -1521,7 +1521,11 @@ fn exercise_hosted_renderer(case: HostedCase) {
                                 )
                             } else {
                                 assert_eq!(params["agent"]["sandbox"], "read-only");
-                                assert!(params["agent"].get("worktree").is_none());
+                                let expected_worktree = case.review_round().map_or_else(
+                                    || "review-fixture".to_owned(),
+                                    |round| format!("review@{round}/reviewer"),
+                                );
+                                assert_eq!(params["agent"]["worktree"], expected_worktree);
                                 (
                                     model_name,
                                     model_output,
