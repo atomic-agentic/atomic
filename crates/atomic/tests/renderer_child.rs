@@ -938,6 +938,7 @@ mod hosted_journal {
     const APPEND: &str = "renderer-append";
     const APPEND_TOPIC: &str = "renderer-fixture-append";
     const WAIT: Duration = Duration::from_secs(30);
+    pub(super) const LEASE_TTL: Duration = Duration::from_secs(120);
 
     #[derive(Clone, Deserialize, Serialize)]
     struct Append {
@@ -1034,6 +1035,14 @@ mod hosted_journal {
         retirements: Vec<Value>,
     ) -> (Arc<Durare>, Lease) {
         let graph = SqliteStore::open(database, SystemTime::now).expect("fixture graph store");
+        start_with_graph(database, &graph, retirements).await
+    }
+
+    pub(super) async fn start_with_graph(
+        database: &Path,
+        graph: &SqliteStore,
+        retirements: Vec<Value>,
+    ) -> (Arc<Durare>, Lease) {
         graph
             .create_item(
                 Actor::agent("fixture"),
@@ -1047,7 +1056,7 @@ mod hosted_journal {
                 Actor::agent("fixture"),
                 "fixture".into(),
                 CODEX_FIXTURE_JOURNAL.into(),
-                Duration::from_secs(120),
+                LEASE_TTL,
             )
             .await
             .expect("claim the fixture bead")
