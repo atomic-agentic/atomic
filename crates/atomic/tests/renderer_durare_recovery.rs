@@ -146,6 +146,7 @@ struct SignalDelivery {
 enum Scenario {
     Baseline,
     Recover,
+    Replay,
     Callback(&'static str),
     RecoverLoad,
     Signal,
@@ -597,12 +598,13 @@ async fn render(
         .clone();
     let signal = matches!(scenario, Scenario::Signal);
     let timer = matches!(scenario, Scenario::Timer);
-    let recover = matches!(scenario, Scenario::Recover);
+    let recover = matches!(scenario, Scenario::Recover | Scenario::Replay);
     let callback = match &scenario {
         Scenario::Callback(name) => *name,
         _ => "",
     };
     let recover_load = matches!(scenario, Scenario::RecoverLoad);
+    let fold_only = recover_load || matches!(scenario, Scenario::Replay);
     let (entry, source, codex) = match scenario {
         Scenario::Signal | Scenario::Timer => (
             SIGNAL_ENTRY,
@@ -638,8 +640,8 @@ async fn render(
             handle.block_on(async {
                 let params = &call["params"];
                 let method = call["method"].as_str();
-                if recover_load && !matches!(method, Some("hello" | "fold")) {
-                    return Err(("invalid", "load recovery has fold-only authority"));
+                if fold_only && !matches!(method, Some("hello" | "fold")) {
+                    return Err(("invalid", "renderer replay has fold-only authority"));
                 }
                 match method {
                     Some("hello") => Ok(json!({ "protocol": 1, "host": "durare-test" })),
@@ -1025,7 +1027,8 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
         "an old epoch cannot write or receive a duplicate result"
     );
 
-    let recovered = report(render(runtime.clone(), new_lease, Scenario::Recover, None).await);
+    let recovered =
+        report(render(runtime.clone(), new_lease.clone(), Scenario::Recover, None).await);
     assert_worker_finished(second.output().await);
     assert_eq!(recovered["evaluations"], json!(["a"]), "{recovered}");
     assert_eq!(recovered["errors"], json!([]), "{recovered}");
@@ -1051,6 +1054,42 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
         Some(RunStatus::Succeeded)
     );
 
+    let reader = Arc::new(
+        Durare::sqlite(&scratch.0.join("bead.sqlite"))
+            .await
+            .expect("reopen the finished Durare journal"),
+    );
+    let replay_run = render(reader.clone(), new_lease, Scenario::Replay, None).await;
+    let [hello, first_fold, later_calls @ ..] = replay_run.calls.as_slice() else {
+        panic!(
+            "expected a replay handshake and fold: {:?}",
+            replay_run.calls
+        );
+    };
+    assert_eq!(hello["method"], "hello");
+    assert_eq!(first_fold["method"], "fold");
+    assert_eq!(first_fold["params"]["page"], json!({}));
+    assert!(
+        later_calls.iter().all(|call| call["method"] == "fold"),
+        "replay attempted a write: {:?}",
+        replay_run.calls
+    );
+    let replay = report(replay_run);
+    let tree = json!(r#"{"a":29,"z":11,"zDone":1}"#);
+    assert_eq!(recovered["tree"], tree, "{recovered}");
+    assert_eq!(replay["tree"], tree, "{replay}");
+    assert_eq!(replay["settled"], recovered["settled"], "{replay}");
+    for field in [
+        "evaluations",
+        "callbacks",
+        "errors",
+        "storeErrors",
+        "issues",
+    ] {
+        assert_eq!(replay[field], json!([]), "{replay}");
+    }
+    assert_eq!(reader.steps(RUN).await.expect("steps after replay"), steps);
+
     let (scratch, graph, _, baseline) = setup().await;
     let baseline_lease = claim(&graph, "uninterrupted").await;
     let worker = Worker::start(&scratch.0, Scenario::Baseline, false);
@@ -1063,6 +1102,7 @@ async fn renderer_recovers_the_original_read_after_durare_worker_death() {
         "{uninterrupted}"
     );
     assert_eq!(recovered["settled"], uninterrupted["settled"]);
+    assert_eq!(recovered["tree"], uninterrupted["tree"]);
 }
 
 #[tokio::test]
