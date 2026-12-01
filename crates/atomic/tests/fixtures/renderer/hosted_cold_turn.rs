@@ -655,22 +655,26 @@ pub(super) fn run() {
         assert_eq!(attempt, 1);
         assert_eq!(thread_id, first["threadId"]);
         assert_ne!(input_id, first["inputId"]);
-        let before = journal
-            .ledger()
-            .attempts(RUN)
-            .await
-            .expect("original reservations and settled usage");
-        let pending = before
-            .iter()
-            .find(|entry| entry.request == previous_request)
-            .expect("in-flight usage admission");
-        assert_eq!(pending.state, "reserved");
+        let pending = tokio::time::timeout(WAIT, async {
+            let ledger = journal.ledger();
+            loop {
+                let row = ledger
+                    .attempts(RUN)
+                    .await
+                    .expect("read original reservations and settled usage")
+                    .into_iter()
+                    .find(|row| row.request == previous_request && row.attempt == attempt)
+                    .expect("the dispatched attempt has a usage admission");
+                assert_eq!(row.state, "reserved");
+                if row.usage == Some((1, 1)) {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the exact interrupted attempt recorded its first response before SIGKILL");
         assert!(pending.charged.tokens > 0);
-        assert_eq!(
-            pending.usage,
-            Some((1, 1)),
-            "the first request of the interrupted turn completed"
-        );
 
         assert!(
             holder
