@@ -20,6 +20,9 @@ dev-failpoints = ["atomic-core/failpoints", "atomic-durable/failpoints"]
 # Run the tests that need Codex's Linux sandbox (bubblewrap and unprivileged
 # user namespaces). With this on, a sandbox that cannot start fails them.
 sandbox-tests = ["atomic-core/exec-loopback-tests"]
+# The isolated native renderer recovery proof uses the private hosted fork
+# and the existing guarded Durare transition. It is off by default.
+cold-retry-spike = ["atomic-core/cold-retry-spike", "atomic-graph/cold-retry-spike"]
 # Run the tests that need PostgreSQL at ATOMIC_TEST_DATABASE_URL, here and
 # in the durable store. With this on, a database that cannot be reached fails
 # them; with it off, they are not built.
