@@ -11,7 +11,7 @@ use atomic_core::{
     runtime::{Artifacts, CodexRuntime},
     testing::{FakeModel, Reply, on_codex_runtime, run_hosted_renderer_conversation},
     usage::Metering,
-    worktree::{Worktree, Worktrees},
+    worktree::Worktrees,
 };
 use atomic_durable::{DurableRuntime, renderer_journal::FoldPage};
 use atomic_exec::{Backend, LocalBackend};
@@ -26,25 +26,11 @@ const FAILURE: &str = "fixture test failed: expected repair.txt to contain repai
 const FIRST: &str = "I have an initial approach.";
 const SECOND: &str = "The fixture repair is complete.";
 
-fn checkout(root: &Path) -> (Worktrees, Worktree) {
+pub(super) fn fixture_worktrees(root: &Path, files: &[(&str, &str)]) -> (Worktrees, String) {
     let git = Git::find().expect("git");
     let source = root.join("base");
     fs::create_dir(&source).expect("fixture repository directory");
-    for args in [
-        &["init", "--quiet", "--template="][..],
-        &[
-            "-c",
-            "user.name=Atomic",
-            "-c",
-            "user.email=atomic@localhost",
-            "commit",
-            "--allow-empty",
-            "--no-gpg-sign",
-            "--quiet",
-            "-m",
-            "Fixture base",
-        ],
-    ] {
+    let run_git = |args: &[&str]| {
         let output = std::process::Command::new(git.program())
             .current_dir(&source)
             .args(args)
@@ -58,14 +44,32 @@ fn checkout(root: &Path) -> (Worktrees, Worktree) {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    };
+    run_git(&["init", "--quiet", "--template="]);
+    for (path, body) in files {
+        let path = source.join(path);
+        fs::create_dir_all(path.parent().expect("fixture file parent")).expect("fixture directory");
+        fs::write(path, body).expect("fixture file");
     }
+    if !files.is_empty() {
+        run_git(&["add", "--all"]);
+    }
+    run_git(&[
+        "-c",
+        "user.name=Atomic",
+        "-c",
+        "user.email=atomic@localhost",
+        "commit",
+        "--allow-empty",
+        "--no-gpg-sign",
+        "--quiet",
+        "-m",
+        "Fixture base",
+    ]);
     let trees =
         Worktrees::open_at(&source, root.join("worktrees")).expect("open fixture worktrees");
     let base = trees.pin_base(RUN, "HEAD").expect("pin fixture base");
-    let work = trees
-        .prepare(RUN, FIXTURE_WORKTREE, &base)
-        .expect("open fixture worktree");
-    (trees, work)
+    (trees, base)
 }
 
 pub(super) fn run() {
@@ -80,8 +84,10 @@ pub(super) fn run() {
         fs::create_dir(root.join("codex")).expect("private Codex home");
         let helper = root.join("bin/codex-linux-sandbox");
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_atomic"), &helper).expect("sandbox helper");
-        let (trees, mut worktree) = checkout(&root);
-        let base = worktree.base.clone();
+        let (trees, base) = fixture_worktrees(&root, &[]);
+        let mut worktree = trees
+            .prepare(RUN, FIXTURE_WORKTREE, &base)
+            .expect("open fixture worktree");
         let model = FakeModel::start(vec![
             Reply::Text(FIRST.into()),
             Reply::Tool {
