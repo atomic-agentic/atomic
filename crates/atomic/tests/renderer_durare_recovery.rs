@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Drive fresh native React renderers through the same Durare journal.
 //! The first Durare worker dies after committing a read, settlement, or delivery and before host acknowledgement.
-//! Other scenarios keep a durable signal receive or timer pending while a sibling commits.
+//! Other scenarios keep a durable signal receive, timer, or confined check pending while a sibling commits.
 //! A checkpointed Codex anchor also survives a worker loss and a graph reclaim.
 
 #![cfg(unix)]
 
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[path = "fixtures/renderer/long_check.rs"]
+mod long_check;
 #[path = "fixtures/renderer/process.rs"]
 mod process;
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+mod support;
 
 use atomic_core::{
     git::{Git, Signature},
@@ -154,6 +159,8 @@ enum Scenario {
     RecoverLoad,
     Signal,
     Timer,
+    #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+    LongCheck(Option<PathBuf>),
     Codex(Worktrees, PathBuf),
 }
 
@@ -618,7 +625,20 @@ async fn render(
     };
     let recover_load = matches!(scenario, Scenario::RecoverLoad);
     let fold_only = recover_load || matches!(scenario, Scenario::Replay);
+    #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+    let fold_only = fold_only || matches!(scenario, Scenario::LongCheck(None));
+    #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+    let check_path = match &scenario {
+        Scenario::LongCheck(path) => path.clone(),
+        _ => None,
+    };
     let (entry, source, codex) = match scenario {
+        #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+        Scenario::LongCheck(_) => (
+            long_check::ENTRY,
+            include_str!("fixtures/renderer/long_check.mjs"),
+            None,
+        ),
         Scenario::Signal | Scenario::Timer => (
             SIGNAL_ENTRY,
             include_str!("fixtures/renderer/durare_signal.mjs"),
@@ -705,6 +725,12 @@ async fn render(
                     Some("snapshot") => {
                         let receipt = format!("{}:{}", lease.epoch, call["id"]);
                         record_snapshot(&runtime, &lease, receipt, params).await
+                    }
+                    #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+                    Some("read") if check_path.is_some() => {
+                        let path = check_path.as_ref().expect("long-check workspace");
+                        assert_eq!(params, &long_check::request(&lease.item_id));
+                        Ok(long_check::run(path))
                     }
                     Some("readSignals") if signal => {
                         assert_eq!(params["journal"], RUN);
@@ -1851,6 +1877,14 @@ async fn native_renderer_pages_checkpointed_history_after_worker_death() {
     let durable = durable_projection(&runtime).await;
     assert_eq!(durable.snapshot_up_to(), Some(5));
     assert_eq!(durable.entries()[4]["kind"], "command");
+}
+
+// needs_sandbox
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[tokio::test]
+async fn another_renderer_bead_commits_while_a_confined_check_is_running() {
+    support::require_sandbox();
+    long_check::exercise().await;
 }
 
 fn settle_for(name: &str, entry: &Value) -> bool {
