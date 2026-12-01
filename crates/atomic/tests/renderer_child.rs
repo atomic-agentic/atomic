@@ -13,6 +13,9 @@ mod process;
 use process::Run;
 
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[path = "fixtures/renderer/hosted_until.rs"]
+mod hosted_until;
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 mod support;
 
 const ENTRY: &str = "atomic-renderer:///entry.mjs";
@@ -898,7 +901,7 @@ fn assert_completed_codex_fixture(run: &Run) {
 
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 mod hosted_journal {
-    use super::{CODEX_FIXTURE_JOURNAL, HostedCase, Value, json};
+    use super::{CODEX_FIXTURE_JOURNAL, Value, json};
     use atomic_core::renderer_child::CHANNEL_MESSAGE_LIMIT;
     use atomic_durable::{
         DurableError, DurableRuntime, Durare, StepInfo, StepRecord, WorkflowContext,
@@ -995,7 +998,10 @@ mod hosted_journal {
         }
     }
 
-    pub(super) async fn start(database: &Path, case: HostedCase) -> (Arc<Durare>, Lease) {
+    pub(super) async fn start(
+        database: &Path,
+        expect_review_retirements: bool,
+    ) -> (Arc<Durare>, Lease) {
         let graph = SqliteStore::open(database, SystemTime::now).expect("fixture graph store");
         graph
             .create_item(
@@ -1020,7 +1026,7 @@ mod hosted_journal {
             .expect("open the Durare journal");
         let root = json!({"name": CODEX_FIXTURE_JOURNAL});
         let mut completion = vec![("settle".to_owned(), json!([root, {"name": "$settle"}]))];
-        if case == HostedCase::FixCiReview {
+        if expect_review_retirements {
             // Fix CI removes the completed review and reviewer scopes as it renders the result.
             let review = json!({"name": "review", "attempt": 0});
             let retired = json!({"name": "$retired"});
@@ -1225,6 +1231,24 @@ fn fix_ci_rejects_the_patch_after_a_hosted_codex_review() {
     exercise_hosted_renderer(HostedCase::FixCiReview);
 }
 
+// needs_sandbox
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[test]
+fn codex_agent_retries_on_its_live_thread_after_a_failed_until_check() {
+    support::require_sandbox();
+    hosted_until::run();
+}
+
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+struct Scratch(std::path::PathBuf);
+
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 fn exercise_hosted_renderer(case: HostedCase) {
     use atomic_app::metering::RunBudget;
@@ -1241,13 +1265,6 @@ fn exercise_hosted_renderer(case: HostedCase) {
     use atomic_graph::renderer_admission::{DispatchState, ObservedTurn, TurnAuthority};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     let (model_name, model_output) = match case {
         HostedCase::FirstTurn => ("gpt-5", CODEX_FIXTURE_REPLY),
@@ -1273,7 +1290,8 @@ fn exercise_hosted_renderer(case: HostedCase) {
         let backend = Backend::connect(LocalBackend::in_dir(root.join("scratch")))
             .expect("isolated execution backend");
         let database = root.join("journal.sqlite");
-        let (journal, lease) = hosted_journal::start(&database, case).await;
+        let (journal, lease) =
+            hosted_journal::start(&database, case == HostedCase::FixCiReview).await;
         assert_eq!(lease.epoch, 1, "the captured fixture starts at epoch one");
         let budget = RunBudget::new(
             journal.ledger(),
