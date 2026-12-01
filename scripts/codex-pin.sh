@@ -135,6 +135,9 @@ case "${1:-}" in
         if ! python3 "${ROOT}/scripts/check-codex-boundary.py"; then
             status=1
         fi
+        if ! python3 "${ROOT}/scripts/check-codex-boundary-test.py" -q; then
+            status=1
+        fi
         if ! current_block | diff -u --label "Cargo.toml (committed)" --label "codex ${REV} (expected)" - "${WORK}/expected"; then
             echo "scripts/codex-pin.sh: the patch block in Cargo.toml differs from Codex ${REV}; run scripts/codex-pin.sh write" >&2
             status=1
