@@ -11,6 +11,8 @@
 mod long_check;
 #[path = "fixtures/renderer/process.rs"]
 mod process;
+#[path = "fixtures/renderer/scope_retirement_recovery.rs"]
+mod scope_retirement_recovery;
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 mod support;
 
@@ -156,6 +158,10 @@ enum Scenario {
     Recover,
     Replay,
     Callback(&'static str),
+    ScopeRetry {
+        explicit: bool,
+        recovering: bool,
+    },
     RecoverLoad,
     Signal,
     Timer,
@@ -179,6 +185,7 @@ enum RecoveryCut {
     ErrorDelivery,
     AdvanceDelivery,
     ResultDelivery,
+    ScopeRetirement,
 }
 
 impl RecoveryCut {
@@ -190,6 +197,7 @@ impl RecoveryCut {
             Self::ErrorDelivery => "checkpoint:after:renderer-error-delivery",
             Self::AdvanceDelivery => "checkpoint:after:renderer-advance-delivery",
             Self::ResultDelivery => "checkpoint:after:renderer-result-delivery",
+            Self::ScopeRetirement => "checkpoint:after:renderer-scope-retirement",
         }
     }
 
@@ -199,6 +207,9 @@ impl RecoveryCut {
             Self::Settle => ("settle", "z", "$settle"),
             Self::Delivery => ("delivery", "z", "$settle"),
             Self::ErrorDelivery => ("delivery", "broken", "$error"),
+            Self::ScopeRetirement => {
+                return scope_retirement_recovery::is_retirement(entry);
+            }
             Self::AdvanceDelivery => {
                 return entry["kind"] == "delivery"
                     && entry["key"] == json!([{"name": RUN}, {"name": "$advance", "id": "next"}]);
@@ -546,6 +557,7 @@ async fn journal(ctx: impl WorkflowContext, wait: JournalWait) -> Result<Vec<Val
             RecoveryCut::ErrorDelivery,
             RecoveryCut::AdvanceDelivery,
             RecoveryCut::ResultDelivery,
+            RecoveryCut::ScopeRetirement,
         ] {
             if reply
                 .entries
@@ -623,6 +635,13 @@ async fn render(
         Scenario::Callback(name) => *name,
         _ => "",
     };
+    let scope_retry = match &scenario {
+        Scenario::ScopeRetry {
+            explicit,
+            recovering,
+        } => Some((*explicit, *recovering)),
+        _ => None,
+    };
     let recover_load = matches!(scenario, Scenario::RecoverLoad);
     let fold_only = recover_load || matches!(scenario, Scenario::Replay);
     #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
@@ -642,6 +661,11 @@ async fn render(
         Scenario::Signal | Scenario::Timer => (
             SIGNAL_ENTRY,
             include_str!("fixtures/renderer/durare_signal.mjs"),
+            None,
+        ),
+        Scenario::ScopeRetry { .. } => (
+            scope_retirement_recovery::ENTRY,
+            include_str!("fixtures/renderer/scope_retirement_recovery.mjs"),
             None,
         ),
         Scenario::Codex(worktrees, old_checkout) => (
@@ -664,6 +688,8 @@ async fn render(
             "JOURNAL": lease.item_id,
             "RECOVER": recover.to_string(),
             "CALLBACK": callback,
+            "SCOPE_RETRY_ATTEMPT": scope_retry.is_some_and(|(explicit, _)| explicit).to_string(),
+            "SCOPE_RETRY_RECOVERING": scope_retry.is_some_and(|(_, recovering)| recovering).to_string(),
             "DURARE_TIMER": timer.to_string(),
             "LOAD_TURNS": if recover_load { LOAD_TURNS } else { 0 }.to_string(),
             "LOAD_RECOVERY_LIMIT_MS": LOAD_RECOVERY_LIMIT_MS.to_string(),
@@ -786,6 +812,12 @@ async fn render(
                         .await;
                         Ok(json!({"status": "new", "fireAt": armed.completed_at.expect("timer deadline")}))
                     }
+                    Some("propose" | "hold") if scope_retry.is_some() => {
+                        let (explicit, recovering) = scope_retry.expect("scope retry fixture");
+                        Ok(scope_retirement_recovery::answer_effect(
+                            &runtime, &lease, call, explicit, recovering,
+                        ).await)
+                    }
                     Some("propose" | "hold") if callback == "effect-result" => {
                         assert_eq!(params["journal"], RUN);
                         assert_eq!(params["epoch"], lease.epoch);
@@ -869,7 +901,7 @@ async fn render(
                         assert!(entries.iter().all(|entry| matches!(
                             entry["kind"].as_str(),
                             Some("read" | "settle" | "delivery" | "error")
-                        )));
+                        ) || (scope_retry.is_some() && RecoveryCut::ScopeRetirement.matches(entry))));
                         let request = Request::append(receipt, lease.clone(), entries.clone());
                         if crashed
                             .as_ref()
@@ -1363,7 +1395,8 @@ async fn assert_callback_recovery(
         RecoveryCut::Read
         | RecoveryCut::ErrorDelivery
         | RecoveryCut::AdvanceDelivery
-        | RecoveryCut::ResultDelivery => {
+        | RecoveryCut::ResultDelivery
+        | RecoveryCut::ScopeRetirement => {
             unreachable!("not an onDone crash cut")
         }
     }
