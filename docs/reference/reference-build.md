@@ -1,9 +1,12 @@
 # Reference build
 
-The v0.4 integration branch is based on the v0.3 release merge
-`48fbdf81e9526d80cc25d0bc251c598c3a0da693`. This baseline carries Atomic's
-existing graph, durable runtime, and Codex pin. The native renderer and
-recovery qualification uses those same dependencies.
+The v0.4 integration branch started from the v0.3 release merge
+`48fbdf81e9526d80cc25d0bc251c598c3a0da693` and includes the source commit
+tagged [v0.3.0](https://github.com/atomic-agentic/atomic/releases/tag/v0.3.0),
+`ed7b23a446e011e3459d685cff30e62d082f73e8`. The published tag includes the
+final PTY exit-output fix. Both commits have the same workspace dependency
+pins. The native renderer and recovery tests use the Codex, durare, SQLite,
+and V8 pins below.
 
 ## Toolchain and forks
 
