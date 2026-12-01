@@ -436,7 +436,7 @@ Conventions that need no configuration:
 
 | Choice | Default |
 | --- | --- |
-| Model access | one endpoint, or your ChatGPT sign-in for Codex atoms on Linux; a lite atom says so when there is no endpoint |
+| Model access | one endpoint, or your ChatGPT sign-in for Codex atoms on Linux and macOS; a lite atom says so when there is no endpoint |
 | Storage | SQLite in the project's state directory, no PostgreSQL to configure |
 | An atom's sandbox and network | read-only, and no network, unless the atom declares more |
 | Generated editor types | the project's `.atomic/types`, which is not runtime state |
