@@ -30,6 +30,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "linux")]
+#[path = "fixtures/renderer/delivery_reclaim.rs"]
+mod delivery_reclaim;
+#[cfg(target_os = "linux")]
 #[path = "fixtures/renderer/random_delivery.rs"]
 mod random_delivery;
 #[path = "fixtures/renderer/process.rs"]
@@ -335,7 +338,10 @@ async fn seed_renderer_proposal(rt: Durare, plan: DeliveryPlan, source: Delivery
                             .block_on(seed.start(
                                 WORKFLOW,
                                 RUN,
-                                json!({"plan": candidate, "operator": OWNER, "source": source}),
+                                json!({
+                                    "plan": candidate, "operator": OWNER, "source": source,
+                                    "rendererProposal": params,
+                                }),
                             ))
                             .expect("start the CLI delivery workflow from the committed proposal");
                         proposed = true;
@@ -363,6 +369,7 @@ async fn seed_renderer_proposal(rt: Durare, plan: DeliveryPlan, source: Delivery
         .expect("read the proposed workflow")
         .expect("renderer proposal starts a pending CLI delivery");
     assert_eq!(record.input["plan"], expected);
+    assert_eq!(record.input["rendererProposal"], run.calls[2]["params"]);
     assert!(
         rt.steps(RUN)
             .await

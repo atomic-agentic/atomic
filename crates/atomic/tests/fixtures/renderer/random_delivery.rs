@@ -30,7 +30,7 @@ const PROVIDER_DRAIN_LIMIT: Duration = Duration::from_secs(15);
 const COMPETING_CLI_LIMIT: Duration = Duration::from_secs(15);
 const CAMPAIGN_LIMIT: Duration = Duration::from_secs(240);
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -43,7 +43,7 @@ impl Drop for Fixture {
     }
 }
 
-fn start(mut command: Command) -> Child {
+pub(super) fn start(mut command: Command) -> Child {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     AsyncCommand::from(command)
         .kill_on_drop(true)
@@ -51,7 +51,7 @@ fn start(mut command: Command) -> Child {
         .expect("start isolated delivery command")
 }
 
-async fn output(mut child: Child, case: &str, stage: &str, limit: Duration) -> Output {
+pub(super) async fn output(mut child: Child, case: &str, stage: &str, limit: Duration) -> Output {
     let pid = child.id();
     let start = Instant::now();
     let mut out = child.stdout.take().expect("piped delivery stdout");
@@ -88,7 +88,7 @@ fn successful(output: Output, case: &str, stage: &str) -> Vec<u8> {
     output.stdout
 }
 
-fn atomic(root: &Path, args: &[&str]) -> Child {
+pub(super) fn atomic(root: &Path, args: &[&str]) -> Child {
     let mut child = command(root, Path::new(env!("CARGO_BIN_EXE_atomic")));
     child
         .env_remove("ATOMIC_FAILPOINT_LOG")
@@ -110,7 +110,7 @@ async fn resume(root: &Path, case: &str, stage: &str, limit: Duration) -> Value 
         .unwrap_or_else(|error| panic!("{case} {stage}: decode delivery result: {error}"))
 }
 
-fn install_timing_adapter(dir: &Path, selected: &str) {
+pub(super) fn install_timing_adapter(dir: &Path, selected: &str) {
     fs::remove_file(dir.join("drop-response-push")).expect("enable push response");
     fs::remove_file(dir.join("unreadable-push")).expect("enable push inspection");
     let adapter = dir.join("adapter");
@@ -204,14 +204,14 @@ fn wire_applies(dir: &Path) -> Vec<Value> {
 }
 
 #[derive(Debug, PartialEq)]
-struct DeliveryIntent {
-    key: String,
-    receipt: Option<String>,
-    plan: String,
-    gate: String,
+pub(super) struct DeliveryIntent {
+    pub(super) key: String,
+    pub(super) receipt: Option<String>,
+    pub(super) plan: String,
+    pub(super) gate: String,
 }
 
-async fn delivery_intents(runtime: &Durare) -> Vec<DeliveryIntent> {
+pub(super) async fn delivery_intents(runtime: &Durare) -> Vec<DeliveryIntent> {
     runtime
         .read_transaction(|mut tx| {
             Box::pin(async move {
@@ -458,7 +458,7 @@ async fn trial(case: &str, selected: usize, delay: Duration) -> bool {
     parked
 }
 
-fn signal_cli(pid: u32, signal: libc::c_int) {
+pub(super) fn signal_cli(pid: u32, signal: libc::c_int) {
     let pid = libc::pid_t::try_from(pid).expect("delivery CLI pid fits pid_t");
     // SAFETY: the caller owns the live subprocess with this pid.
     #[allow(unsafe_code)]
