@@ -417,7 +417,7 @@ pub(super) fn run() {
 
                         let commit = trees.commit(&worktree, "Recovered renderer checkpoint", &Signature::default())
                             .expect("commit the original tool change once");
-                        assert_eq!(trees.repo().parents(&commit.commit).expect("checkpoint parent"), [base.clone()]);
+                        assert_eq!(trees.repo().parents(&commit.commit).expect("checkpoint parent").as_slice(), std::slice::from_ref(&base));
                         assert_eq!(trees.repo().ref_target(&commit.reference).expect("checkpoint ref"), Some(commit.commit.clone()));
                         let entries = trees.repo().entries(&commit.commit).expect("check the committed tree");
                         let [marker] = entries.as_slice() else {
