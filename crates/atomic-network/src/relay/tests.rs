@@ -99,17 +99,27 @@ impl Stand {
     }
 }
 
+/// A protocol frame for a fixture token. The actual Codex frame writer is
+/// exercised by Core's integration tests.
+fn fixture_frame(token: &str) -> Box<[u8]> {
+    let length = u16::try_from(token.len()).expect("fixture token fits in a frame");
+    [
+        b"\0CDXPXY1".as_slice(),
+        &length.to_be_bytes(),
+        token.as_bytes(),
+    ]
+    .concat()
+    .into_boxed_slice()
+}
+
 /// A connection to `relay` that opens with `token`'s frame, or none.
 async fn open(relay: SocketAddr, token: Option<&str>) -> TcpStream {
     let mut stream = TcpStream::connect(relay).await.expect("connects");
-    let mut frame = Vec::new();
-    match token {
-        Some(token) => {
-            codex_network_proxy::write_attribution_frame(&mut frame, token).expect("frame")
-        }
-        None => frame.extend_from_slice(b"GET http://allowed.invalid/ HTTP/1.1\r\n\r\n"),
-    }
-    stream.write_all(&frame).await.expect("frame sent");
+    let frame = token.map(fixture_frame);
+    let bytes = frame
+        .as_deref()
+        .unwrap_or(b"GET http://allowed.invalid/ HTTP/1.1\r\n\r\n");
+    stream.write_all(bytes).await.expect("frame sent");
     stream
 }
 
@@ -145,7 +155,12 @@ async fn answered_connections_are_rate_limited_for_a_connect_lifetime() {
     .await
     .expect("starts");
     let _command = relay
-        .admit("relay-one".into(), "proxy-one".into(), 1, Box::new(()))
+        .admit(
+            "relay-one".into(),
+            fixture_frame("proxy-one"),
+            1,
+            Box::new(()),
+        )
         .expect("admitted");
     for count in 1..=CONNECTIONS_PER_LINGER as usize {
         let mut connection = open(relay.addr(), Some("relay-one")).await;
@@ -176,10 +191,20 @@ async fn a_command_holds_no_more_connections_than_its_limit() {
         .await
         .expect("starts");
     let _one = relay
-        .admit("relay-one".into(), "proxy-one".into(), 2, Box::new(()))
+        .admit(
+            "relay-one".into(),
+            fixture_frame("proxy-one"),
+            2,
+            Box::new(()),
+        )
         .expect("admitted");
     let _two = relay
-        .admit("relay-two".into(), "proxy-two".into(), 2, Box::new(()))
+        .admit(
+            "relay-two".into(),
+            fixture_frame("proxy-two"),
+            2,
+            Box::new(()),
+        )
         .expect("admitted");
     let a = open(relay.addr(), Some("relay-one")).await;
     let b = open(relay.addr(), Some("relay-one")).await;
@@ -221,10 +246,20 @@ async fn an_unattributed_connection_never_reaches_the_proxy() {
         .await
         .expect("starts");
     let running = relay
-        .admit("relay-one".into(), "proxy-one".into(), 4, Box::new(()))
+        .admit(
+            "relay-one".into(),
+            fixture_frame("proxy-one"),
+            4,
+            Box::new(()),
+        )
         .expect("admitted");
     let ended = relay
-        .admit("relay-two".into(), "proxy-two".into(), 4, Box::new(()))
+        .admit(
+            "relay-two".into(),
+            fixture_frame("proxy-two"),
+            4,
+            Box::new(()),
+        )
         .expect("admitted");
     drop(ended);
     for token in [None, Some("forged"), Some("relay-two")] {
@@ -249,7 +284,12 @@ async fn an_unanswered_tunnel(stand: &Stand, linger: Duration) -> (Relay, Admiss
         .await
         .expect("starts");
     let one = relay
-        .admit("relay-one".into(), "proxy-one".into(), 1, Box::new(()))
+        .admit(
+            "relay-one".into(),
+            fixture_frame("proxy-one"),
+            1,
+            Box::new(()),
+        )
         .expect("admitted");
     let mut tunnel = open(relay.addr(), Some("relay-one")).await;
     let sent = Instant::now();
@@ -343,7 +383,12 @@ async fn the_end_of_a_command_on_a_relays_thread_does_not_wait() {
     for (n, thread) in [(1, "a-command"), (2, RUNTIME_THREAD)] {
         let token = format!("relay-{n}");
         let admission = relay
-            .admit(token.clone(), format!("proxy-{n}"), 1, Box::new(()))
+            .admit(
+                token.clone(),
+                fixture_frame(&format!("proxy-{n}")),
+                1,
+                Box::new(()),
+            )
             .expect("admitted");
         let mut stream = open(relay.addr(), Some(&token)).await;
         stream
@@ -397,7 +442,12 @@ async fn the_relays_dial_to_the_proxy_times_out() {
     .await
     .expect("starts");
     let _one = relay
-        .admit("relay-one".into(), "proxy-one".into(), 1, Box::new(()))
+        .admit(
+            "relay-one".into(),
+            fixture_frame("proxy-one"),
+            1,
+            Box::new(()),
+        )
         .expect("admitted");
     let started = Instant::now();
     let mut stream = open(relay.addr(), Some("relay-one")).await;
@@ -687,7 +737,7 @@ async fn a_connection_cut_at_the_end_is_held_for_the_linger() {
     let one = relay
         .admit(
             "relay-one".into(),
-            "proxy-one".into(),
+            fixture_frame("proxy-one"),
             1,
             Box::new(room.clone()),
         )
@@ -738,7 +788,7 @@ async fn a_connection_closed_as_the_command_ends_is_not_held() {
     let one = relay
         .admit(
             "relay-one".into(),
-            "proxy-one".into(),
+            fixture_frame("proxy-one"),
             1,
             Box::new(room.clone()),
         )

@@ -70,7 +70,7 @@ bill of materials.
 - Licence: MIT
 - Copyright (c) 2024, Playgrounds Analytics Inc.
 - Use: part of atomic's redaction module,
-  [`crates/atomic-core/src/redact.rs`](crates/atomic-core/src/redact.rs), is
+  [`crates/atomic-redact/src/redact.rs`](crates/atomic-redact/src/redact.rs), is
   adapted from rig-core's `src/redact.rs`: the finder for secrets of a known
   format, that is its table of provider key prefixes (in its order, which
   atomic extends), its JSON Web Token scan, its AWS access key ID check, its

@@ -25,7 +25,7 @@ fn every_log_line_goes_through_redaction() {
     // The failpoints only print their own names, in crash tests; the log
     // function is the one place that writes.
     const ALLOWED: &[&str] = &[
-        "atomic-core/src/redact.rs",
+        "atomic-redact/src/redact.rs",
         "atomic-core/src/failpoint.rs",
         "atomic-durable/src/failpoints.rs",
     ];
