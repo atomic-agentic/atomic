@@ -2,6 +2,7 @@
 import React from "atomic-renderer:///npm/react.mjs";
 import { connectHostObjects } from "atomic-renderer:///atomal/src/channel/host_client.ts";
 import { Ask, Effect, Prompt, Result } from "atomic-renderer:///atomal/src/renderer/elements.tsx";
+import { ErrorBoundary } from "atomic-renderer:///atomal/src/renderer/error_boundary.tsx";
 import { openRoot } from "atomic-renderer:///atomal/src/renderer/root.ts";
 import { settleKey } from "atomic-renderer:///atomal/src/renderer/runtime.ts";
 
@@ -45,6 +46,11 @@ function Fallback() {
   return h(Prompt, null, "waiting");
 }
 
+function Fail({ failed }) {
+  if (failed) throw new Error("fixture boundary removed the requests");
+  return null;
+}
+
 await host.hello({ protocol: 1, worker: journal });
 const root = await openRoot(host, journal, 1, {
   retry: false,
@@ -70,7 +76,8 @@ async function commit(promise, description) {
 }
 
 let settled;
-if (process.env.REQUEST_VISIBILITY === "hide-and-reveal") {
+const visibility = process.env.REQUEST_VISIBILITY;
+if (visibility === "hide-and-reveal") {
   root.render(tree(false));
   await commit(visible.promise, "initial tree");
   visible = Promise.withResolvers();
@@ -80,6 +87,18 @@ if (process.env.REQUEST_VISIBILITY === "hide-and-reveal") {
   await commit(visible.promise, "revealed tree");
   // Mark the end of the visibility transitions before intentionally unmounting.
   await host.hello({ protocol: 1, worker: "fixture-revealed" });
+} else if (visibility === "boundary-removal") {
+  const boundary = (failed) =>
+    h(
+      ErrorBoundary,
+      { fallback: h(Result, { value: "caught" }) },
+      h(Requests),
+      h(Fail, { failed }),
+    );
+  root.render(boundary(false));
+  await commit(visible.promise, "initial requests");
+  root.render(boundary(true));
+  settled = await root.store.waitFor(settleKey([{ name: journal }]), "settle");
 } else {
   root.render(tree(true));
   await commit(fallback.promise, "Suspense fallback");
