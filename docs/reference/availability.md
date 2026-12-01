@@ -254,7 +254,7 @@ process, with declared hosts or none, all run under Codex's sandbox, which
 hides `/tmp/codex-daemon-<uid>/` from them, so the socket can be neither
 looked up nor connected to, through its link or by its own path. The sandbox
 suites check this on Linux, and on macOS, where Seatbelt hides the directory,
-for exec atoms.
+for exec atoms and for a Codex atom's turn.
 A Codex atom given atomic's graph tools (a step that claims a graph item and
 runs in a worktree, narrowed to the ones its file's `tools.atomic` names when
 it names any; see [atomic tools](atom-files.md#atomic-tools)) reaches them through atomic's `atomic` MCP server, not as
@@ -331,7 +331,7 @@ thread that is not running, are refused there. Codex's client fetches an
 announcement as it starts. It would also ask the model for each session's
 title and for recaps of it; atomic's server refuses the hidden threads it
 starts for those, so neither model call is made. The server stops when its
-process does. On Linux, an atom that declares
+process does. On Linux and macOS, an atom that declares
 `approvals: attended` asks before each command its turn runs that Codex's own
 rules do not allow, and waits, an hour at most when its budget sets no time
 limit, for a client to answer; atomic's own connection answers none. Attended
@@ -344,7 +344,8 @@ that one command, a refusal or a cancellation, so an
 approved command still runs in the atom's sandbox and no rule is kept. An
 attended turn is refused on other systems, on a server the project's link
 does not name and with a sandbox that denies nothing. Any process of the same
-user that reaches the socket can answer; on Linux no atom's command can.
+user that reaches the socket can answer; on Linux and macOS no atom's command
+can.
 Approvals are not recorded in the step's human actions yet. Windows has no
 such link: a client there needs the server's own socket.
 `--profile` on `config`, `check`, `run`, `eval`, `serve` and `runs resume`
@@ -517,20 +518,22 @@ Codex's Linux sandbox helper, which the `atomic` binary provides, can deny
 them, so a process without it refuses the turn instead of running it. On macOS
 a turn's commands run under Seatbelt, and its tests show they read none of the
 places in your home where credentials are kept, through a link or not, nor any
-descriptor atomic was started with; that they cannot reach another turn's
-scratch is not yet tested there. A `workspace-write` turn writes a home of its
+descriptor atomic was started with. Native macOS tests cover both `read-only`
+and `workspace-write` turns. Commands in each can read the project file, but
+Seatbelt refuses reads of the project's private database, the credential file
+store and a file in another project's scratch. These turns run with network
+access restricted. A `workspace-write` turn writes a home of its
 own there too, and a tool that walks a full path down from `/`, such as
-`mkdir -p "$HOME/.cache"`, works. Two limits remain on macOS. A command a model
-runs can read the arguments and environment of your other processes; atomic
-moves its own environment out of reach when it starts (see below). And a file
-linked into a credential place after a turn began,
-such as `~/.aws/credentials` made a link to a key kept elsewhere, is denied
-through the link but stays readable by its own path for the rest of that turn:
-on Linux the sandbox helper looks for new links as each command starts, and on
-macOS nothing does yet. An exec atom's command, which has a scratch
+`mkdir -p "$HOME/.cache"`, works. On macOS a command can read the arguments
+and initial environment of other processes running as the same user.
+The `atomic` binary protects its own initial environment at startup (see below).
+On Linux the sandbox helper refreshes denied paths before each command
+starts. On macOS the binary's Seatbelt launcher performs the same check.
+A library caller that uses Seatbelt directly keeps the paths from the start
+of the turn. An exec atom's command, which has a scratch
 directory of its own too, is kept out of the others in the same way, its own
-apart, wherever its command is confined, on Linux; where exec atoms' commands
-run unconfined, it is not. (Codex's sandbox keeps its registry of the mount
+apart, on Linux and, under Seatbelt, on macOS (Windows refuses exec atoms'
+commands). (Codex's sandbox keeps its registry of the mount
 points it makes in a directory every turn of the project shares, which no
 turn's command may write.) Tools found through `HOME` are therefore not found: cargo's registry and tools, pyenv, nvm,
 Maven's `~/.m2` and the like. Every Codex turn's `CARGO_HOME` is `.cargo` in the
@@ -713,10 +716,23 @@ console follows at v1.0.
 
 Running an atom by the path to its file, and passing input with `--data` or on
 standard input, are part of the v0.1 `atomic run`. `atomic curl` arrives with
-the HTTP API in v0.5. [Code on the Deno runtime](../guides/scripts-and-cloud-sdks.md) is planned
-for v0.7: separate SDK scripts, `.atom.ts` code atoms and
-`exec.script`, with `env` and `runtime.deno`, the manifest's `runtime.deno`
-settings, named credentials and `atomic test`. The runtime they run on is
+the HTTP API in v0.5. [Code on the Deno runtime](../guides/scripts-and-cloud-sdks.md) is partly
+built: an exec atom's [`exec.script`](atom-files.md#scripts-on-the-embedded-deno-runtime)
+uses the exec backend, with `env`, `network.allow` and `effects`, and the manifest's
+`runtime.deno.lock`, `minimum_dependency_age` and `allow_packages`.
+[`atomic runtimes lock`](cli.md#lock-a-projects-script-packages) is built for
+exec scripts: it writes the lockfile from the npm packages they import,
+resolved from the registry the project's `.npmrc` names under the minimum age
+and the allowed packages, and fills the package cache their runs load from.
+[`atomic runtimes install`](cli.md#lock-a-projects-script-packages) is built
+too: it fills the package cache from the lockfile, from the registry or, with
+`--from`, from an archive checked against the lockfile. The manifest's
+`runtime.deno.install_scripts` and `audit_permissions` are refused by name in
+v0.3 and planned for v0.5. Separate SDK scripts, `.atom.ts` code atoms (and
+locking their imports), the atom's `runtime.deno`, named credentials,
+`atomic test` and atoms that mix code with prompts are planned for v0.7. No
+Deno executable is downloaded, installed or called: `runtime.deno.binary` is
+refused. The runtime they run on is
 built for Unix and tested on Linux: Deno's runtime crates, embedded in the
 atomic binary, run a script in a child process of atomic with Deno's
 permissions built from a declaration (the hosts it may reach, the variables
@@ -725,13 +741,13 @@ scratch directory it may write; Deno's permissions refuse atomic's state
 directory), under a frozen lockfile, with no import from a URL and nothing
 downloaded at run time. Those checks run inside the child and are not a
 boundary against links made by other processes; the OS sandbox around the
-child is. A script runs through the exec backend under Codex's Linux
-sandbox, which keeps it out of atomic's private state and its declared state
-directory, lets it write only its scratch directory and gives it no network,
-whatever Deno's permissions allow; a backend that cannot confine it, as on
-macOS and Windows today, or whose sandbox does not deny atomic's private
-state, refuses to run it, and a script that declares hosts
-does not run under the sandbox yet. No atom can name a script yet. No Deno
+child is. The exec backend selects Codex’s Linux sandbox or macOS Seatbelt.
+The sandbox keeps the script out of atomic's private state and its declared state
+directory, lets it write only its scratch directory and gives it no network
+but the sandbox's proxy to its declared hosts, whatever Deno's permissions
+allow. A backend that cannot confine the script or protect atomic's private
+state refuses it. Windows reports that the embedded Deno runtime is unavailable. A script reaches its declared hosts with `fetch`
+alone, through the sandbox's proxy. No Deno
 executable is downloaded or called. A plain
 `exec.command` is v0.1.
 TypeScript workflows follow in v1.0.
@@ -791,6 +807,30 @@ can start at the drive root even though Windows assigned the worktree as the
 process directory. Select `cmd.exe` for commands that use relative file paths
 in that layout. Standalone exec commands on Windows return an
 unsupported-confinement error.
+
+## What macOS refuses today
+
+- **Command environment.** macOS lets processes running as the same user
+  inspect another process's initial environment, so `atomic` refuses to pass
+  secret variables to a confined command. An exec atom also cannot declare dynamic
+  loader variables such as `DYLD_*` or `LD_*`, since the launcher starts
+  before Seatbelt confines the command.
+- **Declared hosts.** The per-command bridge refuses connections while a
+  process in the command's group runs as a different user. A confined command
+  cannot use a certificate authority from the user's keychain. Give the
+  command its certificate as a file. See [network access](atom-files.md#network-access).
+- **Gate commands.** On macOS, run `atomic gates approve`, `reject` or
+  `answer` directly with your enrolled operator credential. The
+  `atomic-admin` service is available on Linux.
+
+The macOS execution backend samples each command's processes to enforce its
+memory limit. Short-lived allocations can fall between samples. During
+shutdown it can find descendants whose parents are still in its process tree.
+See [exec command process limits](../development.md#exec-command-process-limits).
+
+The `atomic` binary configures the Seatbelt launcher at startup. Programs
+that embed the library can call `use_seatbelt_launcher` with the path to
+that binary to repeat path checks as each command starts.
 
 ## Observability stages
 

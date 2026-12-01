@@ -58,7 +58,6 @@ flowchart TB
 | Hosted or local model endpoint | Model inference; native hosted search where supported |
 | Slack, MCP servers and HTTP APIs | Separately authorized service integrations |
 | Optional Collector and compatible OTEL backend | Telemetry routing and viewing; Datadog is one example |
-| Deno, from v0.7 | Runs the TypeScript that atoms carry, in its own process. Atomic downloads a pinned, checksum-verified copy when a project first needs it |
 
 The storage layer groups access paths for readability. Atomic's workflow,
 gate and graph records share one database; Codex owns a separate state database.

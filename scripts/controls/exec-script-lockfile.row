@@ -1,0 +1,1 @@
+exec-script-lockfile|crates/atomic-core/src/runtime.rs|            lockfile: lock_path,|            lockfile: std::path::PathBuf::from("deno.lock"), // CONTROL_OFF|-p atomic-agentic --features atomic-agentic/sandbox-tests --test exec_script -- an_exec_script_runs_on_the_embedded_runtime_under_its_atom

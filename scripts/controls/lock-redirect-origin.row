@@ -1,0 +1,1 @@
+lock-redirect-origin|crates/atomic-core/src/deno/lock.rs|            } else if attempt.url().origin() == allowed {|            } else if true { // CONTROL_OFF|-p atomic-agentic-core --lib -- deno::lock_tests::fetches_stay_on_the_registry

@@ -149,7 +149,7 @@ as systemd or a container restart policy. M3 covers the panic case.
 | [beads](https://github.com/gastownhall/beads) | MIT | The work-graph model, reimplemented in Rust and credited in the third-party notices |
 | [Astro](https://astro.build) | MIT | The `.astro` syntax of declarative atoms, read by the bundled compiler |
 | [deno_core](https://github.com/denoland/deno) | MIT | The V8 embedding the declarative worker and captured TypeScript helpers run on, carried onto Codex's V8 in `third_party/deno` |
-| [Deno](https://deno.com) | MIT | Managed runtime planned for v0.7 code atoms and scripts |
+| [Deno](https://deno.com) | MIT | Its runtime crates, built into the atomic binary on Unix and carried onto Codex's V8 in `third_party/deno`, run exec atoms' scripts (v0.3) and later code atoms (v0.7) |
 | [Agent2Agent](https://a2a-protocol.org) | Apache-2.0 | The remote-agent protocol, served and consumed |
 | [Model Context Protocol](https://modelcontextprotocol.io) | MIT | Tools for models and clients, served and consumed |
 | [OpenTelemetry](https://opentelemetry.io) | Apache-2.0 | Traces, metrics and logs following the GenAI semantic conventions |

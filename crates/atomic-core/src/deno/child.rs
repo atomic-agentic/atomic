@@ -59,11 +59,16 @@ enum Stop {
 /// runtime fails.
 pub fn serve() -> i32 {
     #[cfg(target_os = "macos")]
-    if let Err(error) = crate::worker_lifetime::watch_supervisor() {
-        crate::log_line!("atomic: cannot watch the script's supervisor: {error}");
-        return 1;
-    }
-    let status = match start() {
+    let keep = match crate::worker_lifetime::watch_script_supervisor() {
+        Ok(fd) => Some(fd),
+        Err(error) => {
+            crate::log_line!("atomic: cannot watch the script's supervisor: {error}");
+            return 1;
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let keep = None;
+    let status = match start(keep) {
         Ok(code) => code,
         Err(Stop::Heap) => {
             crate::log_line!("atomic: the script reached its V8 heap limit");
@@ -82,13 +87,8 @@ pub fn serve() -> i32 {
     status
 }
 
-fn start() -> Result<i32, Stop> {
+fn start(keep: Option<std::os::fd::RawFd>) -> Result<i32, Stop> {
     let failed = Stop::Failed;
-    // On macOS the supervisor's socket is the one descriptor kept.
-    #[cfg(target_os = "macos")]
-    let keep = crate::worker_lifetime::supervisor_fd();
-    #[cfg(not(target_os = "macos"))]
-    let keep: Option<std::os::fd::RawFd> = None;
     if let Err(e) = close_inherited(keep) {
         return Err(failed(format!(
             "atomic: cannot close the descriptors the script's process was started with: {e}"
@@ -106,12 +106,14 @@ fn start() -> Result<i32, Stop> {
         .map_err(|_| failed("atomic: the script's request is not UTF-8".to_owned()))?;
     let request: Request = serde_json::from_str(&request)
         .map_err(|e| failed(format!("atomic: the script's request is malformed: {e}")))?;
-    let checked = request.declaration.check().map_err(failed)?;
+    let checked = check_request(&request).map_err(failed)?;
     limit_self(
         super::memory_limit(super::HEAP_LIMIT.max(request.heap)),
         request.cpu_seconds,
     )
     .map_err(failed)?;
+    // Read before the environment is cut to what the script may hold.
+    let proxy = runtime_proxy(&checked, |name| std::env::var(name).ok());
     keep_only_declared_env(&checked);
     // Only now, once the environment is set: from here the child has
     // threads.
@@ -131,7 +133,26 @@ fn start() -> Result<i32, Stop> {
         .enable_all()
         .build()
         .map_err(|e| failed(format!("atomic: cannot start the script's runtime: {e}")))?;
-    tokio.block_on(run(&checked, request.heap))
+    tokio.block_on(run(&checked, request.heap, proxy))
+}
+
+fn check_request(request: &Request) -> Result<Checked, String> {
+    let declaration = &request.declaration;
+    let state = &declaration.state;
+    // For a confined macOS launch the parent supplies the same canonical path
+    // to Seatbelt and the worker. The marker records the launcher's intent;
+    // require the OS to actually refuse resolution. Keep checking every grant
+    // and its overlap with the denied directory inside the worker.
+    if cfg!(target_os = "macos")
+        && request.state_masked
+        && state.is_absolute()
+        && normalize(state).as_os_str() == state.as_os_str()
+        && std::fs::canonicalize(state)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        return declaration.check_with_state(Some(state));
+    }
+    declaration.check()
 }
 
 /// Closes every descriptor this process holds past the standard three but
@@ -248,6 +269,22 @@ fn keep_only_declared_env(checked: &Checked) {
     }
     // SAFETY: as above.
     unsafe { std::env::set_var(HOME, &checked.scratch) };
+    // The registry the packages were locked from, which names their folder
+    // in the package cache. Its variable cannot be declared
+    // (`NPM_CONFIG_`), and Deno's permissions keep it from the script.
+    use_registry(checked.registry.as_deref());
+}
+
+/// Points this process's npm resolver at `registry`, or at the default
+/// registry. Only while the process has one thread: a child calls it before
+/// it starts its runtime.
+pub(crate) fn use_registry(registry: Option<&str>) {
+    match registry {
+        // SAFETY: the caller is single-threaded (see above).
+        Some(registry) => unsafe { std::env::set_var(super::REGISTRY_VARIABLE, registry) },
+        // SAFETY: as above.
+        None => unsafe { std::env::remove_var(super::REGISTRY_VARIABLE) },
+    }
 }
 
 /// The variables among `names` to drop: every one the declaration does not
@@ -261,12 +298,52 @@ pub(crate) fn undeclared<'a>(
         let declared = name
             .to_str()
             .is_some_and(|name| checked.env.iter().any(|declared| declared == name));
-        let keep = declared && name != HOME;
+        // A script that declares hosts reaches them through the proxy its
+        // sandbox names in these, which no declaration can name: the
+        // runtime's fetch reads them; the script cannot.
+        let proxy = !checked.network.is_empty()
+            && name
+                .to_str()
+                .is_some_and(|name| PROXY_VARIABLES.contains(&name));
+        let keep = (declared || proxy) && name != HOME;
         if !keep {
             dropped.push(name.to_os_string());
         }
     }
     dropped
+}
+
+/// The variables Deno's `fetch` finds a proxy in. `NO_PROXY` is not among
+/// them: inside the sandbox there is no route but the proxy.
+pub(crate) const PROXY_VARIABLES: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+/// The proxy `fetch` may connect to: the one address every `http://` proxy
+/// variable this process holds names, for a script that declares hosts.
+/// `None` where it declares none, where no variable names an `http://`
+/// proxy, or where they name more than one; then `fetch` has no proxy it
+/// may reach. A `socks5://` value is kept for `fetch`, which refuses SOCKS.
+pub(crate) fn runtime_proxy(
+    checked: &Checked,
+    get: impl Fn(&str) -> Option<String>,
+) -> Option<std::net::SocketAddr> {
+    if checked.network.is_empty() {
+        return None;
+    }
+    let mut named = PROXY_VARIABLES.iter().filter_map(|name| {
+        let value = get(name)?;
+        let address = value.strip_prefix("http://")?;
+        let address = address.strip_suffix('/').unwrap_or(address);
+        Some(address.parse::<std::net::SocketAddr>().ok())
+    });
+    let first = named.next()??;
+    named.all(|other| other == Some(first)).then_some(first)
 }
 
 /// Ends this process once it has used `cpu_seconds` of CPU time, counted
@@ -608,6 +685,58 @@ fn installer_factory(rf: Arc<ResolverFactory<Sys>>, project: &Path) -> Installer
 /// all, is refused before it is resolved.
 const SCHEMES: [&str; 3] = ["file", "npm", "node"];
 
+/// The packages the package cache may serve: those the frozen lockfile
+/// pins. A file in the cache is a package's file only by its folder,
+/// `<registry>/<name>/<version>/`, so a path into the cache is mapped back
+/// to its package, which the lockfile's npm resolution must hold, however
+/// the path was reached: an `npm:` specifier, a `file:` URL, a relative
+/// path or `require()` of an absolute one. Callers map the file's real
+/// path, where its links lead, so the package checked is the one whose
+/// file is loaded.
+#[derive(Clone)]
+struct Pins {
+    rf: Arc<ResolverFactory<Sys>>,
+    in_npm: deno_resolver::npm::DenoInNpmPackageChecker,
+}
+
+impl Pins {
+    /// The package `url` is a file of, when it is under the package cache,
+    /// and `None` when it is not. A file of a package the lockfile does not
+    /// pin, or in no package's folder, is refused, naming it.
+    fn locked(&self, url: &Url) -> Result<Option<deno_semver::package::PackageNv>, JsErrorBox> {
+        if !self.in_npm.in_npm_package(url) {
+            return Ok(None);
+        }
+        let refuse = |what: String| {
+            JsErrorBox::generic(format!(
+                "atomic: {url} is {what}, so scripts cannot load it"
+            ))
+        };
+        let resolver = self.rf.npm_resolver().map_err(|e| {
+            JsErrorBox::generic(format!("atomic: cannot read the package cache: {e}"))
+        })?;
+        let managed = resolver
+            .as_managed()
+            .ok_or_else(|| refuse("in a package cache this runtime does not manage".into()))?;
+        let folder = managed
+            .resolve_package_cache_folder_id_from_specifier(url)
+            .map_err(|e| {
+                JsErrorBox::generic(format!("atomic: cannot read the package cache: {e}"))
+            })?
+            .ok_or_else(|| refuse("in the package cache but in no package's folder".into()))?;
+        let id = managed
+            .resolution()
+            .resolve_pkg_id_from_pkg_cache_folder_id(&folder)
+            .map_err(|_| {
+                refuse(format!(
+                    "in npm:{}@{}, which the lockfile does not pin",
+                    folder.nv.name, folder.nv.version
+                ))
+            })?;
+        Ok(Some(id.nv))
+    }
+}
+
 /// Loads `file:` modules from the project (TypeScript stripped with
 /// deno_ast), npm packages from the package cache as the frozen lockfile
 /// pins them (CommonJS translated by deno_resolver) and `node:` built-ins
@@ -616,10 +745,12 @@ struct Loader {
     rf: Arc<ResolverFactory<Sys>>,
     resolver: deno_resolver::DefaultRawDenoResolverRc<Sys>,
     npm_loader: deno_resolver::loader::DenoNpmModuleLoaderRc<Sys>,
-    in_npm: deno_resolver::npm::DenoInNpmPackageChecker,
+    pins: Pins,
     project: std::path::PathBuf,
     /// The package cache, resolved: npm files load only from inside it.
     packages: std::path::PathBuf,
+    /// The manifest's `runtime.deno.allow_packages`, when it sets one.
+    allow_packages: Option<Vec<String>>,
     project_url: Url,
 }
 
@@ -639,6 +770,12 @@ pub(crate) fn url_path(specifier: &Url) -> Result<std::path::PathBuf, JsErrorBox
     specifier
         .to_file_path()
         .map_err(|()| JsErrorBox::generic(format!("atomic: not a file path: {specifier}")))
+}
+
+/// The `file:` URL of `path`, an absolute path.
+fn file_url(path: &Path) -> Result<Url, JsErrorBox> {
+    Url::from_file_path(path)
+        .map_err(|()| JsErrorBox::generic(format!("atomic: not a file path: {}", path.display())))
 }
 
 /// `path` resolved through its links, refused unless it is inside `root`
@@ -696,6 +833,10 @@ impl ModuleLoader for Loader {
             )
             .map_err(JsErrorBox::from_err)?;
         if resolved.url.scheme() != "npm" {
+            // A path into the package cache, reached without `npm:`, loads
+            // only a package the lockfile pins, and from the project's own
+            // modules only one the manifest allows.
+            self.check_cache_path(&resolved.url, &referrer)?;
             return Ok(resolved.url);
         }
         // `npm:` resolves only against the npm resolution read from the
@@ -703,6 +844,19 @@ impl ModuleLoader for Loader {
         // never an install.
         let req_ref = deno_semver::npm::NpmPackageReqReference::from_specifier(&resolved.url)
             .map_err(JsErrorBox::from_err)?;
+        // The project's own modules import only the packages the manifest
+        // allows; what those packages import is theirs.
+        let name = req_ref.req().name.as_str();
+        if let Some(allowed) = &self.allow_packages
+            && referrer.as_str().starts_with(self.project_url.as_str())
+            && !allowed
+                .iter()
+                .any(|pattern| crate::project::package_allowed(pattern, name))
+        {
+            return Err(JsErrorBox::generic(format!(
+                "atomic: the script imports npm:{name}, which the manifest's runtime.deno.allow_packages does not allow"
+            )));
+        }
         let resolved = self
             .rf
             .npm_req_resolver()
@@ -727,7 +881,7 @@ impl ModuleLoader for Loader {
         // npm packages resolve to files in the package cache); anything else
         // fails `to_file_path` below.
         let specifier = specifier.clone();
-        if self.in_npm.in_npm_package(&specifier) {
+        if self.pins.in_npm.in_npm_package(&specifier) {
             // The checker matches the URL's text against the cache's; the
             // file it names must really be in the cache, since the npm
             // loader reads it with no permission check.
@@ -786,6 +940,44 @@ impl ModuleLoader for Loader {
 }
 
 impl Loader {
+    /// Refuses `url`, a module the resolver found other than through
+    /// `npm:`, when it is a file in the package cache (as the npm loader
+    /// would read it) of a package the lockfile does not pin, or, imported
+    /// from one of the project's own modules, of one the manifest's
+    /// `allow_packages` does not allow. Its path is checked for hidden
+    /// separators first, as the load would.
+    fn check_cache_path(&self, url: &Url, referrer: &Url) -> Result<(), JsErrorBox> {
+        if !self.pins.in_npm.in_npm_package(url) {
+            return Ok(());
+        }
+        let path = url_path(url)?;
+        let resolved = path.canonicalize().map_err(|e| {
+            JsErrorBox::generic(format!("atomic: cannot load {}: {e}", path.display()))
+        })?;
+        if !resolved.starts_with(&self.packages) {
+            // Not a package's file: the load refuses it (`inside`).
+            return Ok(());
+        }
+        // The file the load reads, where its links lead, is the one whose
+        // package is checked.
+        let file = file_url(&resolved)?;
+        let Some(package) = self.pins.locked(&file)? else {
+            return Ok(());
+        };
+        let name = package.name.as_str();
+        if let Some(list) = self.allow_packages.as_ref()
+            && referrer.as_str().starts_with(self.project_url.as_str())
+            && !list
+                .iter()
+                .any(|pattern| crate::project::package_allowed(pattern, name))
+        {
+            return Err(JsErrorBox::generic(format!(
+                "atomic: the script imports {url}, a file of npm:{name}, which the manifest's runtime.deno.allow_packages does not allow"
+            )));
+        }
+        Ok(())
+    }
+
     /// A module of the project's own: its real path must be inside the
     /// project, whatever links lead to it.
     fn load_project_module(&self, specifier: &Url) -> Result<ModuleSource, JsErrorBox> {
@@ -851,7 +1043,7 @@ impl Loader {
 /// the project, as an imported module must.
 struct RequireLoader {
     cjs_tracker: deno_resolver::cjs::CjsTrackerRc<deno_resolver::npm::DenoInNpmPackageChecker, Sys>,
-    in_npm: deno_resolver::npm::DenoInNpmPackageChecker,
+    pins: Pins,
     project: std::path::PathBuf,
     packages: std::path::PathBuf,
 }
@@ -863,10 +1055,14 @@ impl NodeRequireLoader for RequireLoader {
         path: Cow<'a, Path>,
     ) -> Result<Cow<'a, Path>, JsErrorBox> {
         if let Ok(url) = Url::from_file_path(&path)
-            && self.in_npm.in_npm_package(&url)
+            && self.pins.in_npm.in_npm_package(&url)
             && let Ok(resolved) = path.canonicalize()
             && resolved.starts_with(&self.packages)
         {
+            // Only a package the lockfile pins. require() does not say which
+            // module asks, so allow_packages, which governs the project's
+            // own imports, is not applied here.
+            self.pins.locked(&file_url(&resolved)?)?;
             return Ok(Cow::Owned(resolved));
         }
         let checked = permissions
@@ -924,7 +1120,11 @@ fn chain(error: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
-async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
+async fn run(
+    checked: &Checked,
+    heap: usize,
+    proxy: Option<std::net::SocketAddr>,
+) -> Result<i32, Stop> {
     let failed =
         |what: &str, e: &dyn std::fmt::Display| Stop::Failed(format!("atomic: {what}: {e:#}"));
     let wf = workspace_factory(checked);
@@ -942,14 +1142,17 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
         .await
         .map_err(|e| {
             Stop::Failed(format!(
-                "atomic: cannot load the locked packages: {}",
+                "atomic: cannot load the locked packages: {}; a run fetches nothing, so put them in the package cache with `atomic runtimes install`, or on a machine with no network `atomic runtimes install --from <archive>`",
                 chain(&e)
             ))
         })?;
-    let in_npm = rf
-        .in_npm_package_checker()
-        .map_err(|e| failed("cannot read the package cache", &e))?
-        .clone();
+    let pins = Pins {
+        rf: rf.clone(),
+        in_npm: rf
+            .in_npm_package_checker()
+            .map_err(|e| failed("cannot read the package cache", &e))?
+            .clone(),
+    };
     let loader = Rc::new(Loader {
         rf: rf.clone(),
         resolver: rf
@@ -961,9 +1164,10 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
             .npm_module_loader()
             .map_err(|e| failed("cannot load npm packages", &e))?
             .clone(),
-        in_npm: in_npm.clone(),
+        pins: pins.clone(),
         project: checked.project.clone(),
         packages: checked.packages.clone(),
+        allow_packages: checked.allow_packages.clone(),
         project_url: Url::from_directory_path(&checked.project).map_err(|()| {
             Stop::Failed(format!(
                 "atomic: the project {} is not a file URL",
@@ -985,6 +1189,7 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
     permissions.set_resolved_net_policy(deno_runtime::deno_permissions::ResolvedNetPolicy {
         guarded,
         granted: super::granted_addresses(&checked.network),
+        proxy,
     });
     let node_services = NodeExtInitServices {
         node_require_loader: Rc::new(RequireLoader {
@@ -992,7 +1197,7 @@ async fn run(checked: &Checked, heap: usize) -> Result<i32, Stop> {
                 .cjs_tracker()
                 .map_err(|e| failed("cannot load npm packages", &e))?
                 .clone(),
-            in_npm,
+            pins,
             project: checked.project.clone(),
             packages: checked.packages.clone(),
         }),

@@ -19,6 +19,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[cfg(unix)]
+pub mod npm_registry;
+#[cfg(unix)]
 pub mod stock;
 
 /// One scripted reply.

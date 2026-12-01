@@ -6069,9 +6069,9 @@ pub async fn host_app_server(
 
 /// Why an attended turn is refused where an atom's commands can reach the
 /// app-server, and so answer an approval themselves.
-const ATTENDED_PLATFORM: &str = "attended atoms run on Linux only for now: elsewhere an exec \
-     atom's commands run unconfined, can reach the app-server's socket and could answer an \
-     attended atom's approvals";
+const ATTENDED_PLATFORM: &str = "attended atoms run on Linux and macOS only for now: elsewhere \
+     atomic has not shown that no atom's command can reach the app-server's socket, which could \
+     then answer an attended atom's approvals";
 
 /// Why an attended turn is refused when its thread would run on a server
 /// no client finds at the project's link.
@@ -6094,11 +6094,14 @@ const ATTENDED_TIMED_OUT: &str = "the attended turn waited as long as atomic let
      with nobody answering its approval";
 
 /// Whether attended atoms may run on operating system `os`: only where no
-/// atom's command can reach the app-server's socket, which on Linux every
-/// kind of atom's command runs masked from.
+/// atom's command can reach the app-server's socket. On Linux every kind of
+/// atom's command runs masked from Codex's socket directory; on macOS every
+/// Seatbelt policy Codex writes for a command that may not write the whole
+/// disk, which no atom's may, denies it that directory and every connection
+/// into it, and atomic's private state, where the links to it are kept.
 fn attended_runs_on(os: &str) -> bool {
     // `scripts/controls/attended-linux-only.row` switches this off.
-    os == "linux"
+    ["linux", "macos"].contains(&os)
 }
 
 /// Where the server of threads under `guard` is advertised: the project's

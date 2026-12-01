@@ -143,6 +143,14 @@ sys_traits = { workspace = true }
 async-trait = { workspace = true }
 ipnet = { workspace = true }
 rustls = { workspace = true }
+# `atomic runtimes lock`: the scripts' module graphs, release times, and the
+# lock child's own home directory.
+deno_graph = { workspace = true }
+chrono = { workspace = true }
+tempfile = { workspace = true }
+deno_npm = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Package the service binary from the same locked Codex graph as atomic.exe.
@@ -166,6 +174,7 @@ tokio = { workspace = true, features = ["net", "io-util", "rt-multi-thread", "ma
 codex-exec-server = { workspace = true }
 codex-http-client = { workspace = true }
 codex-app-server-client = { workspace = true }
+socket2 = "0.6.3"
 tempfile = "=3.27.0"
 # Reads the licences of the syntaxes and themes Codex's terminal client
 # embeds through two-face, to check the copy release archives ship.

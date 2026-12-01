@@ -358,20 +358,28 @@ fn check_exec(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (St
     let Some(Value::Object(exec)) = fm.get("exec") else {
         return refuse(
             "/exec",
-            "an exec atom needs `exec: { command: [program, ...args] }`",
+            "an exec atom needs `exec: { command: [program, ...args] }` or `exec: { script: 'path/to/script.ts' }`",
         );
     };
-    if exec.contains_key("script") {
-        return refuse(
-            "/exec/script",
-            "`exec.script` runs on a managed runtime, which this version of atomic does not provide yet; use `exec.command`",
-        );
-    }
-    if let Some(key) = exec.keys().find(|key| *key != "command") {
+    if let Some(key) = exec
+        .keys()
+        .find(|key| !matches!(key.as_str(), "command" | "script"))
+    {
         return refuse(&format!("/exec/{key}"), &format!("unknown field `{key}`"));
     }
-    match exec.get("command") {
-        Some(Value::Array(args))
+    match (exec.get("command"), exec.get("script")) {
+        (Some(_), Some(_)) => {
+            return refuse(
+                "/exec",
+                "an exec atom runs `exec.command` or `exec.script`, not both",
+            );
+        }
+        (None, Some(script)) => {
+            if let Err(why) = script_path(script) {
+                return refuse("/exec/script", &why);
+            }
+        }
+        (Some(Value::Array(args)), None)
             if !args.is_empty()
                 && args
                     .iter()
@@ -412,6 +420,141 @@ fn check_exec(kind: &str, fm: &serde_json::Map<String, Value>) -> Result<(), (St
         }
     }
     Ok(())
+}
+
+/// An exec atom's `exec.script`, as written: a path to a TypeScript or
+/// JavaScript module, relative to the atom's file, that the embedded Deno
+/// runtime runs (see [`crate::deno`]). Where it leads is checked when it
+/// runs: inside the project, or it does not run.
+pub(crate) fn script_path(script: &Value) -> Result<&str, String> {
+    let script = script
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("`exec.script` is the path to the script, relative to the atom's file")?;
+    if script.starts_with('/') || script.contains('\\') || script.contains('\0') {
+        return Err(
+            "`exec.script` is a relative path with `/` between its parts, such as `../tools/fetch.ts`"
+                .into(),
+        );
+    }
+    if ![".ts", ".mts", ".js", ".mjs"]
+        .iter()
+        .any(|ext| script.ends_with(ext))
+    {
+        return Err("`exec.script` names a `.ts`, `.mts`, `.js` or `.mjs` module".into());
+    }
+    Ok(script)
+}
+
+/// Check an exec atom's script as it loads: it is there, inside the project
+/// where its links lead, and, against its manifest's
+/// `runtime.deno.allow_packages`, every `npm:` package the
+/// script's own file imports must be one the list allows. With no list,
+/// any locked package may be imported. This is a first check, on the
+/// script's own file; the control is the child, which refuses an import of
+/// a package the list does not allow from any of the project's modules
+/// when the script runs, however the import is written (a `require()` of a
+/// package's file by its path is held to the lockfile only).
+fn check_script_packages(file: &Path, root: &Path, script: &Value) -> Result<(), String> {
+    let script = script_path(script)?;
+    let dir = file
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", file.display()))?;
+    let path = std::fs::canonicalize(dir.join(script))
+        .map_err(|e| format!("cannot read the script {script}: {e}"))?;
+    if !path.starts_with(root) {
+        return Err(format!(
+            "the script {} is outside the project {}",
+            path.display(),
+            root.display()
+        ));
+    }
+    let manifest = crate::project::find_manifest(root).map_err(|e| e.to_string())?;
+    let settings = crate::project::load(&manifest)
+        .map_err(|e| e.to_string())?
+        .deno;
+    let Some(allowed) = settings.allow_packages else {
+        return Ok(());
+    };
+    let source = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read the script {}: {e}", path.display()))?;
+    for name in npm_imports(&source, Path::new(script))? {
+        if !allowed
+            .iter()
+            .any(|pattern| crate::project::package_allowed(pattern, &name))
+        {
+            return Err(format!(
+                "the script imports npm:{name}, which the manifest's runtime.deno.allow_packages does not allow"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The npm packages imported or re-exported by the entry module, including
+/// dynamic imports whose module specifier is a literal.
+fn npm_imports(source: &str, path: &Path) -> Result<Vec<String>, String> {
+    use oxc_ast::ast::{Expression, ImportExpression};
+    use oxc_ast_visit::{Visit, walk};
+
+    #[derive(Default)]
+    struct DynamicImports(Vec<String>);
+
+    impl<'a> Visit<'a> for DynamicImports {
+        fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
+            let specifier = match import.source.get_inner_expression() {
+                Expression::StringLiteral(s) => Some(s.value),
+                Expression::TemplateLiteral(t) => t.single_quasi(),
+                _ => None,
+            };
+            if let Some(name) = specifier.and_then(|s| s.as_str().strip_prefix("npm:")) {
+                self.0.push(package_name(name));
+            }
+            walk::walk_import_expression(self, import);
+        }
+    }
+
+    let arena = oxc_allocator::Allocator::default();
+    let kind = oxc_span::SourceType::from_path(path).map_err(|e| e.to_string())?;
+    let parsed = oxc_parser::Parser::new(&arena, source, kind).parse();
+    if let Some(error) = parsed.errors.first() {
+        return Err(format!(
+            "cannot parse script {}: {}",
+            path.display(),
+            error.message
+        ));
+    }
+    let mut imports = DynamicImports::default();
+    imports.visit_program(&parsed.program);
+    imports.0.extend(
+        parsed
+            .module_record
+            .requested_modules
+            .keys()
+            .filter_map(|specifier| specifier.strip_prefix("npm:").map(package_name)),
+    );
+    imports.0.sort();
+    imports.0.dedup();
+    Ok(imports.0)
+}
+
+/// The package an `npm:` specifier's rest names: `@scope/name` or `name`,
+/// less its version and subpath. One it cannot read is returned whole, which
+/// no `allow_packages` entry matches.
+fn package_name(rest: &str) -> String {
+    let bare = rest.strip_prefix('/').unwrap_or(rest);
+    let name = match bare.strip_prefix('@') {
+        Some(scoped) => scoped.split_once('/').and_then(|(scope, after)| {
+            let package = after.split(['/', '@']).next()?;
+            (!scope.is_empty() && !package.is_empty()).then(|| format!("@{scope}/{package}"))
+        }),
+        None => bare
+            .split(['/', '@'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned),
+    };
+    name.unwrap_or_else(|| rest.to_owned())
 }
 
 /// Variables the dynamic loader reads. A codex atom's turn starts Codex's
@@ -800,6 +943,10 @@ pub fn load(file: &Path, registry: &mut Registry) -> Result<Atom, AtomError> {
         .map_err(|(pointer, message)| fail(line_of(&pointer), &pointer, message))?;
     check_exec(&kind, fm)
         .map_err(|(pointer, message)| fail(line_of(&pointer), &pointer, message))?;
+    if let Some(script) = fm.get("exec").and_then(|exec| exec.get("script")) {
+        check_script_packages(&file, &root, script)
+            .map_err(|message| fail(line_of("/exec/script"), "/exec/script", message))?;
+    }
 
     // A budget limit that is not written inherits the configured default
     // when the atom runs; what is written must be well formed now.

@@ -679,6 +679,7 @@ fn git_command(
             stderr: process::STDERR_LIMIT,
             cpu_seconds: None,
             data_bytes: None,
+            supervise_worker: false,
         },
     )
     .map_err(|e| e.to_string())

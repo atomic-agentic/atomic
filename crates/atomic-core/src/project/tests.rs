@@ -227,3 +227,113 @@ fn workspace_mistakes_are_refused() {
         "{error}"
     );
 }
+
+#[test]
+fn runtime_deno_settings_are_read_and_their_defaults_hold() {
+    let root = tree(&[("atomic.yaml", "atomic: 1\n")]);
+    let p = load(&root.join("atomic.yaml")).expect("load");
+    assert_eq!(p.deno, DenoSettings::default());
+    assert_eq!(p.deno.lock, PathBuf::from("deno.lock"));
+    assert_eq!(
+        p.deno.minimum_dependency_age,
+        std::time::Duration::from_secs(86_400)
+    );
+    let root = tree(&[(
+        "atomic.yaml",
+        "atomic: 1\nruntime:\n  deno:\n    lock: locks/scripts.lock\n    minimum_dependency_age: 12h\n    allow_packages: ['npm:@aws-sdk/*', 'npm:left-pad']\n",
+    )]);
+    let p = load(&root.join("atomic.yaml")).expect("load");
+    assert_eq!(p.deno.lock, PathBuf::from("locks/scripts.lock"));
+    assert_eq!(
+        p.deno.minimum_dependency_age,
+        std::time::Duration::from_secs(12 * 3600)
+    );
+    assert_eq!(
+        p.deno.allow_packages,
+        Some(vec!["npm:@aws-sdk/*".to_owned(), "npm:left-pad".to_owned()])
+    );
+    let root = tree(&[(
+        "atomic.yaml",
+        "atomic: 1\nruntime:\n  deno:\n    minimum_dependency_age: 7d\n",
+    )]);
+    assert_eq!(
+        load(&root.join("atomic.yaml"))
+            .expect("load")
+            .deno
+            .minimum_dependency_age,
+        std::time::Duration::from_secs(7 * 86_400)
+    );
+}
+
+// What this version does not read is refused, never ignored.
+// The lockfile is relative to the manifest's directory, as the manifest's
+// documentation says, also when that is an embedded project's `.atomic/`.
+#[test]
+fn the_lockfile_is_taken_from_the_manifests_directory() {
+    let root = tree(&[(".atomic/atomic.yaml", "atomic: 1\n")]);
+    let p = load(&root.join(".atomic/atomic.yaml")).expect("load");
+    assert_eq!(p.root(), root);
+    assert_eq!(p.deno_lock(), Ok(PathBuf::from(".atomic/deno.lock")));
+    let root = tree(&[(
+        "atomic.yaml",
+        "atomic: 1\nruntime:\n  deno:\n    lock: locks/scripts.lock\n",
+    )]);
+    let p = load(&root.join("atomic.yaml")).expect("load");
+    assert_eq!(p.deno_lock(), Ok(PathBuf::from("locks/scripts.lock")));
+}
+
+#[test]
+fn runtime_deno_settings_this_version_does_not_read_are_refused() {
+    for (deno, problem) in [
+        (
+            "minimum_dependency_age: 12日",
+            "`runtime.deno.minimum_dependency_age` is hours or days",
+        ),
+        (
+            "binary: system",
+            "`runtime.deno.binary` is not a setting: atomic runs scripts on the Deno runtime built into it",
+        ),
+        (
+            "install_scripts: [esbuild]",
+            "`runtime.deno.install_scripts` is not supported",
+        ),
+        (
+            "audit_permissions: true",
+            "`runtime.deno.audit_permissions` is not supported",
+        ),
+        ("locks: deno.lock", "unknown field `locks`"),
+        ("lock: /abs/deno.lock", "a path inside the project"),
+        ("lock: ../deno.lock", "a path inside the project"),
+        ("minimum_dependency_age: 2w", "hours or days"),
+        ("minimum_dependency_age: 0d", "hours or days"),
+        ("allow_packages: ['left-pad']", "each `npm:<name>`"),
+        ("allow_packages: 'npm:left-pad'", "each `npm:<name>`"),
+        ("allow_packages: ['npm:/*']", "each `npm:<name>`"),
+    ] {
+        let root = tree(&[(
+            "atomic.yaml",
+            &format!("atomic: 1\nruntime:\n  deno:\n    {deno}\n"),
+        )]);
+        let error = load(&root.join("atomic.yaml")).expect_err(deno).to_string();
+        assert!(error.contains(problem), "{deno}: {error}");
+    }
+    let root = tree(&[("atomic.yaml", "atomic: 1\nruntime:\n  node: {}\n")]);
+    let error = load(&root.join("atomic.yaml"))
+        .expect_err("node")
+        .to_string();
+    assert!(error.contains("unknown runtime `node`"), "{error}");
+}
+
+#[test]
+fn allow_packages_covers_a_package_by_name_or_by_scope() {
+    assert!(package_allowed("npm:left-pad", "left-pad"));
+    assert!(!package_allowed("npm:left-pad", "left-pads"));
+    assert!(package_allowed("npm:@aws-sdk/*", "@aws-sdk/client-s3"));
+    assert!(!package_allowed("npm:@aws-sdk/*", "@aws-sdk"));
+    assert!(!package_allowed("npm:@aws-sdk/*", "@aws-sdkx/client"));
+    assert!(!package_allowed("npm:@aws-sdk/*", "@aws-sdk/"));
+    assert!(
+        !package_allowed("left-pad", "left-pad"),
+        "an entry needs npm:"
+    );
+}

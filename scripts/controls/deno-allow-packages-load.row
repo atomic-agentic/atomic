@@ -1,0 +1,1 @@
+deno-allow-packages-load|crates/atomic-core/src/atom.rs|        if !allowed|        if false && !allowed // CONTROL_OFF|-p atomic-agentic-core --lib -- runtime::tests::a_script_importing_a_package_the_manifest_does_not_allow_fails_to_load

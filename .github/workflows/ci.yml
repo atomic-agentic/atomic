@@ -440,6 +440,9 @@ jobs:
       - name: M49a acceptance
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 scripts/acceptance.py m49a
+      - name: M52a acceptance
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 scripts/acceptance.py m52a
       - name: Pin SQLite-capable bd for M5 acceptance
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -560,10 +563,6 @@ jobs:
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"${NEEDS}"
           jq -e 'all(.[]; .result == "success")' <<<"${NEEDS}" >/dev/null
 
-  # The macOS jobs share setup and run in parallel, on pushes to main and on a
-  # manual run that asks for them. Pull requests and merge groups never start
-  # them.
-  # Linux jobs have the repository's Rust build cache.
   # Builds and lints the workspace on macOS on every pull request and merge
   # group, with the test features so their code is compiled too, and runs no
   # tests. It catches code that only Linux builds, such as a call into a
@@ -574,7 +573,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Restore Cargo downloads
+      - &macos-cargo-downloads
+        name: Restore Cargo downloads
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -595,36 +595,66 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-  rust-macos:
-    name: Rust (macos-15)
+  build-macos:
+    name: Build workspace (macos-15)
     if: ${{ (github.ref == 'refs/heads/main' && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.macos) }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Reuse Linux's portable source cache for the exact toolchain and lock.
-      - name: Restore Cargo downloads
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-home-Linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - *macos-cargo-downloads
       - uses: ./.github/actions/rust-setup-macos
       - run: cargo build --workspace --locked
+
+  test-macos:
+    name: Workspace tests (macos-15)
+    if: ${{ (github.ref == 'refs/heads/main' && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.macos) }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *macos-cargo-downloads
+      - uses: ./.github/actions/rust-setup-macos
       - name: Pin SQLite-capable bd for the M5 differential test
         run: |
           bd_bin="$(scripts/bd-sqlite-pin.sh "${RUNNER_TEMP}/atomic-bd-sqlite")"
           echo "ATOMIC_TEST_BD_SQLITE_BIN=${bd_bin}" >>"${GITHUB_ENV}"
       - name: Test (macOS)
         run: cargo test --workspace --locked --no-fail-fast
+
+  # Keep the native aggregate off on ordinary PRs and merge groups. When
+  # native validation is requested every child must pass, including after a
+  # cancellation, which GitHub would otherwise turn into a skipped check.
+  rust-macos:
+    name: Rust (macos-15)
+    if: ${{ always() && ((github.ref == 'refs/heads/main' && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.macos)) }}
+    needs: [build-macos, test-macos, focused-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Every native build and test job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"${NEEDS}"
+          jq -e 'all(.[]; .result == "success")' <<<"${NEEDS}" >/dev/null
+
+  focused-macos:
+    name: Focused tests (macos-15)
+    if: ${{ (github.ref == 'refs/heads/main' && github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.macos) }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *macos-cargo-downloads
+      - uses: ./.github/actions/rust-setup-macos
       # The suites that confine commands under Seatbelt, as the Linux jobs
       # run them under bubblewrap.
       - name: Sandbox tests (macOS)
         if: ${{ !cancelled() }}
-        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test exec_private_state --test exec_scratch --test inherited_fds --test argument_area --test keychain_reach --test shell_env --test exec_network_macos
+        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test exec_private_state --test exec_scratch --test inherited_fds --test argument_area --test keychain_reach --test shell_env --test exec_network_macos --test app_server_socket --test exec_script
       # A writing turn walks to its own home inside the denied scratch/, and
       # what a link made since a deny list was built points at is denied.
       - name: Turn home tests (macOS)
         if: ${{ !cancelled() }}
         run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test macos_turn_home --test late_links --test macos_turn_late_links --test macos_launcher_env
+      # What a Codex turn's commands cannot reach under Seatbelt.
+      - name: Turn sandbox tests (macOS)
+        if: ${{ !cancelled() }}
+        run: cargo test -p atomic-agentic --locked --no-fail-fast --features atomic-agentic/sandbox-tests --test macos_turn_sandbox

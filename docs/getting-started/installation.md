@@ -40,6 +40,10 @@ Which commands are built and which are a later stage's plan is listed in
   API key, or a local OpenAI-compatible endpoint. Codex atoms take the
   subscription sign-in from `atomic model login`, which atomic accepts on Linux
   and macOS for now; the API-key path detects `OPENAI_API_KEY`.
+- On macOS, a few things are refused for now, among them secret and loader
+  variables for an exec atom's command. [What macOS refuses
+  today](../reference/availability.md#what-macos-refuses-today) lists them
+  with their reasons.
 - Git that supports `--no-lazy-fetch` for worktree and fixture operations.
   On macOS, install a current Git with Homebrew if the bundled Git lacks that
   option. Atomic looks for Homebrew Git at its standard installation paths.
@@ -49,9 +53,11 @@ Which commands are built and which are a later stage's plan is listed in
   executable itself runs with no container. The Rust toolchain and other build tools are in the
   [development container](../development.md#the-development-container).
 
-Atomic embeds the native Astro compiler and a V8 helper runtime, so `atomic check` and `atomic render` need no Deno, Node or npm. From
-v0.7, atom code and scripts run on a [Deno](../guides/atom-code-runtime.md)
-that Atomic downloads and verifies itself the first time a project needs it.
+Atomic embeds the native Astro compiler and a V8 helper runtime, so `atomic
+check` and `atomic render` need no Deno, Node or npm. Its Unix builds also
+embed Deno's runtime, which [scripts](../guides/scripts-and-cloud-sdks.md) run
+on. Script execution uses bubblewrap on Linux and Seatbelt on macOS. Windows
+builds refuse `exec.script` because they lack the embedded script runtime.
 
 Read [subscriptions and authentication](authentication.md) for model access:
 `atomic model login` signs Codex atoms in with ChatGPT, and an endpoint with an API key

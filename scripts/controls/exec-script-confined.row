@@ -1,0 +1,1 @@
+exec-script-confined|crates/atomic-core/src/runtime.rs|            let done = held.backend.run_confined(&request);|            let done = held.backend.run(&request); // CONTROL_OFF|-p atomic-agentic-core --lib -- runtime::tests::an_exec_script_does_not_run_unconfined

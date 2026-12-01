@@ -588,7 +588,7 @@ sub-clause is not a part: a milestone's parts are the `a` and `b` sections under
 it, which are milestones of their own.
 
 A milestone's clauses are those of every Acceptance block under its heading, a
-titled block such as `**Acceptance, the managed Deno:**` included. A split
+titled block such as `**Acceptance, files and data:**` included. A split
 milestone is asked only for the clauses of its own text, which ends where its
 first part's section starts, so none of a part's clauses is counted as its
 parent's. A "b" part finishes its parent's work, so its list states its parent's
@@ -822,10 +822,11 @@ the whole workspace on macOS, every target, with the test features, and no
 tests. Code that only Linux builds, such as a call into a module
 `cfg(target_os = "linux")` keeps off macOS, fails it before it merges.
 
-Pushes to main also run two macOS jobs in parallel. "Clippy (macos-15)" runs
-formatting and Clippy while "Rust (macos-15)" builds and tests the workspace.
-A manual run, on main or on a branch, can add both jobs with the `macos`
-input, which is how a change for macOS is checked before it merges:
+On pushes to main, macOS runs formatting and Clippy, the workspace build,
+the workspace tests (including doctests), and the focused feature suites
+in parallel. "Rust (macos-15)" requires the build and both test jobs to pass.
+A manual run on main or a branch can request native validation with the
+`macos` input.
 
 ```bash
 gh workflow run ci.yml --ref <branch> -f macos=true
@@ -987,7 +988,12 @@ Selecting `windows_only` on a manual run builds, tests and signs just the Window
 ZIP and its SBOM. The Windows test extracts the ZIP and runs a coding atom
 twice against a local scripted Responses endpoint. Each time, the sandboxed
 `cmd.exe` must copy a fixture file in its worktree, hash the copy and receive
-access denied when reading private Atomic state.
+access denied when reading private Atomic state. A full release also tests the
+Apple Silicon archive on a fresh macOS runner before signing. It verifies the
+extracted binary against the SBOM, checks and renders a fixture project, reuses
+a frozen context snapshot, and renders the helper catalog with an empty PATH.
+A coding turn copies a fixture file in its assigned worktree and returns its
+SHA-256 to the scripted model.
 
 To package a build locally, build it as `release.yml` does, with the
 checkout's and cargo's home's paths remapped; `scripts/release-package.sh`
@@ -1121,8 +1127,9 @@ npm run probe:controls
 Use the Node version in `authoring/.node-version`. npm dependencies are contributor
 tooling only. Parser/compiler licenses accompany the assets and release notices.
 The `authoring/embedded` experiment is kept out of the repository, because it is a
-second Cargo workspace; the combined
-Atomic/Codex/Deno native dependency and release-packaging decision is still open.
+second Cargo workspace. Deno's runtime crates are in the one workspace, carried
+onto Codex's V8 in `third_party/deno` (see its README), and released in the
+atomic binary.
 Workflow-level durable execution context integration remains separate from the
 direct-invocation file checkpoint; do not substitute it for a durable transaction.
 

@@ -1,5 +1,5 @@
 diff --git a/deno_permissions/lib.rs b/deno_permissions/lib.rs
-index 231f035..f0259be 100644
+index 231f035..2b221ec 100644
 --- a/deno_permissions/lib.rs
 +++ b/deno_permissions/lib.rs
 @@ -82,7 +82,17 @@ fn format_permission_error(name: &'static str) -> String {
@@ -21,7 +21,7 @@ index 231f035..f0259be 100644
    }
  }
  
-@@ -4135,6 +4145,57 @@ pub struct PermissionsContainer {
+@@ -4135,6 +4145,62 @@ pub struct PermissionsContainer {
    /// Hosts already resolved for the import deny check. See
    /// [`PermissionsContainer::resolve_host`].
    resolved_import_hosts: ResolvedHostsCache,
@@ -40,6 +40,11 @@ index 231f035..f0259be 100644
 +pub struct ResolvedNetPolicy {
 +  pub guarded: Vec<IpNet>,
 +  pub granted: Vec<(IpAddr, Option<u16>)>,
++  /// The proxy the runtime was given, such as the OS sandbox's: `fetch()`
++  /// may connect to it, and only `fetch()`, for a destination its own
++  /// permission check passed (see
++  /// [`PermissionsContainer::check_net_proxy`]).
++  pub proxy: Option<std::net::SocketAddr>,
 +}
 +
 +impl ResolvedNetPolicy {
@@ -79,7 +84,7 @@ index 231f035..f0259be 100644
  }
  
  impl PermissionsContainer {
-@@ -4146,14 +4207,22 @@ impl PermissionsContainer {
+@@ -4146,14 +4212,22 @@ impl PermissionsContainer {
        descriptor_parser,
        inner: Arc::new(Mutex::new(perms)),
        resolved_import_hosts: Default::default(),
@@ -102,7 +107,7 @@ index 231f035..f0259be 100644
      }
    }
  
-@@ -4169,6 +4238,7 @@ impl PermissionsContainer {
+@@ -4169,6 +4243,7 @@ impl PermissionsContainer {
        descriptor_parser: self.descriptor_parser.clone(),
        inner: Arc::new(Mutex::new(permissions)),
        resolved_import_hosts: Default::default(),
@@ -110,7 +115,7 @@ index 231f035..f0259be 100644
      }
    }
  
-@@ -4254,10 +4324,11 @@ impl PermissionsContainer {
+@@ -4254,10 +4329,11 @@ impl PermissionsContainer {
        },
      )?;
  
@@ -126,7 +131,7 @@ index 231f035..f0259be 100644
    }
  
    #[inline(always)]
-@@ -4805,6 +4876,19 @@ impl PermissionsContainer {
+@@ -4805,9 +4881,42 @@ impl PermissionsContainer {
      let desc =
        NetDescriptor(Host::Ip(normalize_ip(*resolved_ip)), Some(port.into()));
      inner.net.check_resolved_ip_deny(&desc)?;
@@ -146,3 +151,26 @@ index 231f035..f0259be 100644
      Ok(())
    }
  
++  /// atomic: the connection `fetch()` makes to a proxy, for a request whose
++  /// destination passed its own net check. The proxy the runtime was given
++  /// ([`ResolvedNetPolicy::proxy`]) passes, at its exact address and port;
++  /// any other proxy is held to [`Self::check_net_resolved`], as a direct
++  /// connection is. Nothing but `fetch()`'s proxy connector asks this, so
++  /// `Deno.connect` and node:net never reach the runtime's proxy this way.
++  pub fn check_net_proxy(
++    &mut self,
++    resolved_ip: &std::net::IpAddr,
++    port: u16,
++    api_name: &str,
++  ) -> Result<(), PermissionCheckError> {
++    let address = std::net::SocketAddr::new(normalize_ip(*resolved_ip), port);
++    let proxy = self.resolved_net.as_ref().and_then(|policy| policy.proxy);
++    if proxy == Some(address) {
++      return Ok(());
++    }
++    self.check_net_resolved(resolved_ip, port, api_name)
++  }
++
+   /// After resolving a module specifier's hostname to an IP address, check
+   /// that the resolved IP is not in the import deny list. This prevents
+   /// bypassing IP-literal `--deny-import` rules via hostname aliases that

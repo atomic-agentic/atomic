@@ -1,0 +1,1 @@
+project-deno-lock-from-manifest|crates/atomic-core/src/project.rs|        let lock = self.dir.join(&self.deno.lock);|        let lock = self.root().join(&self.deno.lock); // CONTROL_OFF|-p atomic-agentic-core --lib -- project::tests::the_lockfile_is_taken_from_the_manifests_directory

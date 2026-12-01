@@ -134,28 +134,26 @@ A smaller component graph or simpler types
 bring an atom within these limits. A compiler that crashes is reported with what
 it wrote to stderr, and leaves no core file; report it as a bug.
 
-## Deno cannot be downloaded
+## A script's package is not in the package cache
 
-From v0.7, Atomic fetches its own Deno the first time a project with atom code
-is checked or run. If the machine has no network, or your organization forbids the
-download, install it from a file:
-
-```sh
-atomic runtimes install --from deno-x86_64-unknown-linux-gnu.zip
-```
-
-Use the archive for the version your Atomic release pins; a different or
-altered archive fails the checksum and is not installed. A team-mode server
-never downloads while running: build the runtime into its image. To use a Deno
-you manage yourself, set `runtime.deno.binary` in the manifest. See
-[you do not install Deno](../guides/atom-code-runtime.md).
+Scripts run on the Deno runtime built into the atomic binary; there is no
+Deno to download or install. Their npm packages load only from atomic's
+package cache, as the lockfile pins them, and a run downloads nothing: a
+locked package missing from the cache fails the run, naming it. Run
+`atomic runtimes install` where the registry can be reached to put what the
+lockfile pins in the cache. On a machine with no network, build an archive of
+the packages' tarballs elsewhere (`npm pack <name>@<version>` names each as
+atomic looks for it) and run `atomic runtimes install --from <archive>`: every
+tarball is checked against the lockfile first, and a mismatch installs
+nothing.
 
 ## A package is not in the lockfile
 
 If a check or a run reports that the lockfile is out of date, an import was
 added or its version changed. Run `atomic runtimes lock`, review the difference
-in `deno.lock` and commit it. Deno also refuses a package version published within the last day
-by default; pin a slightly older version or wait.
+in the lockfile and commit it. The lock refuses a package version published
+more recently than the manifest's `runtime.deno.minimum_dependency_age` (one
+day by default); pin a slightly older version or wait.
 
 ## `atomic eval` refuses an atom
 
