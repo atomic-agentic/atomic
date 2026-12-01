@@ -19,6 +19,9 @@ mod fix_ci_landing;
 #[path = "fixtures/renderer/hosted_migration.rs"]
 mod hosted_migration;
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[path = "fixtures/renderer/hosted_turn_crash.rs"]
+mod hosted_turn_crash;
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[path = "fixtures/renderer/hosted_until.rs"]
 mod hosted_until;
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
@@ -1283,6 +1286,14 @@ fn fix_ci_repairs_merges_reviews_and_lands_the_exact_commit() {
 fn codex_agent_retries_on_its_live_thread_after_a_failed_until_check() {
     support::require_sandbox();
     hosted_until::run();
+}
+
+// needs_sandbox
+#[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
+#[test]
+fn renderer_sigkill_preserves_an_active_hosted_codex_turn() {
+    support::require_sandbox();
+    hosted_turn_crash::run();
 }
 
 // needs_sandbox
