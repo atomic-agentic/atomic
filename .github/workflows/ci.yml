@@ -133,8 +133,8 @@ jobs:
   # in the same pinned Node: the pages embedded in the binary must be exactly
   # what the sources build, with no file added, changed or left over, and
   # the sources must still be the committed ones. As for the Astro compiler,
-  # npm's packages see only console/ and the assets it builds, and no
-  # credential, and the comparison runs nothing they could have planted.
+  # The packaging container sees only console/ and its output directory.
+  # The checkout keeps credentials out of both.
   console:
     name: Console
     runs-on: ubuntu-24.04
@@ -142,14 +142,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test and rebuild in the pinned Node
+      - name: Test and package with pinned Deno
         run: |
-          docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
+          docker run --rm --entrypoint /bin/sh -u "$(id -u):$(id -g)" -e HOME=/tmp -e DENO_DIR=/tmp/deno \
             -v "${GITHUB_WORKSPACE}/console:/work/console" \
             -v "${GITHUB_WORKSPACE}/crates/atomic/assets:/work/crates/atomic/assets" \
             -w /work/console \
-            node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
-            sh -c 'npm ci --ignore-scripts --no-audit --no-fund && npm test && npm run build'
+            denoland/deno:debian-2.9.8@sha256:1998ffcda0e4a61c816153fa2b9a3b6a3f898d0582f108fd88ba3011bee11164 \
+            -c 'deno install --frozen && deno task test && deno task build'
       - name: The committed sources and assets match the rebuild
         run: |
           git -c core.hooksPath=/dev/null diff --exit-code --no-ext-diff --no-textconv -- crates/atomic/assets console

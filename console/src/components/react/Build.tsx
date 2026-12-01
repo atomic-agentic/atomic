@@ -6,7 +6,7 @@
 // text, never as markup, and the configuration's values come masked from the
 // API: the page holds no secret to show.
 
-import { useState } from 'react';
+import { useState } from '/modules/vendor/react.js';
 import { Blocked, usePolled } from './Polled.tsx';
 import { permissionFacts, stepView } from '../../lib/definitions-view.ts';
 import type { AtomDefinition, Definitions, WorkflowDefinition } from '../../lib/definitions-view.ts';

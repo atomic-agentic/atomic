@@ -723,6 +723,7 @@ dependencies = [
  "atomic-agentic-schema",
  "axum",
  "clap",
+ "deno_ast",
  "futures-util",
  "getrandom 0.3.4",
  "include_dir",

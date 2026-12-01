@@ -1,27 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { externalize, problems } from '../tools/strict.mjs';
-
-test('inline scripts and styles move to files, in place and in order', () => {
-  const written = new Map();
-  const html = externalize(
-    '<head><style>a{color:red}</style></head><body><script>one()</script><script type="module">two()</script><script src="/x.js"></script></body>',
-    (name, text) => written.set(name, text),
-  );
-  assert.deepEqual([...written.values()], ['one()', 'two()', 'a{color:red}']);
-  const [one, two, style] = [...written.keys()];
-  assert.match(one, /^inline\.[0-9a-f]{16}\.js$/);
-  assert.equal(
-    html,
-    `<head><link rel="stylesheet" href="/_astro/${style}"></head><body><script src="/_astro/${one}"></script><script type="module" src="/_astro/${two}"></script><script src="/x.js"></script></body>`,
-  );
-  assert.deepEqual(problems('index.html', html), []);
-});
-
-test('an inline script of another type is refused rather than moved', () => {
-  assert.throws(() => externalize('<script type="importmap">{}</script>', () => {}), /of type "importmap" cannot be moved/);
-});
+import { problems } from '../tools/strict.mjs';
 
 test('what a strict policy would block is listed', () => {
   assert.deepEqual(problems('a.html', '<p style="left: 1%">x</p>'), ['a.html: a style attribute on <p>']);
@@ -48,7 +28,7 @@ test('a URL to another host is listed wherever it is, loopback and namespaces ar
 });
 
 test('an allowed URL passes only exactly, and only in its own file', () => {
-  const client = '_astro/client.Dnm24enK.js';
+  const client = 'modules/vendor/react-dom-client.js';
   assert.deepEqual(problems(client, 'e.namespaceURI===`http://www.w3.org/2000/svg`'), []);
   assert.deepEqual(problems(client, 'x=`http://www.w3.org/2000/svgs`'), [`${client}: names another host: http://www.w3.org/2000/svgs`]);
   assert.deepEqual(problems('_astro/other.Dnm24enK.js', 'x=`http://www.w3.org/2000/svg`'), ['_astro/other.Dnm24enK.js: names another host: http://www.w3.org/2000/svg']);

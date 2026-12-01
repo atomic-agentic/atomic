@@ -30,6 +30,7 @@ mod graph;
 mod init;
 mod parks;
 mod prompt;
+mod renderer_inspect;
 mod runs;
 mod runtimes;
 mod settings;

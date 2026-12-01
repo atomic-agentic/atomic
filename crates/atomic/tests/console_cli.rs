@@ -828,7 +828,7 @@ fn bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere() {
     // browser from the API, and says nothing of sample data.
     let html = String::from_utf8_lossy(&page.body);
     assert!(!html.contains("Sample data"), "{html}");
-    assert!(html.contains("client=\"only\""), "{html}");
+    assert!(html.contains("src=\"/modules/client.tsx\""), "{html}");
     // So do the Overview, the Runs screen and the step timeline, which
     // takes the place of the sample Traces screen.
     assert_eq!(get(addr, "/traces/").status, 404);
@@ -837,7 +837,10 @@ fn bare_atomic_serves_the_project_with_the_console_and_prints_help_elsewhere() {
         assert_eq!(page.status, 200, "{path}");
         let html = String::from_utf8_lossy(&page.body);
         assert!(!html.contains("Sample data"), "{path}: {html}");
-        assert!(html.contains("client=\"only\""), "{path}: {html}");
+        assert!(
+            html.contains("src=\"/modules/client.tsx\""),
+            "{path}: {html}"
+        );
     }
     bare.stop();
 }
@@ -4059,67 +4062,49 @@ fn a_killed_and_resumed_run_shows_in_the_console_as_runs_show_prints_it() {
     assert_eq!(shown["steps"][1]["usage"]["calls"], 0, "{shown}");
 }
 
-/// Each path the built file `at` names for a browser to load, as an
-/// absolute path from the console's root: a page's `src`, `href` and
-/// island `…-url` attributes, a stylesheet's `url(…)`, and a script's import
-/// of a sibling chunk (`"./x.js"`). A fragment or query is no part of it.
-fn named_paths(text: &str, at: &str) -> Vec<String> {
-    let dir = &at[..at.rfind('/').map_or(0, |i| i + 1)];
-    let opens: &[&str] = if at.ends_with(".css") {
-        &["url("]
-    } else if at.ends_with(".js") {
-        &["\"./"]
-    } else {
-        &["src=\"", "href=\"", "-url=\""]
-    };
-    let mut found = Vec::new();
-    for open in opens {
-        let mut rest = text;
-        while let Some(i) = rest.find(open) {
-            let after = &rest[i + open.len()..];
-            let end = after.find(['"', ')', '\'']).unwrap_or(after.len());
-            let named = &after[..end];
-            rest = &after[end..];
-            if *open == "\"./" {
-                if named.ends_with(".js") {
-                    found.push(format!("{dir}{named}"));
-                }
-                continue;
-            }
-            let named = named.split(['#', '?']).next().unwrap_or("");
-            if !named.is_empty() && !named.starts_with("data:") {
-                found.push(named.to_owned());
-            }
-        }
+/// The local resources a rendered page or emitted module names.
+fn named_paths(text: &str, kind: &str) -> Vec<String> {
+    if kind == "js" {
+        return text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("import "))
+            .filter_map(|import| {
+                let specifier = import
+                    .rsplit_once(" from ")
+                    .map_or(import, |(_, last)| last);
+                let specifier = specifier.trim();
+                let quote = specifier.chars().next()?;
+                matches!(quote, '\'' | '"').then(|| {
+                    specifier[1..]
+                        .split(quote)
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+            })
+            .collect();
     }
-    found
+    let names: &[&str] = if kind == "css" {
+        &["url("]
+    } else {
+        &["src=\"", "href=\""]
+    };
+    names
+        .iter()
+        .flat_map(|name| {
+            text.split(name).skip(1).filter_map(|after| {
+                let after = after.trim_start_matches(['\'', '"']);
+                let target = after.split(['"', ')', '\'', '#', '?']).next()?;
+                (!target.is_empty()).then(|| target.to_owned())
+            })
+        })
+        .collect()
 }
 
-/// Every page and file of the console, as the binary serves it: each built
-/// file atomic embeds is answered from atomic alone, under the policy that
-/// lets a page load from nowhere else, and everything a page or a file names
-/// is one of them.
+/// The pages rendered by the embedded worker and every module they load
+/// come from the binary, under its same-origin policy.
 #[test]
 fn every_console_page_and_what_it_loads_comes_from_the_binary() {
-    // What the reading below finds, on text of each kind.
-    assert_eq!(
-        named_paths(
-            r##"<a href="/runs/?run=1">x</a><script src="https://cdn.example/a.js"></script><astro-island component-url="/_astro/W.js" href="#top">"##,
-            "/runs/"
-        ),
-        ["https://cdn.example/a.js", "/runs/", "/_astro/W.js"]
-    );
-    assert_eq!(
-        named_paths("src:url(/_astro/f.woff2)format(\"woff2\")", "/_astro/c.css"),
-        ["/_astro/f.woff2"]
-    );
-    assert_eq!(
-        named_paths(
-            r#"import{a}from"./react.js";const t="./not-a-chunk";"#,
-            "/_astro/x.js"
-        ),
-        ["/_astro/react.js"]
-    );
     let dir = scratch("pages");
     let mut serve = Running::start(command(
         &dir,
@@ -4132,52 +4117,229 @@ fn every_console_page_and_what_it_loads_comes_from_the_binary() {
     let manifest: serde_json::Value =
         serde_json::from_str(include_str!("../assets/console-manifest.json"))
             .expect("the console's manifest");
-    let built: Vec<&str> = manifest["assets"]
-        .as_object()
-        .expect("the built files")
-        .keys()
-        .map(String::as_str)
-        .collect();
-    // A page is served at its directory, every other file at its path.
-    let served_at = |file: &str| -> String {
-        match file.strip_suffix("index.html") {
-            Some(dir) => format!("/{dir}"),
-            None => format!("/{file}"),
-        }
-    };
-    let served: std::collections::BTreeSet<String> = built.iter().map(|f| served_at(f)).collect();
-    let pages = built.iter().filter(|f| f.ends_with(".html")).count();
-    assert!(pages >= 8, "{built:?}");
+    let built = manifest["assets"].as_object().expect("the packaged files");
+    let routes: Vec<String> =
+        serde_json::from_str(include_str!("../assets/console/server/routes.json"))
+            .expect("the console's routes");
+    assert_eq!(routes.len(), 10);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/console");
-    // How many paths each kind of file named, so a reading that finds none
-    // fails rather than passes.
+    let jsx = "/modules/vendor/react/jsx-runtime";
+    let mut served = routes
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    served.extend(
+        built
+            .keys()
+            .filter(|name| !name.starts_with("server/"))
+            .map(|name| format!("/{name}")),
+    );
+    served.insert(jsx.to_owned());
     let mut named_by: std::collections::BTreeMap<&str, usize> = Default::default();
-    for file in &built {
-        let path = served_at(file);
-        let response = get(addr, &path);
-        assert_eq!(response.status, 200, "{path}");
-        assert_secure(&response, &path);
-        let on_disk = std::fs::read(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
-        assert!(response.body == on_disk, "{path} is not the built {file}");
-        let text = String::from_utf8_lossy(&response.body);
-        if file.ends_with(".html") || file.ends_with(".css") || file.ends_with(".js") {
-            let kind = file.rsplit('.').next().unwrap_or("");
-            let names = named_paths(&text, &path);
+
+    for path in &served {
+        let response = get(addr, path);
+        assert_eq!(
+            response.status,
+            200,
+            "{path}: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        assert_secure(&response, path);
+        let kind = if routes.contains(path) {
+            let html = String::from_utf8_lossy(&response.body);
+            assert!(html.contains(&format!("data-route=\"{path}\"")), "{path}");
+            assert!(html.contains("Reading the project"), "{path}");
+            assert!(html.contains("src=\"/modules/client.tsx\""), "{path}");
+            assert!(
+                !html.contains("<script>") && !html.contains(" style=") && !html.contains("<style"),
+                "{path}"
+            );
+            "html"
+        } else if path.starts_with("/modules/") {
+            assert_eq!(
+                response.header("content-type"),
+                "text/javascript; charset=utf-8"
+            );
+            if path == "/modules/client.tsx" {
+                let js = String::from_utf8_lossy(&response.body);
+                assert!(js.contains(jsx) && js.contains("hydrateRoot"), "{js}");
+                assert!(!js.contains("<App"), "{js}");
+            }
+            "js"
+        } else {
+            let on_disk =
+                std::fs::read(root.join(path.trim_start_matches('/'))).expect("an embedded asset");
+            assert!(
+                response.body == on_disk,
+                "{path} differs from the packaged asset"
+            );
+            path.rsplit('.').next().unwrap_or("")
+        };
+        if matches!(kind, "html" | "css" | "js") {
+            let names = named_paths(&String::from_utf8_lossy(&response.body), kind);
             *named_by.entry(kind).or_default() += names.len();
+            let base = url::Url::parse(&format!("http://{addr}{path}")).expect("a local asset");
             for named in names {
+                let target = base
+                    .join(&named)
+                    .unwrap_or_else(|_| panic!("{path} names {named}"));
+                assert_eq!(target.origin(), base.origin(), "{path} names {named}");
                 assert!(
-                    named.starts_with('/') && !named.starts_with("//"),
-                    "{path} names {named}, outside the console"
-                );
-                assert!(
-                    served.contains(&named),
+                    served.contains(target.path()),
                     "{path} names {named}, which atomic does not serve"
                 );
             }
         }
     }
+    for name in built.keys().filter(|name| name.starts_with("server/")) {
+        assert_eq!(get(addr, &format!("/{name}")).status, 404, "{name}");
+    }
     for kind in ["html", "css", "js"] {
         assert!(named_by.get(kind).is_some_and(|n| *n > 0), "{named_by:?}");
     }
     serve.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_console_shows_only_the_projects_committed_renderer_records() {
+    use atomic_durable::renderer_journal::APPEND_OPERATION;
+    use atomic_durable::{Database, DurableRuntime, Durare, DurareContext, Param, WorkflowContext};
+    use atomic_graph::sqlite::SqliteStore;
+    use atomic_graph::store::{Actor, Draft, GraphStore};
+    use serde_json::{Value, json};
+
+    const RUN: &str = "fix-ci-run";
+    const FOREIGN: &str = "other-project-run";
+    const ITEM: &str = "fix-ci-bead";
+    const PRIVATE: &str = "test-secret-raw-payload";
+
+    async fn recorded(ctx: DurareContext, _: ()) -> Result<Value, atomic_durable::DurableError> {
+        let run = ctx.workflow_id().to_owned();
+        let turn = json!({
+            "journal": run, "seq": 1, "epoch": 1, "kind": "turn",
+            "key": [{"name":run},{"name":"repair"},{"name":"$turn","id":"1"}],
+            "payload": {"status":"completed","threadId":"thread-1","turnId":"turn-1","output":PRIVATE,
+                "usage":{"inputTokens":901,"outputTokens":60}}
+        });
+        let first = turn.clone();
+        let id = run.clone();
+        ctx.transaction(APPEND_OPERATION, move |mut tx| {
+            let (id, first) = (id.clone(), first.clone());
+            Box::pin(async move {
+                tx.execute("INSERT INTO atomic_renderer_journal_heads (run_id,item_id,head) VALUES (?,?,1)",
+                    &[Param::Text(id), Param::Text(ITEM.into())]).await?;
+                Ok(json!({"entries":[{"entry":first,"existing":false}]}))
+            })
+        }).await?;
+        ctx.transaction(APPEND_OPERATION, move |mut tx| {
+            let (run, turn) = (run.clone(), turn.clone());
+            Box::pin(async move {
+                tx.execute("UPDATE atomic_renderer_journal_heads SET head=3 WHERE run_id=?",
+                    &[Param::Text(run.clone())]).await?;
+                Ok(json!({"entries":[
+                    {"entry":turn,"existing":true},
+                    {"entry":{"journal":run,"seq":2,"epoch":2,"kind":"ask",
+                        "key":[{"name":run},{"name":"review"}],"payload":{"question":PRIVATE,
+                            "gateId":"an-unrelated-gate"}},"existing":false},
+                    {"entry":{"journal":run,"seq":3,"epoch":2,"kind":"state",
+                        "key":[{"name":run},{"name":"state"}],"payload":{"value":PRIVATE}},"existing":false}
+                ]}))
+            })
+        }).await?;
+        Ok(json!({"raw": PRIVATE}))
+    }
+
+    let dir = scratch("renderer-console");
+    let project = dir.join("project");
+    let private = private_dir(&dir, &project);
+    std::fs::create_dir_all(&private).expect("the private state");
+    let path = private.join("atomic.db");
+    let owner = format!(
+        "notes/{}",
+        private.file_name().expect("project id").display()
+    );
+    let runtime = tokio::runtime::Runtime::new().expect("a test runtime");
+    let (owned, foreign) = runtime.block_on(async {
+        let graph = SqliteStore::open(&path, std::time::SystemTime::now).expect("the work graph");
+        graph
+            .create_item(
+                Actor::agent("fixture"),
+                "create".into(),
+                Draft::new(ITEM, "Fix CI"),
+            )
+            .await
+            .expect("a work item");
+        let database = Database::Sqlite(path);
+        async fn seed(database: &Database, project: &str, run: &str) -> Durare {
+            let mut store = Durare::open(
+                database,
+                Some(run),
+                atomic_durable::runtime::DEFAULT_VERSION,
+                project,
+            )
+            .await
+            .expect("the durable store");
+            store.register("renderer-fixture", recorded);
+            store.launch().await.expect("the fixture runtime");
+            store
+                .start("renderer-fixture", run, ())
+                .await
+                .expect("a renderer run");
+            let result = store
+                .result::<Value>(run)
+                .await
+                .expect("the committed journal");
+            assert_eq!(result["raw"], PRIVATE);
+            store
+        }
+        let owned = seed(&database, &owner, RUN).await;
+        let foreign = seed(&database, "another/project", FOREIGN).await;
+        (owned, foreign)
+    });
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(private.join("runtime.lock"))
+        .expect("the lock file");
+    lock.try_lock().expect("the execution lock");
+    let mut bare = Running::on_a_terminal(command(&dir, &project, &[]));
+    let addr = bare.console("serving the console only, without executing runs, at http://");
+    let (_, link) = wait_for_link(&mut bare, "atomic: open the console with http://");
+    let browser = Browser::open(addr, &link);
+    let (status, _, doc) = api_get(&browser, &format!("/api/v0/runs/{RUN}"));
+    assert_eq!(status, 200, "{doc}");
+    assert_eq!(doc["renderer"]["work_item"], ITEM);
+    assert_eq!(doc["renderer"]["through"], 3);
+    assert_eq!(doc["renderer"]["claim_changes"], 1);
+    let events = doc["renderer"]["events"]
+        .as_array()
+        .expect("the journal events");
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["sequence"], 1);
+    assert_eq!(events[0]["epoch"], 1);
+    assert_eq!(events[0]["turn"], "turn-1");
+    assert_eq!(events[0]["input_tokens"], 901);
+    assert_eq!(events[1]["epoch"], 2);
+    assert_eq!(events[1]["kind"], "ask");
+    assert_eq!(events[1]["gate"], Value::Null);
+    assert_eq!(doc["renderer"]["pending"], json!([events[1]]));
+    assert!(!doc.to_string().contains(PRIVATE), "{doc}");
+    assert_eq!(doc.get("steps"), None);
+    let (ok, cli) = cli_json(&dir, &project, &["runs", "show", RUN]);
+    assert!(ok, "{cli}");
+    assert_eq!(cli, doc);
+
+    let (status, _, linked) = api_get(
+        &browser,
+        &format!("/api/v0/graph/items/{ITEM}/renderer-runs"),
+    );
+    assert_eq!(status, 200, "{linked}");
+    assert_eq!(linked, json!([RUN]));
+    let (status, _, hidden) = api_get(&browser, &format!("/api/v0/runs/{FOREIGN}"));
+    assert_eq!(status, 404, "{hidden}");
+    bare.stop();
+    drop((owned, foreign));
 }

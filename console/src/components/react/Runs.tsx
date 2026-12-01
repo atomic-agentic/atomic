@@ -6,14 +6,16 @@
 // recorded turns; and, on the Overview, what waits for a person. Everything a
 // run, a model or a command wrote is shown as text, never as markup.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState } from '/modules/vendor/react.js';
 import type { Gate } from '../../lib/atomic.ts';
 import { decisionView, resolutionText, valueText } from '../../lib/decision-view.ts';
-import type { Park } from '../../lib/decision-view.ts';
+import type { Park, Waiting as WaitingDecision } from '../../lib/decision-view.ts';
 import { executionRows, runPath, startedText, statusTone, stepRows, usageText } from '../../lib/runs-view.ts';
 import type { RunListed, RunShown } from '../../lib/runs-view.ts';
 import { api } from '../../lib/session.ts';
 import { timeline } from '../../lib/timeline.ts';
+import type { RendererRun } from '../../lib/renderer-view.ts';
+import RendererRunView from './RendererRun.tsx';
 
 const POLL = 5000;
 
@@ -84,7 +86,8 @@ function RunDetail({ path }: { path: string }) {
   const loaded = usePolled([path]);
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The run could not be read: {loaded.message}</p>;
-  return <RunDetailView run={loaded.value[0] as RunShown} />;
+  const run = loaded.value[0] as RunShown | RendererRun;
+  return 'renderer' in run ? <RendererRunView run={run} replay={false} /> : <RunDetailView run={run} />;
 }
 
 /** One run's page, from its `atomic runs show --json` document. */
@@ -166,7 +169,8 @@ function RunTimeline({ path }: { path: string }) {
   const loaded = usePolled([path]);
   if (loaded.state === 'loading' || loaded.state === 'no-session') return <Waiting state={loaded.state} />;
   if (loaded.state === 'error') return <p className="console-panel empty-state" role="alert">The run could not be read: {loaded.message}</p>;
-  return <RunTimelineView run={loaded.value[0] as RunShown} now={Date.now()} />;
+  const run = loaded.value[0] as RunShown | RendererRun;
+  return 'renderer' in run ? <RendererRunView run={run} replay /> : <RunTimelineView run={run} now={Date.now()} />;
 }
 
 /** One run's timeline at `now`, from its `atomic runs show --json` document. */
@@ -275,23 +279,77 @@ function Overview() {
   return <OverviewView gates={gates} parks={parks} runs={runs} />;
 }
 
-/** What waits for a person, and the recent runs. */
+const decisionGroups = [
+  { kind: 'approval', title: 'Approvals', mark: '✓' },
+  { kind: 'question', title: 'Questions', mark: '?' },
+  { kind: 'park', title: 'Parked runs', mark: 'Ⅱ' },
+] as const;
+
+function DecisionCards({ waiting }: { waiting: WaitingDecision[] }) {
+  return (
+    <section className="overview-column" aria-labelledby="attention-title">
+      <div className="overview-section-heading">
+        <h2 id="attention-title">Needs you</h2>
+        <a className="quiet-link" href="/decisions/">Open decision queue</a>
+      </div>
+      {decisionGroups.map(({ kind, title, mark }) => {
+        const items = waiting.filter((item) => item.kind === kind);
+        if (items.length === 0) return null;
+        return (
+          <section className="console-panel attention-panel" aria-label={title} key={kind}>
+            <div className="panel-bar"><h2>{title}</h2><span className="panel-count">{items.length}</span></div>
+            {items.map((item) => (
+              <a className="attention-row record-link" key={item.id} href={`/decisions/?item=${encodeURIComponent(item.id)}`} data-waiting={item.id}>
+                <span className="attention-icon" data-kind={kind} aria-hidden="true">{mark}</span>
+                <span className="record-stack"><strong>{item.title}</strong><small>{item.run}</small></span>
+                <span className="record-arrow" aria-hidden="true">›</span>
+              </a>
+            ))}
+          </section>
+        );
+      })}
+      {waiting.length === 0 && <p className="console-panel empty-state">No decisions are waiting.</p>}
+    </section>
+  );
+}
+
+function WaitingOn({ waiting }: { waiting: WaitingDecision[] }) {
+  return (
+    <section className="overview-column" aria-labelledby="waiting-title">
+      <div className="overview-section-heading"><h2 id="waiting-title">What runs are waiting on</h2></div>
+      <div className="waiting-board">
+        {decisionGroups.map(({ kind, title }) => {
+          const items = waiting.filter((item) => item.kind === kind);
+          const runs = [...new Set(items.map((item) => item.run))];
+          return (
+            <section className="console-panel" aria-label={title} key={kind}>
+              <div className="panel-bar"><h2>{title}</h2><strong className="waiting-total">{runs.length}</strong></div>
+              {runs.length > 0 ? (
+                <ul className="waiting-runs">
+                  {runs.slice(0, 3).map((run) => <li key={run}><a className="quiet-link" href={`/runs/?run=${encodeURIComponent(run)}`}>{run}</a></li>)}
+                  {runs.length > 3 && <li><a className="quiet-link" href="/decisions/">View all waiting decisions</a></li>}
+                </ul>
+              ) : <p className="empty-state">No runs waiting</p>}
+            </section>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+/** What waits for a person and the recent runs recorded by this project. */
 export function OverviewView({ gates, parks, runs }: { gates: Gate[]; parks: Park[]; runs: RunListed[] }) {
   const waiting = decisionView(gates, parks).waiting;
   return (
     <div className="overview-workspace">
-      <section className="console-panel attention-panel" aria-labelledby="attention-title">
-        <div className="panel-bar"><h2 id="attention-title">Needs attention</h2><span className="panel-count">{waiting.length}</span></div>
-        {waiting.map((item) => (
-          <a className="attention-row record-link" key={item.id} href={`/decisions/?item=${encodeURIComponent(item.id)}`} data-waiting={item.id}>
-            <span className="attention-icon" data-kind={item.kind === 'approval' ? 'approval' : item.kind === 'question' ? 'question' : 'park'} aria-hidden="true">{item.kind === 'approval' ? '✓' : item.kind === 'question' ? '?' : 'Ⅱ'}</span>
-            <span className="record-stack"><strong>{item.title}</strong><small>{item.kind === 'park' ? 'Parked run' : item.kind === 'question' ? 'Question' : 'Approval'} · {item.run}</small></span>
-            <span className="record-arrow" aria-hidden="true">›</span>
-          </a>
-        ))}
-        {waiting.length === 0 && <p className="empty-state">All caught up.</p>}
-        <div className="panel-footer"><a className="quiet-link" href="/decisions/">Open decision queue <span aria-hidden="true">↗</span></a></div>
-      </section>
+      <header className="screen-header overview-summary">
+        <div className="screen-heading">
+          <h1>{waiting.length === 0 ? 'You’re caught up' : `${waiting.length} decision${waiting.length === 1 ? '' : 's'} need${waiting.length === 1 ? 's' : ''} your attention`}</h1>
+        </div>
+      </header>
+      <DecisionCards waiting={waiting} />
+      <WaitingOn waiting={waiting} />
       <section className="console-panel run-list" aria-label="Recent runs">
         <div className="panel-bar"><h2>Recent runs</h2><a className="quiet-link" href="/runs/">All runs <span aria-hidden="true">↗</span></a></div>
         <RunRows runs={runs} />
