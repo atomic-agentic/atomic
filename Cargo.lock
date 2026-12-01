@@ -769,13 +769,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "atomic-agentic-compiler"
+version = "0.3.0"
+dependencies = [
+ "astro2tsx",
+ "napi-derive",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_codegen",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_transformer",
+ "rayon",
+ "serde_json",
+ "tsz-common",
+ "tsz-core",
+]
+
+[[package]]
 name = "atomic-agentic-core"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "astro2tsx",
  "async-trait",
  "atomic-agentic-artifact",
+ "atomic-agentic-compiler",
  "atomic-agentic-exec",
  "atomic-agentic-git",
  "atomic-agentic-network",
@@ -836,19 +856,14 @@ dependencies = [
  "ipnet",
  "jsonschema",
  "libc",
- "napi-derive",
  "nix 0.29.0",
  "node_resolver",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
- "oxc_codegen",
  "oxc_parser",
- "oxc_semantic",
  "oxc_span",
- "oxc_transformer",
  "psl",
- "rayon",
  "regex",
  "reqwest 0.12.28",
  "rmcp",
@@ -868,8 +883,6 @@ dependencies = [
  "tokio-util",
  "toml 0.9.11+spec-1.1.0",
  "tracing",
- "tsz-common",
- "tsz-core",
  "two-face",
  "url",
  "windows-sys 0.61.2",

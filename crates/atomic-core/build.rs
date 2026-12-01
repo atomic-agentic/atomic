@@ -123,11 +123,14 @@ fn main() {
     identity(
         "ATOMIC_COMPILER_HASH",
         &[
+            "../../Cargo.toml",
             "src/compiler_host.rs",
             "src/compiler_process.rs",
             "src/compiler_host/host.js",
-            "src/compiler_host/astro_parser.rs",
-            "src/compiler_host/typescript.rs",
+            "../atomic-compiler/Cargo.toml",
+            "../atomic-compiler/src/lib.rs",
+            "../atomic-compiler/src/astro_parser.rs",
+            "../atomic-compiler/src/typescript.rs",
             "src/compiler_host/limits.rs",
             "assets/worker.mjs",
             "assets/typescript-es2022.json",

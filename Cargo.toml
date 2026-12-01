@@ -6,6 +6,7 @@ members = [
     "crates/atomic",
     "crates/atomic-artifact",
     "crates/atomic-atoms",
+    "crates/atomic-compiler",
     "crates/atomic-core",
     "crates/atomic-durable",
     "crates/atomic-exec",
@@ -33,6 +34,7 @@ publish = false
 # aliases keep the short names in code (`use atomic_core::...`).
 atomic-artifact = { path = "crates/atomic-artifact", package = "atomic-agentic-artifact" }
 atomic-atoms = { path = "crates/atomic-atoms", package = "atomic-agentic-atoms" }
+atomic-compiler = { path = "crates/atomic-compiler", package = "atomic-agentic-compiler" }
 atomic-core = { path = "crates/atomic-core", package = "atomic-agentic-core" }
 atomic-durable = { path = "crates/atomic-durable", package = "atomic-agentic-durable" }
 atomic-exec = { path = "crates/atomic-exec", package = "atomic-agentic-exec" }
@@ -81,6 +83,12 @@ getrandom = "0.3.4"
 libc = "0.2.186"
 # getifaddrs, at a version already in the lockfile.
 nix = { version = "0.29", features = ["net"] }
+# The Astro grammar shared by the compiler and Core's import validation.
+oxc_allocator = { git = "https://github.com/withastro/oxc", rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d" }
+oxc_ast = { git = "https://github.com/withastro/oxc", rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d", features = ["serialize"] }
+oxc_ast_visit = { features = ["serialize"], git = "https://github.com/withastro/oxc", rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d" }
+oxc_parser = { git = "https://github.com/withastro/oxc", rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d", features = ["astro"] }
+oxc_span = { git = "https://github.com/withastro/oxc", rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d" }
 # The Public Suffix List, at the version Codex locks.
 psl = "2.1.184"
 # The filter that keeps a sandboxed command off the kernel keyrings; Codex's version.
