@@ -101,6 +101,12 @@ enum Command {
     /// Run commands for a control plane: one request on stdin, one response
     /// on stdout, and an exit code from a fixed set.
     Runner,
+    /// Serve the Durare-backed Atomic TSX Host protocol over framed NDJSON stdio.
+    Host {
+        /// Path to the SQLite database file backing Durare.
+        #[arg(long, default_value = ".atomic/durare.sqlite")]
+        db: PathBuf,
+    },
     /// Write JSON Schemas for editors: workflow files and the manifest, with
     /// the project's atom names and schema IDs.
     #[command(args_conflicts_with_subcommands = true)]
@@ -751,6 +757,21 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
         Some(Command::Runs(Runs::List(args))) => show::list(args, project, json).await,
         Some(Command::Serve(args)) => runs::serve(args, project, &paths).await,
         Some(Command::Runner) => Ok(()),
+        Some(Command::Host { db }) => {
+            let host = atomic_host::AtomicHost::open(atomic_host::HostConfig {
+                db_path: db,
+                ..Default::default()
+            })
+            .await?;
+            let result = atomic_host::ipc::serve_stream(
+                host.clone(),
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+            )
+            .await;
+            host.shutdown().await;
+            result
+        }
         // Taken before atomic's parser runs when it comes first; after one
         // of atomic's own flags, they would be read as atomic's, not Codex's.
         Some(Command::Exec { .. }) => Err(failure::Failure::new(

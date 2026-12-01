@@ -1,0 +1,10 @@
+node_modules/
+.next/
+dist/
+target/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
