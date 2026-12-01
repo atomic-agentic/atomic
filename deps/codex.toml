@@ -13,6 +13,6 @@ upstream = "https://github.com/openai/codex"
 branch = "v0.4-private-recorded-fork-ci"
 tag = "rust-v0.169.0"
 upstream_rev = "d32063f96c2dff1dc96af839b3952abb6acfeda4"
-rev = "d72e0d7d4b59b5ebaae3294d30bc88693bfba056"
+rev = "11e04b6f5d1dad07eea82a6cfea3be9e9a024105"
 # Codex's own codex-rs/rust-toolchain.toml at this rev.
 toolchain = "1.95.0"

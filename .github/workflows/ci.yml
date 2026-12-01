@@ -115,3 +115,64 @@ jobs:
             grep -Fxq "test $qualified ... ok" "${RUNNER_TEMP}/managed-request.log"
             grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/managed-request.log"
           done
+
+  codex-managed-initialize-residency:
+    name: Codex managed initialization residency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: codex-upstream/codex-rs
+    env:
+      CODEX_RESIDENCY_REV: 11e04b6f5d1dad07eea82a6cfea3be9e9a024105
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_NET_RETRY: "10"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out the exact Codex revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: atomic-agentic/codex
+          ref: ${{ env.CODEX_RESIDENCY_REV }}
+          path: codex-upstream
+          persist-credentials: false
+      - name: Verify source and prepare the runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CODEX_RESIDENCY_REV"
+          test -f app-server/tests/managed_initialize_residency.rs
+          available_gib() { df --output=avail -BG . | tail -1 | tr -dc '0-9'; }
+          if (( $(available_gib) < 35 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          fi
+          df -h .
+          if (( $(available_gib) < 25 )); then
+            echo "::error::The standalone Codex build needs at least 25 GiB free"
+            exit 1
+          fi
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config libcap-dev libssl-dev libdbus-1-dev bubblewrap
+          rustup show active-toolchain || rustup toolchain install 1.95.0
+          rustc --version
+      - name: Restore Codex's cargo downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: codex-managed-residency-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('codex-upstream/codex-rs/Cargo.lock', 'codex-upstream/codex-rs/rust-toolchain.toml') }}
+      - name: Run the native Codex residency regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/codex-managed-initialize-residency.log"
+          cargo test --locked -p codex-app-server --test managed_initialize_residency -- --nocapture 2>&1 | tee "$log"
+          grep -Fxq 'test managed_initialize_preserves_the_existing_residency_header ... ok' "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"

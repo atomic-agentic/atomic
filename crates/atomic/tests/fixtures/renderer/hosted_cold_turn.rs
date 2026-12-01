@@ -406,16 +406,6 @@ async fn serve(
                         .expect("the holder has a recovered fork")
                         .anchor;
                     assert_ne!(witness.thread_id, anchor.thread_id);
-                    let inherited = observe_retained_renderer_turn(
-                        &observation_runtime,
-                        &witness.thread_id,
-                        &anchor.input_id,
-                    )
-                    .await
-                    .expect("read the same recovered fork while its grant is held")
-                    .expect("the recovered fork retained its completed anchor");
-                    assert_eq!(inherited.status, HostedTurnStatus::Completed);
-                    assert_eq!(inherited.turn_id, anchor.turn_id);
                     assert!(!conversation.as_ref().expect("old host task").is_finished());
                     let model = stale_model.expect("the stale case has a counting provider");
                     let provider_requests = model.requests();
@@ -478,6 +468,18 @@ async fn serve(
                         format!("{refused:#}").contains("was taken over"),
                         "{refused:#}"
                     );
+                    // A history read on this thread waits behind turn/start in Codex.
+                    // Observe the lineage after the original request has released that queue.
+                    let inherited = observe_retained_renderer_turn(
+                        &observation_runtime,
+                        &witness.thread_id,
+                        &anchor.input_id,
+                    )
+                    .await
+                    .expect("read the same recovered fork after its refused reply")
+                    .expect("the recovered fork retained its completed anchor");
+                    assert_eq!(inherited.status, HostedTurnStatus::Completed);
+                    assert_eq!(inherited.turn_id, anchor.turn_id);
                     assert!(
                         observe_retained_renderer_turn(
                             &observation_runtime,
