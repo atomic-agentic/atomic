@@ -4111,11 +4111,17 @@ mod tests {
                 private,
                 also: Vec::new(),
             });
+            let steer_gate = home.join("allow-steered-turn");
             let model = FakeModel::start(vec![
                 Reply::Text("checkpoint".into()),
                 Reply::Text("recovered".into()),
                 Reply::Text("foreign".into()),
                 Reply::Text("matching".into()),
+                Reply::Gated {
+                    file: steer_gate.clone(),
+                    reply: Box::new(Reply::Text("before the steer".into())),
+                },
+                Reply::Text("after the steer".into()),
             ])
             .await
             .expect("fixture model");
@@ -4184,7 +4190,7 @@ mod tests {
                 input_id: source_input.into(),
             };
             let mut fork = server
-                .fork_recorded(&anchor, config, None, &[])
+                .fork_recorded(&anchor, config.clone(), None, &[])
                 .await
                 .expect("fork at the exact private checkpoint");
             assert_ne!(fork.id, source.id);
@@ -4220,7 +4226,7 @@ mod tests {
                 .expect("find the input once");
             assert_eq!(observed.status, HostedTurnStatus::Completed);
             assert_eq!(observed.turn_id, retry);
-            let known = [anchor.turn_id, retry];
+            let known = [anchor.turn_id.clone(), retry];
             assert_eq!(fork.turns(), known);
             assert_eq!(model.calls(), 2, "one model call for each input");
 
@@ -4272,6 +4278,116 @@ mod tests {
             }
             assert_eq!(model.calls(), 4);
             fork.stop(STOP_PATIENCE).await.expect("stop the fork");
+
+            // A fresh sibling has only one unknown turn. Discard its accepted
+            // start reply, then steer that exact active turn with the same ID
+            // before letting the provider complete it.
+            let mut sibling = server
+                .fork_recorded(&anchor, config, None, &[])
+                .await
+                .expect("fork a sibling at the recorded checkpoint");
+            sibling
+                .await_idle(STOP_PATIENCE)
+                .await
+                .expect("sibling ready");
+            let duplicate = thread_key().expect("fixture client input ID");
+            let accepted = TURN_START_TRAFFIC
+                .scope(Mutex::new(TurnStartTraffic::default()), async {
+                    let client = sibling.client.lock().await;
+                    client.cut_after_send.store(true, Ordering::SeqCst);
+                    let lost = client
+                        .request(
+                            "turn/start",
+                            json!({
+                                "threadId": sibling.id,
+                                "input": [{ "type": "text", "text": "start the gated turn" }],
+                                "clientUserMessageId": duplicate,
+                            }),
+                        )
+                        .await
+                        .expect_err("discard the accepted start reply");
+                    assert_eq!(gone(&lost), Some(true));
+                    TURN_START_TRAFFIC.with(|traffic| {
+                        let mut traffic = traffic.lock().expect("turn/start traffic");
+                        assert_eq!(traffic.sent, 1);
+                        let (sent_id, reply) = traffic.discarded.take().expect("accepted reply");
+                        assert_eq!(sent_id, duplicate);
+                        reply["turn"]["id"]
+                            .as_str()
+                            .expect("accepted turn ID")
+                            .to_owned()
+                    })
+                })
+                .await;
+            tokio::time::timeout(STOP_PATIENCE, async {
+                while model.calls() < 5 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("first model call of the sibling turn is gated");
+            let steered = other
+                .request(
+                    "turn/steer",
+                    json!({
+                        "threadId": sibling.id,
+                        "expectedTurnId": accepted,
+                        "input": [{ "type": "text", "text": "steer the same turn" }],
+                        "clientUserMessageId": duplicate,
+                    }),
+                )
+                .await
+                .expect("Codex accepts the steer on the same turn");
+            assert_eq!(steered["turnId"], accepted);
+            std::fs::write(steer_gate, []).expect("release the gated model call");
+            assert_eq!(answer(&mut sibling).await, "after the steer");
+            sibling
+                .flush_recorded_turn()
+                .await
+                .expect("flush steered turn");
+            let read = other
+                .request(
+                    "thread/read",
+                    json!({ "threadId": sibling.id, "includeTurns": true }),
+                )
+                .await
+                .expect("read the retained sibling transcript");
+            let [inherited, new] = read["thread"]["turns"]
+                .as_array()
+                .expect("sibling turns")
+                .as_slice()
+            else {
+                panic!("expected the checkpoint and exactly one new turn: {read}");
+            };
+            assert_eq!(inherited["id"], anchor.turn_id);
+            assert_eq!(new["id"], accepted);
+            assert_eq!(
+                new["items"]
+                    .as_array()
+                    .expect("new turn items")
+                    .iter()
+                    .filter(|item| is_client_input(item, &duplicate))
+                    .count(),
+                2,
+                "both messages carry the exact input ID in the same turn"
+            );
+            let mut client = sibling.client.lock().await;
+            sibling
+                .reconnect(&mut client)
+                .await
+                .expect("reconnect after lost reply");
+            let refused = sibling
+                .started_unanswered(&client, &duplicate)
+                .await
+                .expect_err("two messages in one turn do not prove an unambiguous start");
+            assert_eq!(
+                refused.to_string(),
+                "more than one hosted Codex message matches the recorded input"
+            );
+            assert_eq!(sibling.turns(), [anchor.turn_id]);
+            assert_eq!(model.calls(), 6, "steer uses two samples in the same turn");
+            drop(client);
+            sibling.stop(STOP_PATIENCE).await.expect("stop the sibling");
             source.stop(STOP_PATIENCE).await.expect("stop the source");
             assert!(server.stop(STOP_PATIENCE).await);
         });
