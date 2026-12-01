@@ -518,7 +518,10 @@ async fn a_killed_delivery_dispatcher_is_reconciled_under_the_same_renewed_claim
         "version": 1, "method": "apply", "slot": "push", "key": intent.key,
         "request": approved.show["push"], "number": null,
     });
-    assert_eq!(provider_calls(&dir, "applies"), [apply.clone()]);
+    assert_eq!(
+        provider_calls(&dir, "applies").as_slice(),
+        std::slice::from_ref(&apply)
+    );
     assert!(!dir.join("wire-inspects.ndjson").exists());
     let state = || {
         serde_json::from_slice::<Value>(
@@ -598,7 +601,10 @@ async fn a_killed_delivery_dispatcher_is_reconciled_under_the_same_renewed_claim
         renderer_projection(&runtime).await.entries(),
         prefix.entries()
     );
-    assert_eq!(provider_calls(&dir, "applies"), [apply.clone()]);
+    assert_eq!(
+        provider_calls(&dir, "applies").as_slice(),
+        std::slice::from_ref(&apply)
+    );
     assert_eq!(provider_calls(&dir, "inspects").len(), 1);
     assert_eq!(state()["mutations"], json!({"push": 1}));
     rollback.observed.notify_one();
