@@ -1682,8 +1682,9 @@ impl Hosted {
         let mut config = new_config(plan.endpoint, home, home, plan.paths.0.clone()).await?;
         let loader_overrides = codex_config::LoaderOverrides::default();
         #[cfg(all(test, unix, feature = "cold-retry-spike"))]
-        let loader_overrides = if let Some(managed_config) = RESIDENCY_FIXTURE_CONFIG.get() {
+        let loader_overrides = if let Some(root) = RESIDENCY_FIXTURE_ROOT.get() {
             // Supply Codex's trusted fixture policy to the synthesized host config.
+            let managed_config = residency_fixture_home(root, hosting).join("managed_config.toml");
             let mut loader = codex_config::LoaderOverrides::with_managed_config_path_for_tests(
                 managed_config.clone(),
             );
@@ -2303,9 +2304,17 @@ fn in_memory_store(n: u64) -> ThreadStoreConfig {
 #[cfg(test)]
 static ON_DISK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Managed config fixture selected by one re-executed residency test worker.
+/// Policy fixtures of one isolated residency test process.
 #[cfg(all(test, unix, feature = "cold-retry-spike"))]
-static RESIDENCY_FIXTURE_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static RESIDENCY_FIXTURE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(all(test, unix, feature = "cold-retry-spike"))]
+fn residency_fixture_home(root: &Path, hosting: Hosting) -> PathBuf {
+    root.join(match hosting {
+        Hosting::Memory => "o",
+        Hosting::Retained => "r",
+    })
+}
 
 /// Remove the links, in `dir`, of servers that are gone: a link
 /// `app-server-<pid>-<n>.sock` of another process whose socket no longer
@@ -5053,29 +5062,50 @@ mod tests {
     }
 
     #[cfg(all(unix, feature = "cold-retry-spike"))]
-    #[test]
-    fn hosted_residency_follows_each_isolated_process_on_the_model_wire() {
-        use codex_login::default_client::RESIDENCY_HEADER_NAME;
+    fn write_residency_fixture(root: &Path, hosting: Hosting) -> PathBuf {
+        let home = residency_fixture_home(root, hosting);
+        std::fs::create_dir(&home).expect("create isolated home");
+        let requirements = match hosting {
+            Hosting::Memory => "enforce_residency = \"us\"\n",
+            Hosting::Retained => "",
+        };
+        std::fs::write(home.join("requirements.toml"), requirements)
+            .expect("write trusted fixture requirements");
+        home
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    fn residency_fixture_removed_env() -> impl Iterator<Item = &'static str> {
         use codex_protocol::shell_environment::{
             OPENAI_FEDERATION_RULE_ID_ENV_VAR, OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
         };
+
+        PROXY_VARIABLES.iter().copied().chain([
+            codex_login::CODEX_ACCESS_TOKEN_ENV_VAR,
+            codex_login::CODEX_API_KEY_ENV_VAR,
+            "OPENAI_API_KEY",
+            OPENAI_FEDERATION_RULE_ID_ENV_VAR,
+            OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
+            "ATOMIC_FAILPOINT",
+            "ATOMIC_FAILPOINT_LOG",
+            "ATOMIC_FAILPOINT_PANIC",
+        ])
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    fn hosted_residency_follows_each_isolated_process_on_the_model_wire() {
+        use codex_login::default_client::RESIDENCY_HEADER_NAME;
         use std::process::Command;
 
         crate::testing::on_codex_runtime(async {
             for order in [["ordinary", "retained"], ["retained", "ordinary"]] {
                 let temp = tempfile::tempdir().expect("residency fixture");
                 let root = temp.path().canonicalize().expect("fixture root");
+                write_residency_fixture(&root, Hosting::Memory);
+                write_residency_fixture(&root, Hosting::Retained);
                 let mut workers = Vec::new();
                 for role in order {
-                    let home = root.join(if role == "ordinary" { "o" } else { "r" });
-                    std::fs::create_dir(&home).expect("create isolated home");
-                    let requirements = if role == "ordinary" {
-                        "enforce_residency = \"us\"\n"
-                    } else {
-                        ""
-                    };
-                    std::fs::write(home.join("requirements.toml"), requirements)
-                        .expect("write fixture requirements");
                     let model = FakeModel::start(
                         ["first", "second"]
                             .into_iter()
@@ -5095,19 +5125,10 @@ mod tests {
                             "codex::app_server::tests::hosted_residency_worker",
                             "--nocapture",
                         ])
-                        .env("ATOMIC_TEST_RESIDENCY_HOME", &home)
+                        .env("ATOMIC_TEST_RESIDENCY_ROOT", &root)
                         .env("ATOMIC_TEST_RESIDENCY_ROLE", role)
                         .env("ATOMIC_TEST_RESIDENCY_ENDPOINT", model.base_url());
-                    for var in PROXY_VARIABLES.iter().copied().chain([
-                        codex_login::CODEX_ACCESS_TOKEN_ENV_VAR,
-                        codex_login::CODEX_API_KEY_ENV_VAR,
-                        "OPENAI_API_KEY",
-                        OPENAI_FEDERATION_RULE_ID_ENV_VAR,
-                        OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
-                        "ATOMIC_FAILPOINT",
-                        "ATOMIC_FAILPOINT_LOG",
-                        "ATOMIC_FAILPOINT_PANIC",
-                    ]) {
+                    for var in residency_fixture_removed_env() {
                         command.env_remove(var);
                     }
                     let mut worker = ForkHolder(command.spawn().expect("start hosted worker"));
@@ -5199,9 +5220,9 @@ mod tests {
     #[ignore = "re-executed by the isolated residency wire test"]
     fn hosted_residency_worker() {
         crate::testing::on_codex_runtime_with(|| async {
-            let home = PathBuf::from(std::env::var_os("ATOMIC_TEST_RESIDENCY_HOME").expect("home"));
-            RESIDENCY_FIXTURE_CONFIG
-                .set(home.join("managed_config.toml"))
+            let root = PathBuf::from(std::env::var_os("ATOMIC_TEST_RESIDENCY_ROOT").expect("root"));
+            RESIDENCY_FIXTURE_ROOT
+                .set(root.clone())
                 .expect("one residency fixture per process");
             let endpoint = ModelEndpoint {
                 base_url: std::env::var("ATOMIC_TEST_RESIDENCY_ENDPOINT").expect("local endpoint"),
@@ -5211,10 +5232,15 @@ mod tests {
             };
             let paths = CodexPaths::without_helpers();
             let role = std::env::var("ATOMIC_TEST_RESIDENCY_ROLE").expect("host role");
-            let (server, codex_home) = match role.as_str() {
-                "ordinary" => (hosted_at(&home, &endpoint).await, home.clone()),
-                "retained" => retained_host_fixture(&home, &endpoint, &paths).await,
+            let hosting = match role.as_str() {
+                "ordinary" => Hosting::Memory,
+                "retained" => Hosting::Retained,
                 _ => panic!("unknown hosted role {role}"),
+            };
+            let home = residency_fixture_home(&root, hosting);
+            let (server, codex_home) = match hosting {
+                Hosting::Memory => (hosted_at(&home, &endpoint).await, home.clone()),
+                Hosting::Retained => retained_host_fixture(&home, &endpoint, &paths).await,
             };
             assert_eq!(server.socket_paths().is_some(), role == "ordinary");
             assert!(server.auth().auth().await.is_none());
@@ -5249,6 +5275,126 @@ mod tests {
                 thread.client.lock().await.cut().await;
             }
             assert!(server.stop(STOP_PATIENCE).await);
+        });
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    fn ordinary_http_residency_survives_the_managed_host_lifecycle_in_one_process() {
+        let removed: Vec<_> = residency_fixture_removed_env().collect();
+        crate::testing::run_test_in_own_process_with(
+            "codex::app_server::tests::coexisting_residency_worker",
+            &removed,
+            &[],
+        );
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    #[ignore = "run in its own process because Codex residency is process-wide"]
+    fn coexisting_residency_worker() {
+        async fn probe(thread: &mut HostedThread, model: &FakeModel, phase: &str) {
+            use codex_login::default_client::RESIDENCY_HEADER_NAME;
+
+            let index = model.calls();
+            let prompt = format!("ordinary residency probe {phase}");
+            thread
+                .await_idle(STOP_PATIENCE)
+                .await
+                .expect("ordinary thread idle");
+            thread
+                .start_turn(&TurnSpec {
+                    prompt: prompt.clone(),
+                    ..TurnSpec::default()
+                })
+                .await
+                .expect("use the existing ordinary client");
+            assert_eq!(answer(thread).await, "received");
+            assert_eq!(thread.reconnects(), 0, "ordinary client changed {phase}");
+            assert_eq!(model.calls(), index + 1, "one ordinary HTTP call {phase}");
+            assert!(
+                model.requests()[index]["input"]
+                    .to_string()
+                    .contains(&prompt)
+            );
+            let headers = model.headers();
+            let residency: Vec<_> = headers[index]
+                .iter()
+                .filter(|(name, _)| name == RESIDENCY_HEADER_NAME)
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(residency, ["us"], "ordinary wire residency {phase}");
+            assert!(
+                headers[index]
+                    .iter()
+                    .all(|(name, _)| name != "authorization")
+            );
+        }
+
+        crate::testing::on_codex_runtime_with(|| async {
+            let temp = tempfile::tempdir().expect("isolated coexisting hosts");
+            let root = temp.path().canonicalize().expect("fixture root");
+            RESIDENCY_FIXTURE_ROOT
+                .set(root.clone())
+                .expect("one residency fixture per process");
+            let ordinary_home = write_residency_fixture(&root, Hosting::Memory);
+            let retained_home = write_residency_fixture(&root, Hosting::Retained);
+            let ordinary_model = FakeModel::start(vec![Reply::Text("received".into()); 5])
+                .await
+                .expect("ordinary loopback model");
+            let ordinary = hosted(&ordinary_home, &ordinary_model).await;
+            assert!(!ordinary.auth().has_external_auth());
+            assert!(ordinary.auth().auth().await.is_none());
+            let mut config = new_config(
+                &endpoint_of(&ordinary_model),
+                &ordinary_home,
+                &ordinary_home,
+                CodexPaths::without_helpers().0,
+            )
+            .await
+            .expect("ordinary turn configuration");
+            kept_for_clients(&mut config);
+            let mut thread = ordinary
+                .start_thread(config, None, None, false, &[])
+                .await
+                .expect("initialize the ordinary socket");
+            assert!(!thread.client.lock().await.is_managed());
+            probe(&mut thread, &ordinary_model, "before managed startup").await;
+
+            let retained_model = FakeModel::start(Vec::new())
+                .await
+                .expect("retained loopback");
+            let (retained, _) = retained_host_fixture(
+                &retained_home,
+                &endpoint_of(&retained_model),
+                &CodexPaths::without_helpers(),
+            )
+            .await;
+            assert!(retained.socket_paths().is_none());
+            assert!(!retained.auth().has_external_auth());
+            assert!(retained.auth().auth().await.is_none());
+            probe(&mut thread, &ordinary_model, "after managed startup").await;
+
+            let mut previous = None;
+            for phase in ["after managed initialize", "after managed reconnect"] {
+                let client = retained
+                    .connect(Answers::Refuse)
+                    .await
+                    .expect("managed initialize");
+                let connection = client.managed.as_ref().expect("managed connection").0;
+                assert_ne!(previous.replace(connection), Some(connection));
+                probe(&mut thread, &ordinary_model, phase).await;
+                client.cut().await;
+                assert!(client.closed());
+            }
+            assert!(retained.stop(STOP_PATIENCE).await);
+            assert_eq!(retained_model.calls(), 0);
+            probe(&mut thread, &ordinary_model, "after managed shutdown").await;
+            thread
+                .stop(STOP_PATIENCE)
+                .await
+                .expect("stop ordinary thread");
+            assert!(ordinary.stop(STOP_PATIENCE).await);
         });
     }
 
