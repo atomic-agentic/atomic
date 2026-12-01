@@ -354,6 +354,14 @@ jobs:
         env:
           ATOMIC_TEST_PRIVATE_TMP: "1"
         run: scripts/test-shards.py run ${{ matrix.shard }}
+      - name: Record native renderer load measurements
+        if: ${{ matrix.shard == 3 && github.ref_name == 'v0.4-native-recovery-ci' }}
+        run: |
+          features=atomic-agentic/postgres-tests,atomic-agentic/sandbox-tests
+          cargo test --workspace --locked --features "$features" --test renderer_durare_recovery \
+            native_renderer_recovers_one_thousand_turns_with_and_without_checkpoint -- --exact --nocapture
+          cargo test --workspace --locked --features "$features" --test renderer_durare_recovery \
+            four_durare_checkpoint_writers_share_one_sqlite_database -- --exact --nocapture
       # This cold full-repository Cargo proof is run alone so the pipeline
       # target's other tests cannot consume its bounded 240-second row slot.
       # It is ignored in the shard and required here on shard 1.
