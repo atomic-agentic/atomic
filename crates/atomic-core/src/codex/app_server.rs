@@ -1680,6 +1680,42 @@ impl Hosted {
         // started without atomic's key, by another client, gets nothing of
         // an atom's settings.
         let mut config = new_config(plan.endpoint, home, home, plan.paths.0.clone()).await?;
+        let loader_overrides = codex_config::LoaderOverrides::default();
+        #[cfg(all(test, unix, feature = "cold-retry-spike"))]
+        let loader_overrides = if let Some(managed_config) = RESIDENCY_FIXTURE_CONFIG.get() {
+            // Supply Codex's trusted fixture policy to the synthesized host config.
+            let mut loader = codex_config::LoaderOverrides::with_managed_config_path_for_tests(
+                managed_config.clone(),
+            );
+            loader.system_config_path = Some(managed_config.with_file_name("system.toml"));
+            let resolved = codex_core::config::ConfigBuilder::default()
+                .codex_home(home.to_path_buf())
+                .loader_overrides(loader.clone())
+                .without_project_context()
+                .build()
+                .await?;
+            let requirement = &resolved.config_layer_stack.requirements().enforce_residency;
+            let expected = match hosting {
+                Hosting::Memory => Some(codex_config::ResidencyRequirement::Us),
+                Hosting::Retained => None,
+            };
+            assert_eq!(resolved.enforce_residency.value(), expected);
+            if expected.is_some() {
+                assert!(matches!(
+                    requirement.source.as_ref(),
+                    Some(codex_config::RequirementSource::SystemRequirementsToml { file })
+                        if file.as_path() == managed_config.with_file_name("requirements.toml").as_path()
+                ));
+            } else {
+                assert!(requirement.source.is_none());
+            }
+            config.enforce_residency = resolved.enforce_residency;
+            config.cli_auth_credentials_store_mode =
+                codex_config::types::AuthCredentialsStoreMode::Ephemeral;
+            loader
+        } else {
+            loader_overrides
+        };
         config.codex_home =
             AbsolutePathBuf::from_absolute_path(home).context("resolve the server's home")?;
         config.sqlite = SqliteConfig::from_sqlite_home_with_nfs_enforcement(
@@ -1759,7 +1795,7 @@ impl Hosted {
             let mut server = tokio::spawn(codex_app_server::run_main_with_managed_local_transport(
                 plan.paths.0.clone(),
                 server_overrides(&host.config),
-                codex_config::LoaderOverrides::default(),
+                loader_overrides,
                 /*strict_config*/ false,
                 /*default_analytics_enabled*/ false,
                 SessionSource::Cli,
@@ -1796,7 +1832,7 @@ impl Hosted {
         let mut server = tokio::spawn(codex_app_server::run_main_with_transport_options(
             plan.paths.0.clone(),
             server_overrides(&host.config),
-            codex_config::LoaderOverrides::default(),
+            loader_overrides,
             /*strict_config*/ false,
             /*default_analytics_enabled*/ false,
             transport,
@@ -2266,6 +2302,10 @@ fn in_memory_store(n: u64) -> ThreadStoreConfig {
 /// local store, on disk, rather than in memory.
 #[cfg(test)]
 static ON_DISK: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Managed config fixture selected by one re-executed residency test worker.
+#[cfg(all(test, unix, feature = "cold-retry-spike"))]
+static RESIDENCY_FIXTURE_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Remove the links, in `dir`, of servers that are gone: a link
 /// `app-server-<pid>-<n>.sock` of another process whose socket no longer
@@ -4648,6 +4688,7 @@ mod tests {
                     .chain([
                         OPENAI_FEDERATION_RULE_ID_ENV_VAR,
                         OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
+                        "ATOMIC_TEST_RET_AUTH_EXPECT_WORKLOAD",
                     ])
                     .collect();
                 let env = [
@@ -4665,6 +4706,7 @@ mod tests {
                         env[0],
                         env[1],
                         (OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR, OsStr::new("")),
+                        ("ATOMIC_TEST_RET_AUTH_EXPECT_WORKLOAD", OsStr::new("1")),
                     ],
                 );
             })
@@ -4691,7 +4733,13 @@ mod tests {
                 .expect("fixture model");
             let endpoint = endpoint_of(&model);
             let paths = CodexPaths::without_helpers();
-            if codex_login::is_workload_identity_selected() {
+            let expect_workload =
+                std::env::var_os("ATOMIC_TEST_RET_AUTH_EXPECT_WORKLOAD").is_some();
+            assert_eq!(
+                codex_login::is_workload_identity_selected(),
+                expect_workload
+            );
+            if expect_workload {
                 let config = new_config(&endpoint, &home, &home, paths.0)
                     .await
                     .expect("retained configuration");
@@ -5001,6 +5049,206 @@ mod tests {
                 .unwrap_err();
             assert!(error.sent, "loss of the acknowledgment is ambiguous");
             pump.await.unwrap();
+        });
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    fn hosted_residency_follows_each_isolated_process_on_the_model_wire() {
+        use codex_login::default_client::RESIDENCY_HEADER_NAME;
+        use codex_protocol::shell_environment::{
+            OPENAI_FEDERATION_RULE_ID_ENV_VAR, OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
+        };
+        use std::process::Command;
+
+        crate::testing::on_codex_runtime(async {
+            for order in [["ordinary", "retained"], ["retained", "ordinary"]] {
+                let temp = tempfile::tempdir().expect("residency fixture");
+                let root = temp.path().canonicalize().expect("fixture root");
+                let mut workers = Vec::new();
+                for role in order {
+                    let home = root.join(if role == "ordinary" { "o" } else { "r" });
+                    std::fs::create_dir(&home).expect("create isolated home");
+                    let requirements = if role == "ordinary" {
+                        "enforce_residency = \"us\"\n"
+                    } else {
+                        ""
+                    };
+                    std::fs::write(home.join("requirements.toml"), requirements)
+                        .expect("write fixture requirements");
+                    let model = FakeModel::start(
+                        ["first", "second"]
+                            .into_iter()
+                            .map(|round| Reply::Gated {
+                                file: root.join(round),
+                                reply: Box::new(Reply::Text(round.into())),
+                            })
+                            .collect(),
+                    )
+                    .await
+                    .expect("start local model");
+                    let mut command = Command::new(std::env::current_exe().expect("test binary"));
+                    command
+                        .args([
+                            "--ignored",
+                            "--exact",
+                            "codex::app_server::tests::hosted_residency_worker",
+                            "--nocapture",
+                        ])
+                        .env("ATOMIC_TEST_RESIDENCY_HOME", &home)
+                        .env("ATOMIC_TEST_RESIDENCY_ROLE", role)
+                        .env("ATOMIC_TEST_RESIDENCY_ENDPOINT", model.base_url());
+                    for var in PROXY_VARIABLES.iter().copied().chain([
+                        codex_login::CODEX_ACCESS_TOKEN_ENV_VAR,
+                        codex_login::CODEX_API_KEY_ENV_VAR,
+                        "OPENAI_API_KEY",
+                        OPENAI_FEDERATION_RULE_ID_ENV_VAR,
+                        OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
+                        "ATOMIC_FAILPOINT",
+                        "ATOMIC_FAILPOINT_LOG",
+                        "ATOMIC_FAILPOINT_PANIC",
+                    ]) {
+                        command.env_remove(var);
+                    }
+                    let mut worker = ForkHolder(command.spawn().expect("start hosted worker"));
+                    await_residency_calls(role, &mut worker, &model, 1).await;
+                    workers.push((role, worker, model));
+                }
+                assert_ne!(workers[0].1.0.id(), workers[1].1.0.id());
+                assert!(
+                    workers.iter_mut().all(|(_, worker, _)| {
+                        worker.0.try_wait().expect("check worker status").is_none()
+                    }),
+                    "both process profiles must be live before releasing their first responses"
+                );
+                std::fs::write(root.join("first"), b"").expect("release first responses");
+                for (role, worker, model) in &mut workers {
+                    await_residency_calls(role, worker, model, 2).await;
+                }
+                std::fs::write(root.join("second"), b"").expect("release second responses");
+                for (role, mut worker, model) in workers {
+                    let status = tokio::time::timeout(START_PATIENCE, async {
+                        loop {
+                            if let Some(status) = worker.0.try_wait().expect("reap hosted worker") {
+                                return status;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{role} worker did not stop"));
+                    assert!(status.success(), "{role} worker exited with {status}");
+                    let headers_by_request = model.headers();
+                    let requests = model.requests();
+                    assert_eq!(headers_by_request.len(), 2, "{role} headers in {order:?}");
+                    assert_eq!(requests.len(), 2, "{role} model calls in {order:?}");
+                    let expected = if role == "ordinary" {
+                        vec!["us"]
+                    } else {
+                        vec![]
+                    };
+                    for ((request, headers), round) in requests
+                        .iter()
+                        .zip(&headers_by_request)
+                        .zip(["first", "second"])
+                    {
+                        assert!(
+                            request["input"]
+                                .to_string()
+                                .contains(&format!("{role} {round} residency probe"))
+                        );
+                        let residency: Vec<_> = headers
+                            .iter()
+                            .filter(|(name, _)| name == RESIDENCY_HEADER_NAME)
+                            .map(|(_, value)| value.as_str())
+                            .collect();
+                        assert_eq!(residency, expected, "{role} wire headers in {order:?}");
+                        assert!(headers.iter().all(|(name, _)| name != "authorization"));
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    async fn await_residency_calls(
+        role: &str,
+        worker: &mut ForkHolder,
+        model: &FakeModel,
+        count: usize,
+    ) {
+        tokio::time::timeout(START_PATIENCE, async {
+            loop {
+                assert!(
+                    worker.0.try_wait().expect("check hosted worker").is_none(),
+                    "{role} worker exited before call {count}"
+                );
+                if model.calls() >= count {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{role} worker did not make model call {count}"));
+        assert_eq!(model.calls(), count, "{role} was held at call {count}");
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    #[test]
+    #[ignore = "re-executed by the isolated residency wire test"]
+    fn hosted_residency_worker() {
+        crate::testing::on_codex_runtime_with(|| async {
+            let home = PathBuf::from(std::env::var_os("ATOMIC_TEST_RESIDENCY_HOME").expect("home"));
+            RESIDENCY_FIXTURE_CONFIG
+                .set(home.join("managed_config.toml"))
+                .expect("one residency fixture per process");
+            let endpoint = ModelEndpoint {
+                base_url: std::env::var("ATOMIC_TEST_RESIDENCY_ENDPOINT").expect("local endpoint"),
+                model: "synthetic".into(),
+                api_key_env: None,
+                sign_in: None,
+            };
+            let paths = CodexPaths::without_helpers();
+            let role = std::env::var("ATOMIC_TEST_RESIDENCY_ROLE").expect("host role");
+            let (server, codex_home) = match role.as_str() {
+                "ordinary" => (hosted_at(&home, &endpoint).await, home.clone()),
+                "retained" => retained_host_fixture(&home, &endpoint, &paths).await,
+                _ => panic!("unknown hosted role {role}"),
+            };
+            assert_eq!(server.socket_paths().is_some(), role == "ordinary");
+            assert!(server.auth().auth().await.is_none());
+            assert!(!server.auth().has_external_auth());
+            let mut config = new_config(&endpoint, &codex_home, &home, paths.0)
+                .await
+                .expect("turn config");
+            kept_for_clients(&mut config);
+            let mut previous_connection = None;
+            for round in ["first", "second"] {
+                let mut thread = server
+                    .start_thread(config.clone(), None, None, false, &[])
+                    .await
+                    .expect("initialize a real hosted client");
+                if role == "retained" {
+                    let client = thread.client.lock().await;
+                    let connection = client.managed.as_ref().expect("managed connection").0;
+                    assert_ne!(previous_connection.replace(connection), Some(connection));
+                }
+                thread
+                    .start_turn(&TurnSpec {
+                        prompt: format!("{role} {round} residency probe"),
+                        ..TurnSpec::default()
+                    })
+                    .await
+                    .expect("send one hosted model turn");
+                assert_eq!(answer(&mut thread).await, round);
+                thread
+                    .stop(STOP_PATIENCE)
+                    .await
+                    .expect("stop hosted thread");
+                thread.client.lock().await.cut().await;
+            }
+            assert!(server.stop(STOP_PATIENCE).await);
         });
     }
 

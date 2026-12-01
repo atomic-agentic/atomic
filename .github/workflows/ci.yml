@@ -16,7 +16,7 @@ env:
 
 jobs:
   cold-retry:
-    name: Retained credential isolation and cold recovery
+    name: Native model wire residency across two hosted processes
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -35,24 +35,15 @@ jobs:
           scripts/lock-check.sh
           python3 scripts/check-renderer-fixture.py
 
-      - name: Verify credential-free retained hosting and ordinary socket behavior
+
+      - name: Verify retained credential isolation and per-process wire headers
         run: |
           set -euo pipefail
           for test_name in \
             a_retained_host_does_not_use_ambient_credentials \
-            a_retained_host_exposes_no_ordinary_socket \
-            a_stock_client_follows_before_the_scripted_turn_finishes; do
+            hosted_residency_follows_each_isolated_process_on_the_model_wire; do
             qualified=codex::app_server::tests::$test_name
-            cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$qualified" 2>&1 | tee "$RUNNER_TEMP/retained-auth.log"
-            grep -Fxq "test $qualified ... ok" "$RUNNER_TEMP/retained-auth.log"
-            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/retained-auth.log"
+            cargo test -p atomic-agentic-core --locked --features cold-retry-spike --lib -- --exact "$qualified" 2>&1 | tee "$RUNNER_TEMP/residency-wire.log"
+            grep -Fxq "test $qualified ... ok" "$RUNNER_TEMP/residency-wire.log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/residency-wire.log"
           done
-      - name: Retry a real hosted turn in a new Atomic process
-        env:
-          ATOMIC_TEST_PRIVATE_TMP: "1"
-        run: |
-          set -euo pipefail
-          test_name=a_renderer_retries_the_exact_turn_after_the_atomic_codex_host_is_killed
-          cargo test -p atomic-agentic --locked --features sandbox-tests,cold-retry-spike --test renderer_child -- --exact "$test_name" 2>&1 | tee "${RUNNER_TEMP}/cold-renderer.log"
-          grep -Fxq "test $test_name ... ok" "${RUNNER_TEMP}/cold-renderer.log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "${RUNNER_TEMP}/cold-renderer.log"
