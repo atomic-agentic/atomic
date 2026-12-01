@@ -537,10 +537,15 @@ fn an_attended_atoms_file_change_is_refused_and_never_written() {
             let name = format!("check · {tag}");
             let turn = attended(runtime, &dir, &name);
             let link = state.join(atomic_core::codex::APP_SERVER_LINK);
-            stock::wait_for(&link).await;
-            let mut client = stock::StockClient::attach(&link).await;
-            client.follow(&name).await;
-            std::fs::write(&followed, "").expect("release the scripted reply");
+            let mut client = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                stock::wait_for(&link).await;
+                let client = stock::StockClient::attach(&link).await;
+                client.follow(&name).await;
+                std::fs::write(&followed, "").expect("release the scripted reply");
+                client
+            })
+            .await
+            .expect("the stock client did not follow the held turn in time");
             assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()), "{tag}");
             let outcome = call_outcome(&model);
             assert!(
