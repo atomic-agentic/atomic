@@ -31,6 +31,11 @@ def check():
     for url in graph["modules"]:
         if url.startswith(SCHEME + "npm/"):
             continue
+        if url.startswith((
+            SCHEME + "atomal/src/refhost/",
+            SCHEME + "atomal/src/renderer/testing/",
+        )):
+            raise ValueError(f"native renderer bundle contains a test host module: {url}")
         if not (url in entry_urls | example_urls or url.startswith(SCHEME + "atomal/src/")):
             raise ValueError(f"unexpected renderer module {url}")
         sources.add(url.removeprefix(SCHEME))
