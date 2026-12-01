@@ -5,6 +5,8 @@
 // where the renderer forced a change from the example as designed carries a comment starting with
 // "Changed:".
 
+/** @jsxImportSource react */
+
 import type { ReactNode } from "react";
 import { z } from "zod";
 import type { Json, ToolRef } from "../../src/host.ts";

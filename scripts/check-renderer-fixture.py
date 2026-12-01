@@ -24,7 +24,10 @@ def check():
         if graph[field] != SCHEME + name or SCHEME + name not in graph["modules"]:
             raise ValueError(f"missing renderer entry point {name}")
 
-    example_urls = {SCHEME + "atomal/examples/fix_ci/fix_ci.tsx"}
+    example_urls = {
+        SCHEME + "atomal/examples/fix_ci/fix_ci.tsx",
+        SCHEME + "atomal/examples/migrate/migrate_temporal.tsx",
+    }
     if not example_urls.issubset(graph["modules"]):
         raise ValueError("missing captured renderer example")
     sources = {"atomal/deno.json", "atomal/deno.lock", f"{FIXTURE}/bundle.ts"}
