@@ -26,8 +26,12 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+#[path = "fixtures/renderer/random_delivery.rs"]
+mod random_delivery;
 #[path = "fixtures/renderer/process.rs"]
 mod renderer_process;
 
@@ -222,15 +226,26 @@ enum DeliverySeed {
 }
 
 fn seed_delivery_fixture(mode: DeliverySeed) -> (PathBuf, String) {
+    let (root, mut seed) = seed_delivery_command(mode);
+    success(seed.output().expect("start seed child"));
+    let id = fs::read_to_string(root.join("state-id")).expect("read seed state id");
+    (root, id)
+}
+
+fn seed_delivery_command(mode: DeliverySeed) -> (PathBuf, Command) {
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("current time follows Unix epoch")
         .as_nanos();
+    let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        "atomic-delivery-recovery-{}-{nonce}",
+        "atomic-delivery-recovery-{}-{nonce}-{sequence}",
         std::process::id()
     ));
-    fs::create_dir_all(project(&root)).expect("create recovery project");
+    // Concurrent cases can start in the same clock tick.
+    fs::create_dir(&root).expect("create an exclusive recovery root");
+    fs::create_dir(project(&root)).expect("create recovery project");
     fs::create_dir(root.join("home")).expect("create recovery home");
     let mut seed = command(&root, &std::env::current_exe().expect("test binary path"));
     seed.args([
@@ -250,9 +265,7 @@ fn seed_delivery_fixture(mode: DeliverySeed) -> (PathBuf, String) {
         }
         DeliverySeed::Direct => {}
     }
-    success(seed.output().expect("start seed child"));
-    let id = fs::read_to_string(root.join("state-id")).expect("read seed state id");
-    (root, id)
+    (root, seed)
 }
 
 fn renderer_push_request(params: &Value) -> Value {
