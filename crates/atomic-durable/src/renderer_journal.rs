@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 /// Wire marker for a snapshot of a complete ordered prefix.
 pub const SNAPSHOT_FORMAT: &str = "atomal.entries/2";
+/// Durable operation that commits renderer and host entries.
+pub const APPEND_OPERATION: &str = "renderer-append";
 /// Durable operation that stores a host-validated checkpoint watermark.
 pub const SNAPSHOT_OPERATION: &str = "renderer-snapshot";
 const MAX_PAGE_ENTRIES: usize = 256;
@@ -248,7 +250,7 @@ mod tests {
     use super::*;
 
     const JOURNAL: &str = "fixture";
-    const APPEND: &str = "renderer-append";
+    const APPEND: &str = APPEND_OPERATION;
     const MAX_FOLD_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
     fn step(step_id: i32, name: &str, output: Value) -> StepRecord {

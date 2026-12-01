@@ -305,6 +305,52 @@ class PausedHost extends FakeHost {
   }
 }
 
+Deno.test("concurrent deliveries preserve both state updates through recovery", async () => {
+  const host = new PausedHost();
+  const first = resultEntry(host);
+  const second = host.hostAppend(journal, {
+    key: [...scope, { name: "other" }],
+    kind: "outcome",
+    payload: { status: "done", outcomeId: "result-2", value: 42 },
+  });
+  const outcomes = [first, second];
+  const root = await openRoot(host, journal, 1, options);
+  const submitted = Promise.withResolvers<Promise<void>[]>();
+  function Agent() {
+    const { deliver } = currentRuntime();
+    const [, set] = useAgentState<number>("count", 0);
+    useLayoutEffect(() => {
+      submitted.resolve(outcomes.map((entry) => deliver(entry, () => set((count) => count + 1))));
+    }, []);
+    return null;
+  }
+  try {
+    root.render(<Agent />);
+    const deliveries = await submitted.promise;
+    assertEquals(host.attempts, 1, "the second delivery waits for the first to commit");
+    host.release();
+    await Promise.all(deliveries);
+  } finally {
+    host.release();
+    root.unmount();
+  }
+
+  host.setEpoch(journal, 2);
+  const recovered = await openRoot(host, journal, 2, options);
+  try {
+    const payloads = outcomes.map((entry) => recovered.store.deliveryFor(entry.seq)?.payload);
+    assertEquals<unknown>(payloads, [1, 2].map((value) => ({ sets: [{ key: countKey, value }] })));
+    let callbacks = 0;
+    for (const entry of outcomes) {
+      await recovered.runtime.deliver(entry, () => callbacks++);
+    }
+    assertEquals(callbacks, 0);
+    assertEquals(host.attempts, 2);
+  } finally {
+    recovered.unmount();
+  }
+});
+
 // A second host client shares the same journal without sharing the first client's in-flight calls.
 class HostClient extends FakeHost {
   constructor(readonly server: FakeHost) {

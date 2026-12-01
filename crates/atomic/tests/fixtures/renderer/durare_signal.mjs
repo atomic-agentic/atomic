@@ -12,6 +12,7 @@ const channel = globalThis.__atomicChannel;
 const wireHost = connectHostObjects(channel);
 const subscribed = Promise.withResolvers();
 const timerScenario = process.env.DURARE_TIMER === "true";
+const offlineSignals = process.env.DURARE_OFFLINE_SIGNALS === "true";
 const host = {
   ...wireHost,
   async readSignals(params) {
@@ -31,7 +32,11 @@ const errors = [];
 const h = React.createElement;
 
 function WaitForRelease() {
-  const [release] = signal("renderer-release");
+  const messages = signal("renderer-release");
+  if (offlineSignals) {
+    return messages.length < 2 ? null : h(Result, { value: messages });
+  }
+  const [release] = messages;
   return release === undefined ? null : h(Result, { value: release });
 }
 
@@ -57,12 +62,12 @@ function Agent() {
       { name: "slow", onDone: onDone("slow") },
       h(timerScenario ? WaitForTimer : WaitForRelease),
     ),
-    h(
+    offlineSignals ? null : h(
       Scope,
       { name: "fast", onDone: onDone("fast") },
       h(Fast),
     ),
-    values.fast !== undefined && (timerScenario || values.slow !== undefined)
+    (offlineSignals || values.fast !== undefined) && (timerScenario || values.slow !== undefined)
       ? h(Result, { value: values })
       : null,
   );

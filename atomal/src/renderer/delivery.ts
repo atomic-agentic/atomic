@@ -34,6 +34,8 @@ export function createDeliverer(store: JournalStore): Deliver {
   const host = hostIdentity(store.host);
   const pending = pendingByHost.get(host) ?? new Map<string, PendingDelivery>();
   pendingByHost.set(host, pending);
+  // A root computes the next state update from this store's committed delivery.
+  let tail: Promise<void> | undefined;
 
   return (entry: JournalEntry, callback: () => void) => {
     if (store.deliveryFor(entry.seq)) return Promise.resolve();
@@ -47,8 +49,17 @@ export function createDeliverer(store: JournalStore): Deliver {
     const { promise, resolve, reject } = Promise.withResolvers<void>();
     const followers = new Set<JournalStore>();
     pending.set(id, { promise, followers });
+    const previous = tail;
+    tail = promise;
     async function record() {
       try {
+        if (previous) await previous;
+        const existing = store.deliveryFor(entry.seq);
+        if (existing) {
+          for (const follower of followers) follower.apply([existing]);
+          return;
+        }
+
         let sets: DeliveryPayload["sets"];
         try {
           sets = collectSets(callback);
@@ -66,6 +77,7 @@ export function createDeliverer(store: JournalStore): Deliver {
         }]);
         for (const follower of followers) follower.apply(recorded);
       } finally {
+        if (tail === promise) tail = undefined;
         pending.delete(id);
       }
     }
