@@ -4,7 +4,7 @@
 changed by hand, without running npm.
 
 console/tools/build.mjs writes crates/atomic/assets/console-manifest.json: the
-SHA-256 of every file under console/ (but node_modules, .astro and dist), of
+SHA-256 of every file under console/ (but node_modules, .astro, dist and coverage), of
 every file it built under crates/atomic/assets/console, and of the licence
 files of the npm packages the build ships, under
 crates/atomic/assets/console-licenses. Each set must be exactly what is
@@ -20,7 +20,7 @@ root = Path(__file__).resolve().parents[1]
 source_dir = root / 'console'
 asset_dir = root / 'crates/atomic/assets/console'
 license_dir = root / 'crates/atomic/assets/console-licenses'
-NOT_SOURCE = {'node_modules', '.astro', 'dist'}
+NOT_SOURCE = {'node_modules', '.astro', 'dist', 'coverage'}
 REBUILD = 'run npm run build in console/ (see console/README.md)'
 
 

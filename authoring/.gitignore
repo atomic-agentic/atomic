@@ -5,3 +5,4 @@ results/
 .typed-test-*/
 embedded/target/
 src/typescript-libs.json
+coverage/
