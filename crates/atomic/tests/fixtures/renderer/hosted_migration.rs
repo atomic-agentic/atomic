@@ -312,6 +312,7 @@ pub(super) fn run() {
                             meter,
                             guard: StateGuard::NoProjectState,
                             caches: None,
+                            sessions: None,
                         };
                         let spec = TurnSpec {
                             developer_instructions: Some(params["agent"]["instructions"].as_str().expect("frozen instructions").to_owned()),
