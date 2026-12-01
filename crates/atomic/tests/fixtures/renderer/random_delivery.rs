@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{DeliverySeed, LAYOUT_VERSION, RUN, command, gate, seed_delivery_command, success};
+use super::{DeliverySeed, LAYOUT_VERSION, RUN, command, gate, seed_delivery_command};
 use atomic_durable::{Database, DurableRuntime, Durare};
 use serde_json::{Value, json};
 use std::fs;
@@ -15,7 +15,18 @@ const SLOTS: [&str; 3] = ["push", "pull_request", "enqueue"];
 const SEED: u64 = 0x414b_111d_cd80_9a61;
 const KILLS: usize = 100;
 const WIDTH: usize = 4;
-const COMMAND_LIMIT: Duration = Duration::from_secs(15);
+// The seed subprocess runs a native renderer with a 120-second bootstrap budget.
+const SEED_LIMIT: Duration = Duration::from_secs(135);
+const GATE_LIMIT: Duration = Duration::from_secs(20);
+// The selected Apply can follow two provider calls, each bounded at 30 seconds.
+const SELECTED_APPLY_LIMIT: Duration = Duration::from_secs(75);
+// Recovery can inspect the cut slot, apply the successors, and observe the queue.
+// Each provider call has 30 seconds and the CLI also needs time for checkpoints.
+const RECOVERY_LIMIT: Duration = Duration::from_secs(135);
+const REPLAY_LIMIT: Duration = Duration::from_secs(20);
+const REAP_LIMIT: Duration = Duration::from_secs(5);
+const PROVIDER_DRAIN_LIMIT: Duration = Duration::from_secs(15);
+const COMPETING_CLI_LIMIT: Duration = Duration::from_secs(15);
 const CAMPAIGN_LIMIT: Duration = Duration::from_secs(240);
 
 struct Fixture(PathBuf);
@@ -39,11 +50,23 @@ fn start(mut command: Command) -> Child {
         .expect("start isolated delivery command")
 }
 
-async fn output(child: Child) -> Output {
-    tokio::time::timeout(COMMAND_LIMIT, child.wait_with_output())
+async fn output(child: Child, case: &str, stage: &str, limit: Duration) -> Output {
+    let pid = child.id();
+    let start = Instant::now();
+    tokio::time::timeout(limit, child.wait_with_output())
         .await
-        .expect("delivery command exceeded its deadline")
-        .expect("reap delivery command")
+        .unwrap_or_else(|_| {
+            panic!(
+                "{case} {stage}: CLI {pid:?} exceeded {limit:?} (elapsed {:?})",
+                start.elapsed()
+            )
+        })
+        .unwrap_or_else(|error| panic!("{case} {stage}: reap CLI {pid:?}: {error}"))
+}
+
+fn successful(output: Output, case: &str, stage: &str) -> Vec<u8> {
+    assert!(output.status.success(), "{case} {stage}: {output:?}");
+    output.stdout
 }
 
 fn atomic(root: &Path, args: &[&str]) -> Child {
@@ -56,11 +79,16 @@ fn atomic(root: &Path, args: &[&str]) -> Child {
     start(child)
 }
 
-async fn resume(root: &Path) -> Value {
-    serde_json::from_slice(&success(
-        output(atomic(root, &["delivery", "resume", RUN])).await,
-    ))
-    .expect("decode delivery resume result")
+async fn resume(root: &Path, case: &str, stage: &str, limit: Duration) -> Value {
+    let output = output(
+        atomic(root, &["delivery", "resume", RUN]),
+        case,
+        stage,
+        limit,
+    )
+    .await;
+    serde_json::from_slice(&successful(output, case, stage))
+        .unwrap_or_else(|error| panic!("{case} {stage}: decode delivery result: {error}"))
 }
 
 fn install_timing_adapter(dir: &Path, selected: &str) {
@@ -76,52 +104,75 @@ fn install_timing_adapter(dir: &Path, selected: &str) {
     fs::write(dir.join("interrupt-slot"), selected).expect("choose the provider slot to pause");
 }
 
-async fn provider_started(dir: &Path, child: &mut Child) {
-    tokio::time::timeout(COMMAND_LIMIT, async {
+async fn provider_started(dir: &Path, child: &mut Child, case: &str) {
+    let pid = child.id();
+    tokio::time::timeout(SELECTED_APPLY_LIMIT, async {
         while !dir.join("paused-provider.ready").is_file() {
+            let status = child.try_wait().unwrap_or_else(|error| {
+                panic!("{case} wait for selected Apply: inspect CLI {pid:?}: {error}")
+            });
             assert!(
-                child.try_wait().expect("inspect waiting CLI").is_none(),
-                "delivery CLI exited before reaching the provider"
+                status.is_none(),
+                "{case} wait for selected Apply: CLI {pid:?} exited {status:?}"
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
     .await
-    .expect("delivery CLI never reached the selected provider operation");
+    .unwrap_or_else(|_| {
+        panic!("{case} wait for selected Apply: CLI {pid:?} exceeded {SELECTED_APPLY_LIMIT:?}")
+    });
 }
 
-async fn kill_during_delivery(root: &Path, dir: &Path, delay: Duration) {
+async fn kill_during_delivery(root: &Path, dir: &Path, case: &str, delay: Duration) {
     let mut victim = atomic(root, &["delivery", "resume", RUN]);
-    provider_started(dir, &mut victim).await;
+    provider_started(dir, &mut victim, case).await;
     tokio::time::sleep(delay).await;
+    let pid = victim.id();
+    let status = victim
+        .try_wait()
+        .unwrap_or_else(|error| panic!("{case} before SIGKILL: inspect CLI {pid:?}: {error}"));
     assert!(
-        victim
-            .try_wait()
-            .expect("inspect CLI before SIGKILL")
-            .is_none(),
-        "refuse to count an exited process as killed"
+        status.is_none(),
+        "{case} before SIGKILL: CLI {pid:?} exited {status:?}"
     );
-    victim.start_kill().expect("SIGKILL the live delivery CLI");
-    let ended = output(victim).await;
-    assert_eq!(ended.status.signal(), Some(libc::SIGKILL), "{ended:?}");
+    victim
+        .start_kill()
+        .unwrap_or_else(|error| panic!("{case} SIGKILL CLI {pid:?}: {error}"));
+    // Confirm the owned process died independently of any stdout/stderr pipe
+    // that a child process may still hold while it finishes its own teardown.
+    let ended = tokio::time::timeout(REAP_LIMIT, victim.wait())
+        .await
+        .unwrap_or_else(|_| panic!("{case} reap SIGKILL: CLI {pid:?} exceeded {REAP_LIMIT:?}"))
+        .unwrap_or_else(|error| panic!("{case} reap SIGKILL: CLI {pid:?}: {error}"));
+    assert_eq!(
+        ended.signal(),
+        Some(libc::SIGKILL),
+        "{case} CLI {pid:?}: {ended:?}"
+    );
+    drop(victim);
 
     // Wait for the selected adapter to relinquish the lock it held across the
     // fake mutation. Recovery therefore sees stable provider state even when
     // the parent and provider were killed during the same scheduling interval.
     let lock = fs::File::open(dir.join("paused-provider.lock")).expect("open the provider lock");
-    tokio::time::timeout(COMMAND_LIMIT, async {
+    tokio::time::timeout(PROVIDER_DRAIN_LIMIT, async {
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
                 Err(fs::TryLockError::WouldBlock) => {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                Err(fs::TryLockError::Error(error)) => panic!("lock provider: {error}"),
+                Err(fs::TryLockError::Error(error)) => {
+                    panic!("{case} drain interrupted provider: {error}")
+                }
             }
         }
     })
     .await
-    .expect("interrupted provider did not stop");
+    .unwrap_or_else(|_| {
+        panic!("{case} drain interrupted provider: lock held past {PROVIDER_DRAIN_LIMIT:?}")
+    });
     fs::remove_file(dir.join("interrupt-slot")).expect("disable the wrapper pause for recovery");
 }
 
@@ -173,11 +224,16 @@ struct ApprovedFixture {
     root: Fixture,
 }
 
-async fn approved_fixture() -> ApprovedFixture {
+async fn approved_fixture(case: &str) -> ApprovedFixture {
     let (root, seed) = seed_delivery_command(DeliverySeed::Renderer);
     let fixture = Fixture(root);
     let root = &fixture.0;
-    success(output(start(seed)).await);
+    let stage = "seed native renderer proposal";
+    successful(
+        output(start(seed), case, stage, SEED_LIMIT).await,
+        case,
+        stage,
+    );
     let id = fs::read_to_string(root.join("state-id")).expect("read the seeded project ID");
     let private = root.join("state/private").join(&id);
     let dir = private.join("delivery");
@@ -189,7 +245,7 @@ async fn approved_fixture() -> ApprovedFixture {
     )
     .await
     .expect("open the seeded Durare project");
-    let waiting = resume(root).await;
+    let waiting = resume(root, case, "open delivery gate", GATE_LIMIT).await;
     let gate = waiting["gate"]
         .as_str()
         .expect("delivery is waiting for the human gate");
@@ -201,12 +257,20 @@ async fn approved_fixture() -> ApprovedFixture {
         !dir.join("remote-state.json").exists(),
         "effect ran without approval"
     );
-    success(
-        output(atomic(
-            root,
-            &["gates", "approve", gate, "--command-id", "approve-delivery"],
-        ))
+    let stage = "approve delivery gate";
+    successful(
+        output(
+            atomic(
+                root,
+                &["gates", "approve", gate, "--command-id", "approve-delivery"],
+            ),
+            case,
+            stage,
+            GATE_LIMIT,
+        )
         .await,
+        case,
+        stage,
     );
     ApprovedFixture {
         runtime,
@@ -216,8 +280,8 @@ async fn approved_fixture() -> ApprovedFixture {
     }
 }
 
-async fn trial(selected: usize, delay: Duration) -> bool {
-    let fixture = approved_fixture().await;
+async fn trial(case: &str, selected: usize, delay: Duration) -> bool {
+    let fixture = approved_fixture(case).await;
     let root = &fixture.root.0;
     let dir = &fixture.dir;
     let runtime = &fixture.runtime;
@@ -225,14 +289,14 @@ async fn trial(selected: usize, delay: Duration) -> bool {
     let gate = &approved.id;
     install_timing_adapter(dir, SLOTS[selected]);
 
-    kill_during_delivery(root, dir, delay).await;
+    kill_during_delivery(root, dir, case, delay).await;
     let before_resume = wire_applies(dir);
     assert_eq!(
         before_resume.len(),
         selected + 1,
         "the kill occurred at the selected provider operation"
     );
-    let recovered = resume(root).await;
+    let recovered = resume(root, case, "resume after SIGKILL", RECOVERY_LIMIT).await;
     let parked = recovered["status"] == "outcome_unknown";
     let applied = if parked {
         assert!(
@@ -316,7 +380,7 @@ async fn trial(selected: usize, delay: Duration) -> bool {
     }
 
     assert_eq!(
-        resume(root).await,
+        resume(root, case, "replay recovered result or park", REPLAY_LIMIT).await,
         recovered,
         "a second resume must reproduce the terminal result or park"
     );
@@ -343,7 +407,8 @@ fn signal_cli(pid: u32, signal: libc::c_int) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delivery_resume_is_refused_while_the_live_holder_waits_at_the_provider() {
-    let fixture = approved_fixture().await;
+    let case = "paused live delivery holder";
+    let fixture = approved_fixture(case).await;
     let root = &fixture.root.0;
     let dir = &fixture.dir;
     install_timing_adapter(dir, "push");
@@ -351,7 +416,7 @@ async fn delivery_resume_is_refused_while_the_live_holder_waits_at_the_provider(
 
     // kill_on_drop also cleans up a stopped child if an assertion fails.
     let mut holder = atomic(root, &["delivery", "resume", RUN]);
-    provider_started(dir, &mut holder).await;
+    provider_started(dir, &mut holder, case).await;
     let pid = holder.id().expect("live delivery CLI");
     signal_cli(pid, libc::SIGSTOP);
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -394,7 +459,13 @@ async fn delivery_resume_is_refused_while_the_live_holder_waits_at_the_provider(
         "the paused provider has yet to mutate"
     );
 
-    let refused = output(atomic(root, &["delivery", "resume", RUN])).await;
+    let refused = output(
+        atomic(root, &["delivery", "resume", RUN]),
+        case,
+        "reject competing resume",
+        COMPETING_CLI_LIMIT,
+    )
+    .await;
     assert!(
         !refused.status.success(),
         "the competing CLI must not resume the delivery"
@@ -418,8 +489,13 @@ async fn delivery_resume_is_refused_while_the_live_holder_waits_at_the_provider(
     signal_cli(pid, libc::SIGCONT);
     fs::write(dir.join("release-paused-provider"), "")
         .expect("allow the original request to apply");
-    let finished: Value =
-        serde_json::from_slice(&success(output(holder).await)).expect("decode original CLI result");
+    let stage = "finish original holder after release";
+    let finished: Value = serde_json::from_slice(&successful(
+        output(holder, case, stage, RECOVERY_LIMIT).await,
+        case,
+        stage,
+    ))
+    .expect("decode original CLI result");
     let effects = finished["effects"]
         .as_array()
         .expect("original CLI completes delivery");
@@ -455,7 +531,10 @@ async fn delivery_resume_is_refused_while_the_live_holder_waits_at_the_provider(
     )
     .expect("decode original push receipt");
     assert_eq!(effects[0], json!({"slot":"push", "receipt":receipt}));
-    assert_eq!(resume(root).await, finished);
+    assert_eq!(
+        resume(root, case, "replay original holder result", REPLAY_LIMIT).await,
+        finished
+    );
     assert_eq!(wire_applies(dir), after);
 }
 
@@ -489,11 +568,14 @@ async fn a_hundred_seeded_delivery_cli_kills_never_repeat_a_renderer_proposal_ef
                     break;
                 };
                 pending.spawn(async move {
-                    eprintln!(
+                    let case = format!(
                         "delivery kill seed={SEED:#x} case={case} slot={} delay={delay:?}",
                         SLOTS[slot]
                     );
-                    (slot, trial(slot, delay).await)
+                    eprintln!("{case}");
+                    let parked = trial(&case, slot, delay).await;
+                    eprintln!("{case} verified SIGKILL and replay, parked={parked}");
+                    (slot, parked)
                 });
             }
             let Some(result) = pending.join_next().await else {
