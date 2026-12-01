@@ -423,12 +423,24 @@ impl Session {
     /// question whether to trust the folder with its first choice, as a
     /// person would.
     fn pump(&mut self) {
+        self.drain();
+        if !self.trusted && self.text().contains("Trust this folder?") {
+            std::thread::sleep(Duration::from_millis(300));
+            self.controller.write_all(b"\r").unwrap();
+            self.trusted = true;
+        }
+        self.collect_exit();
+    }
+
+    fn drain(&mut self) {
         let mut buf = [0u8; 65536];
         loop {
             match self.controller.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    answer_queries(&buf[..n], &mut self.controller);
+                    if self.status.is_none() {
+                        answer_queries(&buf[..n], &mut self.controller);
+                    }
                     self.screen.extend_from_slice(&buf[..n]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -437,13 +449,15 @@ impl Session {
                 Err(e) => panic!("read the pseudo-terminal: {e}"),
             }
         }
-        if !self.trusted && self.text().contains("Trust this folder?") {
-            std::thread::sleep(Duration::from_millis(300));
-            self.controller.write_all(b"\r").unwrap();
-            self.trusted = true;
-        }
+    }
+
+    fn collect_exit(&mut self) {
         if self.status.is_none() {
             self.status = self.process.try_wait().unwrap();
+            if self.status.is_some() {
+                // The child may have written after drain observed WouldBlock.
+                self.drain();
+            }
         }
     }
 
@@ -517,6 +531,28 @@ impl Drop for Session {
             let _ = self.process.wait();
         }
     }
+}
+
+#[test]
+fn pty_collects_output_written_between_drain_and_exit_check() {
+    let mut command = Command::new("sh");
+    command.args(["-c", "read -r line && printf finished"]);
+    let mut session = Session::start(command);
+
+    assert!(!session.wait_until(Duration::ZERO, |_| false));
+    assert!(session.status.is_none());
+    assert!(session.screen.is_empty());
+    session.controller.write_all(b"\n").unwrap();
+    // Child::wait caches its exit status for the harness's later try_wait.
+    assert!(session.process.wait().unwrap().success());
+    session.collect_exit();
+
+    assert!(session.status.is_some_and(|status| status.success()));
+    let text = session.text();
+    assert!(
+        text.contains("finished"),
+        "missing final PTY output: {text:?}"
+    );
 }
 
 /// The client opens on the app-server it starts in this process, under a

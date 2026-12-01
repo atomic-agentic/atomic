@@ -501,22 +501,14 @@ fn an_attended_atoms_file_change_is_refused_and_never_written() {
             ("patch-outside", Some(outside.clone())),
             ("patch-codex-config", Some(PathBuf::from("CODEX_CONFIG"))),
         ] {
-            // The paths are known once the project is: a model that waits
-            // for its command.
-            let command: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let first_reply = Arc::new(std::sync::OnceLock::<Reply>::new());
             let model = FakeModel::respond({
-                let command = Arc::clone(&command);
+                let first_reply = Arc::clone(&first_reply);
                 move |request| {
                     if request.to_string().contains("function_call_output") {
                         Reply::Text("Done.".into())
                     } else {
-                        Reply::Tool {
-                            name: "exec_command".into(),
-                            arguments: json!({
-                                "cmd": command.lock().unwrap().clone().unwrap(),
-                                "yield_time_ms": 20000,
-                            }),
-                        }
+                        first_reply.get().expect("scripted first reply").clone()
                     }
                 }
             })
@@ -528,13 +520,32 @@ fn an_attended_atoms_file_change_is_refused_and_never_written() {
                 Some(p) if p == Path::new("CODEX_CONFIG") => state.join("codex/config.toml"),
                 Some(p) => p.clone(),
             };
-            *command.lock().unwrap() = Some(patch_adding(&target.display().to_string()));
+            // The turn must stay open until the client has subscribed to approvals.
+            let followed = dir.join("client-followed");
+            first_reply
+                .set(Reply::Gated {
+                    file: followed.clone(),
+                    reply: Box::new(Reply::Tool {
+                        name: "exec_command".into(),
+                        arguments: json!({
+                            "cmd": patch_adding(&target.display().to_string()),
+                            "yield_time_ms": 20000,
+                        }),
+                    }),
+                })
+                .expect("set scripted first reply");
             let name = format!("check · {tag}");
             let turn = attended(runtime, &dir, &name);
             let link = state.join(atomic_core::codex::APP_SERVER_LINK);
-            stock::wait_for(&link).await;
-            let mut client = stock::StockClient::attach(&link).await;
-            client.follow(&name).await;
+            let mut client = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                stock::wait_for(&link).await;
+                let client = stock::StockClient::attach(&link).await;
+                client.follow(&name).await;
+                std::fs::write(&followed, "").expect("release the scripted reply");
+                client
+            })
+            .await
+            .expect("the stock client did not follow the held turn in time");
             assert_eq!(turn.await.unwrap(), Ok("Done.".to_owned()), "{tag}");
             let outcome = call_outcome(&model);
             assert!(
