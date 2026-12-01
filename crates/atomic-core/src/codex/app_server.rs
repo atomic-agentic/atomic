@@ -40,7 +40,11 @@ use codex_app_server::{
     AppServerExit, AppServerHost, AppServerHostHandle, AppServerRuntimeOptions, AppServerTransport,
     PluginStartupTasks, RemoteControlStartupMode, ThreadApproval,
 };
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+use codex_app_server::{HostForkedThread, HostRecordedFork};
 use codex_app_server_protocol::ThreadStartParams;
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+use codex_core_api::StartThreadOptions;
 use codex_core_api::{CodexThread, Op};
 use codex_extension_api::{ExtensionEventSink, ExtensionRegistry, ExtensionRegistryBuilder};
 use codex_protocol::ThreadId;
@@ -133,15 +137,23 @@ pub(super) struct Hosted {
 
 /// Which server a turn uses: its Codex home, and the sign-in's own home
 /// when it has one, since one server has one authentication.
-type ServerKey = (PathBuf, Option<PathBuf>);
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Hosting {
+    Memory,
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    Retained,
+}
 
-fn server_key(codex_home: &Path, endpoint: &ModelEndpoint) -> ServerKey {
+type ServerKey = (PathBuf, Option<PathBuf>, Hosting);
+
+fn server_key(codex_home: &Path, endpoint: &ModelEndpoint, hosting: Hosting) -> ServerKey {
     (
         codex_home.to_owned(),
         endpoint
             .sign_in
             .as_ref()
             .map(|s| s.auth_home().to_path_buf()),
+        hosting,
     )
 }
 
@@ -1065,6 +1077,8 @@ pub(super) struct AtomHost {
     /// How a thread another client starts, without atomic's key, is
     /// configured.
     sessions: Sessions,
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    recorded_fork: Option<Mutex<Option<HostRecordedFork>>>,
     /// The threads a test lets be forked, which atomic otherwise refuses
     /// (see `thread_reload_refused`).
     #[cfg(test)]
@@ -1151,6 +1165,13 @@ impl AppServerHost for AtomHost {
         let _ = thread_id;
         // `scripts/controls/thread-reload-refused.row` switches this off.
         Some(RELOAD_REFUSED.to_owned())
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    fn on_recorded_fork_ready(&self, fork: HostRecordedFork) {
+        if let Some(handle) = &self.recorded_fork {
+            *handle.lock().expect("recorded fork handle") = Some(fork);
+        }
     }
 
     fn on_thread_started(&self, thread_id: ThreadId, thread: &Arc<CodexThread>) {
@@ -1305,7 +1326,7 @@ pub(super) struct ServerPlan<'a> {
 
 impl Hosted {
     pub(super) fn running_for(codex_home: &Path, endpoint: &ModelEndpoint) -> Option<Arc<Self>> {
-        Self::running_for_key(&server_key(codex_home, endpoint))
+        Self::running_for_key(&server_key(codex_home, endpoint, Hosting::Memory))
     }
 
     fn running_for_key(key: &ServerKey) -> Option<Arc<Self>> {
@@ -1344,7 +1365,14 @@ impl Hosted {
 
     /// The running server for `plan`, started if there is none.
     pub(super) async fn for_plan(plan: ServerPlan<'_>) -> anyhow::Result<Arc<Self>> {
-        let key = server_key(plan.codex_home, plan.endpoint);
+        Self::for_hosting(plan, Hosting::Memory).await
+    }
+
+    pub(super) async fn for_hosting(
+        plan: ServerPlan<'_>,
+        hosting: Hosting,
+    ) -> anyhow::Result<Arc<Self>> {
+        let key = server_key(plan.codex_home, plan.endpoint, hosting);
         let starting = Arc::clone(
             STARTING
                 .lock()
@@ -1356,16 +1384,20 @@ impl Hosted {
         let _starting = starting.lock().await;
         let running = Self::running_for_key(&key);
         if let Some(running) = running {
-            publish(plan.socket_dir, &running);
+            if hosting == Hosting::Memory {
+                publish(plan.socket_dir, &running);
+            }
             return Ok(running);
         }
-        let started = Self::start_on_own_runtime(&plan).await?;
+        let started = Self::start_on_own_runtime(&plan, hosting).await?;
         SERVERS
             .lock()
             .expect("hosted servers")
             .get_or_insert_with(HashMap::new)
             .insert(key, Arc::clone(&started));
-        publish(plan.socket_dir, &started);
+        if hosting == Hosting::Memory {
+            publish(plan.socket_dir, &started);
+        }
         Ok(started)
     }
 
@@ -1373,14 +1405,17 @@ impl Hosted {
     /// starts as it starts (its authentication, its environments, atomic's
     /// MCP server, the app-server itself) runs there, and stops with it. It
     /// stops, too, when the runtime this is called on ends.
-    async fn start_on_own_runtime(plan: &ServerPlan<'_>) -> anyhow::Result<Arc<Self>> {
+    async fn start_on_own_runtime(
+        plan: &ServerPlan<'_>,
+        hosting: Hosting,
+    ) -> anyhow::Result<Arc<Self>> {
         let n = STARTED.fetch_add(1, Ordering::Relaxed);
         let runtime = ServerRuntime::start(n).await?;
         let owned = OwnedPlan::of(plan);
         let on = Arc::clone(&runtime);
         let started = runtime
             .handle
-            .spawn(async move { Self::start(&owned.plan(), n, on).await })
+            .spawn(async move { Self::start(&owned.plan(), hosting, n, on).await })
             .await;
         let started = match started {
             Ok(Ok(started)) => Arc::new(started),
@@ -1434,6 +1469,7 @@ impl Hosted {
 
     async fn start(
         plan: &ServerPlan<'_>,
+        hosting: Hosting,
         n: u64,
         runtime: Arc<ServerRuntime>,
     ) -> anyhow::Result<Self> {
@@ -1481,6 +1517,10 @@ impl Hosted {
         // echoes back stays off the disk, as it did before atoms ran here.
         // `scripts/controls/hosted-thread-store.row` switches this off.
         config.experimental_thread_store = in_memory_store(n);
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        if hosting == Hosting::Retained {
+            config.experimental_thread_store = ThreadStoreConfig::Local;
+        }
         // A test may keep a server's threads in Codex's local store instead,
         // on disk in the server's home, to fork them after the server is gone.
         #[cfg(test)]
@@ -1503,7 +1543,11 @@ impl Hosted {
         // Its MCP server, on this runtime, which the server runs on too: the
         // two stop together.
         let atomic_mcp = AtomicMcp::start().await.map_err(|e| format!("{e:#}"));
-        let sessions = sessions(plan);
+        let sessions = match hosting {
+            Hosting::Memory => sessions(plan),
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            Hosting::Retained => Sessions::Refused("private retained renderer server".into()),
+        };
         let host = Arc::new(AtomHost {
             config,
             auth,
@@ -1515,6 +1559,8 @@ impl Hosted {
             atoms: Mutex::new(std::collections::HashSet::new()),
             placed: Mutex::new(HashMap::new()),
             sessions,
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            recorded_fork: (hosting == Hosting::Retained).then(|| Mutex::new(None)),
             #[cfg(test)]
             forkable: Mutex::new(std::collections::HashSet::new()),
         });
@@ -1674,7 +1720,35 @@ impl Hosted {
             .as_str()
             .context("thread/start answered with no thread id")?
             .to_owned();
-        let thread_id = ThreadId::from_string(&id).context("thread/start answered a bad id")?;
+        let mut thread = self.bind_thread(id, client, answers, tools, attended, roots)?;
+        if let Some(name) = name {
+            let named = thread
+                .request(
+                    "thread/name/set",
+                    json!({ "threadId": thread.id, "name": name }),
+                )
+                .await
+                .context("name the Codex thread");
+            if let Err(e) = named {
+                let _ = thread.stop(STOP_PATIENCE).await;
+                return Err(e);
+            }
+        }
+        Ok(thread)
+    }
+
+    /// Adopt a loaded thread the server has handed privately to this host.
+    fn bind_thread(
+        self: &Arc<Self>,
+        id: String,
+        client: Client,
+        answers: Answers,
+        tools: Option<Binding>,
+        attended: bool,
+        roots: &[PathBuf],
+    ) -> anyhow::Result<HostedThread> {
+        let thread_id =
+            ThreadId::from_string(&id).context("the app-server returned a bad thread id")?;
         let codex_thread = self
             .host
             .started
@@ -1704,7 +1778,7 @@ impl Hosted {
         );
         // From here on, however this ends, the thread is stopped and its
         // hooks are removed.
-        let mut thread = HostedThread {
+        Ok(HostedThread {
             hosted: Arc::clone(self),
             client: tokio::sync::Mutex::new(client),
             answers,
@@ -1717,20 +1791,80 @@ impl Hosted {
             stopped: false,
             attended,
             _tools: tools,
-        };
-        if let Some(name) = name {
-            let named = thread
-                .request(
-                    "thread/name/set",
-                    json!({ "threadId": thread.id, "name": name }),
-                )
-                .await
-                .context("name the Codex thread");
-            if let Err(e) = named {
-                let _ = thread.stop(STOP_PATIENCE).await;
-                return Err(e);
-            }
+            #[cfg(all(unix, feature = "cold-retry-spike"))]
+            _fork: None,
+        })
+    }
+
+    /// Fork through one retained completed input using the server's in-process
+    /// handle. Socket clients never receive a reload exception.
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    pub(super) async fn fork_recorded(
+        self: &Arc<Self>,
+        anchor: &crate::testing::RecordedForkAnchor,
+        config: Config,
+        tools: Option<Binding>,
+        roots: &[PathBuf],
+    ) -> anyhow::Result<HostedThread> {
+        let observation = self
+            .observe_turn(&anchor.thread_id, &anchor.input_id)
+            .await?
+            .context("the retained checkpoint has no matching hosted input")?;
+        if observation.turn_id != anchor.turn_id
+            || observation.status != HostedTurnStatus::Completed
+        {
+            bail!("the retained checkpoint does not name the exact completed hosted turn");
         }
+        let source =
+            ThreadId::from_string(&anchor.thread_id).context("invalid checkpoint thread ID")?;
+        let ready = self
+            .host
+            .recorded_fork
+            .as_ref()
+            .context("host does not retain threads")?;
+        let fork = tokio::time::timeout(RESYNC_PATIENCE, async {
+            loop {
+                let ready = ready.lock().expect("recorded fork handle").clone();
+                if let Some(fork) = ready {
+                    return fork;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the private recorded-fork handle did not become ready")?;
+        let expected = config.clone();
+        let fork = tokio::time::timeout(
+            REQUEST_PATIENCE,
+            fork.fork_through_completed_turn(
+                source,
+                anchor.turn_id.clone(),
+                StartThreadOptions::new(config),
+            ),
+        )
+        .await
+        .context("the private hosted fork did not finish")??;
+        let id = fork.thread.thread_id;
+        anyhow::ensure!(id != source, "the retained fork reused its source thread");
+        let loaded = fork.thread.thread.config().await;
+        anyhow::ensure!(
+            loaded.cwd == expected.cwd
+                && loaded.model == expected.model
+                && loaded.model_provider_id == expected.model_provider_id
+                && loaded.developer_instructions == expected.developer_instructions
+                && loaded.permissions.approval_policy.value()
+                    == expected.permissions.approval_policy.value()
+                && loaded.permissions.file_system_sandbox_policy()
+                    == expected.permissions.file_system_sandbox_policy()
+                && loaded.permissions.network_sandbox_policy()
+                    == expected.permissions.network_sandbox_policy()
+                && loaded.permissions.allow_login_shell == expected.permissions.allow_login_shell,
+            "the retained fork did not preserve the host's runtime policy"
+        );
+        let answers = Answers::Refuse;
+        let client = Client::connect(&self.socket, answers).await?;
+        let mut thread = self.bind_thread(id.to_string(), client, answers, tools, false, roots)?;
+        thread._fork = Some(fork);
         Ok(thread)
     }
 }
@@ -2173,9 +2307,29 @@ pub(super) struct HostedThread {
     /// The thread's binding to the `atomic` MCP server, forgotten after
     /// the thread is stopped (fields drop after [`Drop::drop`]).
     _tools: Option<Binding>,
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    _fork: Option<HostForkedThread>,
 }
 
 impl HostedThread {
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    pub(super) async fn flush_recorded_turn(&self) -> anyhow::Result<()> {
+        self.thread
+            .flush_rollout()
+            .await
+            .context("flush retained Codex checkpoint")
+    }
+
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    pub(super) async fn inherited_usage(&self) -> (i64, i64, i64) {
+        if self._fork.is_some()
+            && let Some(info) = self.thread.token_usage_info().await
+        {
+            let usage = info.total_token_usage;
+            return (usage.input_tokens, usage.output_tokens, usage.total_tokens);
+        }
+        (0, 0, 0)
+    }
     /// Whether its approvals are left to a person on a client of the server.
     pub(super) fn attended(&self) -> bool {
         self.attended

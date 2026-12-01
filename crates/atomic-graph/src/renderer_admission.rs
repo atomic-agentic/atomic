@@ -39,7 +39,7 @@ enum DispatchMarker {
         acquisition: String,
         observation: ObservedTurn,
     },
-    #[cfg(feature = "cold-retry-spike")]
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
     Interrupted {
         acquisition: String,
         observation: ObservedTurn,
@@ -92,7 +92,7 @@ pub enum DispatchState {
     /// The hosted transcript confirmed the input was received by this turn.
     Observed(ObservedTurn),
     /// The previous sender was verified reaped and the exact attempt was retired.
-    #[cfg(feature = "cold-retry-spike")]
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
     Interrupted(ObservedTurn),
     /// The record lacks trustworthy handoff evidence, including older marker formats.
     Unknown,
@@ -239,7 +239,7 @@ impl TurnAuthority {
                         {
                             DispatchState::Observed(observation)
                         }
-                        #[cfg(feature = "cold-retry-spike")]
+                        #[cfg(all(unix, feature = "cold-retry-spike"))]
                         Ok(DispatchMarker::Interrupted { observation, .. })
                             if observation.is_complete() =>
                         {
@@ -333,7 +333,7 @@ impl TurnAuthority {
     /// The supervisor must associate `proof` with the process and private hosted transcript of
     /// `previous`. The seal survives a loss before the caller commits the returned journal entry.
     /// Neither a new lease nor an absent transcript authorizes this transition.
-    #[cfg(feature = "cold-retry-spike")]
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
     pub async fn retire_interrupted(
         &self,
         runtime: &impl DurableRuntime,
@@ -354,7 +354,7 @@ impl TurnAuthority {
         .await
     }
 
-    #[cfg(feature = "cold-retry-spike")]
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
     async fn seal_interruption(
         &self,
         runtime: &impl DurableRuntime,
@@ -426,7 +426,7 @@ impl TurnAuthority {
 
     /// Recover the canonical journal entry after a host loss between sealing the old dispatch
     /// and appending its interruption to Durare. Appending still requires the current lease.
-    #[cfg(feature = "cold-retry-spike")]
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
     pub async fn interrupted_entry(&self, runtime: &impl DurableRuntime) -> Result<Option<Value>> {
         let authority = self.clone();
         runtime
@@ -468,7 +468,7 @@ impl TurnAuthority {
             .await
     }
 
-    #[cfg(feature = "cold-retry-spike")]
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
     async fn interruption_pending(&self, tx: &mut Tx<'_, '_>) -> Result<bool> {
         if !matches!(self.current_state(tx).await?, Some(TurnState::Ready))
             || self
@@ -483,7 +483,7 @@ impl TurnAuthority {
         Ok(true)
     }
 
-    #[cfg(feature = "cold-retry-spike")]
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
     fn interruption_entry_for(
         &self,
         key: &Value,
@@ -501,7 +501,7 @@ impl TurnAuthority {
         }}))
     }
 
-    #[cfg(feature = "cold-retry-spike")]
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
     async fn validate_interrupted_retry(&self, tx: &mut Tx<'_, '_>) -> Result<()> {
         let entries = self.projection.entries();
         let Some((_, scope)) = self.params["key"]
@@ -644,7 +644,7 @@ impl TurnAuthority {
                     Some(TurnState::Cancelled) => return Ok(Some(TurnDecline::Cancelled)),
                     Some(TurnState::Ready) => (),
                 }
-                #[cfg(feature = "cold-retry-spike")]
+                #[cfg(all(unix, feature = "cold-retry-spike"))]
                 authority.validate_interrupted_retry(&mut tx).await?;
                 let row = tx.query_opt(
                     "SELECT value FROM atomic_graph_requests WHERE request_id=? AND kind=?",
@@ -739,7 +739,7 @@ impl TurnAuthority {
             None
         };
         check_frozen_request(entries, &self.params)?;
-        #[cfg(feature = "cold-retry-spike")]
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
         self.validate_interrupted_retry(tx).await?;
         let marker = serde_json::to_string(&DispatchMarker::Reserved {
             acquisition: self.lease.acquisition.clone(),
@@ -767,7 +767,7 @@ impl TurnAuthority {
     }
 }
 
-#[cfg(feature = "cold-retry-spike")]
+#[cfg(all(unix, feature = "cold-retry-spike"))]
 async fn read_dispatch_marker(tx: &mut Tx<'_, '_>, request: &str) -> Result<Option<String>> {
     tx.query_opt(
         "SELECT value FROM atomic_graph_requests WHERE request_id=? AND kind=?",
@@ -778,7 +778,7 @@ async fn read_dispatch_marker(tx: &mut Tx<'_, '_>, request: &str) -> Result<Opti
     .transpose()
 }
 
-#[cfg(feature = "cold-retry-spike")]
+#[cfg(all(unix, feature = "cold-retry-spike"))]
 fn frozen_input<'a>(entries: &'a [Value], turn_key: &Value) -> Option<&'a Value> {
     let mut key = turn_key.clone();
     key.as_array_mut()?.last_mut()?["name"] = json!("$input");
@@ -936,6 +936,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "cold-retry-spike"))]
+#[cfg(all(test, unix, feature = "cold-retry-spike"))]
 #[path = "renderer_admission/cold_tests.rs"]
 mod cold_tests;

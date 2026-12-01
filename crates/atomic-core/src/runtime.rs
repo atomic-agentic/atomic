@@ -1346,6 +1346,27 @@ where
     F: FnMut(String, &codex::ThreadReport) -> Fut,
     Fut: Future<Output = Option<(TurnSpec, Metering)>>,
 {
+    run_conversation_at(
+        runtime,
+        backend,
+        spec,
+        codex::ConversationStart::Fresh,
+        next,
+    )
+    .await
+}
+
+pub(crate) async fn run_conversation_at<F, Fut>(
+    runtime: &CodexRuntime,
+    backend: &atomic_exec::Backend,
+    spec: &TurnSpec,
+    start: codex::ConversationStart,
+    next: F,
+) -> Result<(String, codex::ThreadReport), AtomError>
+where
+    F: FnMut(String, &codex::ThreadReport) -> Fut,
+    Fut: Future<Output = Option<(TurnSpec, Metering)>>,
+{
     let place = Place::unrecorded("turn");
     let opening = Open {
         label: "turn".into(),
@@ -1369,6 +1390,7 @@ where
             &runtime.guard,
             runtime.sessions.as_ref(),
             &spec,
+            start,
             next,
         )
         .await

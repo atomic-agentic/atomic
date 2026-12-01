@@ -718,6 +718,105 @@ where
     .await
 }
 
+/// Exact durable identity of the completed turn that precedes a retry.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedForkAnchor {
+    /// The thread recorded in the committed checkpoint.
+    pub thread_id: String,
+    /// The completed turn recorded in that thread.
+    pub turn_id: String,
+    /// The original host's client input identity for the completed turn.
+    pub input_id: String,
+}
+
+/// Run a test conversation with Codex's own local thread store. An anchor
+/// forks the exact completed boundary with the host's runtime configuration.
+/// The fixture supplies the frozen policy, isolated checkout, and guarded
+/// meter. Its canonical Codex home must be inside its denied private state.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+pub async fn run_retained_renderer_conversation<F, Fut>(
+    runtime: &CodexRuntime,
+    backend: &atomic_exec::Backend,
+    first: &TurnSpec,
+    after: Option<&RecordedForkAnchor>,
+    mut next: F,
+) -> Result<(String, ThreadReport), AtomError>
+where
+    F: FnMut(String, ThreadReport) -> Fut,
+    Fut: Future<Output = Option<(TurnSpec, Metering)>>,
+{
+    let start = crate::codex::ConversationStart::Retained(after.cloned());
+    crate::runtime::run_conversation_at(runtime, backend, first, start, move |answer, report| {
+        next(answer, report.clone())
+    })
+    .await
+}
+
+/// Inspect an exact input in a private retained store after reopening it
+/// without following or cold-resuming its hosted thread.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+pub async fn observe_retained_renderer_turn(
+    runtime: &CodexRuntime,
+    thread_id: &str,
+    input_id: &str,
+) -> anyhow::Result<Option<crate::codex::HostedTurnObservation>> {
+    crate::codex::observe_retained_renderer_turn(runtime, thread_id, input_id).await
+}
+
+/// Exact interrupted input observed after its owned fixture process died.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+#[derive(Debug)]
+pub struct VerifiedInterruptedTurn(crate::codex::HostedTurnObservation);
+
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+impl VerifiedInterruptedTurn {
+    /// The source thread.
+    pub fn thread_id(&self) -> &str {
+        &self.0.thread_id
+    }
+
+    /// The exact user input previously handed off.
+    pub fn input_id(&self) -> &str {
+        &self.0.input_id
+    }
+
+    /// The interrupted turn that contained that input.
+    pub fn turn_id(&self) -> &str {
+        &self.0.turn_id
+    }
+}
+
+/// Verify an interrupted turn after the fixture's owning supervisor reaped
+/// the original host and fenced its sandbox work. The caller owns correlation
+/// of the child with the previous claim and this same private Codex home.
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+pub async fn verify_reaped_renderer_interrupt(
+    runtime: &CodexRuntime,
+    holder: &mut std::process::Child,
+    thread_id: &str,
+    input_id: &str,
+) -> anyhow::Result<VerifiedInterruptedTurn> {
+    use anyhow::Context as _;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let status = holder
+        .try_wait()?
+        .context("the fixture holder has not exited")?;
+    anyhow::ensure!(
+        status.signal() == Some(libc::SIGKILL),
+        "the fixture holder was not reaped after SIGKILL"
+    );
+    let observed = observe_retained_renderer_turn(runtime, thread_id, input_id)
+        .await?
+        .context("the retained store has no exact dispatched input")?;
+    anyhow::ensure!(
+        observed.status == crate::codex::HostedTurnStatus::Interrupted,
+        "the retained input has no exact interrupted turn"
+    );
+    Ok(VerifiedInterruptedTurn(observed))
+}
+
 /// `backend` with nothing denied to its workspaces' commands, and in every
 /// other way the same backend, for tests whose
 /// Codex turns run without Codex's Linux sandbox helper

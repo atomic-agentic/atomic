@@ -6096,6 +6096,77 @@ pub async fn observe_hosted_turn(
     hosted.observe_turn(thread_id, input_id).await
 }
 
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+fn retained_renderer_home(
+    guard: &StateGuard,
+    codex_home: &Path,
+    endpoint: &ModelEndpoint,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let StateGuard::Deny(private) = guard else {
+        bail!("the retained renderer store needs a project state denial");
+    };
+    let denied = std::fs::canonicalize(&private.private).context("resolve private state")?;
+    let home = std::fs::canonicalize(codex_home).context("resolve the per-bead Codex home")?;
+    anyhow::ensure!(
+        home.as_path() == codex_home && home != denied && home.starts_with(&denied),
+        "the retained Codex home must be a canonical directory inside denied state"
+    );
+    let meta = std::fs::metadata(&home).context("inspect the retained Codex home")?;
+    anyhow::ensure!(
+        meta.is_dir() && meta.uid() == crate::state::effective_uid() && meta.mode() & 0o077 == 0,
+        "the retained Codex home must be an owner-only directory"
+    );
+    let socket_dir =
+        std::fs::canonicalize(&private.state_dir).context("resolve renderer socket directory")?;
+    anyhow::ensure!(
+        socket_dir == private.state_dir && !socket_dir.starts_with(&denied),
+        "the private renderer server needs its own socket link directory outside the denied state"
+    );
+    let url = url::Url::parse(&endpoint.base_url).context("parse the test provider endpoint")?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    };
+    anyhow::ensure!(
+        loopback
+            && matches!(url.scheme(), "http" | "https")
+            && endpoint.sign_in.is_none()
+            && endpoint.api_key_env.is_none(),
+        "the retained renderer spike accepts only a loopback fixture provider without a credential"
+    );
+    Ok(home)
+}
+
+#[cfg(all(unix, feature = "cold-retry-spike"))]
+pub(crate) async fn observe_retained_renderer_turn(
+    runtime: &crate::runtime::CodexRuntime,
+    thread_id: &str,
+    input_id: &str,
+) -> anyhow::Result<Option<HostedTurnObservation>> {
+    let guard = &runtime.guard;
+    let home = retained_renderer_home(guard, &runtime.codex_home, &runtime.endpoint)?;
+    let hosted = app_server::Hosted::for_hosting(
+        app_server::ServerPlan {
+            paths: &runtime.paths,
+            codex_home: &home,
+            records: Some(&home),
+            endpoint: &runtime.endpoint,
+            instructions: Arc::new(NoHostInstructions),
+            socket_dir: socket_dir_of(guard, &home),
+            guard,
+            project: None,
+            denied: &[],
+            windows_sockets_in: windows_sockets_in(guard, &home),
+        },
+        app_server::Hosting::Retained,
+    )
+    .await?;
+    hosted.observe_turn(thread_id, input_id).await
+}
+
 /// Why an attended turn is refused where an atom's commands can reach the
 /// app-server, and so answer an approval themselves.
 const ATTENDED_PLATFORM: &str = "attended atoms run on Linux and macOS only for now: elsewhere \
@@ -6199,12 +6270,19 @@ where
         guard,
         sessions,
         first,
+        ConversationStart::Fresh,
         move |answer, _| {
             let follow_up = next(answer);
             async move { follow_up.await.map(|spec| (spec, meter.clone())) }
         },
     )
     .await
+}
+
+pub(crate) enum ConversationStart {
+    Fresh,
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    Retained(Option<crate::testing::RecordedForkAnchor>),
 }
 
 /// Run the same hosted conversation, with a new meter supplied for each follow-up.
@@ -6219,6 +6297,7 @@ pub(crate) async fn converse_with_turn_meters<F, Fut>(
     guard: &StateGuard,
     sessions: Option<&crate::runtime::SessionRoot>,
     first: &TurnSpec,
+    start: ConversationStart,
     mut next: F,
 ) -> anyhow::Result<(String, ThreadReport)>
 where
@@ -6249,7 +6328,23 @@ where
     // server the thread runs on keeps them there, in its home (see the
     // server plan below), and the thread's configuration names the same.
     // `scripts/controls/codex-records-private.row` switches this off.
-    let records = codex_records(guard)?;
+    let (hosting, records) = match &start {
+        ConversationStart::Fresh => {
+            let records = codex_records(guard)?;
+            (app_server::Hosting::Memory, records)
+        }
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        ConversationStart::Retained(_) => {
+            anyhow::ensure!(
+                sessions.is_none() && spec.approvals == crate::typed::Approvals::Unattended,
+                "a retained renderer conversation is private and unattended"
+            );
+            (
+                app_server::Hosting::Retained,
+                Some(retained_renderer_home(guard, codex_home, &endpoint)?),
+            )
+        }
+    };
     if let Some(records) = &records {
         config.sqlite = SqliteConfig::from_sqlite_home_with_nfs_enforcement(
             AbsolutePathBuf::from_absolute_path(records)
@@ -6369,23 +6464,26 @@ where
     // the Codex home (see [`NoHostInstructions`]).
     let user_instructions_provider: Arc<dyn UserInstructionsProvider> =
         Arc::new(NoHostInstructions);
-    let hosted = app_server::Hosted::for_plan(app_server::ServerPlan {
-        paths,
-        codex_home,
-        records: records.as_deref(),
-        endpoint: &endpoint,
-        instructions: user_instructions_provider,
-        socket_dir: socket_dir_of(guard, codex_home),
-        guard,
-        // The project the turn runs for, so that a server this turn starts
-        // first builds sessions as `atomic serve`'s does: in the project's
-        // root, never the turn's own directory (a step's worktree), denied
-        // the project's scratch.
-        // `scripts/controls/turn-server-knows-project.row` switches this off.
-        project: sessions.map(crate::runtime::SessionRoot::root_dir),
-        denied: sessions.map_or(&[][..], crate::runtime::SessionRoot::scratch),
-        windows_sockets_in: windows_sockets_in(guard, codex_home),
-    })
+    let hosted = app_server::Hosted::for_hosting(
+        app_server::ServerPlan {
+            paths,
+            codex_home,
+            records: records.as_deref(),
+            endpoint: &endpoint,
+            instructions: user_instructions_provider,
+            socket_dir: socket_dir_of(guard, codex_home),
+            guard,
+            // The project the turn runs for, so that a server this turn starts
+            // first builds sessions as `atomic serve`'s does: in the project's
+            // root, never the turn's own directory (a step's worktree), denied
+            // the project's scratch.
+            // `scripts/controls/turn-server-knows-project.row` switches this off.
+            project: sessions.map(crate::runtime::SessionRoot::root_dir),
+            denied: sessions.map_or(&[][..], crate::runtime::SessionRoot::scratch),
+            windows_sockets_in: windows_sockets_in(guard, codex_home),
+        },
+        hosting,
+    )
     .await?;
     if endpoint.sign_in.is_some() && hosted.auth().auth().await.is_none() {
         bail!(
@@ -6419,15 +6517,37 @@ where
         None => None,
     };
     app_server::kept_for_clients(&mut config);
-    let mut thread = hosted
-        .start_thread(
-            config,
-            tools,
-            spec.thread_name.as_deref(),
-            attended,
-            &write_roots,
-        )
-        .await?;
+    let mut thread = match &start {
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        ConversationStart::Retained(Some(anchor)) => {
+            hosted
+                .fork_recorded(anchor, config, tools, &write_roots)
+                .await?
+        }
+        ConversationStart::Fresh => {
+            hosted
+                .start_thread(
+                    config,
+                    tools,
+                    spec.thread_name.as_deref(),
+                    attended,
+                    &write_roots,
+                )
+                .await?
+        }
+        #[cfg(all(unix, feature = "cold-retry-spike"))]
+        ConversationStart::Retained(None) => {
+            hosted
+                .start_thread(
+                    config,
+                    tools,
+                    spec.thread_name.as_deref(),
+                    attended,
+                    &write_roots,
+                )
+                .await?
+        }
+    };
     let thread_id = thread.id.clone();
 
     let mut current = spec.clone();
@@ -6436,9 +6556,13 @@ where
         thread_id,
         ..ThreadReport::default()
     };
-    // The thread's running totals as last reported: each turn's usage is
-    // what they grew by, so each reported token is charged once.
-    let mut seen = (0_i64, 0_i64);
+    // Codex may inherit the completed prefix's totals in a retained fork.
+    // Set the meter baseline before the replacement turn starts.
+    #[cfg(all(unix, feature = "cold-retry-spike"))]
+    let inherited = thread.inherited_usage().await;
+    #[cfg(not(all(unix, feature = "cold-retry-spike")))]
+    let inherited = (0_i64, 0_i64, 0_i64);
+    let mut seen = (inherited.0, inherited.1);
     // How the thread's stop went, once a turn that did not answer stopped it.
     let mut stopped = None;
     let outcome = loop {
@@ -6509,9 +6633,9 @@ where
                 if let Some(span) = span.span() {
                     crate::usage::record_usage(&span, &grown);
                 }
-                report.input_tokens = input;
-                report.output_tokens = output;
-                report.total_tokens = total;
+                report.input_tokens = input.saturating_sub(inherited.0).max(0);
+                report.output_tokens = output.saturating_sub(inherited.1).max(0);
+                report.total_tokens = total.saturating_sub(inherited.2).max(0);
                 outcome
             }
             None => Outcome::Unknown,
@@ -6539,6 +6663,12 @@ where
             }
             Err(e) => break Err(e),
             Ok((answer, turn_id)) => {
+                #[cfg(all(unix, feature = "cold-retry-spike"))]
+                if hosting == app_server::Hosting::Retained
+                    && let Err(error) = thread.flush_recorded_turn().await
+                {
+                    break Err(error);
+                }
                 report.last_turn_id = Some(turn_id);
                 match next(answer.clone(), &report).await {
                     Some((follow_up, next_meter)) => {
