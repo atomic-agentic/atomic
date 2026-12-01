@@ -23,12 +23,11 @@ pub(crate) struct Run {
 }
 
 /// The shared test boundary. Production must prepare its own confined command.
-pub(crate) fn run_graph(
+pub(crate) async fn spawn_graph(
     entry: &str,
     mut modules: serde_json::Map<String, Value>,
     env: Value,
-    mut answer: impl FnMut(&Value) -> Result<Value, (&'static str, &'static str)> + Send + 'static,
-) -> Run {
+) -> io::Result<RendererTransport> {
     modules.insert(REACT.to_owned(), Value::from(REACT_SOURCE));
     let bootstrap = json!({
         "entry": entry,
@@ -40,6 +39,15 @@ pub(crate) fn run_graph(
         .arg(CHILD_ARG)
         .env_clear()
         .current_dir(env!("CARGO_TARGET_TMPDIR"));
+    spawn_prepared(command, &bootstrap, TIME_LIMIT).await
+}
+
+pub(crate) fn run_graph(
+    entry: &str,
+    modules: serde_json::Map<String, Value>,
+    env: Value,
+    mut answer: impl FnMut(&Value) -> Result<Value, (&'static str, &'static str)> + Send + 'static,
+) -> Run {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -50,7 +58,7 @@ pub(crate) fn run_graph(
             process,
             mut writer,
             mut reader,
-        } = spawn_prepared(command, &bootstrap, TIME_LIMIT)
+        } = spawn_graph(entry, modules, env)
             .await
             .expect("the renderer child accepts the bootstrap");
         let mut calls = Vec::new();
