@@ -1,0 +1,20 @@
+import { Tool } from "@atomic/tsx"
+import { z } from "zod"
+
+export function checkWeather({ city }) {
+  const samples = [
+    { city: "Oslo", temperatureC: 8, conditions: "rain" },
+    { city: "Rome", temperatureC: 21, conditions: "sunny" },
+  ]
+  return samples.find(sample => sample.city.toLowerCase() === city.toLowerCase())
+    ?? { city, error: "No sample weather for this city." }
+}
+
+<Tool
+  name="check_weather"
+  description="Look up sample weather for a city."
+  schema={z.strictObject({ city: z.string().trim().min(1) })}
+  execute={checkWeather}
+/>
+
+Report the sample weather for Oslo in one sentence.

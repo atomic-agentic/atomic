@@ -1,0 +1,1 @@
+mdx-os-sandbox|crates/atomic-core/src/renderer_child.rs|if confined {|if false && confined {|-p atomic-agentic --test renderer_child -- mdx_cli::standalone_renderer_installs_an_additional_os_filter

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A disposable mutation of the actual bundled worker's mandatory type gate.
 import assert from 'node:assert/strict';
-import { mkdtemp, cp, symlink, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, cp, symlink, readFile, writeFile, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -28,6 +28,11 @@ try {
   const authoring = path.join(temp,'authoring');
   await cp(root,authoring,{recursive:true,filter:(source) => !['node_modules','.atomic','.astro','results','embedded','.git'].includes(path.basename(source))});
   await symlink(path.join(root,'node_modules'),path.join(authoring,'node_modules'));
+  for (const dir of ['packages/atomic-tsx/src', 'atomal/src']) {
+    const dest = path.join(temp,dir);
+    await mkdir(path.dirname(dest),{recursive:true});
+    await symlink(path.resolve(root,'..',dir),dest);
+  }
   const file = path.join(authoring,'src/typecheck.mjs');
   const source = await readFile(file,'utf8');
   assert(source.includes('if (errors.length)'));

@@ -2,7 +2,9 @@
   "name": "atomic-astro-authoring",
   "private": true,
   "type": "module",
-  "imports": { "#astro-source-map": "./tools/reference-source-map.mjs" },
+  "imports": {
+    "#astro-source-map": "./tools/reference-source-map.mjs"
+  },
   "engines": {
     "node": ">=24.15.0"
   },
@@ -35,11 +37,18 @@
   "devDependencies": {
     "@astrojs/compiler": "4.0.0",
     "@astrojs/language-server": "2.17.3",
+    "@mdx-js/mdx": "3.1.1",
+    "@noble/hashes": "2.0.1",
+    "astring": "1.9.0",
     "astro": "7.4.12",
     "esbuild": "0.27.0",
     "prettier": "3.10.1",
     "prettier-plugin-astro": "1.1.2",
-    "typescript": "5.9.3",
-    "source-map-js": "1.2.2"
+    "react": "19.2.0",
+    "react-reconciler": "0.33.0",
+    "renderer-zod": "npm:zod@4.1.12",
+    "scheduler": "0.27.0",
+    "source-map-js": "1.2.2",
+    "typescript": "5.9.3"
   }
 }

@@ -33,6 +33,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+mod confinement;
+
+/// Private entry for authored modules that must run inside the OS sandbox.
+pub const CONFINED_CHILD_ARG: &str = "__atomic-confined-renderer";
+
 /// The argument that makes the atomic binary serve as a renderer child.
 pub const CHILD_ARG: &str = "__atomic-renderer";
 
@@ -55,15 +60,18 @@ pub const CHANNEL_MESSAGE_LIMIT: usize = 8 * 1024 * 1024;
 const INBOUND_LINES: usize = 16;
 
 /// What the host sends before the channel opens.
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Bootstrap {
+pub struct Bootstrap {
     /// The URL of the module that runs.
-    entry: String,
+    pub entry: String,
     /// JavaScript source for each module, keyed by `atomic-renderer:///` URL.
-    modules: BTreeMap<String, String>,
+    pub modules: BTreeMap<String, String>,
     /// What `process.env` holds.
-    env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    /// Source maps captured by the host, keyed by emitted module URL.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_maps: BTreeMap<String, String>,
 }
 
 /// Serves as a renderer child and exits, when the binary was started with
@@ -73,6 +81,8 @@ pub fn dispatch() {
     let arg = std::env::args_os().nth(1);
     if arg.as_deref() == Some(CHILD_ARG.as_ref()) {
         std::process::exit(serve());
+    } else if arg.as_deref() == Some(CONFINED_CHILD_ARG.as_ref()) {
+        std::process::exit(serve_with_confinement(true));
     }
 }
 
@@ -82,7 +92,11 @@ pub fn dispatch() {
 /// limit or ArrayBuffer budget, and 1 with the reason on stderr when the
 /// bootstrap is invalid or the graph fails to load or throws.
 pub fn serve() -> i32 {
-    let status = match bootstrap().and_then(|(bootstrap, stdin)| run(bootstrap, stdin)) {
+    serve_with_confinement(false)
+}
+
+fn serve_with_confinement(confined: bool) -> i32 {
+    let status = match bootstrap().and_then(|(bootstrap, stdin)| run(bootstrap, stdin, confined)) {
         Ok(()) => 0,
         Err(Stop::Heap) => {
             crate::log_line!("the renderer reached its V8 heap limit");
@@ -148,9 +162,18 @@ fn bootstrap() -> Result<(Bootstrap, Input), Stop> {
 }
 
 /// Serves only the graph's modules, and refuses dynamic imports.
-struct Loader(BTreeMap<String, String>);
+struct Loader {
+    modules: BTreeMap<String, String>,
+    source_maps: BTreeMap<String, String>,
+}
 
 impl ModuleLoader for Loader {
+    fn get_source_map(&self, file_name: &str) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.source_maps
+            .get(file_name)
+            .map(|map| map.as_bytes().into())
+    }
+
     fn resolve(
         &self,
         specifier: &str,
@@ -164,7 +187,7 @@ impl ModuleLoader for Loader {
         }
         let url =
             deno_core::resolve_import(specifier, referrer).map_err(ModuleLoaderError::from_err)?;
-        if !self.0.contains_key(url.as_str()) {
+        if !self.modules.contains_key(url.as_str()) {
             return Err(ModuleLoaderError::generic(format!(
                 "uncaptured module: {url}"
             )));
@@ -179,7 +202,7 @@ impl ModuleLoader for Loader {
         _: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
         ModuleLoadResponse::Sync(
-            self.0
+            self.modules
                 .get(url.as_str())
                 .map(|source| {
                     ModuleSource::new(
@@ -322,7 +345,7 @@ fn extension() -> deno_core::Extension {
     }
 }
 
-fn run(bootstrap: Bootstrap, stdin: Input) -> Result<(), Stop> {
+fn run(bootstrap: Bootstrap, stdin: Input, confined: bool) -> Result<(), Stop> {
     START.get_or_init(Instant::now);
     let failed =
         |error: &dyn std::fmt::Display| Stop::Failed(format!("the renderer failed: {error}"));
@@ -343,7 +366,10 @@ fn run(bootstrap: Bootstrap, stdin: Input) -> Result<(), Stop> {
     // ArrayBuffer contents live outside the V8 heap; the budget bounds them.
     let (allocator, budget) = crate::buffer_budget::bounded(HEAP_LIMIT);
     let mut runtime = JsRuntime::new(RuntimeOptions {
-        module_loader: Some(Rc::new(Loader(bootstrap.modules))),
+        module_loader: Some(Rc::new(Loader {
+            modules: bootstrap.modules,
+            source_maps: bootstrap.source_maps,
+        })),
         extensions: vec![extension()],
         create_params: Some(
             v8::CreateParams::default()
@@ -391,6 +417,10 @@ fn run(bootstrap: Bootstrap, stdin: Input) -> Result<(), Stop> {
         format!("{PRELUDE}(globalThis.Deno.core, {env});"),
     ) {
         return verdict(Some(&error));
+    }
+    if confined {
+        confinement::install()
+            .map_err(|e| Stop::Failed(format!("cannot confine the renderer: {e}")))?;
     }
     let result = tokio.block_on(async {
         let id = runtime

@@ -1,7 +1,9 @@
 {
   "version": 1,
   "sources": {
-    "authoring/src/build-worker.mjs": "c470f69ba1cffc755f4d77d40f48d3c05f2a303af1111949ef26ed2d9e1e488f",
+    "authoring/src/build-worker.mjs": "bbf378e2507cc3aadbe1a36a3a2c7eae2f7289d94cf44a2a7da24d5fb25944e9",
+    "authoring/src/build-mdx.mjs": "2813b27680c2b4f57e9b700f9ddd3140593f817e05af543e607aaf34040412cb",
+    "authoring/src/mdx.mjs": "389b11ec6a4b54759b2358e7d130e78edb9460da0607d56a760a7f2d733c595a",
     "authoring/src/native-typescript.mjs": "398c21aa23b5a54b9ac0f5b2ce05f675353e7693a3216fbc16cc3e961ab3e115",
     "authoring/src/native-typecheck.mjs": "4734be77af1cc8ad3a0b6fbc5e33f49a2e7e3df121432cdc7eedeb3a333d288b",
     "authoring/src/native-compiler.mjs": "f72a117d32eff6efed58e7c2e6abd9cc38cfc1feef375b5fa904238fdb0beec2",
@@ -17,10 +19,21 @@
     "authoring/src/balance.mjs": "6d3b86bdca989b51f21fb1088d93dfe36b2bbaf2d8431c83e3bd3cd92286c1c8",
     "authoring/authoring.d.ts": "ede992b4e79d65d2c4e0165e24daca1c66b23da042f586a7ece81c25df83e6da",
     "authoring/raw-imports.d.ts": "3524906713e0894182e56cb109492de2728c13a46c98c8da9d579d3ae2d68126",
-    "authoring/package.json": "8ae090f9c6d214aba06e2de92368214f69eb6f2469b3fbaf1102ca589256dc23",
-    "authoring/package-lock.json": "9aa4288a0c0f6c7d44c63d081d5eb8d510cf54c41c337e147d0cf60265f67346"
+    "authoring/package.json": "879a63cce8bcb95e715ef3355164d8e8f426f0452adab4edc2159b9eb5af6727",
+    "authoring/package-lock.json": "445689b1f410a75725f96754058e933f99a779416a64665cf9b549ad7d31bf22",
+    "atomal/src/digest.ts": "bd68a72d8ed814c589ea88ffeebb7b7ba07ef758facdac19f62a44781d20024a",
+    "authoring/src/native-jsx-runtime.mjs": "273daee284db1d522d8e236f745cfc284f62d5396e8713d80b857582cf712736",
+    "authoring/src/native-mdx-agent.mjs": "6bc711dd36fcb6d32a3d7f23730c4cc70e6cee63b36941b042977f48ae83b543",
+    "packages/atomic-tsx/src/agent.tsx": "805d92df2fd95917e57532e553872acc01161e418dd0bbe68b2d22ec0827191f",
+    "packages/atomic-tsx/src/prompt.tsx": "a070ff545d1c0cec4aa0b0340d7f9959c307b0cdb779c1d2d6de07e9eddf1a9b",
+    "packages/atomic-tsx/src/protocol.ts": "f5960b97eec05ea588a75998c7acd8dcb43ccb79b1360193065889f2a3e85b65",
+    "packages/atomic-tsx/src/reconciler.ts": "3fbfb0f71f3968e7c8cab46b948be156ccf4aa6fbfe7f7bed9de705c327b9f61",
+    "packages/atomic-tsx/src/render-claimed.ts": "719ee78683d729c99e8ecf390e8cad26c3c65dbdccef311193400b18e522a93f"
   },
   "assets": {
+    "mdx-runtime.json": "bea42f4c44d0db82009694261a72c1a528535535b426749ebd27b32c4b0c2622",
+    "mdx-compiler.mjs": "2193a6cdaa59cbbae3f8c7ad4b8617a9a5c9c4c3e567c0c49745c03cae75d01b",
+    "MDX-LICENSES.txt": "1464d819826a5114f45c234c27acbb585836e14bbf9d55f35cdd343785ff911f",
     "typescript-es2022.json": "67cc96f621fdaf5cb2c2df0d808afa8e4880ad4e1471ab11634a5de44850d7f3",
     "worker.mjs": "3feba8c470c7ce9b3ee0cca556739b07c5c8b081e73060fdb9fd03cc077872e1",
     "worker.mjs.LEGAL.txt": "ab1fbb4a8cd93f8da2ecaf67e418c748cd6c2ef00609e7d60923fc46aa5745da",
@@ -28,6 +41,478 @@
     "SOURCE-MAP-LICENSE": "6cb0631f71c7749763fd3dd1d5bee52dd1070ec17f2edc1710079ad070bd2fbd",
     "ASTRO-RUST-LICENSE.txt": "0bc4288c57ea88749cbd9da485cafb7ed2a27d664ea7b35437120caca4b4ccb4"
   },
+  "mdxPackages": [
+    {
+      "name": "@mdx-js/mdx",
+      "version": "3.1.1",
+      "license": "MIT"
+    },
+    {
+      "name": "@noble/hashes",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "@ungap/structured-clone",
+      "version": "1.4.0",
+      "license": "ISC"
+    },
+    {
+      "name": "acorn",
+      "version": "8.19.0",
+      "license": "MIT"
+    },
+    {
+      "name": "acorn-jsx",
+      "version": "5.3.2",
+      "license": "MIT"
+    },
+    {
+      "name": "astring",
+      "version": "1.9.0",
+      "license": "MIT"
+    },
+    {
+      "name": "bail",
+      "version": "2.0.2",
+      "license": "MIT"
+    },
+    {
+      "name": "ccount",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "character-entities",
+      "version": "2.0.2",
+      "license": "MIT"
+    },
+    {
+      "name": "character-entities-legacy",
+      "version": "3.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "character-reference-invalid",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "collapse-white-space",
+      "version": "2.1.0",
+      "license": "MIT"
+    },
+    {
+      "name": "comma-separated-tokens",
+      "version": "2.0.3",
+      "license": "MIT"
+    },
+    {
+      "name": "decode-named-character-reference",
+      "version": "1.3.0",
+      "license": "MIT"
+    },
+    {
+      "name": "estree-util-attach-comments",
+      "version": "3.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "estree-util-build-jsx",
+      "version": "3.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "estree-util-is-identifier-name",
+      "version": "3.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "estree-util-scope",
+      "version": "1.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "estree-util-to-js",
+      "version": "2.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "estree-util-visit",
+      "version": "2.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "estree-walker",
+      "version": "3.0.3",
+      "license": "MIT"
+    },
+    {
+      "name": "extend",
+      "version": "3.0.2",
+      "license": "MIT"
+    },
+    {
+      "name": "hast-util-to-estree",
+      "version": "3.1.3",
+      "license": "MIT"
+    },
+    {
+      "name": "hast-util-whitespace",
+      "version": "3.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "is-alphabetical",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "is-alphanumerical",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "is-decimal",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "is-hexadecimal",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "is-plain-obj",
+      "version": "4.1.0",
+      "license": "MIT"
+    },
+    {
+      "name": "markdown-extensions",
+      "version": "2.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "mdast-util-from-markdown",
+      "version": "2.1.0",
+      "license": "MIT"
+    },
+    {
+      "name": "mdast-util-mdx",
+      "version": "3.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "mdast-util-mdx-expression",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "mdast-util-mdx-jsx",
+      "version": "3.2.2",
+      "license": "MIT"
+    },
+    {
+      "name": "mdast-util-mdxjs-esm",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "mdast-util-to-hast",
+      "version": "13.2.2",
+      "license": "MIT"
+    },
+    {
+      "name": "mdast-util-to-string",
+      "version": "4.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark",
+      "version": "4.0.3",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-core-commonmark",
+      "version": "2.0.4",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-extension-mdx-expression",
+      "version": "3.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-extension-mdx-jsx",
+      "version": "3.0.2",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-extension-mdx-md",
+      "version": "2.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-extension-mdxjs",
+      "version": "3.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-extension-mdxjs-esm",
+      "version": "3.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-factory-destination",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-factory-label",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-factory-mdx-expression",
+      "version": "2.0.3",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-factory-space",
+      "version": "2.1.0",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-factory-title",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-factory-whitespace",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-character",
+      "version": "2.1.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-chunked",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-classify-character",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-combine-extensions",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-decode-numeric-character-reference",
+      "version": "2.0.2",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-decode-string",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-edit-map",
+      "version": "1.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-events-to-acorn",
+      "version": "2.0.3",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-html-tag-name",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-normalize-identifier",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-resolve-all",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-sanitize-uri",
+      "version": "2.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "micromark-util-subtokenize",
+      "version": "2.1.0",
+      "license": "MIT"
+    },
+    {
+      "name": "parse-entities",
+      "version": "4.0.2",
+      "license": "MIT"
+    },
+    {
+      "name": "property-information",
+      "version": "7.2.0",
+      "license": "MIT"
+    },
+    {
+      "name": "react",
+      "version": "19.2.0",
+      "license": "MIT"
+    },
+    {
+      "name": "react-reconciler",
+      "version": "0.33.0",
+      "license": "MIT"
+    },
+    {
+      "name": "recma-build-jsx",
+      "version": "1.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "recma-jsx",
+      "version": "1.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "recma-stringify",
+      "version": "1.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "rehype-recma",
+      "version": "1.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "remark-mdx",
+      "version": "3.1.1",
+      "license": "MIT"
+    },
+    {
+      "name": "remark-parse",
+      "version": "11.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "remark-rehype",
+      "version": "11.1.2",
+      "license": "MIT"
+    },
+    {
+      "name": "zod",
+      "version": "4.1.12",
+      "license": "MIT"
+    },
+    {
+      "name": "scheduler",
+      "version": "0.27.0",
+      "license": "MIT"
+    },
+    {
+      "name": "source-map-js",
+      "version": "1.2.2",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "name": "space-separated-tokens",
+      "version": "2.0.2",
+      "license": "MIT"
+    },
+    {
+      "name": "stringify-entities",
+      "version": "4.0.4",
+      "license": "MIT"
+    },
+    {
+      "name": "style-to-js",
+      "version": "1.1.21",
+      "license": "MIT"
+    },
+    {
+      "name": "inline-style-parser",
+      "version": "0.2.7",
+      "license": "MIT"
+    },
+    {
+      "name": "style-to-object",
+      "version": "1.0.14",
+      "license": "MIT"
+    },
+    {
+      "name": "trim-lines",
+      "version": "3.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "trough",
+      "version": "2.2.0",
+      "license": "MIT"
+    },
+    {
+      "name": "unified",
+      "version": "11.0.5",
+      "license": "MIT"
+    },
+    {
+      "name": "unist-util-is",
+      "version": "6.0.1",
+      "license": "MIT"
+    },
+    {
+      "name": "unist-util-position",
+      "version": "5.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "unist-util-position-from-estree",
+      "version": "2.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "unist-util-stringify-position",
+      "version": "4.0.0",
+      "license": "MIT"
+    },
+    {
+      "name": "unist-util-visit",
+      "version": "5.2.0",
+      "license": "MIT"
+    },
+    {
+      "name": "unist-util-visit-parents",
+      "version": "6.1.0",
+      "license": "MIT"
+    },
+    {
+      "name": "vfile",
+      "version": "6.0.3",
+      "license": "MIT"
+    },
+    {
+      "name": "vfile-message",
+      "version": "4.0.4",
+      "license": "MIT"
+    },
+    {
+      "name": "zwitch",
+      "version": "2.0.4",
+      "license": "MIT"
+    }
+  ],
   "dependencies": {
     "typescript": "5.9.3",
     "source-map-js": "1.2.2"

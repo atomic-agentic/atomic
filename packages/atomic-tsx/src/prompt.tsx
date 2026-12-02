@@ -13,7 +13,7 @@ import {
   type Ref,
   use,
 } from "react";
-import { createHash } from "node:crypto";
+import { sha256Text } from "./sha256.ts";
 import { z } from "zod";
 import type { Json, ToolDefinition } from "./protocol.ts";
 import { type InstanceChild, PROMPT, type PromptInstance } from "./reconciler.ts";
@@ -113,23 +113,27 @@ export function Untrusted({
   return tagged({ kind: "untrusted", source }, serializeUntrustedChildren(children));
 }
 
+const noToolArguments = z.strictObject({});
+
+type ToolProps<Schema extends z.ZodType> = { name: string; description: string } & (
+  | { schema: Schema; execute: RegisteredTool<z.infer<Schema>>["execute"] }
+  | { schema?: undefined; execute: () => Promise<Json> | Json }
+);
+
 /**
  * Declarative read-only tool attached to an `<Agent>`.
+ * Omit the schema for a tool that takes no arguments.
  * Tool definitions are automatically hoisted into the stable prefix so prompt caches stay warm,
  * and every tool invocation is journaled as a replayable `read` entry.
  */
 export function Tool<Schema extends z.ZodType>({
   name,
   description,
-  schema,
+  schema: declaredSchema,
   execute,
-}: {
-  name: string;
-  description: string;
-  schema: Schema;
-  execute: (args: z.infer<Schema>, ctx: { signal?: AbortSignal }) => Promise<Json> | Json;
-}): ReactNode {
+}: ToolProps<Schema>): ReactNode {
   if (!name) throw new TypeError("<Tool> requires a non-empty name");
+  const schema = declaredSchema === undefined ? noToolArguments : declaredSchema;
   const parameters = z.toJSONSchema(schema) as Json;
   return tagged(
     {
@@ -212,7 +216,7 @@ class Blocks {
 
 export function fenceFor(journal: string, source: string, value: string): string {
   for (let i = 0; ; i++) {
-    const suffix = createHash("sha256").update(`${journal}\0${source}\0${i}`).digest("hex").slice(0, 16);
+    const suffix = sha256Text(`${journal}\0${source}\0${i}`).slice(0, 16);
     if (!value.includes(suffix)) return suffix;
   }
 }

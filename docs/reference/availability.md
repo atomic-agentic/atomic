@@ -58,6 +58,16 @@ step clock. Markdown and MDX atom frontends have been removed.
 The Astro compiler and full JSON Schema gates execute in this repository; broader
 workflow scheduling, interactive commands and integrations retain their staged status.
 
+In the v0.4 `@atomic/tsx` SDK, a `<Tool>` declares its arguments with a Zod
+schema and can omit the schema when it takes no arguments. The
+[weather example](../../atomal/examples/weather/README.md) accepts a city
+name from the model. The native host can compile captured MDX into a React
+module with static imports and a source map. On Linux, `atomic run weather.mdx`
+runs the standalone file with the bundled SDK and Zod, an implicit `<Agent>`,
+a seccomp-confined renderer and a per-project SQLite journal. The CLI accepts
+`--model`, `--model-base-url` and `--json`. General package resolution, TSX
+entry files and standalone MDX execution on other platforms remain pending.
+
 The workflow interpreter is built: a workflow file runs as one durable run, with
 no rebuild, through sequential atom steps (Codex, lite and exec atoms), local
 gates and `worktree: true` steps, which run a Codex atom in its own worktree at

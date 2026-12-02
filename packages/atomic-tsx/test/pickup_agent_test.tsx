@@ -130,6 +130,41 @@ function startMockModelServer(
   };
 }
 
+Deno.test("a Tool without a schema accepts only an empty argument object", async () => {
+  const mock = startMockModelServer((_body, turn) => {
+    const tool_calls = ["{}", '{"city":"Bergen"}'].map((args, index) => ({
+      id: `call_${index}`,
+      type: "function",
+      function: { name: "check_weather", arguments: args },
+    }));
+    const message = turn === 0
+      ? { role: "assistant", content: null, tool_calls }
+      : { role: "assistant", content: "Done" };
+    return Response.json({ choices: [{ message }] });
+  });
+  const host = new LocalDurableHost({ endpoint: { baseUrl: mock.baseUrl, model: "sample" } });
+  let reads = 0;
+  try {
+    await run(
+      <Agent maxTurns={2}>
+        <Tool name="check_weather" description="Read sample weather." execute={() => {
+          reads++;
+          return { temperatureC: 8 };
+        }} />
+      </Agent>,
+      { host },
+    );
+    assert.equal(reads, 1);
+    const replies = mock.requests[1].messages.filter((message) => message.role === "tool");
+    assert.equal(replies.length, 2);
+    assert.match(replies[0].content!, /"temperatureC":8/);
+    assert.match(replies[1].content!, /Invalid arguments.*Unrecognized key.*city/);
+  } finally {
+    await host.shutdown();
+    await mock.close();
+  }
+});
+
 Deno.test("PickupBrief: two-turn tool call for incomplete pick (CS-1042)", async () => {
   const mock = startMockModelServer();
   const host = new LocalDurableHost({ endpoint: { baseUrl: mock.baseUrl, model: "pickup-sample" } });

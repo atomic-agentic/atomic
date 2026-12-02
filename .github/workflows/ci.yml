@@ -121,6 +121,8 @@ jobs:
           docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "${GITHUB_WORKSPACE}/authoring:/work/authoring" \
             -v "${GITHUB_WORKSPACE}/crates/atomic-core/assets:/work/crates/atomic-core/assets" \
+            -v "${GITHUB_WORKSPACE}/packages/atomic-tsx/src:/work/packages/atomic-tsx/src:ro" \
+            -v "${GITHUB_WORKSPACE}/atomal/src/digest.ts:/work/atomal/src/digest.ts:ro" \
             -w /work/authoring \
             node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66 \
             sh -c 'npm ci --ignore-scripts --no-audit --no-fund && node src/generate.mjs >/dev/null && node --test test/*.test.mjs && node src/build-worker.mjs'

@@ -56,8 +56,14 @@ for name, version in manifest["dependencies"].items():
     component = {"type":"library", "name":name, "version":version, "bom-ref":purl, "purl":purl, "licenses":[{"license":{"id":licenses[name]}}]}
     doc.setdefault("components", []).append(component)
     refs.append(purl)
-for name in ("worker.mjs", "typescript-es2022.json"):
-    ref = "atomic:astro:" + name
+for entry in manifest["mdxPackages"]:
+    name, version = entry["name"], entry["version"]
+    purl = f"pkg:npm/{name.replace('@', '%40')}@{version}"
+    if purl not in refs:
+        doc["components"].append({"type":"library", "name":name, "version":version, "bom-ref":purl, "purl":purl, "licenses":[{"license":{"id":entry["license"]}}]})
+        refs.append(purl)
+for name in ("worker.mjs", "typescript-es2022.json", "mdx-compiler.mjs", "mdx-runtime.json"):
+    ref = ("atomic:mdx:" if name.startswith("mdx-") else "atomic:astro:") + name
     doc["components"].append({"type":"file", "name":name, "bom-ref":ref, "hashes":[{"alg":"SHA-256","content":manifest["assets"][name]}]})
     refs.append(ref)
 owner = doc["metadata"]["component"]["bom-ref"]
@@ -67,7 +73,7 @@ if dependency is None:
     doc["dependencies"].append(dependency)
 dependency.setdefault("dependsOn", []).extend(refs)
 pathlib.Path(file).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-print("SBOM includes pinned Astro/TypeScript libraries and bundled payload hashes")
+print("SBOM includes pinned Astro, TypeScript and MDX libraries and bundled payload hashes")
 PY_ASTRO
 
 # The npm packages the embedded console ships, at the versions its build

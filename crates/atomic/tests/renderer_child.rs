@@ -12,6 +12,10 @@ use std::time::Duration;
 mod process;
 use process::Run;
 
+#[cfg(target_os = "linux")]
+#[path = "fixtures/renderer/mdx_cli.rs"]
+mod mdx_cli;
+
 #[cfg(all(target_os = "linux", feature = "sandbox-tests"))]
 #[path = "fixtures/renderer/fix_ci_landing.rs"]
 mod fix_ci_landing;
@@ -2062,5 +2066,83 @@ fn assert_fix_ci_result(run: &Run, landing: Option<&fix_ci_landing::Landing>, ca
             .count(),
         landing.iter().count() + usize::from(repaired),
         "{shown}"
+    );
+}
+
+#[tokio::test]
+async fn native_renderer_loads_captured_mdx_and_maps_an_authored_error() {
+    use atomic_core::{helper_runtime, renderer_child::Bootstrap, renderer_mdx};
+    use std::collections::BTreeMap;
+
+    helper_runtime::set_host_command(helper_runtime::HostCommand {
+        program: env!("CARGO_BIN_EXE_atomic").into(),
+        args: vec![helper_runtime::CHILD_ARG.into()],
+        env: vec![],
+    });
+
+    const MDX: &str = "atomic-renderer:///agent/weather.mdx";
+    const JSX: &str = "atomic-renderer:///npm/react/jsx-runtime.mjs";
+    let source = r#"import { observation } from "./observations.js"
+
+
+
+export function missingCity() {
+  throw new Error("supply a city")
+}
+
+Weather in {observation.city}."#;
+    let entry = r#"import Weather, { missingCity } from "./agent/weather.mdx";
+let stack;
+try { missingCity(); } catch (e) { stack = e.stack; }
+__atomicChannel.send({report: {text: Weather({}).props.children.join(""), stack}});"#;
+    let fixtures: Value =
+        serde_json::from_str(include_str!("fixtures/renderer/renderer-graph.json")).unwrap();
+    let graph = Bootstrap {
+        entry: ENTRY.into(),
+        env: BTreeMap::from([("NODE_ENV".into(), "production".into())]),
+        modules: BTreeMap::from([
+            (ENTRY.into(), entry.into()),
+            (
+                "atomic-renderer:///react.mjs".into(),
+                include_str!("fixtures/renderer/react.mjs").into(),
+            ),
+            (MDX.into(), source.into()),
+            (
+                JSX.into(),
+                fixtures["modules"][JSX]
+                    .as_str()
+                    .expect("captured JSX runtime")
+                    .into(),
+            ),
+            (
+                "atomic-renderer:///agent/observations.js".into(),
+                r#"export const observation = {city: "Oslo"}"#.into(),
+            ),
+        ]),
+        source_maps: BTreeMap::new(),
+    };
+    let bindings = BTreeMap::from([(
+        MDX.into(),
+        BTreeMap::from([("react/jsx-runtime".into(), JSX.into())]),
+    )]);
+    let prepared = renderer_mdx::prepare(graph, &bindings).expect("lower MDX");
+    let mut renderer = process::spawn_bootstrap(&prepared)
+        .await
+        .expect("start renderer");
+    let frame = renderer
+        .reader
+        .receive()
+        .await
+        .expect("read renderer frame");
+    let exit = renderer.process.wait().await.expect("reap renderer");
+    assert!(exit.status.success(), "{}", exit.stderr);
+    let message: Value = serde_json::from_str(&frame.expect("rendered MDX report")).unwrap();
+    let report = &message["report"];
+    assert_eq!(report["text"], "Weather in Oslo.");
+    let stack = report["stack"].as_str().expect("error stack");
+    assert!(stack.contains("Error: supply a city"), "{stack}");
+    assert!(
+        stack.contains("atomic-renderer:///agent/weather.mdx:6:9)"),
+        "{stack}"
     );
 }

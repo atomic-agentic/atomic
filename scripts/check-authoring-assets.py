@@ -10,7 +10,7 @@ manifest = json.loads((assets / 'manifest.json').read_text())
 for base, entries in [(root,manifest['sources']),(assets,manifest['assets'])]:
     for name, expected in entries.items():
         if hashlib.sha256((base/name).read_bytes()).hexdigest() != expected:
-            raise SystemExit(f'{name}: Astro compiler assets are stale; run npm run build in authoring/')
+            raise SystemExit(f'{name}: authoring compiler assets are stale; run npm run build in authoring/')
 # A controls row that switches a check off inside the bundled worker names
 # text the minifier wrote; a rebuild can rename it. Each such switch must
 # still occur exactly once, or its control would no longer switch anything.
@@ -28,4 +28,4 @@ for name, row in control_rows():
         count = worker.count(fields[2])
         if count != 1:
             raise SystemExit(f'control {name}: its switch occurs {count} times in the bundled worker, not once; update it after a rebuild')
-print('Astro compiler sources and bundled assets match')
+print('Authoring compiler sources and bundled assets match')

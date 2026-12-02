@@ -34,12 +34,18 @@ pub(crate) async fn spawn_graph(
         "modules": modules,
         "env": env,
     });
+    spawn_bootstrap(&bootstrap).await
+}
+
+pub(crate) async fn spawn_bootstrap(
+    bootstrap: &impl serde::Serialize,
+) -> io::Result<RendererTransport> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_atomic"));
     command
         .arg(CHILD_ARG)
         .env_clear()
         .current_dir(env!("CARGO_TARGET_TMPDIR"));
-    spawn_prepared(command, &bootstrap, TIME_LIMIT).await
+    spawn_prepared(command, bootstrap, TIME_LIMIT).await
 }
 
 pub(crate) fn run_graph(

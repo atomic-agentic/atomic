@@ -1,11 +1,11 @@
 // Super-simple `run()` and `stream()` entrypoints for executing Atomic TSX inside Next.js
 // Server Actions, Route Handlers, Server Components, or standalone scripts.
 
-import { createElement, type ReactElement, Suspense } from "react";
+import type { ReactElement } from "react";
 import type { z } from "zod";
 import { type LocalHostOptions, resolveDefaultHost } from "./host-bridge.ts";
-import type { Host, HostEvent, JournalId, Json, SettlePayload, Usage } from "./protocol.ts";
-import { createAtomicRoot, settlementOf } from "./reconciler.ts";
+import type { Host, HostEvent, JournalId, Json, Usage } from "./protocol.ts";
+import { renderClaimed } from "./render-claimed.ts";
 
 export interface RunOptions<T = Json> {
   /** Optional Zod schema for call-site type inference and extra output validation. */
@@ -61,49 +61,15 @@ export async function run<T = Json>(
   }
   const { epoch } = claim;
 
-  const settledPromise = Promise.withResolvers<SettlePayload>();
-  const root = createAtomicRoot(host, journal, epoch, {
-    signal,
-    onUncaughtError: settledPromise.reject,
-    onEvent: options.onEvent,
-  });
-
-  // Fold any pre-existing journal entries so crash recovery replays cleanly before first render.
-  await root.store.load();
-
-  const onAbort = () => settledPromise.reject(signal.reason ?? new Error("Agent run aborted"));
-  signal.addEventListener("abort", onAbort, { once: true });
-
   const timeoutMs = options.timeoutMs ?? 120_000;
   const timer = setTimeout(() => controller.abort(new Error(`Agent timed out after ${timeoutMs}ms`)), timeoutMs);
 
-  const checkSettlement = () => {
-    const entry = settlementOf(root.runtime, [{ name: journal }]);
-    if (!entry) return;
-    const payload = entry.payload as unknown as SettlePayload;
-    if (payload.status === "done") {
-      settledPromise.resolve(payload);
-    } else {
-      settledPromise.reject(
-        new Error(
-          typeof payload.output === "string"
-            ? payload.output
-            : `Agent ended with status "${payload.status}"`,
-        ),
-      );
-    }
-  };
-
-  const unsubscribe = root.store.subscribe(checkSettlement);
   let status: "done" | "failed" = "failed";
   let finalResult: Json = null;
 
   try {
-    checkSettlement();
-    root.render(createElement(Suspense, { fallback: null }, element));
-    const settled = await settledPromise.promise;
-    await root.idle();
-    signal.throwIfAborted();
+    const settled = await renderClaimed(element, host, journal, epoch, signal, options.onEvent,
+      (error) => controller.abort(error));
 
     const output = options.schema ? options.schema.parse(settled.output) : (settled.output as T);
     finalResult = settled.output;
@@ -130,11 +96,7 @@ export async function run<T = Json>(
     throw error;
   } finally {
     if (options.signal) options.signal.removeEventListener("abort", forwardCallerAbort);
-    signal.removeEventListener("abort", onAbort);
-    unsubscribe();
     clearTimeout(timer);
-    root.unmount();
-    await root.idle();
     await host.close({ journal, epoch, status, result: finalResult }).catch(() => {});
   }
 }

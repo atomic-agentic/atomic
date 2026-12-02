@@ -241,6 +241,18 @@ dynamic imports. These are implementation patterns for the renderer.
 [helper graph](../../crates/atomic-core/src/helper_runtime.rs#L63),
 [helper loader](../../crates/atomic-core/src/helper_runtime.rs#L207).
 
+The native host can lower captured MDX with bundled `@mdx-js/mdx` 3.1.1 in
+the bounded helper process. It emits JavaScript using the automatic React JSX
+runtime, reports static imports and re-exports, and rewrites bindings supplied
+for each module. The host sends the emitted source and its source map to the
+renderer under the module’s logical URL. The standalone Linux CLI starts a supervised child with a private stdio
+channel. Its seccomp allowlist applies to all renderer threads before the
+authored graph loads. The standalone graph includes the renderer SDK, Zod and
+the automatic React JSX runtime. The host owns the journal claim and endpoint,
+checks tool arguments and checks the child’s settlement against the journal.
+General dependency resolution and the macOS launcher are still pending.
+[Native MDX compiler](../../crates/atomic-core/src/renderer_mdx.rs)
+
 **Proposed.** Capture once at check time for each accepted bead code version.
 Resolve the checked source tree, entry points, import map and frozen lock
 before following imports. Only declared source roots, trusted runtime assets
@@ -417,7 +429,7 @@ replacement renderer and completed work is not repeated.
 | Capture cost per version | [Helper graph representation](../../crates/atomic-core/src/helper_runtime.rs#L63), [renderer package pins](../deno.lock#L32) | Measure bytes for verified inputs, emitted modules, maps and bootstrap, plus cold load time and peak resident memory. Share identical blobs across versions, cap graph size and reclaim blobs only when no live or resumable version references them. |
 | Stack traces | [oxc source maps](../../crates/atomic-compiler/src/typescript.rs#L83), [loader source map hooks](../../third_party/deno/deno_core/modules/loaders.rs#L209) | Compose MDX and TSX maps and serve them from captured bytes. Use logical source names and verify an exception points to the original file and column. Refuse external map fetches and keep absolute host paths out of diagnostics. |
 | Startup snapshots | [Snapshot runtime option](../../third_party/deno/deno_core/runtime/jsruntime.rs#L599) | Measure re-exec to `hello` before adding snapshots. If beneficial, snapshot only the trusted, versioned prelude or fixed runtime assets. Bind the snapshot to the build and V8 pin, and initialize pipes, environment, the clock and graph after restore. |
-| Missing build pieces | [Embedded build inventory](../../docs/reference/reference-build.md#L36), [TS-only transpile](../../crates/atomic-compiler/src/typescript.rs#L54), [current command profile](../../crates/atomic-core/src/codex.rs#L4365) | Add the frozen resolver and integrity capture, CommonJS adaptation and host MDX lowering. Demonstrate the narrower OS read and subprocess policy and reliable launcher supervision on each enabled platform. Use the existing V8 linkage. |
+| Missing build pieces | [Embedded build inventory](../../docs/reference/reference-build.md#L36), [TS-only transpile](../../crates/atomic-compiler/src/typescript.rs#L54), [current command profile](../../crates/atomic-core/src/codex.rs#L4365) | Add the frozen resolver and integrity capture, CommonJS adaptation and frontmatter handling. Demonstrate the narrower OS read and subprocess policy and reliable launcher supervision on each enabled platform. Use the existing V8 linkage. |
 
 ## First changes
 

@@ -1,0 +1,1 @@
+mdx-source-size|crates/atomic/src/mdx.rs|source.len() as u64 <= MAX_SOURCE|true|-p atomic-agentic --test renderer_child -- mdx_cli::standalone_checks_source_type_and_size_before_opening_state

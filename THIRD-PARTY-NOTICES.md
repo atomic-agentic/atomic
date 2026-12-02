@@ -292,3 +292,8 @@ and affiliates. Zod is copyright (c) 2025 Colin McDonnell. Noble Hashes is
 copyright (c) 2022 Paul Miller. The MIT License text above applies to these
 packages. The fixtures retain the upstream license notices in the captured
 sources.
+
+The native MDX path bundles `@mdx-js/mdx` and its dependencies along with
+React, react-reconciler, scheduler, Zod and Noble Hashes for the renderer.
+The authoring lockfile pins their versions. Their licence texts ship in
+[MDX-LICENSES.txt](crates/atomic-core/assets/MDX-LICENSES.txt).

@@ -45,6 +45,7 @@ pub mod project;
 pub mod redact;
 pub mod render;
 pub mod renderer_child;
+pub mod renderer_mdx;
 pub mod renderer_parent;
 pub mod runtime;
 pub mod signin;

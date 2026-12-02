@@ -1,0 +1,1 @@
+mdx-settle-done|crates/atomic/src/mdx.rs|recorded == *settled && settled["status"] == "done"|recorded == *settled|-p atomic-agentic --test renderer_child -- mdx_cli::standalone_accepts_only_its_recorded_successful_settlement

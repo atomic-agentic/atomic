@@ -28,6 +28,7 @@ mod gates;
 mod goals;
 mod graph;
 mod init;
+mod mdx;
 mod parks;
 mod prompt;
 mod renderer_inspect;
@@ -406,6 +407,18 @@ fn real_main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
         return Ok(());
+    }
+    if matches!(&cli.command, Some(Command::Run(args)) if mdx::is_entry(&args.target)) {
+        let Some(Command::Run(args)) = cli.command else {
+            unreachable!()
+        };
+        return codex::without_threads(async move {
+            if let Err(error) = mdx::run(args, cli.project.as_deref(), cli.json).await {
+                failure::report(&failure::analyze(&error), cli.json);
+                std::process::exit(1);
+            }
+            Ok(())
+        });
     }
     // A run id outside its rule is refused before anything is made: no state
     // directory, no store, no Codex.

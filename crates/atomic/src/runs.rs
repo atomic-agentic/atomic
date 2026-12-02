@@ -125,7 +125,7 @@ const ATTACH_PATIENCE: Duration = Duration::from_secs(5);
 #[derive(Debug, Args)]
 pub struct RunArgs {
     /// An atom or workflow name in the project, or the path to an
-    /// .atom.astro or .workflow.yaml file.
+    /// .atom.astro, .workflow.yaml or standalone .mdx file.
     pub target: String,
     /// A JSON file with the input, or - to read it from standard input.
     #[arg(long, value_name = "FILE")]
@@ -418,7 +418,7 @@ pub fn check_run_id(id: &str) -> Result<(), Failure> {
 }
 
 /// A new run id: the time it started and some randomness.
-fn new_run_id() -> anyhow::Result<String> {
+pub(crate) fn new_run_id() -> anyhow::Result<String> {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -433,7 +433,7 @@ fn new_run_id() -> anyhow::Result<String> {
 /// names the run too.
 /// What a model or a command wrote is in it: escaped for the terminal, and
 /// still the same JSON.
-fn print_result(run_id: &str, output: &Value, json: bool) -> anyhow::Result<()> {
+pub(crate) fn print_result(run_id: &str, output: &Value, json: bool) -> anyhow::Result<()> {
     let text = if json {
         crate::shown::compact(&json!({"run": run_id, "status": "succeeded", "output": output}))?
     } else {

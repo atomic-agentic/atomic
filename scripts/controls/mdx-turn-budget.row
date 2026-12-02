@@ -1,0 +1,1 @@
+mdx-turn-budget|crates/atomic/src/mdx.rs|*turns < 4|true|-p atomic-agentic --test renderer_child -- mdx_cli::standalone_host_enforces_its_turn_budget
