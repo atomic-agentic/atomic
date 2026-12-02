@@ -105,9 +105,11 @@ mod tests {
         // it in a disposable test executable with the same filter as the child.
         const PROBE: &str = "ATOMIC_TEST_RENDERER_OS_PROBE";
         if std::env::var_os(PROBE).is_none() {
-            let out = Command::new(std::env::current_exe().unwrap())
+            let out = Command::new(std::env::current_exe().expect("current test executable"))
                 .args(["--exact", "renderer_child::confinement::tests::renderer_os_policy_denies_native_file_socket_and_process_access", "--nocapture"])
-                .env(PROBE, "1").output().unwrap();
+                .env(PROBE, "1")
+                .output()
+                .expect("run OS confinement probe");
             assert!(
                 out.status.success(),
                 "{}",
@@ -115,7 +117,7 @@ mod tests {
             );
             assert!(
                 String::from_utf8(out.stdout)
-                    .unwrap()
+                    .expect("probe stdout is UTF-8")
                     .contains("renderer OS probe passed")
             );
             return;
@@ -126,21 +128,36 @@ mod tests {
             .open("/dev/null")
             .expect("baseline write access");
         UdpSocket::bind("127.0.0.1:0").expect("baseline socket access");
-        assert!(Command::new("/bin/true").status().unwrap().success());
+        assert!(
+            Command::new("/bin/true")
+                .status()
+                .expect("baseline process spawn")
+                .success()
+        );
         let (installed, ready) = std::sync::mpsc::channel();
         let sibling = std::thread::spawn(move || {
-            ready.recv().unwrap();
-            File::open("/dev/null").unwrap_err().raw_os_error()
+            ready.recv().expect("wait for seccomp install");
+            File::open("/dev/null")
+                .expect_err("sibling open denied")
+                .raw_os_error()
         });
         super::install().expect("install production renderer filter");
-        installed.send(()).unwrap();
-        assert_eq!(sibling.join().unwrap(), Some(libc::EPERM));
+        installed.send(()).expect("signal sibling thread");
+        assert_eq!(
+            sibling.join().expect("join sibling thread"),
+            Some(libc::EPERM)
+        );
         let denied =
             |error: std::io::Error| assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
-        denied(File::open("/dev/null").unwrap_err());
-        denied(File::options().write(true).open("/dev/null").unwrap_err());
-        denied(UdpSocket::bind("127.0.0.1:0").unwrap_err());
-        denied(Command::new("/bin/true").status().unwrap_err());
+        denied(File::open("/dev/null").expect_err("read denied"));
+        denied(
+            File::options()
+                .write(true)
+                .open("/dev/null")
+                .expect_err("write denied"),
+        );
+        denied(UdpSocket::bind("127.0.0.1:0").expect_err("socket denied"));
+        denied(Command::new("/bin/true").status().expect_err("exec denied"));
         println!("renderer OS probe passed");
     }
 }

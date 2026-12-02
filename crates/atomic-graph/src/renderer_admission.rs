@@ -146,9 +146,7 @@ pub struct TurnAuthority {
 impl TurnAuthority {
     /// Bind the host's graph lease, Durare workflow and canonical projection to a renderer request.
     pub fn new(lease: Lease, run: String, projection: Projection, params: Value) -> Result<Self> {
-        if projection.journal() != lease.item_id
-            || params["journal"] != lease.item_id
-            || params["epoch"] != lease.epoch
+        if projection.journal() != run || params["journal"] != run || params["epoch"] != lease.epoch
         {
             return Err(invalid("renderer turn does not match its graph lease"));
         }
@@ -241,18 +239,39 @@ impl TurnAuthority {
     pub fn request_id(&self) -> Result<String> {
         let segments = self.params["key"]
             .as_array()
+            .filter(|segments| !segments.is_empty())
             .ok_or_else(|| invalid("missing renderer turn key"))?;
         // Segment field order on the wire must not create another logical attempt.
-        let key: Vec<_> = segments
-            .iter()
-            .map(|segment| {
-                (
-                    segment["name"].as_str(),
-                    segment["id"].as_str(),
-                    segment["attempt"].as_u64(),
-                )
-            })
-            .collect();
+        let mut key = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let obj = segment
+                .as_object()
+                .ok_or_else(|| invalid("invalid renderer turn key segment"))?;
+            for field in obj.keys() {
+                if !matches!(field.as_str(), "name" | "id" | "attempt") {
+                    return Err(invalid("unknown field in renderer turn key segment"));
+                }
+            }
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| invalid("renderer turn key segment is missing name"))?;
+            let id = match obj.get("id") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .ok_or_else(|| invalid("renderer turn key segment id must be a string"))?,
+                ),
+            };
+            let attempt = match obj.get("attempt") {
+                None => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                    invalid("renderer turn key segment attempt must be an integer")
+                })?),
+            };
+            key.push((name, id, attempt));
+        }
         let key = serde_json::to_string(&(&self.run, &self.lease.item_id, key))
             .map_err(|error| invalid(error.to_string()))?;
         Ok(format!("{TURN_REQUEST}:{key}"))
@@ -444,7 +463,7 @@ impl TurnAuthority {
             return Ok(None);
         }
         Ok(Some(renderer_lifecycle::fold_commands(
-            &self.lease.item_id,
+            &self.run,
             self.projection.entries(),
             &self.params["key"],
         )?))
@@ -661,5 +680,42 @@ mod tests {
             next_turn(entries.first()).expect("allow the recorded retry"),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn binds_distinct_run_and_item_and_validates_request_key_segments() {
+        let lease = Lease {
+            item_id: "bead-42".into(),
+            claimant: "worker-1".into(),
+            session: 1,
+            epoch: 3,
+            acquisition: "acq-1".into(),
+        };
+        let projection =
+            Projection::from_steps("run-99", &[], "renderer-append").expect("empty run projection");
+        let params = json!({
+            "journal": "run-99",
+            "epoch": 3,
+            "key": [{ "name": "run-99" }, { "name": "coder" }, { "name": "$turn", "id": "1" }],
+        });
+        let authority = TurnAuthority::new(lease.clone(), "run-99".into(), projection, params)
+            .expect("distinct run_id and item_id should bind");
+        assert!(
+            authority
+                .request_id()
+                .expect("valid key segments")
+                .contains("run-99")
+        );
+
+        let projection2 =
+            Projection::from_steps("run-99", &[], "renderer-append").expect("empty run projection");
+        let bad_params = json!({
+            "journal": "run-99",
+            "epoch": 3,
+            "key": [{ "name": "run-99" }, { "name": "coder", "id": 123 }],
+        });
+        let bad = TurnAuthority::new(lease, "run-99".into(), projection2, bad_params)
+            .expect("construct authority");
+        assert!(bad.request_id().is_err(), "non-string id must be rejected");
     }
 }

@@ -16,10 +16,10 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new(label: &str) -> Self {
         let mut suffix = [0; 8];
-        getrandom::fill(&mut suffix).unwrap();
+        getrandom::fill(&mut suffix).expect("random fixture suffix");
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("mdx-{label}-{:x}", u64::from_ne_bytes(suffix)));
-        fs::create_dir_all(root.join("agent")).unwrap();
+        fs::create_dir_all(root.join("agent")).expect("create fixture agent dir");
         Self(root)
     }
 
@@ -53,36 +53,47 @@ const ANSWER: &str = "The sample weather in Rome is 21 °C and sunny.";
 async fn exercise(args: Value, json_output: bool) -> (std::process::Output, Vec<Value>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let collected = requests.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new().route("/chat/completions", post(move |Json(body): Json<Value>| {
-        let mut seen = collected.lock().unwrap();
-        seen.push(body);
-        let message = if seen.len() == 1 {
-            json!({"role":"assistant","content":null,"tool_calls":[{"id":"lookup","type":"function",
-                "function":{"name":"check_weather","arguments":args.to_string()}}]})
-        } else { json!({"role":"assistant","content":ANSWER}) };
-        async move { Json(json!({"choices":[{"message":message}]})) }
-    }));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind scripted model server");
+    let url = format!("http://{}", listener.local_addr().expect("listener addr"));
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let mut seen = collected.lock().expect("lock collected requests");
+            seen.push(body);
+            let message = if seen.len() == 1 {
+                json!({"role":"assistant","content":null,"tool_calls":[{"id":"lookup","type":"function",
+                    "function":{"name":"check_weather","arguments":args.to_string()}}]})
+            } else {
+                json!({"role":"assistant","content":ANSWER})
+            };
+            async move { Json(json!({"choices":[{"message":message}]})) }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve scripted model");
+    });
     let dir = Fixture::new("weather");
-    fs::write(dir.0.join("agent/weather.mdx"), WEATHER).unwrap();
+    fs::write(dir.0.join("agent/weather.mdx"), WEATHER).expect("write weather.mdx");
     let mut cli = dir.cli(&url);
     if json_output {
         cli.arg("--json");
     }
     let out = tokio::time::timeout(Duration::from_secs(30), cli.output())
         .await
-        .unwrap()
-        .unwrap();
+        .expect("CLI timed out")
+        .expect("run atomic CLI");
     server.abort();
     let _ = server.await;
     let entries: Vec<_> = fs::read_dir(dir.0.join("agent"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
+        .expect("read agent dir")
+        .map(|e| e.expect("agent dir entry").file_name())
         .collect();
     assert_eq!(entries, ["weather.mdx"]);
-    let seen = requests.lock().unwrap().clone();
+    let seen = requests.lock().expect("lock requests").clone();
     (out, seen)
 }
 
@@ -102,7 +113,7 @@ async fn standalone_weather_uses_model_city_in_two_turns() {
         assert_eq!(tool["parameters"]["properties"]["city"]["type"], "string");
         let reply = requests[1]["messages"]
             .as_array()
-            .unwrap()
+            .expect("messages array")
             .iter()
             .find(|m| m["role"] == "tool")
             .expect("tool response");
@@ -110,22 +121,27 @@ async fn standalone_weather_uses_model_city_in_two_turns() {
         let observation: Value = serde_json::from_str(
             reply["content"]
                 .as_str()
-                .unwrap()
+                .expect("tool reply content")
                 .lines()
                 .find(|s| s.starts_with('{'))
                 .expect("fenced observation"),
         )
-        .unwrap();
+        .expect("parse observation JSON");
         assert_eq!(
             observation,
             json!({"city":"Rome","temperatureC":21,"conditions":"sunny"})
         );
         if json_output {
-            let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let result: Value = serde_json::from_slice(&out.stdout).expect("parse JSON CLI output");
             assert_eq!(result["output"], ANSWER);
             assert_eq!(result["status"], "succeeded");
         } else {
-            assert_eq!(String::from_utf8(out.stdout).unwrap().trim_end(), ANSWER);
+            assert_eq!(
+                String::from_utf8(out.stdout)
+                    .expect("UTF-8 CLI stdout")
+                    .trim_end(),
+                ANSWER
+            );
         }
     }
 }
@@ -134,7 +150,7 @@ async fn standalone_weather_uses_model_city_in_two_turns() {
 async fn standalone_weather_refuses_invalid_model_tool_arguments() {
     let (out, requests) = exercise(json!({}), false).await;
     assert!(!out.status.success());
-    let error = String::from_utf8(out.stderr).unwrap();
+    let error = String::from_utf8(out.stderr).expect("UTF-8 stderr");
     assert!(
         error.contains("invalid arguments for tool check_weather") && error.contains("city"),
         "{error}"
@@ -145,12 +161,22 @@ async fn standalone_weather_refuses_invalid_model_tool_arguments() {
 #[tokio::test]
 async fn standalone_mdx_refuses_a_source_link_loop() {
     let dir = Fixture::new("loop");
-    std::os::unix::fs::symlink("weather.mdx", dir.0.join("agent/weather.mdx")).unwrap();
-    let out = dir.cli("http://127.0.0.1:9").output().await.unwrap();
+    std::os::unix::fs::symlink("weather.mdx", dir.0.join("agent/weather.mdx"))
+        .expect("create symlink loop");
+    let out = dir
+        .cli("http://127.0.0.1:9")
+        .output()
+        .await
+        .expect("run CLI");
     assert!(!out.status.success());
-    let err = String::from_utf8(out.stderr).unwrap();
+    let err = String::from_utf8(out.stderr).expect("UTF-8 stderr");
     assert!(err.contains("Too many levels of symbolic links"), "{err}");
-    assert!(!dir.0.join("state").try_exists().unwrap());
+    assert!(
+        !dir.0
+            .join("state")
+            .try_exists()
+            .expect("check state dir absence")
+    );
 }
 
 #[tokio::test]
@@ -162,14 +188,23 @@ async fn standalone_checks_source_type_and_size_before_opening_state() {
         let dir = Fixture::new(case);
         let path = dir.0.join("agent/weather.mdx");
         if case == "directory" {
-            fs::create_dir(path).unwrap();
+            fs::create_dir(path).expect("create directory entry");
         } else {
-            fs::write(path, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+            fs::write(path, vec![b'x'; 1024 * 1024 + 1]).expect("write oversized entry");
         }
-        let out = dir.cli("http://127.0.0.1:9").output().await.unwrap();
-        let err = String::from_utf8(out.stderr).unwrap();
+        let out = dir
+            .cli("http://127.0.0.1:9")
+            .output()
+            .await
+            .expect("run CLI");
+        let err = String::from_utf8(out.stderr).expect("UTF-8 stderr");
         assert!(!out.status.success() && err.contains(message), "{err}");
-        assert!(!dir.0.join("state").try_exists().unwrap());
+        assert!(
+            !dir.0
+                .join("state")
+                .try_exists()
+                .expect("check state dir absence")
+        );
     }
 }
 
@@ -214,9 +249,13 @@ async fn standalone_renderer_is_limited_to_its_journal_and_renderer_entries() {
         let source = format!(
             "export const attempt = globalThis.__atomicChannel.send({{id:1,method:{method:?},params:{{journal:process.env.JOURNAL,epoch:Number(process.env.EPOCH),{fields}}}}})\n\nWeather.\n"
         );
-        fs::write(dir.0.join("agent/weather.mdx"), source).unwrap();
-        let out = dir.cli("http://127.0.0.1:9").output().await.unwrap();
-        let stderr = String::from_utf8(out.stderr).unwrap();
+        fs::write(dir.0.join("agent/weather.mdx"), source).expect("write scoped MDX");
+        let out = dir
+            .cli("http://127.0.0.1:9")
+            .output()
+            .await
+            .expect("run CLI");
+        let stderr = String::from_utf8(out.stderr).expect("UTF-8 stderr");
         assert!(
             !out.status.success() && stderr.contains(reason),
             "{method}: {stderr}"
@@ -229,43 +268,50 @@ async fn standalone_renderer_is_limited_to_its_journal_and_renderer_entries() {
 #[tokio::test]
 async fn standalone_renderer_installs_an_additional_os_filter() {
     let dir = Fixture::new("confined");
-    fs::write(dir.0.join("agent/weather.mdx"), WEATHER).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fs::write(dir.0.join("agent/weather.mdx"), WEATHER).expect("write weather.mdx");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind probe listener");
     let mut cli = dir
-        .cli(&format!("http://{}", listener.local_addr().unwrap()))
+        .cli(&format!(
+            "http://{}",
+            listener.local_addr().expect("probe addr")
+        ))
         .spawn()
-        .unwrap();
+        .expect("spawn atomic CLI");
     let (connection, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
         .await
-        .unwrap()
-        .unwrap();
+        .expect("wait for model connection")
+        .expect("accept model connection");
     let pid = cli.id().expect("running atomic");
     let proc_dir = PathBuf::from(format!("/proc/{pid}"));
     let child = fs::read_dir(proc_dir.join("task"))
-        .unwrap()
+        .expect("read /proc task dir")
+        .filter_map(Result::ok)
         .flat_map(|task| {
-            let children = fs::read_to_string(task.unwrap().path().join("children")).unwrap();
+            let children = fs::read_to_string(task.path().join("children")).unwrap_or_default();
             children
                 .split_whitespace()
                 .map(|p| PathBuf::from(format!("/proc/{p}")))
                 .collect::<Vec<_>>()
         })
         .find(|child| {
-            fs::read(child.join("cmdline"))
-                .unwrap()
-                .split(|b| *b == 0)
-                .any(|arg| arg == atomic_core::renderer_child::CONFINED_CHILD_ARG.as_bytes())
+            fs::read(child.join("cmdline")).ok().is_some_and(|bytes| {
+                bytes
+                    .split(|b| *b == 0)
+                    .any(|arg| arg == atomic_core::renderer_child::CONFINED_CHILD_ARG.as_bytes())
+            })
         })
         .expect("confined child is serving the model request");
     let count = |proc: &Path| {
-        let status = fs::read_to_string(proc.join("status")).unwrap();
+        let status = fs::read_to_string(proc.join("status")).expect("read /proc status");
         status
             .lines()
             .find_map(|l| l.strip_prefix("Seccomp_filters:"))
             .expect("kernel filter count")
             .trim()
             .parse::<u32>()
-            .unwrap()
+            .expect("parse Seccomp_filters")
     };
     assert!(
         count(&child) > count(&proc_dir),
@@ -274,8 +320,8 @@ async fn standalone_renderer_installs_an_additional_os_filter() {
     drop(connection);
     let status = tokio::time::timeout(Duration::from_secs(15), cli.wait())
         .await
-        .unwrap()
-        .unwrap();
+        .expect("wait for CLI exit")
+        .expect("reap CLI");
     assert!(!status.success(), "the model closed without a response");
 }
 
@@ -283,8 +329,10 @@ async fn standalone_renderer_installs_an_additional_os_filter() {
 async fn standalone_host_enforces_its_turn_budget() {
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let received = hits.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind budget listener");
+    let url = format!("http://{}", listener.local_addr().expect("budget addr"));
     let app = Router::new().route(
         "/chat/completions",
         post(move || {
@@ -292,7 +340,11 @@ async fn standalone_host_enforces_its_turn_budget() {
             async { Json(json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]})) }
         }),
     );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve budget model");
+    });
     let dir = Fixture::new("budget");
     let source = r#"export const turns = await (async () => {
   for (let id = 1; id <= 5; id++) {
@@ -306,11 +358,11 @@ async fn standalone_host_enforces_its_turn_budget() {
 
 Weather.
 "#;
-    fs::write(dir.0.join("agent/weather.mdx"), source).unwrap();
-    let out = dir.cli(&url).output().await.unwrap();
+    fs::write(dir.0.join("agent/weather.mdx"), source).expect("write budget MDX");
+    let out = dir.cli(&url).output().await.expect("run CLI");
     server.abort();
     let _ = server.await;
-    let stderr = String::from_utf8(out.stderr).unwrap();
+    let stderr = String::from_utf8(out.stderr).expect("UTF-8 stderr");
     assert!(
         !out.status.success() && stderr.contains("four-turn budget"),
         "{stderr}"
@@ -340,9 +392,53 @@ async fn standalone_accepts_only_its_recorded_successful_settlement() {
 Weather.
 "#
         );
-        fs::write(dir.0.join("agent/weather.mdx"), source).unwrap();
-        let out = dir.cli("http://127.0.0.1:9").output().await.unwrap();
-        let stderr = String::from_utf8(out.stderr).unwrap();
+        fs::write(dir.0.join("agent/weather.mdx"), source).expect("write settlement MDX");
+        let out = dir
+            .cli("http://127.0.0.1:9")
+            .output()
+            .await
+            .expect("run CLI");
+        let stderr = String::from_utf8(out.stderr).expect("UTF-8 stderr");
         assert!(!out.status.success() && stderr.contains(error), "{stderr}");
     }
+}
+
+#[tokio::test]
+async fn standalone_mdx_supports_standard_markdown_formatting() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind markdown listener");
+    let url = format!("http://{}", listener.local_addr().expect("markdown addr"));
+    let app = Router::new().route(
+        "/chat/completions",
+        post(|| async {
+            Json(json!({"choices":[{"message":{"role":"assistant","content":"Markdown ok"}}]}))
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve markdown model");
+    });
+    let dir = Fixture::new("markdown");
+    let source =
+        "# Heading\n\nUse **bold**, *italic*, `code`, and:\n\n- item one\n- item two\n\n> quoted\n";
+    fs::write(dir.0.join("agent/weather.mdx"), source).expect("write markdown MDX");
+    let out = tokio::time::timeout(Duration::from_secs(30), dir.cli(&url).output())
+        .await
+        .expect("CLI timed out")
+        .expect("run atomic CLI");
+    server.abort();
+    let _ = server.await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout)
+            .expect("UTF-8 stdout")
+            .trim_end(),
+        "Markdown ok"
+    );
 }

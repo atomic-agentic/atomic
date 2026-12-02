@@ -396,6 +396,7 @@ const MIGRATIONS: &[Migration] = &[
         name: "renderer-journal-heads",
         sql: &[
             "CREATE TABLE atomic_renderer_journal_heads (run_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, head BIGINT NOT NULL)",
+            "CREATE INDEX atomic_renderer_journal_heads_by_item ON atomic_renderer_journal_heads (item_id, run_id)",
         ],
     },
 ];

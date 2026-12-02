@@ -32,16 +32,27 @@ def check():
         raise ValueError("missing captured renderer example")
     sources = {"atomal/deno.json", "atomal/deno.lock", f"{FIXTURE}/bundle.ts"}
     for url in graph["modules"]:
+        if not url.startswith(SCHEME):
+            raise ValueError(f"unexpected renderer module scheme: {url}")
+        rel = url.removeprefix(SCHEME)
+        parts = rel.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise ValueError(f"non-canonical renderer module URL: {url}")
         if url.startswith(SCHEME + "npm/"):
             continue
-        if url.startswith((
-            SCHEME + "atomal/src/refhost/",
-            SCHEME + "atomal/src/renderer/testing/",
-        )):
+        if (
+            url.startswith((
+                SCHEME + "atomal/src/refhost/",
+                SCHEME + "atomal/src/renderer/testing/",
+                SCHEME + "atomal/src/channel/testing/",
+                SCHEME + "atomal/src/conformance/",
+            ))
+            or rel.endswith(("_test.ts", "_test.tsx"))
+        ):
             raise ValueError(f"native renderer bundle contains a test host module: {url}")
         if not (url in entry_urls | example_urls or url.startswith(SCHEME + "atomal/src/")):
             raise ValueError(f"unexpected renderer module {url}")
-        sources.add(url.removeprefix(SCHEME))
+        sources.add(rel)
 
     outputs = {f"{FIXTURE}/react.mjs", f"{FIXTURE}/renderer-graph.json"}
     for kind, paths in [("inputs", sources), ("outputs", outputs)]:

@@ -13,19 +13,18 @@ publish.workspace = true
 [lib]
 name = "atomic_host"
 
-[[bin]]
-name = "atomic-host-ipc"
-path = "src/bin/atomic-host-ipc.rs"
-
 [lints]
 workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
 atomic-durable = { workspace = true }
+atomic-redact = { workspace = true }
+atomic-schema = { workspace = true }
 getrandom = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "io-util"] }
 tokio-util = "=0.7.18"
+url = { workspace = true }

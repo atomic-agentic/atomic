@@ -108,7 +108,9 @@ impl Projection {
                 projection.entries.push(entry);
             }
             if let Some(up_to) = admission.snapshot_up_to {
-                if up_to > projection.head() {
+                if up_to > projection.head()
+                    || projection.snapshot_up_to.is_some_and(|prev| up_to < prev)
+                {
                     return Err(DurableError::Engine(
                         "renderer checkpoint exceeds its committed history".into(),
                     ));
@@ -145,6 +147,12 @@ impl Projection {
     ) -> std::result::Result<Value, (&'static str, &'static str)> {
         let head = self.head();
         let Some(page) = page else {
+            if after.is_some_and(|seq| seq > head) {
+                return Err((
+                    "invalid",
+                    "Renderer fold cursor is outside the journal horizon",
+                ));
+            }
             let snapshot = if after.is_none() {
                 self.snapshot_up_to()
             } else {

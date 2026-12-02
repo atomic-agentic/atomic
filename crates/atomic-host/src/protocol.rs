@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// One segment of a canonical Atomic journal key.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Segment {
     /// Segment name (scope, read, or reserved `$...` marker).
@@ -21,14 +21,28 @@ pub struct Segment {
 /// Canonical path of segments addressing a scope or entry inside a journal.
 pub type Key = Vec<Segment>;
 
+fn escape_segment_part(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for ch in part.chars() {
+        let code = ch as u32;
+        if matches!(ch, '%' | '/' | '#' | '@') || code < 0x20 || code == 0x7f {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{code:02X}");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Encodes a key canonically (matches `atomal/src/keys.ts`).
 pub fn encode_key(key: &[Segment]) -> String {
     key.iter()
         .map(|s| {
-            let mut out = s.name.clone();
+            let mut out = escape_segment_part(&s.name);
             if let Some(id) = &s.id {
                 out.push('#');
-                out.push_str(id);
+                out.push_str(&escape_segment_part(id));
             }
             if let Some(attempt) = s.attempt {
                 out.push('@');

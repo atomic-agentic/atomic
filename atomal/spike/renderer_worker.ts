@@ -146,6 +146,9 @@ async function render(args: WorkerArgs, tools: EffectTool[] | undefined): Promis
   });
   const tickMs = args.tickMs ?? 20;
   let stopped = false;
+  let root: Awaited<ReturnType<typeof openRoot>> | undefined;
+  let unmounted = false;
+  let beating: Promise<void> | undefined;
   const ticking = (async () => {
     while (!stopped) {
       try {
@@ -174,7 +177,7 @@ async function render(args: WorkerArgs, tools: EffectTool[] | undefined): Promis
     }
 
     let uncaught: unknown;
-    const root = await openRoot(withKillPoint(host, args.kill), args.journal, epoch, {
+    root = await openRoot(withKillPoint(host, args.kill), args.journal, epoch, {
       deliver: createDeliverer,
       watchMs: 50,
       onIssue: (issue) => emit({ event: "issue", issue: issue as unknown as Json }),
@@ -193,7 +196,7 @@ async function render(args: WorkerArgs, tools: EffectTool[] | undefined): Promis
     // Heartbeat until the root settles; a refused heartbeat means another holder took over.
     let lost: string | undefined;
     let lostCode: HostError["code"] | undefined;
-    const beating = (async () => {
+    beating = (async () => {
       while (!stopped && lost === undefined) {
         await sleep(Math.max(10, Math.floor(args.ttlMs / 3)));
         if (stopped) return;
@@ -236,6 +239,7 @@ async function render(args: WorkerArgs, tools: EffectTool[] | undefined): Promis
         await root.idle();
         // Unmount holds active requests through the host while this epoch still owns the journal.
         root.unmount();
+        unmounted = true;
         await root.idle();
         await host.close({ journal: args.journal, epoch, status: "done", result: output });
         emit({ event: "closed", status: "done" });
@@ -250,7 +254,11 @@ async function render(args: WorkerArgs, tools: EffectTool[] | undefined): Promis
     return 3;
   } finally {
     stopped = true;
-    await ticking.catch(() => {});
+    if (root && !unmounted) {
+      root.unmount();
+      unmounted = true;
+    }
+    await Promise.allSettled([ticking, beating ?? Promise.resolve()]);
     host.closeDatabase();
   }
 }

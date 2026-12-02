@@ -1,9 +1,0 @@
----
-import type { HTMLAttributes } from 'astro/types';
-interface Props extends HTMLAttributes<'section'> {
-  appearance?: string;
-}
-const { appearance = 'panel', ...attributes } = Astro.props;
----
-
-<section {...attributes} class={appearance}><slot /></section>

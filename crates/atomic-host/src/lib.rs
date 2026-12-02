@@ -12,14 +12,12 @@ pub mod lite_tools;
 pub mod protocol;
 
 use crate::lite_tools::{LiteEndpoint, execute_lite_turn};
-use crate::protocol::{
-    AgentSpec, AppendEntry, HostErrorWire, HostEvent, Segment, TurnRequest, encode_key,
-};
+use crate::protocol::{AgentSpec, AppendEntry, HostErrorWire, HostEvent, Segment, TurnRequest};
 use anyhow::{Context, Result};
 use atomic_durable::{
-    DEFAULT_VERSION, Database, DurableError, DurableRuntime, Durare, Param, StepRecord,
+    DEFAULT_VERSION, Database, DurableError, DurableRuntime, Durare, Param, RunStatus, StepRecord,
     WorkflowContext,
-    renderer_journal::{APPEND_OPERATION, Projection},
+    renderer_journal::{APPEND_OPERATION, FoldPage, Projection, entry_fits_fold},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,9 +33,11 @@ const WORKFLOW_NAME: &str = "atomic.renderer.journal";
 const APPEND_TOPIC: &str = "renderer-append-input";
 const RECV_WAIT: Duration = Duration::from_secs(3600);
 const REPLY_WAIT: Duration = Duration::from_secs(30);
+/// Maximum framed reply size (8 MiB, matching `atomal/src/channel/wire.ts`).
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Configuration for opening an [`AtomicHost`] backed by SQLite `Durare`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct HostConfig {
     /// Path to the durable SQLite database file backing `Durare`.
     pub db_path: PathBuf,
@@ -49,6 +49,21 @@ pub struct HostConfig {
     pub model: Option<String>,
     /// Per-turn HTTP timeout (default: 120s).
     pub turn_timeout: Option<Duration>,
+    /// Whether to recover pending journal workflows on startup (default: `true`).
+    pub recover_pending: bool,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            db_path: PathBuf::new(),
+            project: None,
+            base_url: None,
+            model: None,
+            turn_timeout: None,
+            recover_pending: true,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -70,15 +85,66 @@ struct DurableAdmission {
     entries: Option<Vec<RecordedEntry>>,
 }
 
-fn random_receipt() -> String {
+fn random_receipt() -> std::result::Result<String, HostErrorWire> {
     let mut bytes = [0_u8; 16];
-    let _ = getrandom::fill(&mut bytes);
+    getrandom::fill(&mut bytes).map_err(|e| unavailable(format!("generate receipt: {e}")))?;
     let mut out = String::with_capacity(32);
     for b in bytes {
         use std::fmt::Write as _;
         let _ = write!(out, "{b:02x}");
     }
-    out
+    Ok(out)
+}
+
+const RENDERER_OWNED_KINDS: &[&str] = &["read", "state", "settle", "delivery"];
+
+fn validate_renderer_append(
+    journal: &str,
+    entries: &[AppendEntry],
+) -> std::result::Result<(), HostErrorWire> {
+    let root = Segment {
+        name: journal.to_owned(),
+        id: None,
+        attempt: None,
+    };
+    for entry in entries {
+        if !RENDERER_OWNED_KINDS.contains(&entry.kind.as_str()) {
+            return Err(HostErrorWire {
+                code: "invalid",
+                message: format!("renderer cannot append a host-owned entry ({})", entry.kind),
+            });
+        }
+        if entry.key.first() != Some(&root) {
+            return Err(HostErrorWire {
+                code: "invalid",
+                message: "entry is outside the renderer scope".into(),
+            });
+        }
+        if entry.kind == "delivery" && entry.answers.is_none() {
+            return Err(HostErrorWire {
+                code: "invalid",
+                message: "delivery entry requires an answers sequence".into(),
+            });
+        }
+        let mut wire = json!({
+            "journal": journal,
+            "seq": 1_u64,
+            "epoch": 1_i64,
+            "key": &entry.key,
+            "kind": &entry.kind,
+            "payload": &entry.payload,
+        });
+        if let Some(answers) = entry.answers {
+            wire["answers"] = json!(answers);
+        }
+        if !entry_fits_fold(&wire, MAX_FRAME_BYTES) {
+            return Err(HostErrorWire {
+                code: "invalid",
+                message: "journal entry exceeds the channel limit".into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Durable `Durare` workflow owning one Atomic TSX journal.
@@ -102,16 +168,23 @@ async fn journal_workflow(ctx: impl WorkflowContext, (): ()) -> atomic_durable::
                 let prior = prior.clone();
                 let run_id = run_id.clone();
                 Box::pin(async move {
-                    let current_epoch = tx
+                    let claim = tx
                         .query_opt(
-                            "SELECT epoch FROM atomic_host_claims WHERE journal = ?",
+                            "SELECT epoch, status FROM atomic_host_claims WHERE journal = ?",
                             &[Param::Text(run_id.clone())],
                         )
                         .await?
-                        .map(|row| row.int("epoch"))
+                        .map(|row| Ok::<_, DurableError>((row.int("epoch")?, row.text("status")?)))
                         .transpose()?;
 
-                    if current_epoch != Some(req.epoch) {
+                    let Some((current_epoch, status)) = claim else {
+                        return Ok(DurableAdmission {
+                            receipt: req.receipt,
+                            entries: None,
+                        });
+                    };
+
+                    if current_epoch != req.epoch || status != "open" {
                         return Ok(DurableAdmission {
                             receipt: req.receipt,
                             entries: None,
@@ -137,7 +210,9 @@ async fn journal_workflow(ctx: impl WorkflowContext, (): ()) -> atomic_durable::
                                 .find(|p| {
                                     p["kind"] == entry["kind"]
                                         && if kind == "delivery" {
-                                            p["answers"] == entry["answers"]
+                                            entry.get("answers").is_some_and(|a| {
+                                                !a.is_null() && p.get("answers") == Some(a)
+                                            })
                                         } else {
                                             p["key"] == entry["key"]
                                         }
@@ -214,18 +289,58 @@ fn find_admission(steps: &[StepRecord], receipt: &str) -> Option<DurableAdmissio
     })
 }
 
+struct ActiveCall {
+    token: CancellationToken,
+    nonce: u64,
+}
+
+struct CallGuard<'a> {
+    map: &'a Mutex<HashMap<String, ActiveCall>>,
+    call_id: String,
+    nonce: u64,
+}
+
+impl Drop for CallGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&self.call_id)
+            .is_some_and(|existing| existing.nonce == self.nonce)
+        {
+            guard.remove(&self.call_id);
+        }
+    }
+}
+
+enum ClaimOutcome {
+    NotFound,
+    Closed,
+    Held(i64),
+}
+
+enum CloseOutcome {
+    NotFound,
+    StaleEpoch(i64),
+    Closed,
+}
+
+type TurnLockKey = (String, Vec<Segment>);
+type ActiveTurnLocks = tokio::sync::Mutex<HashMap<TurnLockKey, Arc<tokio::sync::Mutex<()>>>>;
+
 /// Process-wide Atomic Host backed by `atomic-durable::Durare` on SQLite.
 pub struct AtomicHost {
     config: HostConfig,
     durare: Arc<Durare>,
     http: reqwest::Client,
-    in_flight: Mutex<HashMap<String, CancellationToken>>,
+    in_flight: Mutex<HashMap<String, ActiveCall>>,
+    next_call_nonce: std::sync::atomic::AtomicU64,
+    active_turns: ActiveTurnLocks,
     events: broadcast::Sender<HostEvent>,
 }
 
 impl AtomicHost {
     /// Opens the SQLite `Durare` store, registers the durable journal workflow, launches
-    /// `Durare`, and automatically recovers any pending journals left by a prior crash.
+    /// `Durare`, and optionally recovers any pending journals left by a prior crash.
     pub async fn open(config: HostConfig) -> Result<Arc<Self>> {
         if let Some(parent) = config.db_path.parent()
             && !parent.as_os_str().is_empty()
@@ -272,12 +387,14 @@ impl AtomicHost {
             .await
             .map_err(|e| anyhow::anyhow!("launch Durare engine: {e}"))?;
 
-        let recovered = durare
-            .recover()
-            .await
-            .map_err(|e| anyhow::anyhow!("recover pending Durare workflows: {e}"))?;
-        if recovered > 0 {
-            eprintln!("atomic-host: Durare recovered {recovered} pending journal workflow(s)");
+        if config.recover_pending {
+            let recovered = durare
+                .recover()
+                .await
+                .map_err(|e| anyhow::anyhow!("recover pending Durare workflows: {e}"))?;
+            if recovered > 0 {
+                eprintln!("atomic-host: Durare recovered {recovered} pending journal workflow(s)");
+            }
         }
 
         let timeout = config.turn_timeout.unwrap_or(Duration::from_secs(120));
@@ -294,6 +411,8 @@ impl AtomicHost {
             durare: Arc::new(durare),
             http,
             in_flight: Mutex::new(HashMap::new()),
+            next_call_nonce: std::sync::atomic::AtomicU64::new(1),
+            active_turns: tokio::sync::Mutex::new(HashMap::new()),
             events,
         }))
     }
@@ -305,13 +424,13 @@ impl AtomicHost {
 
     /// Immediately cancels an in-flight turn identified by `call_id`.
     pub fn cancel(&self, call_id: &str) -> bool {
-        if let Some(token) = self
+        if let Some(active) = self
             .in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(call_id)
         {
-            token.cancel();
+            active.token.cancel();
             true
         } else {
             false
@@ -325,7 +444,7 @@ impl AtomicHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain()
-            .map(|(_, t)| t)
+            .map(|(_, active)| active.token)
             .collect();
         for t in tokens {
             t.cancel();
@@ -369,11 +488,11 @@ impl AtomicHost {
                 let j = j.clone();
                 Box::pin(async move {
                     tx.query_opt(
-                        "SELECT epoch FROM atomic_host_claims WHERE journal = ?",
+                        "SELECT epoch, status FROM atomic_host_claims WHERE journal = ?",
                         &[Param::Text(j)],
                     )
                     .await?
-                    .map(|row| row.int("epoch"))
+                    .map(|row| Ok::<_, DurableError>((row.int("epoch")?, row.text("status")?)))
                     .transpose()
                 })
             })
@@ -385,9 +504,11 @@ impl AtomicHost {
                 code: "not-found",
                 message: format!("Journal {journal} does not exist"),
             }),
-            Some(cur) if cur != epoch => Err(HostErrorWire {
+            Some((cur, status)) if cur != epoch || status != "open" => Err(HostErrorWire {
                 code: "stale-epoch",
-                message: format!("Stale epoch {epoch} for journal {journal} (current: {cur})"),
+                message: format!(
+                    "Stale epoch {epoch} for journal {journal} (current: {cur}, status: {status})"
+                ),
             }),
             Some(_) => Ok(()),
         }
@@ -437,83 +558,113 @@ impl AtomicHost {
             "claim" => {
                 let journal = require_str(&params, "journal")?.to_owned();
                 let j_row = journal.clone();
-                let epoch = self
+                let outcome = self
                     .durare
                     .control_transaction(move |mut tx| {
                         let j_row = j_row.clone();
                         Box::pin(async move {
                             let existing = tx
                                 .query_opt(
-                                    "SELECT epoch FROM atomic_host_claims WHERE journal = ?",
+                                    "SELECT epoch, status FROM atomic_host_claims WHERE journal = ?",
                                     &[Param::Text(j_row.clone())],
                                 )
                                 .await?
-                                .map(|row| row.int("epoch"))
+                                .map(|row| {
+                                    Ok::<_, DurableError>((row.int("epoch")?, row.text("status")?))
+                                })
                                 .transpose()?;
-                            let Some(cur) = existing else {
-                                return Err(DurableError::Failed(format!(
-                                    "Journal {j_row} does not exist"
-                                )));
+                            let Some((cur, status)) = existing else {
+                                return Ok(ClaimOutcome::NotFound);
                             };
+                            if status == "done" {
+                                return Ok(ClaimOutcome::Closed);
+                            }
                             let next = cur + 1;
                             tx.execute(
-                                "UPDATE atomic_host_claims SET epoch = ? WHERE journal = ?",
-                                &[Param::Int(next), Param::Text(j_row)],
+                                "UPDATE atomic_host_claims SET epoch = ?, status = 'open' WHERE journal = ? AND epoch = ? AND status != 'done'",
+                                &[Param::Int(next), Param::Text(j_row), Param::Int(cur)],
                             )
                             .await?;
-                            Ok(next)
+                            Ok(ClaimOutcome::Held(next))
                         })
                     })
                     .await
-                    .map_err(|e| HostErrorWire {
-                        code: "not-found",
-                        message: e.to_string(),
-                    })?;
+                    .map_err(unavailable)?;
 
-                Ok(json!({ "status": "held", "epoch": epoch }))
+                match outcome {
+                    ClaimOutcome::NotFound => Err(HostErrorWire {
+                        code: "not-found",
+                        message: format!("Journal {journal} does not exist"),
+                    }),
+                    ClaimOutcome::Closed => Err(HostErrorWire {
+                        code: "stale-epoch",
+                        message: format!("Journal {journal} is already closed"),
+                    }),
+                    ClaimOutcome::Held(epoch) => Ok(json!({ "status": "held", "epoch": epoch })),
+                }
             }
             "append" => {
                 let journal = require_str(&params, "journal")?;
                 let epoch = require_i64(&params, "epoch")?;
                 let entries: Vec<AppendEntry> =
                     serde_json::from_value(params["entries"].clone()).map_err(invalid)?;
-                let recorded = self.append_entries(journal, epoch, entries).await?;
+                validate_renderer_append(journal, &entries)?;
+                let recorded = self
+                    .append_entries_internal(journal, epoch, entries)
+                    .await?;
                 Ok(json!({ "entries": recorded }))
             }
             "fold" => {
                 let journal = require_str(&params, "journal")?;
                 let epoch = require_i64(&params, "epoch")?;
                 self.check_epoch(journal, epoch).await?;
-                let after = params.get("after").and_then(Value::as_u64).unwrap_or(0);
+                let after = params.get("after").and_then(Value::as_u64);
+                let page = params
+                    .get("page")
+                    .filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value::<FoldPage>(v.clone()))
+                    .transpose()
+                    .map_err(invalid)?;
                 let projection = self.project(journal).await?;
-                let entries: Vec<&Value> = projection
-                    .entries()
-                    .iter()
-                    .filter(|e| e["seq"].as_u64().unwrap_or(0) > after)
-                    .collect();
-                Ok(json!({
-                    "journal": journal,
-                    "epoch": epoch,
-                    "head": projection.head(),
-                    "entries": entries,
-                }))
+                projection
+                    .fold(epoch, after, page, MAX_FRAME_BYTES)
+                    .map_err(|(code, msg)| HostErrorWire {
+                        code,
+                        message: msg.to_owned(),
+                    })
             }
             "turn" => {
                 let req: TurnRequest = serde_json::from_value(params).map_err(invalid)?;
                 let token = CancellationToken::new();
-                let cid = call_id
-                    .or_else(|| req.call_id.clone())
-                    .unwrap_or_else(random_receipt);
-                self.in_flight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cid.clone(), token.clone());
-                let res = self.run_turn(req, token).await;
-                self.in_flight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&cid);
-                res
+                let cid = match call_id.or_else(|| req.call_id.clone()) {
+                    Some(existing) => existing,
+                    None => random_receipt()?,
+                };
+                let nonce = self
+                    .next_call_nonce
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                {
+                    let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.contains_key(&cid) {
+                        return Err(HostErrorWire {
+                            code: "invalid",
+                            message: format!("duplicate in-flight turn callId {cid}"),
+                        });
+                    }
+                    guard.insert(
+                        cid.clone(),
+                        ActiveCall {
+                            token: token.clone(),
+                            nonce,
+                        },
+                    );
+                }
+                let _call_guard = CallGuard {
+                    map: &self.in_flight,
+                    call_id: cid,
+                    nonce,
+                };
+                self.run_turn(req, token).await
             }
             "cancel" => {
                 if let Some(cid) = params.get("callId").and_then(Value::as_str) {
@@ -524,7 +675,6 @@ impl AtomicHost {
             "close" => {
                 let journal = require_str(&params, "journal")?.to_owned();
                 let epoch = require_i64(&params, "epoch")?;
-                self.check_epoch(&journal, epoch).await?;
                 let status = params
                     .get("status")
                     .and_then(Value::as_str)
@@ -534,27 +684,58 @@ impl AtomicHost {
                     .get("result")
                     .map(Value::to_string)
                     .unwrap_or_else(|| "null".into());
-                self.durare
+                let j_row = journal.clone();
+                let outcome = self
+                    .durare
                     .control_transaction(move |mut tx| {
-                        let journal = journal.clone();
+                        let journal = j_row.clone();
                         let status = status.clone();
                         let result_json = result_json.clone();
                         Box::pin(async move {
+                            let existing = tx
+                                .query_opt(
+                                    "SELECT epoch, status FROM atomic_host_claims WHERE journal = ?",
+                                    &[Param::Text(journal.clone())],
+                                )
+                                .await?
+                                .map(|row| {
+                                    Ok::<_, DurableError>((row.int("epoch")?, row.text("status")?))
+                                })
+                                .transpose()?;
+                            let Some((cur, cur_status)) = existing else {
+                                return Ok(CloseOutcome::NotFound);
+                            };
+                            if cur != epoch || cur_status != "open" {
+                                return Ok(CloseOutcome::StaleEpoch(cur));
+                            }
                             tx.execute(
-                                "UPDATE atomic_host_claims SET status = ?, result = ? WHERE journal = ?",
+                                "UPDATE atomic_host_claims SET status = ?, result = ? WHERE journal = ? AND epoch = ? AND status = 'open'",
                                 &[
                                     Param::Text(status),
                                     Param::Text(result_json),
                                     Param::Text(journal),
+                                    Param::Int(epoch),
                                 ],
                             )
                             .await?;
-                            Ok(())
+                            Ok(CloseOutcome::Closed)
                         })
                     })
                     .await
                     .map_err(unavailable)?;
-                Ok(Value::Null)
+                match outcome {
+                    CloseOutcome::NotFound => Err(HostErrorWire {
+                        code: "not-found",
+                        message: format!("Journal {journal} does not exist"),
+                    }),
+                    CloseOutcome::StaleEpoch(cur) => Err(HostErrorWire {
+                        code: "stale-epoch",
+                        message: format!(
+                            "Stale epoch {epoch} for journal {journal} (current: {cur})"
+                        ),
+                    }),
+                    CloseOutcome::Closed => Ok(Value::Null),
+                }
             }
             "status" => {
                 let journal = require_str(&params, "journal")?;
@@ -575,14 +756,21 @@ impl AtomicHost {
         }
     }
 
-    async fn append_entries(
+    async fn append_entries_internal(
         &self,
         journal: &str,
         epoch: i64,
         entries: Vec<AppendEntry>,
     ) -> std::result::Result<Vec<Value>, HostErrorWire> {
         self.check_epoch(journal, epoch).await?;
-        let receipt = random_receipt();
+        let wf_status = self.durare.status(journal).await.map_err(unavailable)?;
+        if wf_status != Some(RunStatus::Pending) {
+            return Err(HostErrorWire {
+                code: "stale-epoch",
+                message: format!("Journal {journal} workflow is already settled ({wf_status:?})"),
+            });
+        }
+        let receipt = random_receipt()?;
         let wire_entries: Vec<Value> = entries
             .into_iter()
             .map(|item| {
@@ -614,6 +802,19 @@ impl AtomicHost {
                 let steps = self.durare.steps(journal).await.map_err(unavailable)?;
                 if let Some(found) = find_admission(&steps, &receipt) {
                     return Ok::<_, HostErrorWire>(found);
+                }
+                let current_status = self.durare.status(journal).await.map_err(unavailable)?;
+                if current_status != Some(RunStatus::Pending) {
+                    let steps = self.durare.steps(journal).await.map_err(unavailable)?;
+                    if let Some(found) = find_admission(&steps, &receipt) {
+                        return Ok(found);
+                    }
+                    return Err(HostErrorWire {
+                        code: "stale-epoch",
+                        message: format!(
+                            "Journal {journal} workflow ended before admitting append ({current_status:?})"
+                        ),
+                    });
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -656,14 +857,69 @@ impl AtomicHost {
         req: TurnRequest,
         cancel: CancellationToken,
     ) -> std::result::Result<Value, HostErrorWire> {
+        let root = Segment {
+            name: req.journal.clone(),
+            id: None,
+            attempt: None,
+        };
+        if req.key.first() != Some(&root) {
+            return Err(HostErrorWire {
+                code: "invalid",
+                message: "turn key is outside the journal scope".into(),
+            });
+        }
         self.check_epoch(&req.journal, req.epoch).await?;
 
-        let target_key = encode_key(&req.key);
+        // Serialize concurrent turn requests targeting the exact same (journal, key)
+        // so only one model turn executes if two RPCs race.
+        let turn_lock_key = (req.journal.clone(), req.key.clone());
+        let turn_mutex = {
+            let mut active = self.active_turns.lock().await;
+            Arc::clone(
+                active
+                    .entry(turn_lock_key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _turn_permit = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(HostErrorWire {
+                    code: "cancelled",
+                    message: "turn cancelled while waiting for in-flight turn lock".into(),
+                });
+            }
+            guard = turn_mutex.lock() => guard,
+        };
+
+        let result = self.run_turn_locked(req, cancel).await;
+
+        drop(_turn_permit);
+        {
+            let mut active = self.active_turns.lock().await;
+            if active
+                .get(&turn_lock_key)
+                .is_some_and(|m| Arc::strong_count(m) == 2)
+            {
+                active.remove(&turn_lock_key);
+            }
+        }
+
+        result
+    }
+
+    async fn run_turn_locked(
+        &self,
+        req: TurnRequest,
+        cancel: CancellationToken,
+    ) -> std::result::Result<Value, HostErrorWire> {
+        self.check_epoch(&req.journal, req.epoch).await?;
+
         let projection = self.project(&req.journal).await?;
         let already_recorded = projection.entries().iter().any(|e| {
             e["kind"] == "turn"
                 && serde_json::from_value::<Vec<Segment>>(e["key"].clone())
-                    .map(|k| encode_key(&k) == target_key)
+                    .map(|k| k == req.key)
                     .unwrap_or(false)
         });
         if already_recorded {
@@ -705,10 +961,19 @@ impl AtomicHost {
                     &tools,
                     output_schema.as_ref(),
                     req.reserve_tokens,
-                    cancel,
+                    cancel.clone(),
                 )
                 .await
-                .map_err(unavailable)?;
+                .map_err(|err| {
+                    if cancel.is_cancelled() {
+                        HostErrorWire {
+                            code: "cancelled",
+                            message: err.to_string(),
+                        }
+                    } else {
+                        unavailable(err)
+                    }
+                })?;
 
                 let payload = json!({
                     "status": "completed",
@@ -721,7 +986,7 @@ impl AtomicHost {
                     "pid": std::process::id(),
                 });
 
-                self.append_entries(
+                self.append_entries_internal(
                     &req.journal,
                     req.epoch,
                     vec![AppendEntry {
@@ -784,5 +1049,147 @@ fn unavailable(err: impl std::fmt::Display) -> HostErrorWire {
     HostErrorWire {
         code: "unavailable",
         message: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::encode_key;
+
+    #[test]
+    fn encode_key_escapes_delimiters_and_controls() {
+        let a = vec![Segment {
+            name: "a".into(),
+            id: Some("b/c".into()),
+            attempt: None,
+        }];
+        let b = vec![
+            Segment {
+                name: "a#b".into(),
+                id: None,
+                attempt: None,
+            },
+            Segment {
+                name: "c".into(),
+                id: None,
+                attempt: None,
+            },
+        ];
+        assert_ne!(encode_key(&a), encode_key(&b));
+        assert_eq!(encode_key(&a), "a#b%2Fc");
+        assert_eq!(encode_key(&b), "a%23b/c");
+    }
+
+    #[test]
+    fn validate_renderer_append_blocks_forged_kinds_foreign_keys_and_missing_answers() {
+        let valid_key = vec![Segment {
+            name: "j1".into(),
+            id: None,
+            attempt: None,
+        }];
+        let err = validate_renderer_append(
+            "j1",
+            &[AppendEntry {
+                key: valid_key.clone(),
+                kind: "turn".into(),
+                payload: json!({}),
+                answers: None,
+            }],
+        )
+        .expect_err("host-owned kind must be rejected");
+        assert_eq!(err.code, "invalid");
+
+        let err = validate_renderer_append(
+            "j1",
+            &[AppendEntry {
+                key: vec![Segment {
+                    name: "other".into(),
+                    id: None,
+                    attempt: None,
+                }],
+                kind: "read".into(),
+                payload: json!({}),
+                answers: None,
+            }],
+        )
+        .expect_err("foreign root key must be rejected");
+        assert_eq!(err.code, "invalid");
+
+        let err = validate_renderer_append(
+            "j1",
+            &[AppendEntry {
+                key: valid_key,
+                kind: "delivery".into(),
+                payload: json!({}),
+                answers: None,
+            }],
+        )
+        .expect_err("delivery without answers must be rejected");
+        assert_eq!(err.code, "invalid");
+    }
+
+    #[tokio::test]
+    async fn close_rejects_stale_epoch_after_reclaim() {
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).expect("random suffix");
+        let dir = std::env::temp_dir().join(format!(
+            "atomic-host-close-test-{:x}",
+            u64::from_ne_bytes(suffix)
+        ));
+        let db_path = dir.join("host.sqlite");
+        let host = AtomicHost::open(HostConfig {
+            db_path,
+            ..Default::default()
+        })
+        .await
+        .expect("open AtomicHost");
+
+        host.dispatch(
+            "createJournal",
+            json!({"journal": "j-close", "durable": true}),
+            None,
+        )
+        .await
+        .expect("create journal");
+        let c1 = host
+            .dispatch(
+                "claim",
+                json!({"journal": "j-close", "worker": "w1", "ttlMs": 60000}),
+                None,
+            )
+            .await
+            .expect("first claim");
+        let c2 = host
+            .dispatch(
+                "claim",
+                json!({"journal": "j-close", "worker": "w2", "ttlMs": 60000}),
+                None,
+            )
+            .await
+            .expect("second claim");
+        assert_eq!(c1["epoch"], 1);
+        assert_eq!(c2["epoch"], 2);
+
+        let err = host
+            .dispatch(
+                "close",
+                json!({"journal": "j-close", "epoch": 1, "status": "done", "result": "stale"}),
+                None,
+            )
+            .await
+            .expect_err("stale epoch close must fail");
+        assert_eq!(err.code, "stale-epoch");
+
+        host.dispatch(
+            "close",
+            json!({"journal": "j-close", "epoch": 2, "status": "done", "result": "ok"}),
+            None,
+        )
+        .await
+        .expect("current epoch close succeeds");
+
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

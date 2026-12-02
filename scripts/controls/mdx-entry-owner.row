@@ -1,1 +1,1 @@
-mdx-entry-owner|crates/atomic/src/mdx.rs|e["kind"].as_str(),|Some("read"),|-p atomic-agentic --test renderer_child -- mdx_cli::standalone_renderer_is_limited_to_its_journal_and_renderer_entries
+mdx-entry-owner|crates/atomic-host/src/lib.rs|!RENDERER_OWNED_KINDS.contains(&entry.kind.as_str())|false|-p atomic-agentic --test renderer_child -- mdx_cli::standalone_renderer_is_limited_to_its_journal_and_renderer_entries

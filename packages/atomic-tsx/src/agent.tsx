@@ -176,6 +176,8 @@ function LiteAgentBody({
   const promptRef = useRef<PromptInstance | null>(null);
   const sentTurns = useRef<Set<number>>(new Set());
   const runningTools = useRef<Set<string>>(new Set());
+  const pendingRepairs = useRef<Set<number>>(new Set());
+  const settling = useRef(false);
   const [asyncError, setAsyncError] = useState<unknown>(null);
 
   if (asyncError !== null) throw asyncError;
@@ -289,6 +291,8 @@ function LiteAgentBody({
         // Model returned a final response (no tool calls). Validate against `<Output>`.
         const verdict = validateOutput(prompt.output, latest.payload.output);
         if (verdict.ok) {
+          if (settling.current) return;
+          settling.current = true;
           const payload: SettlePayload = {
             status: "done",
             output: verdict.value,
@@ -296,12 +300,19 @@ function LiteAgentBody({
             toolCalls: totalToolCalls,
             usage,
           };
-          void container.track(settle(runtime, scope, payload)).catch(fail);
+          void container
+            .track(settle(runtime, scope, payload))
+            .catch((err) => {
+              settling.current = false;
+              fail(err);
+            });
           return;
         }
 
         // Validation failed: record repair feedback if turns remain, else settle out-of-budget.
         if (turns.length >= maxTurns || (maxTokens !== undefined && spentTokens >= maxTokens)) {
+          if (settling.current) return;
+          settling.current = true;
           const payload: SettlePayload = {
             status: "out-of-budget",
             output: verdict.reason,
@@ -309,12 +320,19 @@ function LiteAgentBody({
             toolCalls: totalToolCalls,
             usage,
           };
-          void container.track(settle(runtime, scope, payload)).catch(fail);
+          void container
+            .track(settle(runtime, scope, payload))
+            .catch((err) => {
+              settling.current = false;
+              fail(err);
+            });
           return;
         }
 
         const rKey = repairKey(scope, latest.number);
         if (!store.first(rKey, "read")) {
+          if (pendingRepairs.current.has(latest.number)) return;
+          pendingRepairs.current.add(latest.number);
           container.emit?.({
             type: "repair",
             journal,
@@ -323,7 +341,10 @@ function LiteAgentBody({
           });
           void container
             .track(store.append([{ key: rKey, kind: "read", payload: { reason: verdict.reason } }]))
-            .catch(fail);
+            .catch((err) => {
+              pendingRepairs.current.delete(latest.number);
+              fail(err);
+            });
           return;
         }
       }
@@ -332,6 +353,8 @@ function LiteAgentBody({
     // 2. Check turn/token budget before dispatching a new turn.
     const nextTurn = turns.length + 1;
     if (nextTurn > maxTurns || (maxTokens !== undefined && spentTokens >= maxTokens)) {
+      if (settling.current) return;
+      settling.current = true;
       const payload: SettlePayload = {
         status: "out-of-budget",
         output: "Agent exceeded maxTurns or maxTokens budget.",
@@ -339,7 +362,12 @@ function LiteAgentBody({
         toolCalls: totalToolCalls,
         usage,
       };
-      void container.track(settle(runtime, scope, payload)).catch(fail);
+      void container
+        .track(settle(runtime, scope, payload))
+        .catch((err) => {
+          settling.current = false;
+          fail(err);
+        });
       return;
     }
 
@@ -403,12 +431,13 @@ function LiteAgentBody({
           container.signal?.throwIfAborted();
           const recorded = await store.append(entries);
           const frozenSpec = existingSpec ?? (recorded[0].payload.value as unknown as LiteAgentSpec);
+          const frozenMessages = recorded[recorded.length - 1].payload.value as unknown as ChatMessage[];
           const req: TurnRequest = {
             journal,
             epoch,
             key: turnKey(scope, nextTurn),
             agent: frozenSpec,
-            messages,
+            messages: frozenMessages,
             ...(maxTokens !== undefined ? { reserveTokens: Math.max(0, maxTokens - spentTokens) } : {}),
           };
           await host.turn(req, container.signal);
@@ -449,27 +478,39 @@ function CodexAgentBody(props: CodexAgentProps): ReactNode {
   journalVersion();
   const promptRef = useRef<PromptInstance | null>(null);
   const sent = useRef(false);
+  const settling = useRef(false);
   const [asyncError, setAsyncError] = useState<unknown>(null);
 
   if (asyncError !== null) throw asyncError;
 
   const { store, host, journal, epoch, container } = runtime;
   const settled = settlementOf(runtime, scope);
+  const existingTurn = store.first(turnKey(scope, 1), "turn");
+  const budget: Budget = {
+    turnsLeft: existingTurn ? 0 : 1,
+    tokensLeft: Infinity,
+  };
 
   useLayoutEffect(() => {
-    if (settled || sent.current) return;
+    if (settled) return;
     const rootPrompt = promptRef.current;
     if (!rootPrompt) return;
 
-    const existingTurn = store.first(turnKey(scope, 1), "turn");
+    const recordedTurn = store.first(turnKey(scope, 1), "turn");
     const prompt = serializePrompt(rootPrompt, journal);
-    if (existingTurn) {
-      const payload = existingTurn.payload as unknown as TurnPayload;
+    if (recordedTurn) {
+      if (settling.current) return;
+      const payload = recordedTurn.payload as unknown as TurnPayload;
+      if (payload.status !== "completed") {
+        setAsyncError(new Error(payload.error ?? `Codex agent turn ended with ${payload.status}`));
+        return;
+      }
       const verdict = validateOutput(prompt.output, payload.output);
       if (!verdict.ok) {
         setAsyncError(new Error(verdict.reason));
         return;
       }
+      settling.current = true;
       void container
         .track(
           settle(runtime, scope, {
@@ -481,10 +522,14 @@ function CodexAgentBody(props: CodexAgentProps): ReactNode {
             ...(payload.commit ? { commit: payload.commit } : {}),
           }),
         )
-        .catch(setAsyncError);
+        .catch((err) => {
+          settling.current = false;
+          setAsyncError(err);
+        });
       return;
     }
 
+    if (sent.current) return;
     sent.current = true;
     const spec: CodexAgentSpec = {
       engine: "codex",
@@ -514,5 +559,9 @@ function CodexAgentBody(props: CodexAgentProps): ReactNode {
       });
   });
 
-  return createElement(PromptHost, { ref: promptRef }, props.children);
+  return createElement(
+    AgentBudgetContext.Provider,
+    { value: budget },
+    createElement(PromptHost, { ref: promptRef }, props.children),
+  );
 }

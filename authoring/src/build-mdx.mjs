@@ -54,12 +54,14 @@ export async function buildMdx(root, out) {
       },
     }],
   });
-  const graph = Object.fromEntries(renderer.outputFiles.map(file =>
+  const sortedFiles = [...renderer.outputFiles].sort((a, b) =>
+    path.basename(a.path).localeCompare(path.basename(b.path)));
+  const graph = Object.fromEntries(sortedFiles.map(file =>
     [`atomic-renderer:///builtin/${path.basename(file.path)}`, file.text]));
   await writeFile(path.join(out, 'mdx-runtime.json'), JSON.stringify(graph) + '\n');
   const sources = Object.keys(renderer.metafile.inputs)
     .filter(file => !file.includes('node_modules/'))
-    .map(file => path.relative(path.dirname(path.resolve(root)), path.resolve(root, file)))
+    .map(file => path.relative(path.dirname(path.resolve(root)), path.resolve(root, file)).split(path.sep).join('/'))
     .sort();
 
   // Include the licences of dependencies whose code made it into the binary.

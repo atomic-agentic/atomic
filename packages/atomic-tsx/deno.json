@@ -2,7 +2,7 @@
   "nodeModulesDir": "auto",
   "unstable": ["sloppy-imports", "detect-cjs"],
   "tasks": {
-    "build": "deno run -A ../../examples/next-integrated/web/node_modules/typescript/bin/tsc -p tsconfig.json",
+    "check": "deno check src/index.ts src/host-bridge.ts",
     "test": "deno test --allow-net=127.0.0.1 --allow-env --allow-read test/pickup_agent_test.tsx",
     "test:durare": "deno test --allow-net=127.0.0.1 --allow-env --allow-read --allow-write --allow-run test/durare_recovery_test.tsx"
   },

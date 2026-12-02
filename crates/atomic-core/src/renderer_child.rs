@@ -315,13 +315,6 @@ fn op_renderer_now() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
-/// `text` as UTF-8 bytes.
-#[op2]
-#[buffer]
-fn op_renderer_encode(#[string] text: String) -> Vec<u8> {
-    text.into_bytes()
-}
-
 /// UTF-8 `bytes` as text, a leading byte order mark dropped and invalid
 /// sequences replaced.
 #[op2]
@@ -338,7 +331,6 @@ fn extension() -> deno_core::Extension {
             op_renderer_send(),
             op_renderer_print(),
             op_renderer_now(),
-            op_renderer_encode(),
             op_renderer_decode(),
         ]),
         ..Default::default()

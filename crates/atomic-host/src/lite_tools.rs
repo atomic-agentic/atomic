@@ -2,10 +2,15 @@
 //! Multi-turn tool-calling Lite HTTP client with pooled connections and cancellation.
 
 use crate::protocol::{ChatMessage, ToolCall, ToolDefinition, Usage};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::env;
+use std::net::IpAddr;
 use tokio_util::sync::CancellationToken;
+
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const ERROR_EXCERPT_CHARS: usize = 400;
 
 /// Resolved OpenAI-compatible model endpoint for Lite turns.
 pub struct LiteEndpoint {
@@ -85,15 +90,67 @@ fn wire_messages(instructions: &str, messages: &[ChatMessage]) -> Vec<Value> {
     out
 }
 
-fn random_id() -> String {
+fn random_id() -> Result<String> {
     let mut bytes = [0_u8; 16];
-    let _ = getrandom::fill(&mut bytes);
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("generate random turn id: {e}"))?;
     let mut out = String::with_capacity(32);
     for b in bytes {
         use std::fmt::Write as _;
         let _ = write!(out, "{b:02x}");
     }
-    out
+    Ok(out)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let stripped = host.trim_start_matches('[').trim_end_matches(']');
+    stripped.eq_ignore_ascii_case("localhost")
+        || stripped.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_endpoint_url(url_str: &str, has_bearer: bool) -> Result<()> {
+    let parsed = url::Url::parse(url_str).context("parse lite model endpoint URL")?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = parsed
+                .host_str()
+                .context("lite model endpoint URL is missing a host")?;
+            if has_bearer && !is_loopback_host(host) {
+                bail!(
+                    "refusing to send bearer token over plaintext http:// to non-loopback host {host}"
+                );
+            }
+            Ok(())
+        }
+        other => bail!("unsupported lite model endpoint scheme: {other}"),
+    }
+}
+
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length()
+        && len > MAX_RESPONSE_BYTES as u64
+    {
+        bail!("lite model response exceeds {MAX_RESPONSE_BYTES} byte limit");
+    }
+    let mut body = Vec::new();
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = cancel.cancelled() => bail!("turn cancelled while reading model response"),
+            chunk = response.chunk() => chunk.context("read lite model response chunk")?,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            bail!("lite model response exceeds {MAX_RESPONSE_BYTES} byte limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Executes one schema-constrained and/or tool-calling Lite turn using a pooled HTTP client.
@@ -109,12 +166,44 @@ pub async fn execute_lite_turn(
     max_tokens: Option<u64>,
     cancel: CancellationToken,
 ) -> Result<LiteTurnReply> {
+    let registry = atomic_schema::registry::Registry::new();
+    let mut tool_validators = BTreeMap::new();
+    for tool in tools {
+        ensure!(
+            tool_validators
+                .insert(
+                    tool.name.as_str(),
+                    registry
+                        .validator_for(&tool.parameters)
+                        .with_context(|| format!("invalid JSON Schema for tool {}", tool.name))?,
+                )
+                .is_none(),
+            "duplicate tool declaration: {}",
+            tool.name
+        );
+    }
+    let output_validator = match output_schema {
+        Some(schema) => Some(
+            registry
+                .validator_for(schema)
+                .context("invalid output JSON Schema")?,
+        ),
+        None => None,
+    };
+
     let model = model_override
         .filter(|m| !m.is_empty() && *m != "default")
         .unwrap_or(&endpoint.model);
 
     let base = endpoint.base_url.trim_end_matches('/');
     let url = format!("{base}/chat/completions");
+
+    let key = endpoint
+        .api_key
+        .clone()
+        .or_else(|| env::var("ATOMIC_MODEL_API_KEY").ok())
+        .filter(|secret| !secret.is_empty());
+    validate_endpoint_url(&url, key.is_some())?;
 
     let mut body = json!({
         "model": model,
@@ -159,13 +248,7 @@ pub async fn execute_lite_turn(
     }
 
     let mut req = client.post(&url).json(&body);
-    let key = endpoint
-        .api_key
-        .clone()
-        .or_else(|| env::var("ATOMIC_MODEL_API_KEY").ok());
-    if let Some(secret) = key
-        && !secret.is_empty()
-    {
+    if let Some(secret) = key {
         req = req.bearer_auth(secret);
     }
 
@@ -176,15 +259,15 @@ pub async fn execute_lite_turn(
     };
 
     let status = response.status();
-    let payload: Value = tokio::select! {
-        biased;
-        () = cancel.cancelled() => bail!("turn cancelled while reading model response"),
-        res = response.json() => res.context("decode lite model response")?,
-    };
+    let raw_body = read_bounded_body(response, &cancel).await?;
 
     if !status.is_success() {
-        bail!("model endpoint returned HTTP {status}: {payload}");
+        let raw_text = String::from_utf8_lossy(&raw_body);
+        let safe_excerpt = atomic_redact::redact::excerpt(&raw_text, ERROR_EXCERPT_CHARS);
+        bail!("model endpoint returned HTTP {status}: {safe_excerpt}");
     }
+
+    let payload: Value = serde_json::from_slice(&raw_body).context("decode lite model response")?;
 
     let message = payload
         .pointer("/choices/0/message")
@@ -204,12 +287,18 @@ pub async fn execute_lite_turn(
                 .and_then(Value::as_str)
                 .context("tool call missing function.name")?
                 .to_owned();
+            let validator = tool_validators
+                .get(name.as_str())
+                .with_context(|| format!("model requested unknown tool {name}"))?;
             let raw_args = call
                 .pointer("/function/arguments")
                 .and_then(Value::as_str)
-                .unwrap_or("{}");
+                .with_context(|| format!("tool call {name} missing string function.arguments"))?;
             let arguments: Value =
                 serde_json::from_str(raw_args).context("parse tool call arguments JSON")?;
+            validator
+                .validate(&arguments)
+                .map_err(|err| anyhow::anyhow!("invalid arguments for tool {name}: {err}"))?;
             let id = call
                 .get("id")
                 .and_then(Value::as_str)
@@ -223,6 +312,16 @@ pub async fn execute_lite_turn(
         }
     }
 
+    if tool_calls.is_empty()
+        && let Some(validator) = &output_validator
+    {
+        let parsed: Value =
+            serde_json::from_str(&output).context("parse model output JSON against schema")?;
+        validator
+            .validate(&parsed)
+            .map_err(|err| anyhow::anyhow!("model output failed JSON Schema validation: {err}"))?;
+    }
+
     let usage = Usage {
         input_tokens: payload
             .pointer("/usage/prompt_tokens")
@@ -234,11 +333,10 @@ pub async fn execute_lite_turn(
             .unwrap_or(0),
     };
 
-    let id = payload
-        .get("id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(random_id);
+    let id = match payload.get("id").and_then(Value::as_str) {
+        Some(existing) => existing.to_owned(),
+        None => random_id()?,
+    };
 
     Ok(LiteTurnReply {
         output,

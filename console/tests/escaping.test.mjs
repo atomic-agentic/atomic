@@ -33,10 +33,64 @@ async function fixture(name) {
 
 async function records() {
   const run = await fixture('run.json');
+  const graph = await fixture('graph.json');
   return {
     decisions: await fixture('decisions.json'),
     run,
-    graph: await fixture('graph.json'),
+    rendererRun: {
+      run: 'renderer-run-1',
+      workflow: 'Fix CI',
+      status: 'unfinished',
+      renderer: {
+        work_item: 'fix-ci-bead',
+        through: 4,
+        snapshot_through: 2,
+        claim_changes: 1,
+        earlier_events: 0,
+        earlier_requests: 0,
+        events: [
+          {
+            sequence: 1,
+            epoch: 1,
+            kind: 'turn',
+            scope: 'repair',
+            status: 'completed',
+            thread: 'thread-1',
+            turn: 'turn-1',
+            input_tokens: 120,
+            output_tokens: 45,
+            gate: null,
+          },
+          {
+            sequence: 4,
+            epoch: 2,
+            kind: 'ask',
+            scope: 'review',
+            status: null,
+            thread: null,
+            turn: null,
+            input_tokens: null,
+            output_tokens: null,
+            gate: { id: 'gate-1', resolved: false },
+          },
+        ],
+        pending: [
+          {
+            sequence: 4,
+            epoch: 2,
+            kind: 'ask',
+            scope: 'review',
+            status: null,
+            thread: null,
+            turn: null,
+            input_tokens: null,
+            output_tokens: null,
+            gate: { id: 'gate-1', resolved: false },
+          },
+        ],
+      },
+    },
+    graph: { ...graph, rendererRuns: ['renderer-run-1'] },
     goals: await fixture('goals.json'),
     runs: [{ run: run.run, workflow: run.workflow, status: run.status, error: run.error, layout: run.layout, executor: run.executor, started_at: run.attempts[0]?.started_at ?? null }],
     definitions: await fixture('definitions.json'),

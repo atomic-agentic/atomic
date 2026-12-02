@@ -13,6 +13,8 @@ use atomic_host::{AtomicHost, HostConfig, protocol::HostRpcCall};
 use serde_json::{Value, json};
 use std::{io::Read, path::Path, process::Command, time::Duration};
 
+const SETTLED_EXIT_GRACE: Duration = Duration::from_secs(2);
+
 pub(crate) fn is_entry(target: &str) -> bool {
     target.ends_with(".mdx") && !target.ends_with(".atom.mdx")
 }
@@ -47,16 +49,17 @@ pub(crate) async fn run(args: RunArgs, project: Option<&Path>, json: bool) -> Re
     let mut open = std::fs::OpenOptions::new();
     open.read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NONBLOCK | libc::O_NOFOLLOW);
     let file = open.open(&path).context("open MDX source")?;
     ensure!(
         file.metadata()?.is_file(),
         "MDX entry must be a regular file"
     );
     const MAX_SOURCE: u64 = 1024 * 1024;
-    let mut source = String::new();
-    file.take(MAX_SOURCE + 1).read_to_string(&mut source)?;
-    ensure!(source.len() as u64 <= MAX_SOURCE, "MDX entry exceeds 1 MiB");
+    let mut bytes = Vec::new();
+    file.take(MAX_SOURCE + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_SOURCE, "MDX entry exceeds 1 MiB");
+    let source = String::from_utf8(bytes).context("MDX entry must be valid UTF-8")?;
     let filename = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -71,6 +74,9 @@ pub(crate) async fn run(args: RunArgs, project: Option<&Path>, json: bool) -> Re
         project: Some(state.id()),
         base_url: args.engine.model_base_url,
         model: args.engine.model,
+        // Standalone MDX runs are one-shot and cannot be resumed; do not resurrect
+        // workflows left behind by a previously SIGKILL'd standalone invocation.
+        recover_pending: false,
         ..Default::default()
     })
     .await?;
@@ -182,7 +188,15 @@ async fn drive(host: &AtomicHost, journal: &str, epoch: i64, graph: &Bootstrap) 
         renderer_parent::spawn_prepared(command, graph, Duration::from_secs(480)).await?;
     let exchange = async {
         let mut turns = 0;
-        while let Some(line) = child.reader.receive().await? {
+        loop {
+            let line = tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => bail!("interrupted"),
+                frame = child.reader.receive() => frame?,
+            };
+            let Some(line) = line else {
+                break;
+            };
             let frame: Value = serde_json::from_str(&line)?;
             if let Some(settled) = frame.get("settled") {
                 let recorded = root_settlement(host, journal, epoch)
@@ -211,8 +225,13 @@ async fn drive(host: &AtomicHost, journal: &str, epoch: i64, graph: &Bootstrap) 
     if exchange.is_err() {
         child.process.cancel();
     }
+    drop(child.reader);
     drop(child.writer);
-    let exit = child.process.wait().await?;
+    let exit = if exchange.is_ok() {
+        child.process.wait_with_grace(SETTLED_EXIT_GRACE).await?
+    } else {
+        child.process.wait().await?
+    };
     if !exit.stderr.is_empty() && !exit.status.success() {
         return Err(exchange
             .err()
@@ -241,25 +260,7 @@ async fn scoped_call(
         "renderer requested a different journal or epoch"
     );
     match method {
-        "fold" => {}
-        "append" => {
-            let entries = params["entries"]
-                .as_array()
-                .context("expected renderer entries")?;
-            for e in entries {
-                ensure!(
-                    matches!(
-                        e["kind"].as_str(),
-                        Some("read" | "state" | "settle" | "delivery")
-                    ),
-                    "renderer cannot append a host-owned entry"
-                );
-                ensure!(
-                    e["key"][0] == json!({"name":journal}),
-                    "entry is outside the renderer scope"
-                );
-            }
-        }
+        "fold" | "append" => {}
         "turn" => {
             ensure!(
                 params["key"][0] == json!({"name":journal})
@@ -270,57 +271,8 @@ async fn scoped_call(
             );
             ensure!(*turns < 4, "standalone agent exceeded its four-turn budget");
             *turns += 1;
-            return checked_turn(host, params).await;
         }
         _ => bail!("renderer cannot call host method {method}"),
     }
     host_call(host, method, params).await
-}
-
-/// Check provider-supplied arguments against the full tool schema before the
-/// renderer receives the turn acknowledgment and can invoke the handler.
-async fn checked_turn(host: &AtomicHost, params: Value) -> Result<Value> {
-    let mut validators = std::collections::BTreeMap::new();
-    let registry = atomic_schema::registry::Registry::new();
-    if let Some(tools) = params["agent"].get("tools") {
-        for tool in tools.as_array().context("expected tool declarations")? {
-            let name = tool["name"]
-                .as_str()
-                .context("missing tool name")?
-                .to_owned();
-            let schema = tool.get("parameters").context("missing tool schema")?;
-            ensure!(
-                validators
-                    .insert(name, registry.validator_for(schema)?)
-                    .is_none(),
-                "duplicate tool declaration"
-            );
-        }
-    }
-    let fold = json!({"journal":params["journal"],"epoch":params["epoch"]});
-    let key = params["key"].clone();
-    let response = host_call(host, "turn", params).await?;
-    let projection = host_call(host, "fold", fold).await?;
-    let turn = projection["entries"]
-        .as_array()
-        .context("missing journal entries")?
-        .iter()
-        .find(|e| e["kind"] == "turn" && e["key"] == key)
-        .context("missing recorded model turn")?;
-    for call in turn["payload"]["toolCalls"]
-        .as_array()
-        .context("missing model tool calls")?
-    {
-        let name = call["name"].as_str().context("missing model tool name")?;
-        let schema = validators
-            .get(name)
-            .with_context(|| format!("model requested unknown tool {name}"))?;
-        let args = call
-            .get("arguments")
-            .context("missing model tool arguments")?;
-        schema
-            .validate(args)
-            .map_err(|err| anyhow::anyhow!("invalid arguments for tool {name}: {err}"))?;
-    }
-    Ok(response)
 }

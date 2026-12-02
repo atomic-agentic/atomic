@@ -66,6 +66,7 @@ export async function runLiteTurn(
   messages: ChatMessage[],
   endpoint: LiteEndpoint,
   signal?: AbortSignal,
+  maxTokens?: number,
 ): Promise<LiteTurnResponse> {
   const model = spec.model && spec.model !== "default" ? spec.model : endpoint.model;
   const body: Record<string, unknown> = {
@@ -74,6 +75,7 @@ export async function runLiteTurn(
   };
 
   const hasTools = Boolean(spec.tools && spec.tools.length > 0);
+  const declaredTools = new Set((spec.tools ?? []).map((t) => t.name));
   if (hasTools) {
     body.tools = spec.tools!.map((t) => ({
       type: "function",
@@ -97,6 +99,10 @@ export async function runLiteTurn(
         schema: spec.outputSchema,
       },
     };
+  }
+
+  if (maxTokens !== undefined) {
+    body.max_tokens = maxTokens;
   }
 
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -137,13 +143,18 @@ export async function runLiteTurn(
   const toolCalls: ToolCall[] = (message.tool_calls ?? []).map((call, idx) => {
     const name = call.function?.name;
     if (!name) throw new Error("Tool call missing function.name");
-    let args: Json = {};
-    if (call.function?.arguments) {
-      try {
-        args = JSON.parse(call.function.arguments) as Json;
-      } catch {
-        throw new Error(`Tool call "${name}" returned invalid JSON arguments`);
-      }
+    if (!declaredTools.has(name)) {
+      throw new Error(`Model requested unknown tool "${name}"`);
+    }
+    const rawArgs = call.function?.arguments;
+    if (typeof rawArgs !== "string") {
+      throw new Error(`Tool call "${name}" missing string function.arguments`);
+    }
+    let args: Json;
+    try {
+      args = JSON.parse(rawArgs) as Json;
+    } catch {
+      throw new Error(`Tool call "${name}" returned invalid JSON arguments`);
     }
     return {
       id: call.id || `call_${idx + 1}`,

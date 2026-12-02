@@ -1,4 +1,4 @@
-// End-to-end crash & error recovery verification against the compiled Rust `atomic-host-ipc`
+// End-to-end crash & error recovery verification against the compiled Rust `atomic host`
 // binary backed by real `atomic-durable::Durare` on SQLite.
 
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import { orders } from "../../../examples/next-integrated/web/lib/pickupOrder.ts
 import { PickupBrief, ShiftBrief } from "../../../examples/next-integrated/web/app/agents/pickup.tsx";
 
 const HOST_BIN = new URL(
-  "../../../target/debug/atomic-host-ipc",
+  "../../../target/debug/atomic",
   import.meta.url,
 ).pathname;
 

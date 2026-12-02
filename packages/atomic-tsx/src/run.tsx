@@ -14,7 +14,7 @@ export interface RunOptions<T = Json> {
   journalId?: JournalId;
   /** Cancel in-flight model turns and pending tool calls end-to-end. */
   signal?: AbortSignal;
-  /** Overall run timeout in milliseconds (default: 45_000). */
+  /** Overall run timeout in milliseconds (default: 120_000). */
   timeoutMs?: number;
   /** Override the default host transport (N-API, IPC, or LocalDurableHost). */
   host?: Host;
@@ -44,32 +44,48 @@ export async function run<T = Json>(
 ): Promise<RunResult<T>> {
   const controller = new AbortController();
   const forwardCallerAbort = () => controller.abort(options.signal?.reason);
-  if (options.signal) {
-    if (options.signal.aborted) controller.abort(options.signal.reason);
-    else options.signal.addEventListener("abort", forwardCallerAbort, { once: true });
-  }
-  const signal = controller.signal;
-  signal.throwIfAborted();
-
-  const host = options.host ?? (await resolveDefaultHost(options.local));
-  const journal = options.journalId ?? crypto.randomUUID();
-  await host.createJournal({ journal, durable: Boolean(options.journalId) });
-
-  const claim = await host.claim({ journal, worker: "atomic-tsx", ttlMs: 60_000 });
-  if (claim.status !== "held") {
-    throw new Error(`Could not claim Atomic journal "${journal}"`);
-  }
-  const { epoch } = claim;
-
-  const timeoutMs = options.timeoutMs ?? 120_000;
-  const timer = setTimeout(() => controller.abort(new Error(`Agent timed out after ${timeoutMs}ms`)), timeoutMs);
-
+  const ownsHost = !options.host && Boolean(options.local);
+  let host: Host | undefined;
+  let journal: JournalId | undefined;
+  let epoch: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let status: "done" | "failed" = "failed";
   let finalResult: Json = null;
 
   try {
-    const settled = await renderClaimed(element, host, journal, epoch, signal, options.onEvent,
-      (error) => controller.abort(error));
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort(options.signal.reason);
+      else options.signal.addEventListener("abort", forwardCallerAbort, { once: true });
+    }
+    const signal = controller.signal;
+    signal.throwIfAborted();
+
+    host = options.host ?? (await resolveDefaultHost(options.local));
+    journal = options.journalId ?? crypto.randomUUID();
+    await host.createJournal({ journal, durable: Boolean(options.journalId) });
+
+    const timeoutMs = options.timeoutMs ?? 120_000;
+    const claim = await host.claim({
+      journal,
+      worker: "atomic-tsx",
+      ttlMs: Math.max(60_000, timeoutMs + 10_000),
+    });
+    if (claim.status !== "held") {
+      throw new Error(`Could not claim Atomic journal "${journal}"`);
+    }
+    epoch = claim.epoch;
+
+    timer = setTimeout(() => controller.abort(new Error(`Agent timed out after ${timeoutMs}ms`)), timeoutMs);
+
+    const settled = await renderClaimed(
+      element,
+      host,
+      journal,
+      epoch,
+      signal,
+      options.onEvent,
+      (error) => controller.abort(error),
+    );
 
     const output = options.schema ? options.schema.parse(settled.output) : (settled.output as T);
     finalResult = settled.output;
@@ -78,9 +94,9 @@ export async function run<T = Json>(
     options.onEvent?.({
       type: "run:done",
       journal,
-      turns: settled.turns,
+      turn: settled.turns,
       usage: settled.usage,
-    } as HostEvent);
+    });
 
     return {
       output,
@@ -96,8 +112,13 @@ export async function run<T = Json>(
     throw error;
   } finally {
     if (options.signal) options.signal.removeEventListener("abort", forwardCallerAbort);
-    clearTimeout(timer);
-    await host.close({ journal, epoch, status, result: finalResult }).catch(() => {});
+    if (timer !== undefined) clearTimeout(timer);
+    if (host && journal !== undefined && epoch !== undefined) {
+      await host.close({ journal, epoch, status, result: finalResult }).catch(() => {});
+    }
+    if (ownsHost && host) {
+      await host.shutdown?.().catch(() => {});
+    }
   }
 }
 
@@ -113,6 +134,13 @@ export async function* stream<T = Json>(
   element: ReactElement,
   options: Omit<RunOptions<T>, "onEvent"> = {},
 ): AsyncGenerator<StreamItem<T>, RunResult<T>, void> {
+  const controller = new AbortController();
+  const forwardCallerAbort = () => controller.abort(options.signal?.reason);
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort(options.signal.reason);
+    else options.signal.addEventListener("abort", forwardCallerAbort, { once: true });
+  }
+
   const queue: StreamItem<T>[] = [];
   let wake: (() => void) | null = null;
   let finished = false;
@@ -127,6 +155,7 @@ export async function* stream<T = Json>(
 
   const runPromise = run<T>(element, {
     ...options,
+    signal: controller.signal,
     onEvent: (event) => push({ kind: "event", event }),
   })
     .then((result) => {
@@ -142,17 +171,25 @@ export async function* stream<T = Json>(
       wake = null;
     });
 
-  while (true) {
-    while (queue.length > 0) {
-      yield queue.shift()!;
+  try {
+    while (true) {
+      while (queue.length > 0) {
+        yield queue.shift()!;
+      }
+      if (finished) break;
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
     }
-    if (finished) break;
-    await new Promise<void>((resolve) => {
-      wake = resolve;
-    });
-  }
 
-  await runPromise;
-  if (failure !== null) throw failure;
-  return finalResult!;
+    await runPromise;
+    if (failure !== null) throw failure;
+    return finalResult!;
+  } finally {
+    if (!finished) {
+      controller.abort(new Error("Stream consumer closed early"));
+    }
+    if (options.signal) options.signal.removeEventListener("abort", forwardCallerAbort);
+    await runPromise;
+  }
 }

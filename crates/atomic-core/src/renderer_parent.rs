@@ -62,6 +62,21 @@ impl RendererProcess {
         self.cancel_on_drop.disarm();
         result.map_err(io::Error::other)?
     }
+
+    /// Waits up to `grace` for natural exit, then cancels and finishes reaping.
+    pub async fn wait_with_grace(self, grace: Duration) -> io::Result<RendererExit> {
+        let stop = self.stop.clone();
+        let mut supervisor = self.supervisor;
+        let result = match tokio::time::timeout(grace, &mut supervisor).await {
+            Ok(done) => done,
+            Err(_) => {
+                stop.cancel();
+                supervisor.await
+            }
+        };
+        self.cancel_on_drop.disarm();
+        result.map_err(io::Error::other)?
+    }
 }
 
 /// The single writer for the channel. Dropping it closes the child's stdin.

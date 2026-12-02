@@ -11,8 +11,7 @@
     "strict": true,
     "skipLibCheck": true,
     "rewriteRelativeImportExtensions": true,
-    "esModuleInterop": true,
-    "typeRoots": ["./node_modules/@types", "../../examples/next-integrated/web/node_modules/@types"]
+    "esModuleInterop": true
   },
   "include": ["src/**/*.ts", "src/**/*.tsx"]
 }

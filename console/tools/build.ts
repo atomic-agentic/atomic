@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { problems } from './strict.mjs';
 import { routes } from '../src/routes.ts';
+import { renderPages } from '../src/server.tsx';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const repo = path.resolve(root, '..');
@@ -117,6 +118,10 @@ const refused = [];
 for (const file of await files(output)) {
   const name = relative(output, file);
   if (!name.endsWith('.woff2')) refused.push(...problems(name, await readFile(file, 'utf8')));
+}
+for (const [route, html] of Object.entries(renderPages())) {
+  const page = route === '/' ? 'index.html' : route.replace(/^\//, '') + 'index.html';
+  refused.push(...problems(page, html));
 }
 if (refused.length > 0) throw new Error(refused.join('\n'));
 

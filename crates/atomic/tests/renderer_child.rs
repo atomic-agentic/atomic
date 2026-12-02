@@ -2096,7 +2096,8 @@ let stack;
 try { missingCity(); } catch (e) { stack = e.stack; }
 __atomicChannel.send({report: {text: Weather({}).props.children.join(""), stack}});"#;
     let fixtures: Value =
-        serde_json::from_str(include_str!("fixtures/renderer/renderer-graph.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/renderer/renderer-graph.json"))
+            .expect("parse renderer-graph fixture");
     let graph = Bootstrap {
         entry: ENTRY.into(),
         env: BTreeMap::from([("NODE_ENV".into(), "production".into())]),
@@ -2136,7 +2137,8 @@ __atomicChannel.send({report: {text: Weather({}).props.children.join(""), stack}
         .expect("read renderer frame");
     let exit = renderer.process.wait().await.expect("reap renderer");
     assert!(exit.status.success(), "{}", exit.stderr);
-    let message: Value = serde_json::from_str(&frame.expect("rendered MDX report")).unwrap();
+    let message: Value = serde_json::from_str(&frame.expect("rendered MDX report"))
+        .expect("parse rendered MDX report");
     let report = &message["report"];
     assert_eq!(report["text"], "Weather in Oslo.");
     let stack = report["stack"].as_str().expect("error stack");

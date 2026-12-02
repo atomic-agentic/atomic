@@ -105,10 +105,12 @@ behind it. Honor blockers and, if a dependency is wrong, fix it and say why.
 ### Existing runtime (Rust crates)
 
 - **One Cargo workspace, one binary.** Crates: `atomic-core`, `atomic-durable`,
-  `atomic-atoms`, `atomic-graph`, `atomic-schema`, `atomic-exec` and the
-  `atomic` binary. Their packages are named `atomic-agentic-*` (the binary's is
-  `atomic-agentic`); the workspace aliases them to the short names used in
-  code, so pass the package name to `cargo -p`.
+  `atomic-atoms`, `atomic-graph`, `atomic-schema`, `atomic-exec`, `atomic-host`,
+  `atomic-napi` (`cdylib`), `atomic-artifact`, `atomic-compiler`, `atomic-git`,
+  `atomic-network`, `atomic-redact` and the `atomic` binary. Their packages are
+  named `atomic-agentic-*` (the binary's is `atomic-agentic`); the workspace
+  aliases them to the short names used in code, so pass the package name to
+  `cargo -p`.
 - **Codex only behind `atomic-core`.** Depend on the Codex crates at one pinned
   git rev. Keep Atomic's fork to the small, upstreamable patches documented in
   `deps/README.md`. The workspace copies Codex's `[patch.crates-io]` block.

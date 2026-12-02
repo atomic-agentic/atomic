@@ -31,10 +31,6 @@ export async function draftAction(_previous: ReactNode, form: FormData): Promise
     );
   } catch (error) {
     console.error("Pickup draft failed", error);
-    return (
-      <p role="alert">
-        {error instanceof Error ? error.message : "The agent could not prepare this brief."}
-      </p>
-    );
+    return <p role="alert">The agent could not prepare this brief.</p>;
   }
 }

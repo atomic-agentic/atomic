@@ -151,7 +151,8 @@ Check the weather.
     #[test]
     fn weather_example_imports_the_sdk_schema_and_jsx_runtime() {
         let source = include_str!("../../../atomal/examples/weather/weather.mdx");
-        let weather = compile("weather.mdx", source, &BTreeMap::new()).unwrap();
+        let weather =
+            compile("weather.mdx", source, &BTreeMap::new()).expect("compile weather.mdx");
         assert_eq!(weather.imports, ["react/jsx-runtime", "@atomic/tsx", "zod"]);
         assert_eq!(weather.map["sources"], json!(["weather.mdx"]));
     }
@@ -159,7 +160,7 @@ Check the weather.
     #[test]
     fn reports_invalid_mdx_at_the_authored_source() {
         let error = compile("broken.mdx", "<Tool>\n", &BTreeMap::new())
-            .unwrap_err()
+            .expect_err("broken MDX should fail compilation")
             .to_string();
         assert!(error.contains("broken.mdx:1:1"), "{error}");
         assert!(error.contains("Expected a closing tag"), "{error}");

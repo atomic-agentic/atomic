@@ -16,27 +16,37 @@ async function render(host: ReturnType<typeof connectHost>, args: RendererArgs):
     onIssue: (issue) => console.error(issue),
     onUncaughtError: (error) => failed ??= { status: "failed", output: String(error) },
   });
+  const firstCommit = Promise.withResolvers<void>();
   try {
-    const loader = (globalThis as typeof globalThis & { [AGENT_LOADER]?: AgentLoader })[AGENT_LOADER];
-    if (loader?.url !== args.agentUrl) throw new Error("Agent module was not preloaded");
-    const module = await loader.load();
-    const Agent = module[args.agentExport];
-    if (typeof Agent !== "function") throw new Error(`Agent export is not a component: ${args.agentExport}`);
-    root.render(createElement(Agent as FunctionComponent, args.props ?? {}));
-  } catch (error) {
-    return { status: "failed", output: String(error) };
-  }
-
-  const key: Key = [{ name: args.journal }, { name: "$settle" }];
-  for (;;) {
-    if (root.store.errors.length > 0) throw root.store.errors[0];
-    if (failed) return failed;
-    const settled = root.store.first(key, "settle");
-    if (settled) {
-      await root.idle();
-      return failed ?? { status: "done", output: (settled.payload as unknown as SettlePayload).output };
+    try {
+      const loader = (globalThis as typeof globalThis & { [AGENT_LOADER]?: AgentLoader })[AGENT_LOADER];
+      if (loader?.url !== args.agentUrl) throw new Error("Agent module was not preloaded");
+      const module = await loader.load();
+      const Agent = module[args.agentExport];
+      if (typeof Agent !== "function") throw new Error(`Agent export is not a component: ${args.agentExport}`);
+      root.render(createElement(Agent as FunctionComponent, args.props ?? {}), firstCommit.resolve);
+    } catch (error) {
+      return { status: "failed", output: String(error) };
     }
-    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+    const key: Key = [{ name: args.journal }, { name: "$settle" }];
+    let committed = false;
+    void firstCommit.promise.then(() => {
+      committed = true;
+    });
+    for (;;) {
+      if (root.store.errors.length > 0) throw root.store.errors[0];
+      if (failed) return failed;
+      const settled = root.store.first(key, "settle");
+      if (settled && committed) {
+        await root.idle();
+        return failed ?? { status: "done", output: (settled.payload as unknown as SettlePayload).output };
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+  } finally {
+    root.unmount();
+    await root.idle().catch(() => {});
   }
 }
 

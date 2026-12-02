@@ -573,7 +573,7 @@ Deno.test("Next.js Server Action (draftAction) works end-to-end", async () => {
   Deno.env.set("ATOMIC_MODEL_BASE_URL", mock.baseUrl);
   Deno.env.set("ATOMIC_MODEL", "test-model");
   // Reset cached default host so it binds to the test server endpoint cleanly.
-  delete (globalThis as Record<symbol, unknown>)[Symbol.for("atomic.tsx.defaultHost")];
+  delete (globalThis as Record<symbol, unknown>)[Symbol.for("atomic.tsx.defaultHostPromise")];
 
   try {
     const form = new FormData();
@@ -586,15 +586,89 @@ Deno.test("Next.js Server Action (draftAction) works end-to-end", async () => {
     assert.match(serialized, /One reel picked\. Second reel missing\./);
     assert.match(serialized, /2.*agent turn\(s\).*1.*inventory read\(s\)/);
   } finally {
-    const cached = (globalThis as Record<symbol, { shutdown?: () => Promise<void> }>)[
-      Symbol.for("atomic.tsx.defaultHost")
+    const cached = await (globalThis as Record<symbol, Promise<{ shutdown?: () => Promise<void> }> | undefined>)[
+      Symbol.for("atomic.tsx.defaultHostPromise")
     ];
     await cached?.shutdown?.();
-    delete (globalThis as Record<symbol, unknown>)[Symbol.for("atomic.tsx.defaultHost")];
+    delete (globalThis as Record<symbol, unknown>)[Symbol.for("atomic.tsx.defaultHostPromise")];
     if (prevUrl === undefined) Deno.env.delete("ATOMIC_MODEL_BASE_URL");
     else Deno.env.set("ATOMIC_MODEL_BASE_URL", prevUrl);
     if (prevModel === undefined) Deno.env.delete("ATOMIC_MODEL");
     else Deno.env.set("ATOMIC_MODEL", prevModel);
     await mock.close();
+  }
+});
+
+Deno.test("CodexAgent settles after a live turn and provides useBudget()", async () => {
+  const { CodexAgent, useBudget, HostError } = await import("../src/index.ts");
+  const { encodeKey } = await import("../src/protocol.ts");
+  const base = new LocalDurableHost();
+  let observedBudget: { turnsLeft: number; tokensLeft: number } | undefined;
+
+  const codexHost: import("../src/protocol.ts").Host = {
+    transport: "local",
+    hello: base.hello.bind(base),
+    createJournal: base.createJournal.bind(base),
+    claim: base.claim.bind(base),
+    append: base.append.bind(base),
+    fold: base.fold.bind(base),
+    close: base.close.bind(base),
+    subscribe: base.subscribe.bind(base),
+    async turn(req: import("../src/protocol.ts").TurnRequest) {
+      await base.append({
+        journal: req.journal,
+        epoch: req.epoch,
+        entries: [
+          {
+            key: req.key,
+            kind: "turn",
+            payload: {
+              status: "completed",
+              output: "Patched the bug.",
+              usage: { inputTokens: 10, outputTokens: 5 },
+              engine: "codex",
+            },
+          },
+        ],
+      });
+      return { status: "started" };
+    },
+  };
+
+  function BudgetReader() {
+    observedBudget = useBudget();
+    return null;
+  }
+
+  try {
+    const res = await run(
+      <CodexAgent name="fixer">
+        <BudgetReader />
+        Fix the failing test.
+      </CodexAgent>,
+      { host: codexHost },
+    );
+    assert.equal(res.output, "Patched the bug.");
+    assert.ok(observedBudget !== undefined);
+    assert.notEqual(
+      encodeKey([{ name: "a", id: "b/c" }]),
+      encodeKey([{ name: "a#b" }, { name: "c" }]),
+    );
+    // Verify serveHostOverStream rejects disallowed RPC methods.
+    const c2s = new TransformStream<Uint8Array, Uint8Array>();
+    const s2c = new TransformStream<Uint8Array, Uint8Array>();
+    const serverDone = serveHostOverStream(base, c2s.readable, s2c.writable);
+    const writer = c2s.writable.getWriter();
+    const reader = s2c.readable.getReader();
+    await writer.write(new TextEncoder().encode(JSON.stringify({ id: 1, method: "shutdown", params: {} }) + "\n"));
+    const chunk = await reader.read();
+    const reply = JSON.parse(new TextDecoder().decode(chunk.value).trim());
+    assert.equal(reply.error?.code, "invalid");
+    await writer.close();
+    reader.releaseLock();
+    await serverDone;
+    assert.ok(HostError);
+  } finally {
+    await base.shutdown();
   }
 });

@@ -78,6 +78,7 @@ function hasReturn(statement: Deno.lint.Statement): boolean {
 
 function hookViolation(call: Deno.lint.CallExpression, namespaces: Set<string>): string | undefined {
   let reason: string | undefined;
+  let prev: Node | Deno.lint.TSParameterProperty = call;
   let childStart = call.range[0];
   for (let node: Node | Deno.lint.TSParameterProperty = call.parent; node && "parent" in node;) {
     switch (node.type) {
@@ -87,9 +88,17 @@ function hookViolation(call: Deno.lint.CallExpression, namespaces: Set<string>):
         return isComponentOrHook(node, namespaces) ? reason : "Call hooks inside a component or custom hook.";
       case "IfStatement":
       case "SwitchCase":
-      case "ConditionalExpression":
-      case "LogicalExpression":
         reason ??= "Hook called conditionally.";
+        break;
+      case "ConditionalExpression":
+        if (node.test !== prev) {
+          reason ??= "Hook called conditionally.";
+        }
+        break;
+      case "LogicalExpression":
+        if (node.left !== prev) {
+          reason ??= "Hook called conditionally.";
+        }
         break;
       case "ForStatement":
       case "ForInStatement":
@@ -107,6 +116,7 @@ function hookViolation(call: Deno.lint.CallExpression, namespaces: Set<string>):
         }
         break;
     }
+    prev = node;
     childStart = node.range[0];
     node = node.parent;
   }

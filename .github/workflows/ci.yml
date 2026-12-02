@@ -163,6 +163,31 @@ jobs:
           fi
           python3 scripts/check-console-assets.py
 
+  # Typecheck and test the TypeScript renderer (`atomal/`) and `@atomic/tsx` SDK
+  # in the pinned Deno image.
+  renderer-ts:
+    name: Renderer and SDK (Deno)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check and test atomal
+        run: |
+          docker run --rm --entrypoint /bin/sh -u "$(id -u):$(id -g)" -e HOME=/tmp -e DENO_DIR=/tmp/deno \
+            -v "${GITHUB_WORKSPACE}/atomal:/work/atomal" \
+            -w /work/atomal \
+            denoland/deno:debian-2.9.8@sha256:1998ffcda0e4a61c816153fa2b9a3b6a3f898d0582f108fd88ba3011bee11164 \
+            -c 'deno install --frozen && deno task check && deno task test'
+      - name: Check and test @atomic/tsx
+        run: |
+          docker run --rm --entrypoint /bin/sh -u "$(id -u):$(id -g)" -e HOME=/tmp -e DENO_DIR=/tmp/deno \
+            -v "${GITHUB_WORKSPACE}/packages/atomic-tsx:/work/packages/atomic-tsx" \
+            -v "${GITHUB_WORKSPACE}/examples/next-integrated:/work/examples/next-integrated:ro" \
+            -w /work/packages/atomic-tsx \
+            denoland/deno:debian-2.9.8@sha256:1998ffcda0e4a61c816153fa2b9a3b6a3f898d0582f108fd88ba3011bee11164 \
+            -c 'deno install --frozen && deno task check && deno task test'
+
   # The example catalog against the proposed authoring contract, offline,
   # until atomic's own loader checks the same files. Its Astro checks run on
   # the compiler embedded in atomic, so it builds atomic first, from the test

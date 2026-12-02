@@ -221,9 +221,28 @@ export type HostRpcReply =
   | { id: number; error: { code: HostErrorCode; message: string } }
   | { event: HostEvent };
 
-/** Encodes a key canonically (matches `atomal/src/keys.ts`). */
+function escapePart(part: string): string {
+  let out = "";
+  for (let i = 0; i < part.length; i++) {
+    const ch = part[i];
+    const code = part.charCodeAt(i);
+    if (ch === "%" || ch === "/" || ch === "#" || ch === "@" || code < 0x20 || code === 0x7f) {
+      out += `%${code.toString(16).toUpperCase().padStart(2, "0")}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/** Encodes a key canonically (matches `atomal/src/keys.ts` and `crates/atomic-host/src/protocol.rs`). */
 export function encodeKey(key: Key): string {
   return key
-    .map((s) => `${s.name}${s.id !== undefined ? `#${s.id}` : ""}${s.attempt !== undefined ? `@${s.attempt}` : ""}`)
+    .map(
+      (s) =>
+        `${escapePart(s.name)}${s.id !== undefined ? `#${escapePart(s.id)}` : ""}${
+          s.attempt !== undefined ? `@${s.attempt}` : ""
+        }`,
+    )
     .join("/");
 }

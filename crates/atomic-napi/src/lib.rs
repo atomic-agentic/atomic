@@ -22,12 +22,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
-/// Options passed when constructing an [`AtomicHost`] from JavaScript / TypeScript.
+const MAX_EVENT_QUEUE_SIZE: usize = 256;
+
+/// Options passed when opening an [`AtomicHost`] from JavaScript / TypeScript.
 #[napi(object)]
 pub struct NativeHostOptions {
-    /// Path to the durable SQLite database backing `Durare` (default: `.atomic/durare.sqlite`).
+    /// Path to the durable SQLite database backing `Durare`.
     pub db_path: Option<String>,
     /// Optional project identifier recorded alongside `Durare` runs.
     pub project: Option<String>,
@@ -35,6 +38,20 @@ pub struct NativeHostOptions {
     pub base_url: Option<String>,
     /// Optional override for the model identifier.
     pub model: Option<String>,
+}
+
+fn default_state_db_path() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("atomic").join("durare.sqlite");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("atomic")
+            .join("durare.sqlite");
+    }
+    std::env::temp_dir().join("atomic").join("durare.sqlite")
 }
 
 /// In-process Node-API handle to Atomic 0.4's `Durare`-backed [`CoreHost`].
@@ -45,28 +62,44 @@ pub struct AtomicHost {
     subscribers: Mutex<HashMap<u32, JoinHandle<()>>>,
 }
 
+impl Drop for AtomicHost {
+    fn drop(&mut self) {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.drain().map(|(_, handle)| handle).collect()
+        };
+        for handle in handles {
+            handle.abort();
+        }
+    }
+}
+
 #[napi]
 impl AtomicHost {
-    /// Opens an [`AtomicHost`] backed by SQLite `Durare` and recovers any pending journal workflows.
-    #[napi(constructor)]
-    pub fn new(options: Option<NativeHostOptions>) -> Result<Self> {
+    /// Opens an [`AtomicHost`] asynchronously backed by SQLite `Durare` and recovers any pending journal workflows.
+    #[napi]
+    pub async fn open(options: Option<NativeHostOptions>) -> Result<Self> {
         let cfg = match options {
             Some(opts) => HostConfig {
                 db_path: opts
                     .db_path
                     .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(".atomic/durare.sqlite")),
+                    .unwrap_or_else(default_state_db_path),
                 project: opts.project,
                 base_url: opts.base_url,
                 model: opts.model,
-                turn_timeout: None,
+                ..HostConfig::default()
             },
             None => HostConfig {
-                db_path: PathBuf::from(".atomic/durare.sqlite"),
+                db_path: default_state_db_path(),
                 ..HostConfig::default()
             },
         };
-        let inner = napi::bindgen_prelude::block_on(CoreHost::open(cfg))
+        let inner = CoreHost::open(cfg)
+            .await
             .map_err(|e| Error::from_reason(format!("{e:#}")))?;
         Ok(Self {
             inner,
@@ -101,17 +134,30 @@ impl AtomicHost {
     /// Subscribes to push `HostEvent` notifications from Rust without JS polling.
     ///
     /// Returns a subscription ID that can be passed to [`Self::unsubscribe`].
-    #[napi(ts_args_type = "callback: (eventJson: string) => void")]
+    #[napi(ts_args_type = "callback: (err: Error | null, eventJson: string) => void")]
     pub fn subscribe(&self, callback: JsFunction) -> Result<u32> {
-        let tsfn: ThreadsafeFunction<String, ErrorStrategy::Fatal> = callback
-            .create_threadsafe_function(0, |ctx: ThreadSafeCallContext<String>| {
-                ctx.env.create_string(&ctx.value).map(|v| vec![v])
-            })?;
+        let tsfn: ThreadsafeFunction<String, ErrorStrategy::CalleeHandled> = callback
+            .create_threadsafe_function(
+                MAX_EVENT_QUEUE_SIZE,
+                |ctx: ThreadSafeCallContext<String>| {
+                    ctx.env.create_string(&ctx.value).map(|v| vec![v])
+                },
+            )?;
         let mut rx = self.inner.subscribe();
         let handle = napi::bindgen_prelude::spawn(async move {
-            while let Ok(event) = rx.recv().await {
-                if let Ok(encoded) = serde_json::to_string(&event) {
-                    tsfn.call(encoded, ThreadsafeFunctionCallMode::NonBlocking);
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        if let Ok(encoded) = serde_json::to_string(&event) {
+                            let status =
+                                tsfn.call(Ok(encoded), ThreadsafeFunctionCallMode::NonBlocking);
+                            if status == Status::Closing {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });

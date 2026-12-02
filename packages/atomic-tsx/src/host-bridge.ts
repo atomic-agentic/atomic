@@ -2,7 +2,7 @@
 //
 // All three transports implement the exact same `Host` contract (`protocol.ts`):
 //   1. `NativeHostClient`  -> `@atomic/native` (napi-rs in-process binding to `crates/atomic-host`)
-//   2. `IpcHostClient`     -> framed NDJSON over UDS / stdio to `atomic serve` (`crates/atomic-host/src/ipc.rs`)
+//   2. `IpcHostClient`     -> framed NDJSON over UDS / stdio to `atomic host` (`crates/atomic-host/src/ipc.rs`)
 //   3. `LocalDurableHost`  -> embedded SQLite / memory host + Lite HTTP client for zero-build local dev & tests
 
 import process from "node:process";
@@ -30,6 +30,19 @@ import {
 } from "./protocol.ts";
 import { type LiteEndpoint, resolveEndpoint, runLiteTurn } from "./lite-engine.ts";
 
+const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+const MAX_STDERR_CHARS = 64 * 1024;
+const ALLOWED_RPC_METHODS = new Set<HostRpcMethod>([
+  "hello",
+  "createJournal",
+  "claim",
+  "append",
+  "fold",
+  "turn",
+  "cancel",
+  "close",
+]);
+
 // ---------------------------------------------------------------------------------------------------
 // 1. N-API Binding Client (`@atomic/native` -> `crates/atomic-napi` -> `crates/atomic-host`)
 
@@ -37,9 +50,14 @@ import { type LiteEndpoint, resolveEndpoint, runLiteTurn } from "./lite-engine.t
 export interface NativeHostBinding {
   call(method: string, paramsJson: string, callId?: string): Promise<string>;
   cancel(callId: string): boolean;
-  subscribe(callback: (eventJson: string) => void): number | (() => void) | void;
+  subscribe(callback: (errOrRaw: Error | string | null, eventJson?: string) => void): number | (() => void) | void;
   unsubscribe?(id: number): boolean;
   close(): Promise<void>;
+}
+
+interface NativeHostConstructor {
+  open?(config?: { dbPath?: string; baseUrl?: string; model?: string }): Promise<NativeHostBinding>;
+  new?(config?: { dbPath?: string; baseUrl?: string; model?: string }): NativeHostBinding;
 }
 
 export class NativeHostClient implements Host {
@@ -48,8 +66,10 @@ export class NativeHostClient implements Host {
   readonly #unsubNative?: () => void;
 
   constructor(private readonly native: NativeHostBinding) {
-    const sub = native.subscribe((raw) => {
+    const sub = native.subscribe((errOrRaw, maybeRaw) => {
       try {
+        const raw = typeof errOrRaw === "string" ? errOrRaw : (errOrRaw ? undefined : maybeRaw);
+        if (typeof raw !== "string") return;
         const event = JSON.parse(raw) as HostEvent;
         this.#listeners.get(event.journal)?.forEach((fn) => fn(event));
       } catch {
@@ -143,12 +163,15 @@ export class IpcHostClient implements Host {
 
   async #readLoop(readable: ReadableStream<Uint8Array>) {
     const reader = readable.getReader();
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     let buffer = "";
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (buffer.length + value.byteLength > MAX_FRAME_BYTES) {
+          throw new HostError("protocol", `Host IPC frame exceeds ${MAX_FRAME_BYTES} byte limit`);
+        }
         buffer += decoder.decode(value, { stream: true });
         let newline: number;
         while ((newline = buffer.indexOf("\n")) !== -1) {
@@ -169,9 +192,14 @@ export class IpcHostClient implements Host {
             waiter.resolve(msg.result);
           }
         }
+        if (buffer.length > MAX_FRAME_BYTES) {
+          throw new HostError("protocol", `Host IPC frame exceeds ${MAX_FRAME_BYTES} byte limit`);
+        }
       }
     } catch (error) {
-      this.#failAll(new HostError("protocol", String(error)));
+      this.#failAll(
+        error instanceof HostError ? error : new HostError("protocol", String(error)),
+      );
     } finally {
       reader.releaseLock();
       this.#failAll(new HostError("unavailable", "Host IPC channel closed"));
@@ -182,6 +210,11 @@ export class IpcHostClient implements Host {
     this.#closed = true;
     for (const waiter of this.#pending.values()) waiter.reject(error);
     this.#pending.clear();
+  }
+
+  /** Fails all pending calls and closes the client (used when the spawned child errors). */
+  failTransport(message: string) {
+    this.#failAll(new HostError("unavailable", message));
   }
 
   async #rpc<T>(method: HostRpcMethod, params: Json, signal?: AbortSignal): Promise<T> {
@@ -203,7 +236,13 @@ export class IpcHostClient implements Host {
       : undefined;
     if (signal && onAbort) signal.addEventListener("abort", onAbort, { once: true });
     try {
-      await this.#writer.write(this.#encoder.encode(JSON.stringify(frame) + "\n"));
+      try {
+        await this.#writer.write(this.#encoder.encode(JSON.stringify(frame) + "\n"));
+      } catch (writeErr) {
+        this.#pending.delete(id);
+        promise.catch(() => {});
+        throw new HostError("unavailable", String(writeErr));
+      }
       return (await promise) as T;
     } finally {
       if (signal && onAbort) signal.removeEventListener("abort", onAbort);
@@ -259,20 +298,24 @@ export interface SpawnedRustHost {
   host: IpcHostClient;
   pid: number;
   stderr: () => string;
+  exited: Promise<void>;
   kill(signal?: NodeJS.Signals): Promise<void>;
   shutdown(): Promise<void>;
 }
 
 /**
- * Spawns the compiled Rust `atomic-host-ipc` binary (backed by real `atomic-durable::Durare`)
+ * Spawns the compiled Rust `atomic host` binary (backed by real `atomic-durable::Durare`)
  * and connects an `IpcHostClient` over its stdio NDJSON pipe.
  */
 export function spawnAtomicHost(options: {
   binaryPath: string;
-  dbPath: string;
+  dbPath?: string;
+  args?: string[];
   env?: Record<string, string>;
 }): SpawnedRustHost {
-  const child = spawn(options.binaryPath, ["--db", options.dbPath], {
+  const baseArgs = options.args ?? ["host"];
+  const args = options.dbPath ? [...baseArgs, "--db", options.dbPath] : baseArgs;
+  const child = spawn(options.binaryPath, args, {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, ...options.env },
   });
@@ -280,6 +323,9 @@ export function spawnAtomicHost(options: {
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk: string) => {
     stderrText += chunk;
+    if (stderrText.length > MAX_STDERR_CHARS) {
+      stderrText = stderrText.slice(stderrText.length - MAX_STDERR_CHARS);
+    }
   });
 
   const readable = Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>;
@@ -287,13 +333,24 @@ export function spawnAtomicHost(options: {
   const host = new IpcHostClient(readable, writable);
 
   const exited = new Promise<void>((resolve) => {
-    child.once("exit", () => resolve());
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    child.once("exit", finish);
+    child.once("error", (err) => {
+      host.failTransport(`Failed to spawn host binary ${options.binaryPath}: ${err.message}`);
+      finish();
+    });
   });
 
   return {
     host,
     pid: child.pid ?? 0,
     stderr: () => stderrText,
+    exited,
     async kill(signal: NodeJS.Signals = "SIGKILL") {
       child.kill(signal);
       await exited;
@@ -326,20 +383,46 @@ export function serveHostOverStream(
 
   return (async () => {
     const reader = readable.getReader();
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     let buffer = "";
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (buffer.length + value.byteLength > MAX_FRAME_BYTES) {
+          await send({
+            id: 0,
+            error: { code: "protocol", message: `IPC frame exceeds ${MAX_FRAME_BYTES} byte limit` },
+          }).catch(() => {});
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
         let newline: number;
         while ((newline = buffer.indexOf("\n")) !== -1) {
           const line = buffer.slice(0, newline).trim();
           buffer = buffer.slice(newline + 1);
           if (!line) continue;
-          const call = JSON.parse(line) as HostRpcCall;
+          let call: HostRpcCall;
+          try {
+            call = JSON.parse(line) as HostRpcCall;
+          } catch (parseErr) {
+            await send({
+              id: 0,
+              error: {
+                code: "protocol",
+                message: parseErr instanceof Error ? parseErr.message : String(parseErr),
+              },
+            }).catch(() => {});
+            continue;
+          }
           void handleCall(call);
+        }
+        if (buffer.length > MAX_FRAME_BYTES) {
+          await send({
+            id: 0,
+            error: { code: "protocol", message: `IPC frame exceeds ${MAX_FRAME_BYTES} byte limit` },
+          }).catch(() => {});
+          break;
         }
       }
     } finally {
@@ -352,33 +435,68 @@ export function serveHostOverStream(
 
   async function handleCall(call: HostRpcCall) {
     try {
-      const p = call.params as Record<string, unknown>;
-      if (typeof p?.journal === "string") ensureSubscribed(p.journal);
-
-      if (call.method === "cancel") {
-        const callId = String(p.callId ?? "");
-        inFlight.get(callId)?.abort(new HostError("cancelled", "Cancelled by caller"));
-        await host.cancel?.(callId);
-        await send({ id: call.id, result: null });
+      if (!ALLOWED_RPC_METHODS.has(call.method)) {
+        await send({
+          id: call.id,
+          error: { code: "invalid", message: `Unknown Host RPC method: ${String(call.method)}` },
+        });
         return;
       }
 
-      if (call.method === "turn") {
-        const callId = typeof p.callId === "string" ? p.callId : undefined;
-        const ctrl = callId ? new AbortController() : undefined;
-        if (callId && ctrl) inFlight.set(callId, ctrl);
-        try {
-          const result = await host.turn(p as unknown as TurnRequest, ctrl?.signal);
+      const p = (call.params ?? {}) as Record<string, unknown>;
+      if (typeof p.journal === "string") ensureSubscribed(p.journal);
+
+      switch (call.method) {
+        case "hello": {
+          const result = await host.hello(p as unknown as Parameters<Host["hello"]>[0]);
           await send({ id: call.id, result: result as unknown as Json });
-        } finally {
-          if (callId) inFlight.delete(callId);
+          return;
         }
-        return;
+        case "createJournal": {
+          await host.createJournal(p as unknown as Parameters<Host["createJournal"]>[0]);
+          await send({ id: call.id, result: null });
+          return;
+        }
+        case "claim": {
+          const result = await host.claim(p as unknown as Parameters<Host["claim"]>[0]);
+          await send({ id: call.id, result: result as unknown as Json });
+          return;
+        }
+        case "append": {
+          const result = await host.append(p as unknown as Parameters<Host["append"]>[0]);
+          await send({ id: call.id, result: result as unknown as Json });
+          return;
+        }
+        case "fold": {
+          const result = await host.fold(p as unknown as Parameters<Host["fold"]>[0]);
+          await send({ id: call.id, result: result as unknown as Json });
+          return;
+        }
+        case "close": {
+          await host.close(p as unknown as Parameters<Host["close"]>[0]);
+          await send({ id: call.id, result: null });
+          return;
+        }
+        case "cancel": {
+          const callId = String(p.callId ?? "");
+          inFlight.get(callId)?.abort(new HostError("cancelled", "Cancelled by caller"));
+          await host.cancel?.(callId);
+          await send({ id: call.id, result: null });
+          return;
+        }
+        case "turn": {
+          const callId = typeof p.callId === "string" ? p.callId : undefined;
+          const ctrl = callId ? new AbortController() : undefined;
+          if (callId && ctrl) inFlight.set(callId, ctrl);
+          try {
+            const result = await host.turn(p as unknown as TurnRequest, ctrl?.signal);
+            await send({ id: call.id, result: result as unknown as Json });
+          } finally {
+            if (callId) inFlight.delete(callId);
+          }
+          return;
+        }
       }
-
-      const fn = host[call.method] as (arg: unknown) => Promise<unknown>;
-      const result = await fn.call(host, p);
-      await send({ id: call.id, result: (result ?? null) as Json });
     } catch (error) {
       const code = error instanceof HostError ? error.code : "unavailable";
       const message = error instanceof Error ? error.message : String(error);
@@ -391,7 +509,7 @@ export function serveHostOverStream(
 // 3. Embedded LocalDurableHost (SQLite journal + Lite engine, mirrors `crates/atomic-host`)
 
 export interface LocalHostOptions {
-  /** SQLite path (e.g. `.atomic/journals.db`), or `:memory:` for ephemeral/test runs. */
+  /** SQLite path, or `:memory:` for ephemeral/test runs. */
   dbPath?: string;
   /** Override model endpoint (otherwise resolved from ATOMIC_MODEL_BASE_URL / ATOMIC_MODEL). */
   endpoint?: Partial<LiteEndpoint>;
@@ -430,7 +548,26 @@ export class LocalDurableHost implements Host {
       CREATE UNIQUE INDEX IF NOT EXISTS entries_dedupe
         ON entries(journal, key_text, kind)
         WHERE kind IN ('read', 'settle', 'turn', 'admission');
+      CREATE UNIQUE INDEX IF NOT EXISTS entries_delivery_dedupe
+        ON entries(journal, answers)
+        WHERE kind = 'delivery' AND answers IS NOT NULL;
     `);
+  }
+
+  #inWriteTx<T>(fn: () => T): T {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const out = fn();
+      this.#db.exec("COMMIT");
+      return out;
+    } catch (error) {
+      try {
+        this.#db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure if SQLite already aborted the transaction.
+      }
+      throw error;
+    }
   }
 
   #emit(event: HostEvent) {
@@ -439,11 +576,14 @@ export class LocalDurableHost implements Host {
 
   #assertEpoch(journal: JournalId, epoch: Epoch) {
     const row = this.#db
-      .prepare("SELECT epoch FROM journals WHERE journal = ?")
-      .get(journal) as { epoch: number } | undefined;
+      .prepare("SELECT epoch, status FROM journals WHERE journal = ?")
+      .get(journal) as { epoch: number; status: string } | undefined;
     if (!row) throw new HostError("not-found", `Journal ${journal} does not exist`);
-    if (row.epoch !== epoch) {
-      throw new HostError("stale-epoch", `Stale epoch ${epoch} for journal ${journal} (current: ${row.epoch})`);
+    if (row.epoch !== epoch || row.status !== "open") {
+      throw new HostError(
+        "stale-epoch",
+        `Stale epoch ${epoch} for journal ${journal} (current: ${row.epoch}, status: ${row.status})`,
+      );
     }
   }
 
@@ -473,49 +613,77 @@ export class LocalDurableHost implements Host {
   }
 
   async claim(req: { journal: JournalId; worker: string; ttlMs: number }) {
-    const row = this.#db
-      .prepare("SELECT epoch FROM journals WHERE journal = ?")
-      .get(req.journal) as { epoch: number } | undefined;
-    if (!row) throw new HostError("not-found", `Journal ${req.journal} does not exist`);
-    const nextEpoch = row.epoch + 1;
-    this.#db.prepare("UPDATE journals SET epoch = ? WHERE journal = ?").run(nextEpoch, req.journal);
-    return { status: "held" as const, epoch: nextEpoch };
+    return this.#inWriteTx(() => {
+      const row = this.#db
+        .prepare("SELECT epoch, status FROM journals WHERE journal = ?")
+        .get(req.journal) as { epoch: number; status: string } | undefined;
+      if (!row) throw new HostError("not-found", `Journal ${req.journal} does not exist`);
+      if (row.status === "done") {
+        throw new HostError("stale-epoch", `Journal ${req.journal} is already closed`);
+      }
+      const nextEpoch = row.epoch + 1;
+      this.#db
+        .prepare("UPDATE journals SET epoch = ?, status = 'open' WHERE journal = ? AND epoch = ? AND status != 'done'")
+        .run(nextEpoch, req.journal, row.epoch);
+      return { status: "held" as const, epoch: nextEpoch };
+    });
   }
 
   async append(req: { journal: JournalId; epoch: Epoch; entries: AppendEntry[] }) {
-    this.#assertEpoch(req.journal, req.epoch);
-    const results: { entry: JournalEntry; existing: boolean }[] = [];
-    const findExisting = this.#db.prepare(
-      "SELECT * FROM entries WHERE journal = ? AND key_text = ? AND kind = ? ORDER BY seq ASC LIMIT 1",
-    );
-    const insert = this.#db.prepare(
-      "INSERT INTO entries (journal, epoch, key_text, key_json, kind, payload_json, answers) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    );
-    const bySeq = this.#db.prepare("SELECT * FROM entries WHERE seq = ?");
-
-    for (const item of req.entries) {
-      const keyText = encodeKey(item.key);
-      const deduped = item.kind === "read" || item.kind === "settle" || item.kind === "turn" || item.kind === "admission";
-      if (deduped) {
-        const prev = findExisting.get(req.journal, keyText, item.kind) as Record<string, unknown> | undefined;
-        if (prev) {
-          results.push({ entry: this.#rowToEntry(prev), existing: true });
-          continue;
-        }
-      }
-      const info = insert.run(
-        req.journal,
-        req.epoch,
-        keyText,
-        JSON.stringify(item.key),
-        item.kind,
-        JSON.stringify(item.payload),
-        item.answers ?? null,
+    const { results, emitted } = this.#inWriteTx(() => {
+      this.#assertEpoch(req.journal, req.epoch);
+      const out: { entry: JournalEntry; existing: boolean }[] = [];
+      const newSeqs: Seq[] = [];
+      const findExisting = this.#db.prepare(
+        "SELECT * FROM entries WHERE journal = ? AND key_text = ? AND kind = ? ORDER BY seq ASC LIMIT 1",
       );
-      const saved = bySeq.get(Number(info.lastInsertRowid)) as Record<string, unknown>;
-      const entry = this.#rowToEntry(saved);
-      results.push({ entry, existing: false });
-      this.#emit({ type: "journal:append", journal: req.journal, seq: entry.seq });
+      const findDelivery = this.#db.prepare(
+        "SELECT * FROM entries WHERE journal = ? AND kind = 'delivery' AND answers = ? ORDER BY seq ASC LIMIT 1",
+      );
+      const insert = this.#db.prepare(
+        "INSERT INTO entries (journal, epoch, key_text, key_json, kind, payload_json, answers) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      );
+      const bySeq = this.#db.prepare("SELECT * FROM entries WHERE seq = ?");
+
+      for (const item of req.entries) {
+        const keyText = encodeKey(item.key);
+        if (item.kind === "delivery") {
+          if (item.answers === undefined || item.answers === null) {
+            throw new HostError("invalid", "Delivery entry requires an answers sequence");
+          }
+          const prev = findDelivery.get(req.journal, item.answers) as Record<string, unknown> | undefined;
+          if (prev) {
+            out.push({ entry: this.#rowToEntry(prev), existing: true });
+            continue;
+          }
+        } else if (
+          item.kind === "read" || item.kind === "settle" || item.kind === "turn" || item.kind === "admission"
+        ) {
+          const prev = findExisting.get(req.journal, keyText, item.kind) as Record<string, unknown> | undefined;
+          if (prev) {
+            out.push({ entry: this.#rowToEntry(prev), existing: true });
+            continue;
+          }
+        }
+        const info = insert.run(
+          req.journal,
+          req.epoch,
+          keyText,
+          JSON.stringify(item.key),
+          item.kind,
+          JSON.stringify(item.payload),
+          item.answers ?? null,
+        );
+        const saved = bySeq.get(Number(info.lastInsertRowid)) as Record<string, unknown>;
+        const entry = this.#rowToEntry(saved);
+        out.push({ entry, existing: false });
+        newSeqs.push(entry.seq);
+      }
+      return { results: out, emitted: newSeqs };
+    });
+
+    for (const seq of emitted) {
+      this.#emit({ type: "journal:append", journal: req.journal, seq });
     }
     return { entries: results };
   }
@@ -562,7 +730,13 @@ export class LocalDurableHost implements Host {
 
     try {
       const endpoint = resolveEndpoint(this.#endpoint);
-      const reply = await runLiteTurn(req.agent, req.messages ?? [], endpoint, ctrl.signal);
+      const reply = await runLiteTurn(
+        req.agent,
+        req.messages ?? [],
+        endpoint,
+        ctrl.signal,
+        req.reserveTokens,
+      );
       ctrl.signal.throwIfAborted();
 
       const payload: TurnPayload = {
@@ -605,10 +779,12 @@ export class LocalDurableHost implements Host {
   }
 
   async close(req: { journal: JournalId; epoch: Epoch; status: "done" | "failed"; result: Json }) {
-    this.#assertEpoch(req.journal, req.epoch);
-    this.#db
-      .prepare("UPDATE journals SET status = ?, result = ? WHERE journal = ?")
-      .run(req.status, JSON.stringify(req.result), req.journal);
+    this.#inWriteTx(() => {
+      this.#assertEpoch(req.journal, req.epoch);
+      this.#db
+        .prepare("UPDATE journals SET status = ?, result = ? WHERE journal = ? AND epoch = ?")
+        .run(req.status, JSON.stringify(req.result), req.journal, req.epoch);
+    });
   }
 
   subscribe(journal: JournalId, listener: (event: HostEvent) => void): () => void {
@@ -633,7 +809,59 @@ export class LocalDurableHost implements Host {
 // ---------------------------------------------------------------------------------------------------
 // Process-scoped Host Resolution (persists across Next.js dev HMR via globalThis)
 
-const GLOBAL_HOST_KEY = Symbol.for("atomic.tsx.defaultHost");
+const GLOBAL_HOST_PROMISE_KEY = Symbol.for("atomic.tsx.defaultHostPromise");
+
+async function openNativeBinding(
+  ctor: NativeHostConstructor,
+  config: { dbPath?: string; baseUrl?: string; model?: string },
+): Promise<NativeHostBinding> {
+  if (typeof ctor.open === "function") {
+    return await ctor.open(config);
+  }
+  if (typeof ctor === "function") {
+    return new (ctor as unknown as new (c?: typeof config) => NativeHostBinding)(config);
+  }
+  throw new Error("Invalid @atomic/native AtomicHost export");
+}
+
+async function initDefaultHost(onEvict: () => void): Promise<Host> {
+  if (process.env.ATOMIC_NATIVE_ADDON) {
+    const req = createRequire(import.meta.url);
+    const nativeMod = req(process.env.ATOMIC_NATIVE_ADDON) as { AtomicHost: NativeHostConstructor };
+    const binding = await openNativeBinding(nativeMod.AtomicHost, { dbPath: process.env.ATOMIC_JOURNAL_DB });
+    return new NativeHostClient(binding);
+  }
+
+  if (process.env.ATOMIC_HOST_BIN) {
+    const spawned = spawnAtomicHost({
+      binaryPath: process.env.ATOMIC_HOST_BIN,
+      dbPath: process.env.ATOMIC_JOURNAL_DB,
+    });
+    const onExit = () => {
+      void spawned.kill("SIGTERM").catch(() => {});
+    };
+    process.once("exit", onExit);
+    void spawned.exited.then(() => {
+      process.removeListener("exit", onExit);
+      onEvict();
+    });
+    return spawned.host;
+  }
+
+  try {
+    // Optional in-process N-API addon (`crates/atomic-napi`).
+    const modName = "@atomic/native";
+    const nativeMod = await import(/* webpackIgnore: true */ modName) as { AtomicHost: NativeHostConstructor };
+    const binding = await openNativeBinding(nativeMod.AtomicHost, { dbPath: process.env.ATOMIC_JOURNAL_DB });
+    return new NativeHostClient(binding);
+  } catch {
+    // Fall through to embedded local durable host.
+  }
+
+  return new LocalDurableHost({
+    dbPath: process.env.ATOMIC_JOURNAL_DB ?? ":memory:",
+  });
+}
 
 /**
  * Returns the process-wide optimal Atomic Host:
@@ -642,47 +870,24 @@ const GLOBAL_HOST_KEY = Symbol.for("atomic.tsx.defaultHost");
  *   3. Embedded `LocalDurableHost` (SQLite at `ATOMIC_JOURNAL_DB` or `:memory:`)
  */
 export async function resolveDefaultHost(options?: LocalHostOptions): Promise<Host> {
-  const g = globalThis as Record<symbol, Host | undefined>;
-  if (!options && g[GLOBAL_HOST_KEY]) return g[GLOBAL_HOST_KEY]!;
-
-  if (!options && process.env.ATOMIC_NATIVE_ADDON) {
-    const req = createRequire(import.meta.url);
-    const nativeMod = req(process.env.ATOMIC_NATIVE_ADDON) as {
-      AtomicHost: new (config?: { dbPath?: string; baseUrl?: string; model?: string }) => NativeHostBinding;
-    };
-    const host = new NativeHostClient(new nativeMod.AtomicHost({ dbPath: process.env.ATOMIC_JOURNAL_DB }));
-    g[GLOBAL_HOST_KEY] = host;
-    return host;
-  }
-
-  if (!options && process.env.ATOMIC_HOST_BIN) {
-    const spawned = spawnAtomicHost({
-      binaryPath: process.env.ATOMIC_HOST_BIN,
-      dbPath: process.env.ATOMIC_JOURNAL_DB ?? ".atomic/durare.sqlite",
+  if (options) {
+    return new LocalDurableHost({
+      dbPath: options.dbPath ?? process.env.ATOMIC_JOURNAL_DB ?? ":memory:",
+      endpoint: options.endpoint,
     });
-    g[GLOBAL_HOST_KEY] = spawned.host;
-    return spawned.host;
   }
 
-  if (!options) {
-    try {
-      // Optional in-process N-API addon (`crates/atomic-napi`).
-      const modName = "@atomic/native";
-      const nativeMod = await import(/* webpackIgnore: true */ modName) as {
-        AtomicHost: new (config?: { dbPath?: string }) => NativeHostBinding;
-      };
-      const host = new NativeHostClient(new nativeMod.AtomicHost({ dbPath: process.env.ATOMIC_JOURNAL_DB }));
-      g[GLOBAL_HOST_KEY] = host;
-      return host;
-    } catch {
-      // Fall through to embedded local durable host.
-    }
+  const g = globalThis as Record<symbol, Promise<Host> | undefined>;
+  let pending = g[GLOBAL_HOST_PROMISE_KEY];
+  if (!pending) {
+    const evict = () => {
+      if (g[GLOBAL_HOST_PROMISE_KEY] === pending) delete g[GLOBAL_HOST_PROMISE_KEY];
+    };
+    pending = initDefaultHost(evict).catch((err) => {
+      evict();
+      throw err;
+    });
+    g[GLOBAL_HOST_PROMISE_KEY] = pending;
   }
-
-  const local = new LocalDurableHost({
-    dbPath: options?.dbPath ?? process.env.ATOMIC_JOURNAL_DB ?? ":memory:",
-    endpoint: options?.endpoint,
-  });
-  if (!options) g[GLOBAL_HOST_KEY] = local;
-  return local;
+  return await pending;
 }

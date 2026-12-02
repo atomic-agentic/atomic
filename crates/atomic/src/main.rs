@@ -104,9 +104,9 @@ enum Command {
     Runner,
     /// Serve the Durare-backed Atomic TSX Host protocol over framed NDJSON stdio.
     Host {
-        /// Path to the SQLite database file backing Durare.
-        #[arg(long, default_value = ".atomic/durare.sqlite")]
-        db: PathBuf,
+        /// Path to the SQLite database file backing Durare (defaults to the project state directory).
+        #[arg(long)]
+        db: Option<PathBuf>,
     },
     /// Write JSON Schemas for editors: workflow files and the manifest, with
     /// the project's atom names and schema IDs.
@@ -407,6 +407,48 @@ fn real_main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
         return Ok(());
+    }
+    if matches!(&cli.command, Some(Command::Host { .. })) {
+        let db = match &cli.command {
+            Some(Command::Host { db: Some(path) }) => Ok(path.clone()),
+            Some(Command::Host { db: None }) => state_root(Some(&cli))
+                .and_then(|root| ProjectState::resolve(&root).map_err(anyhow::Error::from))
+                .and_then(|s| {
+                    s.create()?;
+                    Ok(s.private_dir().join("durare.sqlite"))
+                }),
+            _ => unreachable!(),
+        };
+        let db = match db {
+            Ok(db) => db,
+            Err(error) => {
+                failure::report(&failure::analyze(&error), cli.json);
+                std::process::exit(1);
+            }
+        };
+        let json = cli.json;
+        return codex::without_threads(async move {
+            let run_host = async {
+                let host = atomic_host::AtomicHost::open(atomic_host::HostConfig {
+                    db_path: db,
+                    ..Default::default()
+                })
+                .await?;
+                let result = atomic_host::ipc::serve_stream(
+                    host.clone(),
+                    tokio::io::stdin(),
+                    tokio::io::stdout(),
+                )
+                .await;
+                host.shutdown().await;
+                result
+            };
+            if let Err(error) = run_host.await {
+                failure::report(&failure::analyze(&error), json);
+                std::process::exit(1);
+            }
+            Ok(())
+        });
     }
     if matches!(&cli.command, Some(Command::Run(args)) if mdx::is_entry(&args.target)) {
         let Some(Command::Run(args)) = cli.command else {
@@ -770,21 +812,7 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
         Some(Command::Runs(Runs::List(args))) => show::list(args, project, json).await,
         Some(Command::Serve(args)) => runs::serve(args, project, &paths).await,
         Some(Command::Runner) => Ok(()),
-        Some(Command::Host { db }) => {
-            let host = atomic_host::AtomicHost::open(atomic_host::HostConfig {
-                db_path: db,
-                ..Default::default()
-            })
-            .await?;
-            let result = atomic_host::ipc::serve_stream(
-                host.clone(),
-                tokio::io::stdin(),
-                tokio::io::stdout(),
-            )
-            .await;
-            host.shutdown().await;
-            result
-        }
+        Some(Command::Host { .. }) => unreachable!("`atomic host` dispatches before Codex setup"),
         // Taken before atomic's parser runs when it comes first; after one
         // of atomic's own flags, they would be read as atomic's, not Codex's.
         Some(Command::Exec { .. }) => Err(failure::Failure::new(

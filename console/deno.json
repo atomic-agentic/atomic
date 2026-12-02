@@ -16,6 +16,6 @@
   },
   "tasks": {
     "test": "NODE_ENV=production deno test --allow-env=NODE_ENV --allow-read=. tests",
-    "build": "deno run --check --allow-read=.,../crates/atomic/assets --allow-write=../crates/atomic/assets tools/build.ts"
+    "build": "NODE_ENV=production deno run --check --allow-env=NODE_ENV --allow-read=.,../crates/atomic/assets --allow-write=../crates/atomic/assets tools/build.ts"
   }
 }

@@ -507,7 +507,11 @@ export function openReferenceHost(
 
       async heartbeat({ journal, epoch, ttlMs }) {
         return write(() => {
-          checkEpoch(journal, epoch, loadJournal(journal));
+          const row = loadJournal(journal);
+          checkEpoch(journal, epoch, row);
+          if (row.status === "closed") {
+            throw new HostError("stale-epoch", `Journal is closed: ${journal}`);
+          }
           const leaseUntil = leaseDeadline(now(), ttlMs);
           renewLease.run(leaseUntil, journal);
           return { leaseUntil };
@@ -620,7 +624,11 @@ export function openReferenceHost(
 
       async snapshot({ journal, epoch, upTo, state }) {
         write(() => {
-          checkEpoch(journal, epoch, loadJournal(journal));
+          const row = loadJournal(journal);
+          checkEpoch(journal, epoch, row);
+          if (row.status === "closed") {
+            throw new HostError("stale-epoch", `Journal is closed: ${journal}`);
+          }
           if (!Number.isSafeInteger(upTo) || upTo < 0 || upTo > head(journal)) {
             throw new HostError("invalid", `Snapshot sequence ${upTo} is outside the journal range`);
           }
@@ -636,7 +644,11 @@ export function openReferenceHost(
 
       async close({ journal, epoch, status, result }) {
         ctx.write(() => {
-          checkEpoch(journal, epoch, loadJournal(journal));
+          const row = loadJournal(journal);
+          checkEpoch(journal, epoch, row);
+          if (row.status === "closed") {
+            throw new HostError("stale-epoch", `Journal is closed: ${journal}`);
+          }
           closeJournal.run(JSON.stringify({ status, result }), journal);
         }, { durable: true });
       },

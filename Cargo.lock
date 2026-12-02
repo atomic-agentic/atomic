@@ -944,12 +944,15 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "atomic-agentic-durable",
+ "atomic-agentic-redact",
+ "atomic-agentic-schema",
  "getrandom 0.3.4",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
+ "url",
 ]
 
 [[package]]

@@ -14,6 +14,7 @@ import React, {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import Reconciler from "react-reconciler";
@@ -209,6 +210,7 @@ export class JournalStore {
   #cursor: Seq = 0;
   #version = 0;
   #folding: Promise<void> | null = null;
+  #dirty = false;
 
   constructor(
     readonly host: Host,
@@ -237,7 +239,10 @@ export class JournalStore {
         list = [];
         this.#bySlot.set(slot, list);
       }
-      list.push(entry);
+      // Keep per-slot lists ordered by seq even when append() and fold() race.
+      let pos = list.length;
+      while (pos > 0 && list[pos - 1].seq > entry.seq) pos--;
+      list.splice(pos, 0, entry);
       changed = true;
     }
     if (changed) {
@@ -249,11 +254,17 @@ export class JournalStore {
   }
 
   async load(): Promise<void> {
-    if (this.#folding) return this.#folding;
+    if (this.#folding) {
+      this.#dirty = true;
+      return this.#folding;
+    }
     this.#folding = (async () => {
-      const folded = await this.host.fold({ journal: this.journal, epoch: this.epoch, after: this.#cursor });
-      this.#cursor = folded.head;
-      this.#apply(folded.entries);
+      do {
+        this.#dirty = false;
+        const folded = await this.host.fold({ journal: this.journal, epoch: this.epoch, after: this.#cursor });
+        this.#cursor = Math.max(this.#cursor, folded.head);
+        this.#apply(folded.entries);
+      } while (this.#dirty);
     })().finally(() => {
       this.#folding = null;
     });
@@ -277,8 +288,13 @@ export class JournalStore {
   }
 
   within(prefix: Key, kind: EntryKind): JournalEntry[] {
-    const prefixText = encodeKey(prefix) + "/";
-    return this.#entries.filter((e) => e.kind === kind && encodeKey(e.key).startsWith(prefixText));
+    const prefixText = encodeKey(prefix);
+    return this.#entries.filter(
+      (e) =>
+        e.kind === kind &&
+        e.key.length === prefix.length + 1 &&
+        encodeKey(e.key.slice(0, -1)) === prefixText,
+    );
   }
 
   all(): readonly JournalEntry[] {
@@ -337,21 +353,40 @@ export function useAgentState<T extends Json>(
   name: string,
   init: T,
 ): [T, (next: T | ((prev: T) => T)) => void] {
-  const { store } = currentRuntime();
+  const { store, container } = currentRuntime();
   const scope = currentScope();
   journalVersion();
   const key = useMemo(() => stateKey(scope, name), [scope, name]);
   const entry = store.last(key, "state");
   const current = entry ? (entry.payload.value as T) : init;
+  const pendingValue = useRef<{ has: boolean; value: T }>({ has: false, value: current });
+  const writeChain = useRef<Promise<unknown>>(Promise.resolve());
+  const [asyncError, setAsyncError] = useState<unknown>(null);
+
+  if (asyncError !== null) throw asyncError;
 
   const set = useCallback(
     (next: T | ((prev: T) => T)) => {
       const latest = store.last(key, "state");
-      const base = latest ? (latest.payload.value as T) : init;
+      const base = pendingValue.current.has
+        ? pendingValue.current.value
+        : latest
+        ? (latest.payload.value as T)
+        : init;
       const value = typeof next === "function" ? (next as (prev: T) => T)(base) : next;
-      void store.append([{ key, kind: "state", payload: { value } }]);
+      pendingValue.current = { has: true, value };
+      const write = writeChain.current
+        .catch(() => {})
+        .then(() => store.append([{ key, kind: "state", payload: { value } }]))
+        .then(() => {
+          if (pendingValue.current.value === value) {
+            pendingValue.current.has = false;
+          }
+        });
+      writeChain.current = write;
+      void container.track(write).catch(setAsyncError);
     },
-    [store, key, init],
+    [store, container, key, init],
   );
   return [current, set];
 }
@@ -394,7 +429,7 @@ export function step<T extends Json>(
             signal?.throwIfAborted();
             const err = thrown instanceof Error ? thrown : new Error(String(thrown));
             const [saved] = await runtime.store.append([
-              { key, kind: "error", payload: { name: err.name, message: err.message } },
+              { key, kind: "read", payload: { ok: false, error: { name: err.name, message: err.message } } },
             ]);
             return saved;
           }
@@ -407,6 +442,10 @@ export function step<T extends Json>(
   const entry = record instanceof Promise ? use(record) : record;
   if (entry.kind === "error") {
     throw Object.assign(new Error(String(entry.payload.message)), { name: String(entry.payload.name) });
+  }
+  if (entry.payload.ok === false && typeof entry.payload.error === "object" && entry.payload.error !== null) {
+    const err = entry.payload.error as Record<string, Json>;
+    throw Object.assign(new Error(String(err.message ?? "step failed")), { name: String(err.name ?? "Error") });
   }
   return entry.payload.value as T;
 }
@@ -458,19 +497,47 @@ export function Scope({
     [parent, name, id, attempt],
   );
   const settled = settlementOf(runtime, scope);
+  const deliveredSeqs = useRef<Set<Seq>>(new Set());
+  const propagated = useRef(false);
+  const [asyncError, setAsyncError] = useState<unknown>(null);
+
+  if (asyncError !== null) throw asyncError;
 
   useEffect(() => {
     if (!settled) return;
     const payload = settled.payload as unknown as SettlePayload;
-    if (onDone) {
+    if (onDone && payload.status === "done") {
       // Exactly-once callback delivery recorded in journal.
-      const delivered = runtime.store.all().some((e) => e.kind === "delivery" && e.answers === settled.seq);
+      const delivered =
+        deliveredSeqs.current.has(settled.seq) ||
+        runtime.store.all().some((e) => e.kind === "delivery" && e.answers === settled.seq);
       if (!delivered) {
+        deliveredSeqs.current.add(settled.seq);
         onDone(payload.output);
-        void runtime.store.append([{ key: [...scope, { name: "$delivery", id: String(settled.seq) }], kind: "delivery", answers: settled.seq, payload: {} }]);
+        void runtime.container
+          .track(
+            runtime.store.append([
+              {
+                key: [...scope, { name: "$delivery", id: String(settled.seq) }],
+                kind: "delivery",
+                answers: settled.seq,
+                payload: {},
+              },
+            ]),
+          )
+          .catch((err) => {
+            deliveredSeqs.current.delete(settled.seq);
+            setAsyncError(err);
+          });
       }
-    } else if (!settlementOf(runtime, parent)) {
-      void runtime.container.track(settle(runtime, parent, payload));
+    } else if (!settlementOf(runtime, parent) && !propagated.current) {
+      propagated.current = true;
+      void runtime.container
+        .track(settle(runtime, parent, payload))
+        .catch((err) => {
+          propagated.current = false;
+          setAsyncError(err);
+        });
     }
   }, [runtime, scope, parent, settled, onDone]);
 
@@ -493,16 +560,20 @@ export function Sequence({ children }: { children?: ReactNode }): ReactNode {
   const items = React.Children.toArray(children).filter((c): c is React.ReactElement =>
     React.isValidElement(c)
   );
-  const activeIdx = items.findIndex((child, idx) => {
-    const keyName = child.key !== null ? String(child.key).replace(/^\.\$/, "") : `step-${idx}`;
-    return !settlementOf(runtime, [...scope, { name: keyName }]);
+  const keyFor = (child: React.ReactElement) => String(child.key).replace(/^\.\$/, "");
+  const failedIdx = items.findIndex((child) => {
+    const entry = settlementOf(runtime, [...scope, { name: keyFor(child) }]);
+    return entry !== undefined && (entry.payload as unknown as SettlePayload).status !== "done";
   });
+  const activeIdx = failedIdx !== -1
+    ? failedIdx
+    : items.findIndex((child) => !settlementOf(runtime, [...scope, { name: keyFor(child) }]));
   const visible = activeIdx === -1 ? items : items.slice(0, activeIdx + 1);
   return createElement(
     React.Fragment,
     null,
     visible.map((child, idx) => {
-      const keyName = child.key !== null ? String(child.key).replace(/^\.\$/, "") : `step-${idx}`;
+      const keyName = keyFor(child);
       const isLast = idx === items.length - 1;
       return createElement(
         Scope,
@@ -563,11 +634,12 @@ export function createAtomicRoot(
 
   // Push-driven fold when the host supports subscribe() — zero 10ms polling!
   let stopPush: (() => void) | undefined;
+  const reportUncaught = options.onUncaughtError ?? ((err: unknown) => console.error(err));
   if (host.subscribe) {
     stopPush = host.subscribe(journal, (event) => {
       options.onEvent?.(event);
       if (event.type === "journal:append") {
-        void store.load();
+        void store.load().catch(reportUncaught);
       }
     });
   }
@@ -579,7 +651,7 @@ export function createAtomicRoot(
     false,
     null,
     "",
-    options.onUncaughtError ?? ((err: unknown) => console.error(err)),
+    reportUncaught,
     () => {},
     () => {},
     () => {},
