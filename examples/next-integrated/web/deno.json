@@ -1,0 +1,11 @@
+{
+  "nodeModulesDir": "manual",
+  "unstable": ["detect-cjs", "node-globals", "unsafe-proto", "sloppy-imports"],
+  "exclude": [".next", "node_modules"],
+  "tasks": {
+    "prepare:atomic": "deno task --cwd ../../../packages/atomic-tsx build && rm -rf node_modules/@atomic/tsx && mkdir -p node_modules/@atomic/tsx && cp -r ../../../packages/atomic-tsx/package.json ../../../packages/atomic-tsx/dist node_modules/@atomic/tsx/ && ln -s ../../../../../../packages/atomic-tsx/node_modules node_modules/@atomic/tsx/node_modules",
+    "dev": "deno task prepare:atomic && deno run -A ./node_modules/next/dist/bin/next dev",
+    "build": "deno task prepare:atomic && deno run -A ./node_modules/next/dist/bin/next build",
+    "start": "deno run --no-prompt --allow-read --allow-write=.next --allow-env --allow-sys --allow-net ./node_modules/next/dist/bin/next start"
+  }
+}

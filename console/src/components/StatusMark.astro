@@ -1,8 +1,0 @@
----
-interface Props {
-  state: 'running' | 'gate' | 'parked' | 'ok' | 'failed' | 'done' | 'changes' | 'open' | 'pending';
-}
-const { state } = Astro.props;
----
-
-<span class="status-mark" data-state={state} aria-hidden="true"></span>

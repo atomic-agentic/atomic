@@ -1,0 +1,9 @@
+{
+  "tasks": {
+    "test": "deno task --cwd ../../packages/atomic-tsx test",
+    "test:durare": "deno task --cwd ../../packages/atomic-tsx test:durare",
+    "build": "deno task --cwd web build",
+    "dev": "deno task --cwd web dev",
+    "start": "deno task --cwd web start"
+  }
+}

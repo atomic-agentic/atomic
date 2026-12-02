@@ -1056,7 +1056,10 @@ def main():
     print(f"PASS YAML mirror: {check_yaml_loader_mirror()} key rules match atomic's loader")
     print(f"PASS YAML mirror: {check_yaml_value_mirror()} value rules match atomic's loader")
     total = [0, 0, 0, 0, 0]
-    projects = sorted(path for path in EXAMPLES.iterdir() if path.is_dir())
+    projects = sorted(
+        path for path in EXAMPLES.iterdir()
+        if path.is_dir() and not (path / "web" / "next.config.mjs").is_file()
+    )
     for project in projects:
         counts = check_project(project)
         total = [a + b for a, b in zip(total, counts)]

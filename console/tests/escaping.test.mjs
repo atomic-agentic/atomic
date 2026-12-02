@@ -2,15 +2,13 @@
 //
 // What a run, a model, an author or a command wrote is shown as text on every
 // console screen: every record's text is given markup, each screen's view is
-// rendered, and none of that markup comes out as markup. The views are
-// bundled with rolldown, the console's own build tool, for Node to import.
+// rendered on Deno, and the markup must appear as text.
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { build } from 'rolldown';
+import { fileURLToPath } from 'node:url';
+import { pages } from './escaping/pages.tsx';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '..');
@@ -35,10 +33,64 @@ async function fixture(name) {
 
 async function records() {
   const run = await fixture('run.json');
+  const graph = await fixture('graph.json');
   return {
     decisions: await fixture('decisions.json'),
     run,
-    graph: await fixture('graph.json'),
+    rendererRun: {
+      run: 'renderer-run-1',
+      workflow: 'Fix CI',
+      status: 'unfinished',
+      renderer: {
+        work_item: 'fix-ci-bead',
+        through: 4,
+        snapshot_through: 2,
+        claim_changes: 1,
+        earlier_events: 0,
+        earlier_requests: 0,
+        events: [
+          {
+            sequence: 1,
+            epoch: 1,
+            kind: 'turn',
+            scope: 'repair',
+            status: 'completed',
+            thread: 'thread-1',
+            turn: 'turn-1',
+            input_tokens: 120,
+            output_tokens: 45,
+            gate: null,
+          },
+          {
+            sequence: 4,
+            epoch: 2,
+            kind: 'ask',
+            scope: 'review',
+            status: null,
+            thread: null,
+            turn: null,
+            input_tokens: null,
+            output_tokens: null,
+            gate: { id: 'gate-1', resolved: false },
+          },
+        ],
+        pending: [
+          {
+            sequence: 4,
+            epoch: 2,
+            kind: 'ask',
+            scope: 'review',
+            status: null,
+            thread: null,
+            turn: null,
+            input_tokens: null,
+            output_tokens: null,
+            gate: { id: 'gate-1', resolved: false },
+          },
+        ],
+      },
+    },
+    graph: { ...graph, rendererRuns: ['renderer-run-1'] },
     goals: await fixture('goals.json'),
     runs: [{ run: run.run, workflow: run.workflow, status: run.status, error: run.error, layout: run.layout, executor: run.executor, started_at: run.attempts[0]?.started_at ?? null }],
     definitions: await fixture('definitions.json'),
@@ -48,30 +100,12 @@ async function records() {
   };
 }
 
-async function bundled() {
-  const dir = await mkdtemp(path.join(tmpdir(), 'atomic-console-escaping-'));
-  const file = path.join(dir, 'pages.mjs');
-  await build({
-    input: path.join(here, 'escaping', 'pages.tsx'),
-    cwd: root,
-    platform: 'node',
-    logLevel: 'silent',
-    output: { file, format: 'esm' },
-  });
-  try {
-    return await import(pathToFileURL(file).href);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}
-
 /** Each element an HTML string opens, by name. */
 function elements(html) {
   return [...html.matchAll(/<([a-zA-Z][a-zA-Z0-9-]*)/g)].map((m) => m[1].toLowerCase());
 }
 
 test('every screen shows the markup in its records as text', async () => {
-  const { pages } = await bundled();
   const plain = pages(await records());
   const shown = pages(tainted(await records()));
   assert.ok(shown.length >= 20, `only ${shown.length} views rendered`);

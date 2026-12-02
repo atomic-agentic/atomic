@@ -29,6 +29,7 @@ mod process;
 mod tests;
 mod zone;
 
+pub(crate) use process::invoke_mdx_compiler;
 pub use process::{CHILD_ARG, HostCommand, serve, set_host_command};
 
 use deno_core::{

@@ -28,8 +28,10 @@ mod gates;
 mod goals;
 mod graph;
 mod init;
+mod mdx;
 mod parks;
 mod prompt;
+mod renderer_inspect;
 mod runs;
 mod runtimes;
 mod settings;
@@ -100,6 +102,12 @@ enum Command {
     /// Run commands for a control plane: one request on stdin, one response
     /// on stdout, and an exit code from a fixed set.
     Runner,
+    /// Serve the Durare-backed Atomic TSX Host protocol over framed NDJSON stdio.
+    Host {
+        /// Path to the SQLite database file backing Durare (defaults to the project state directory).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// Write JSON Schemas for editors: workflow files and the manifest, with
     /// the project's atom names and schema IDs.
     #[command(args_conflicts_with_subcommands = true)]
@@ -322,6 +330,7 @@ fn real_main() -> anyhow::Result<()> {
     atomic_exec::inherited::keep_from_children(&[])
         .context("keep the descriptors atomic was started with from the programs it starts")?;
     atomic_core::compiler_host::dispatch_embedded_child();
+    atomic_core::renderer_child::dispatch();
     // `atomic exec` hands everything after it to Codex's own command line
     // before atomic's parser sees it: there `--json` and the other flags are
     // Codex's, not atomic's.
@@ -398,6 +407,60 @@ fn real_main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
         return Ok(());
+    }
+    if matches!(&cli.command, Some(Command::Host { .. })) {
+        let db = match &cli.command {
+            Some(Command::Host { db: Some(path) }) => Ok(path.clone()),
+            Some(Command::Host { db: None }) => state_root(Some(&cli))
+                .and_then(|root| ProjectState::resolve(&root).map_err(anyhow::Error::from))
+                .and_then(|s| {
+                    s.create()?;
+                    Ok(s.private_dir().join("durare.sqlite"))
+                }),
+            _ => unreachable!(),
+        };
+        let db = match db {
+            Ok(db) => db,
+            Err(error) => {
+                failure::report(&failure::analyze(&error), cli.json);
+                std::process::exit(1);
+            }
+        };
+        let json = cli.json;
+        return codex::without_threads(async move {
+            let run_host = async {
+                let host = atomic_host::AtomicHost::open(atomic_host::HostConfig {
+                    db_path: db,
+                    ..Default::default()
+                })
+                .await?;
+                let result = atomic_host::ipc::serve_stream(
+                    host.clone(),
+                    tokio::io::stdin(),
+                    tokio::io::stdout(),
+                )
+                .await;
+                host.shutdown().await;
+                result
+            };
+            if let Err(error) = run_host.await {
+                failure::report(&failure::analyze(&error), json);
+                std::process::exit(1);
+            }
+            Ok(())
+        });
+    }
+    if matches!(&cli.command, Some(Command::Run(args)) if mdx::is_entry(&args.target)) {
+        let Some(Command::Run(args)) = cli.command else {
+            unreachable!()
+        };
+        return codex::without_threads(async move {
+            if let Err(error) = mdx::run(args, cli.project.as_deref(), cli.json).await {
+                failure::report(&failure::analyze(&error), cli.json);
+                std::process::exit(1);
+            }
+            Ok(())
+        });
     }
     // A run id outside its rule is refused before anything is made: no state
     // directory, no store, no Codex.
@@ -481,14 +544,21 @@ fn real_main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
         flush_spans().await;
-        // Exit here, not by returning, when a command was still running:
-        // its thread waits for the exit, and the runtime would wait for it.
-        if atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("atomic: {what}")) > 0 {
-            std::process::exit(0);
-        }
+        finish_successful_command();
         Ok(())
     })
 }
+
+fn finish_successful_command() {
+    let _stopped =
+        atomic_exec::process::end_all(&mut |what| atomic_core::log_line!("atomic: {what}"));
+    // A blocking worker can park during shutdown even with no groups left.
+    // Returning would make the runtime wait for that worker.
+    std::process::exit(0); // cli-shutdown-without-groups
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod shutdown_tests;
 
 /// Bare `atomic` in a project is `atomic serve` with the console, and says
 /// so if another process is executing the project's runs. In a directory
@@ -742,6 +812,7 @@ async fn run(cli: Cli, paths: CodexPaths, state: ProjectState) -> anyhow::Result
         Some(Command::Runs(Runs::List(args))) => show::list(args, project, json).await,
         Some(Command::Serve(args)) => runs::serve(args, project, &paths).await,
         Some(Command::Runner) => Ok(()),
+        Some(Command::Host { .. }) => unreachable!("`atomic host` dispatches before Codex setup"),
         // Taken before atomic's parser runs when it comes first; after one
         // of atomic's own flags, they would be read as atomic's, not Codex's.
         Some(Command::Exec { .. }) => Err(failure::Failure::new(

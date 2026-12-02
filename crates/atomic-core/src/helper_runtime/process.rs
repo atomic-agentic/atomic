@@ -90,9 +90,24 @@ fn default_host() -> Result<HostCommand, Failure> {
     })
 }
 
+// Existing calls send their captured graph. Built-in tools send only a name,
+// so the child uses the exact compiler shipped in its own binary.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Modules {
+    Captured(Captured),
+    Builtin(Builtin),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Builtin {
+    MdxCompiler,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Request {
-    captured: Captured,
+    captured: Modules,
     export: String,
     args: Value,
     limits: Limits,
@@ -132,16 +147,39 @@ pub(super) fn invoke(
     limits: Limits,
     clock: Clock,
 ) -> Result<Value, Failure> {
-    let command = match HOST.get() {
-        Some(command) => command.clone(),
-        None => default_host()?,
-    };
-    run(&command, captured, export, args, limits, clock)
+    run(&host_command()?, captured, export, args, limits, clock)
+}
+
+pub(crate) fn invoke_mdx_compiler(args: &Value) -> Result<Value, Failure> {
+    run(
+        &host_command()?,
+        Modules::Builtin(Builtin::MdxCompiler),
+        "compileMdx",
+        args,
+        Limits::default(),
+        Clock {
+            now_ms: 0.0,
+            seed: [1, 2, 3, 4],
+        },
+    )
+}
+
+fn host_command() -> Result<HostCommand, Failure> {
+    match HOST.get() {
+        Some(command) => Ok(command.clone()),
+        None => default_host(),
+    }
+}
+
+impl From<&Captured> for Modules {
+    fn from(graph: &Captured) -> Self {
+        Self::Captured(graph.clone())
+    }
 }
 
 fn run(
     command: &HostCommand,
-    captured: &Captured,
+    modules: impl Into<Modules>,
     export: &str,
     args: &Value,
     limits: Limits,
@@ -154,7 +192,7 @@ fn run(
         .filter(|time| Instant::now().checked_add(*time).is_some())
         .ok_or_else(|| host("helper deadline is too large".into()))?;
     let request = serde_json::to_vec(&Request {
-        captured: captured.clone(),
+        captured: modules.into(),
         export: export.to_owned(),
         args: args.clone(),
         limits,
@@ -334,8 +372,14 @@ pub fn serve() -> i32 {
     let response = match serde_json::from_slice::<Request>(&request) {
         Ok(request) => {
             let result = limit_self(&request.limits).and_then(|()| {
+                let captured = match request.captured {
+                    Modules::Captured(graph) => graph,
+                    Modules::Builtin(Builtin::MdxCompiler) => {
+                        crate::renderer_mdx::compiler_module()
+                    }
+                };
                 supervised(
-                    &request.captured,
+                    &captured,
                     &request.export,
                     &request.args,
                     request.limits,

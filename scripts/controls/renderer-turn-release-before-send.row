@@ -1,0 +1,1 @@
+renderer-turn-release-before-send|crates/atomic-graph/src/renderer_admission.rs|                    _ => return Ok(false), // A possible send needs transcript reconciliation.|                    _ => (), // CONTROL_OFF: release a reservation after a possible send|-p atomic-agentic --test renderer_durare_recovery -- renderer_releases_and_retries_only_an_attempt_closed_before_send

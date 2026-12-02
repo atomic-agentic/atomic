@@ -1,0 +1,25 @@
+{
+  "nodeModulesDir": "auto",
+  "unstable": ["sloppy-imports", "detect-cjs"],
+  "tasks": {
+    "check": "deno check src/index.ts src/host-bridge.ts",
+    "test": "deno test --allow-net=127.0.0.1 --allow-env --allow-read test/pickup_agent_test.tsx",
+    "test:durare": "deno test --allow-net=127.0.0.1 --allow-env --allow-read --allow-write --allow-run test/durare_recovery_test.tsx"
+  },
+  "imports": {
+    "react": "npm:react@19.2.0",
+    "react/jsx-runtime": "npm:react@19.2.0/jsx-runtime",
+    "react-reconciler": "npm:react-reconciler@0.33.0",
+    "react-reconciler/constants.js": "npm:react-reconciler@0.33.0/constants.js",
+    "@types/react": "npm:@types/react@19.2.2",
+    "zod": "npm:zod@4.1.12",
+    "@atomic/tsx": "./src/index.ts",
+    "@atomic/tsx/host": "./src/host-bridge.ts"
+  },
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "jsxImportSource": "react",
+    "jsxImportSourceTypes": "@types/react",
+    "strict": true
+  }
+}

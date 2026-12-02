@@ -1,9 +1,0 @@
----
-import Console from '../../layouts/Console.astro';
-import PageHeader from '../../components/PageHeader.astro';
-import Decisions from '../../components/react/Decisions';
----
-<Console active="decisions" title="Decision history · Atomic" live>
-  <PageHeader title="History" parent={{ href: '/decisions/', label: 'Decisions' }} />
-  <Decisions mode="history" client:only="react" />
-</Console>

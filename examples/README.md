@@ -24,6 +24,7 @@ can describe staged contracts that the current runtime refuses.
 | [13 · Review evidence and coverage](13-review-evidence/README.md) | v0.5 | Revision-scoped host execution records, separate author claims, required-outcome coverage, and offline evidence scoring |
 | [14 · Review authoring pilot](14-review-authoring/README.md) | v0.2 | Two distinct review atoms sharing a schema-derived component and helper; configured and inferred checks, exact prompt snapshots and stock Astro editor smoke |
 | [15 · Coding lanes](15-coding-lanes/README.md) | v0.2 | Author, self-review, controls proof and two independent reviewers; executable criteria, trial merge and a human merge gate |
+| [Check the weather](../atomal/examples/weather/README.md) | v0.4 Linux CLI | Run a single MDX agent with a city argument and one read-only tool using `atomic run weather.mdx`. |
 
 Workspace discovery/shared-schema resolution belong to M11b/M39b in v0.5.
 Later-phase examples are not v0.1 quickstarts. [Further recipes](recipes.md) explain OpenAPI, database, retrieval,

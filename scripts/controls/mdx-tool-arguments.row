@@ -1,0 +1,1 @@
+mdx-tool-arguments|crates/atomic-host/src/lite_tools.rs|.validate(&arguments)|.validate(&arguments).or::<anyhow::Error>(Ok(()))|-p atomic-agentic --test renderer_child -- mdx_cli::standalone_weather_refuses_invalid_model_tool_arguments

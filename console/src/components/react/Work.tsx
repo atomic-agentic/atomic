@@ -4,11 +4,11 @@
 // the console's API every few seconds. Everything an item, a handoff, a goal
 // or its feedback says is shown as text, never as markup.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState } from '/modules/vendor/react.js';
 import { api } from '../../lib/session.ts';
 import { checksText, foundLink, goalCounts, goalName, holderText, itemCounts, kindOf, limitsText, measureText, SEARCH_STATES, searchPath } from '../../lib/work-view.ts';
 import type { GoalBrief, GoalListed, GraphItem, ItemCriteria, ItemPolicy, ReadyItem, SearchHit } from '../../lib/work-view.ts';
-import { startedText } from '../../lib/runs-view.ts';
+import { runPath, startedText } from '../../lib/runs-view.ts';
 
 const POLL = 5000;
 
@@ -60,7 +60,7 @@ function segment(id: string | null): string | null {
   return encodeURIComponent(id);
 }
 
-function ItemDetail({ item, criteria, policy }: { item: GraphItem; criteria: ItemCriteria; policy: ItemPolicy }) {
+function ItemDetail({ item, criteria, policy, rendererRuns }: { item: GraphItem; criteria: ItemCriteria; policy: ItemPolicy; rendererRuns: string[] }) {
   const counts = itemCounts(item);
   return (
     <section className="console-panel" aria-labelledby="item-title" data-item={item.id}>
@@ -75,6 +75,10 @@ function ItemDetail({ item, criteria, policy }: { item: GraphItem; criteria: Ite
       <div className="decision-body">
         {item.body && <pre className="patch" aria-label="Body">{item.body}</pre>}
         {item.acceptance_criteria && <div className="record-stack"><strong>Acceptance criteria</strong><pre className="patch">{item.acceptance_criteria}</pre></div>}
+        {rendererRuns.length > 0 && <div className="record-stack">
+          <strong>Renderer runs</strong>
+          {rendererRuns.map((run) => runPath(run) !== null && <a className="quiet-link" key={run} href={`/runs/?run=${encodeURIComponent(run)}`}>{run}</a>)}
+        </div>}
         <div className="record-stack" data-checks>
           <strong>Checks</strong>
           {checksText(criteria, policy).map((line) => <span key={line} className="mono-secondary">{line}</span>)}
@@ -107,10 +111,11 @@ function Graph() {
     item === null ? null : `/api/v0/graph/items/${item}/criteria`,
     item === null ? null : `/api/v0/graph/items/${item}/policy`,
     searchPath(query, state),
+    item === null ? null : `/api/v0/graph/items/${item}/renderer-runs`,
   ]);
   if (loaded.state !== 'ready') return <Blocked loaded={loaded} what="work graph" />;
-  const [ready, shown, criteria, policy, found] = loaded.value as [ReadyItem[], GraphItem | null, ItemCriteria | null, ItemPolicy | null, { results: SearchHit[] } | null];
-  return <GraphView ready={ready} shown={shown} criteria={criteria} policy={policy} found={found} named={param('item')} subpage={item !== null} query={query} state={state} />;
+  const [ready, shown, criteria, policy, found, rendererRuns] = loaded.value as [ReadyItem[], GraphItem | null, ItemCriteria | null, ItemPolicy | null, { results: SearchHit[] } | null, string[] | null];
+  return <GraphView ready={ready} shown={shown} criteria={criteria} policy={policy} found={found} rendererRuns={rendererRuns ?? []} named={param('item')} subpage={item !== null} query={query} state={state} />;
 }
 
 interface GraphProps {
@@ -119,6 +124,7 @@ interface GraphProps {
   criteria: ItemCriteria | null;
   policy: ItemPolicy | null;
   found: { results: SearchHit[] } | null;
+  rendererRuns?: string[];
   /** The item the address names, as it names it. */
   named: string | null;
   /** Whether the address names an item the API can be asked for. */
@@ -128,7 +134,7 @@ interface GraphProps {
 }
 
 /** The Work graph: what is ready, what a search found, and one item. */
-export function GraphView({ ready, shown, criteria, policy, found, named, subpage, query, state }: GraphProps) {
+export function GraphView({ ready, shown, criteria, policy, found, rendererRuns = [], named, subpage, query, state }: GraphProps) {
   return (
     <div className="decision-workspace" data-subpage={subpage || undefined}>
       <section className="console-panel decision-queue" aria-label="Ready items">
@@ -162,7 +168,7 @@ export function GraphView({ ready, shown, criteria, policy, found, named, subpag
         ))}
         {ready.length === 0 && <p className="empty-state">Nothing is ready to claim.</p>}
       </section>
-      {shown && criteria && policy ? <ItemDetail item={shown} criteria={criteria} policy={policy} /> : <p className="console-panel empty-state decision-detail">Pick an item to see its blockers, edges and handoffs.</p>}
+      {shown && criteria && policy ? <ItemDetail item={shown} criteria={criteria} policy={policy} rendererRuns={rendererRuns} /> : <p className="console-panel empty-state decision-detail">Pick an item to see its blockers, edges and handoffs.</p>}
     </div>
   );
 }

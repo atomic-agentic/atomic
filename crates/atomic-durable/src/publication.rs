@@ -33,7 +33,9 @@
 //! another execution could change the epoch and commit between the read and
 //! this commit. (On SQLite every write transaction already runs alone.)
 
-use crate::runtime::{DurableError, DurableRuntime, Param, Result, StepInfo, Tx, WorkflowContext};
+use crate::runtime::{
+    DurableError, DurableRuntime, Param, Result, StepInfo, Tx, TxFuture, WorkflowContext,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -513,17 +515,49 @@ pub async fn park_delivery<C: WorkflowContext>(
     slot: &str,
     occurrence: u64,
 ) -> Result<()> {
-    let id = format!("{}:delivery:{slot}:{occurrence}", ctx.workflow_id());
-    park_named(
+    let (id, reason) = delivery_park_identity(ctx.workflow_id(), slot, occurrence);
+    park_named(ctx, step, id, reason, None).await
+}
+
+/// Check a renderer journal's authority and commit its outcome with a delivery park.
+/// `append_operation` names the durable operation read by the journal projection.
+/// The callback checks the current lease and returns the admitted outcome checkpoint
+/// in the same transaction that records the operator park.
+pub async fn park_delivery_checkpoint<C, F>(
+    ctx: &C,
+    append_operation: &str,
+    slot: &str,
+    occurrence: u64,
+    checkpoint: F,
+) -> Result<()>
+where
+    C: WorkflowContext,
+    F: for<'a, 't, 'c> Fn(&'a mut Tx<'t, 'c>) -> TxFuture<'a, Value> + Send + Sync + 'static,
+{
+    let (id, reason) = delivery_park_identity(ctx.workflow_id(), slot, occurrence);
+    park_at_step(
         ctx,
-        step,
+        append_operation.to_owned(),
         id,
+        reason,
+        None,
+        true,
+        checkpoint,
+    )
+    .await
+}
+
+fn delivery_park_identity(run: &str, slot: &str, occurrence: u64) -> (String, String) {
+    (
+        format!("{run}:delivery:{slot}:{occurrence}"),
         format!(
             "remote delivery {slot} has an unknown effect outcome; reconcile the remote receipt before release"
         ),
-        None,
     )
-    .await
+}
+
+fn park_step(turn: &str) -> String {
+    format!("{}.park", turn.strip_suffix(".turn").unwrap_or(turn))
 }
 
 async fn park_named<C: WorkflowContext>(
@@ -533,8 +567,26 @@ async fn park_named<C: WorkflowContext>(
     reason: String,
     scope: Option<String>,
 ) -> Result<()> {
+    park_at_step(ctx, park_step(turn), id, reason, scope, false, |_| {
+        Box::pin(async { Ok(Value::Null) })
+    })
+    .await
+}
+
+async fn park_at_step<C, F>(
+    ctx: &C,
+    step: String,
+    id: String,
+    reason: String,
+    scope: Option<String>,
+    require_new_park: bool,
+    checkpoint: F,
+) -> Result<()>
+where
+    C: WorkflowContext,
+    F: for<'a, 't, 'c> Fn(&'a mut Tx<'t, 'c>) -> TxFuture<'a, Value> + Send + Sync + 'static,
+{
     let run = ctx.workflow_id().to_owned();
-    let step = format!("{}.park", turn.strip_suffix(".turn").unwrap_or(turn));
     let row = Arc::new(Park {
         id: id.clone(),
         run,
@@ -547,21 +599,34 @@ async fn park_named<C: WorkflowContext>(
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or(0),
     });
+    let checkpoint = Arc::new(checkpoint);
     ctx.transaction(&step, move |mut tx| {
         let row = row.clone();
+        let checkpoint = checkpoint.clone();
         Box::pin(async move {
-            tx.execute(
-                "INSERT INTO atomic_parks (park_id, run, step, reason, parked_at) \
+            let outcome = checkpoint(&mut tx).await?;
+            let inserted = tx
+                .execute(
+                    "INSERT INTO atomic_parks (park_id, run, step, reason, parked_at) \
                  VALUES (?, ?, ?, ?, ?) ON CONFLICT (park_id) DO NOTHING",
-                &[
-                    Param::Text(row.id.clone()),
-                    Param::Text(row.run.clone()),
-                    Param::Text(row.step.clone()),
-                    Param::Text(row.reason.clone()),
-                    Param::Int(row.parked_at),
-                ],
-            )
-            .await?;
+                    &[
+                        Param::Text(row.id.clone()),
+                        Param::Text(row.run.clone()),
+                        Param::Text(row.step.clone()),
+                        Param::Text(row.reason.clone()),
+                        Param::Int(row.parked_at),
+                    ],
+                )
+                .await?;
+            // A replay of this same durable operation uses its checkpoint and
+            // does not reenter this transaction. A different append must not
+            // reuse an operator park already bound to another operation.
+            if require_new_park && inserted != 1 {
+                return Err(DurableError::Failed(format!(
+                    "delivery park {} already has a recorded checkpoint",
+                    row.id
+                )));
+            }
             if let Some(scope) = &row.scope {
                 tx.execute(
                     "INSERT INTO atomic_park_scopes (park_id, scope) VALUES (?, ?) \
@@ -578,7 +643,7 @@ async fn park_named<C: WorkflowContext>(
                 )
                 .await?;
             }
-            Ok(())
+            Ok(outcome)
         })
     })
     .await?;

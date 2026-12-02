@@ -391,6 +391,14 @@ const MIGRATIONS: &[Migration] = &[
         name: "work-graph-first-claim-time",
         sql: &["ALTER TABLE atomic_graph_items ADD COLUMN first_claimed_at BIGINT"],
     },
+    Migration {
+        version: 29,
+        name: "renderer-journal-heads",
+        sql: &[
+            "CREATE TABLE atomic_renderer_journal_heads (run_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, head BIGINT NOT NULL)",
+            "CREATE INDEX atomic_renderer_journal_heads_by_item ON atomic_renderer_journal_heads (item_id, run_id)",
+        ],
+    },
 ];
 
 const SQLITE_SEARCH_SQL: &[&str] = &[
@@ -2848,12 +2856,21 @@ mod tests {
             rows[15].get::<Option<String>, _>("checksum"),
             Some(checksum(&MIGRATIONS[24]))
         );
-        let newest = rows.last().expect("latest migration history");
-        assert_eq!(newest.get::<i64, _>("version"), STORE_VERSION);
+        let first_claim = rows
+            .iter()
+            .find(|row| row.get::<i64, _>("version") == 28)
+            .expect("first-claim migration history");
         assert_eq!(
-            newest.get::<String, _>("name"),
+            first_claim.get::<String, _>("name"),
             "work-graph-first-claim-time"
         );
+        assert_eq!(
+            first_claim.get::<Option<String>, _>("checksum"),
+            Some(checksum(&MIGRATIONS[27]))
+        );
+        let newest = rows.last().expect("latest migration history");
+        assert_eq!(newest.get::<i64, _>("version"), STORE_VERSION);
+        assert_eq!(newest.get::<String, _>("name"), "renderer-journal-heads");
         assert_eq!(
             newest.get::<Option<String>, _>("checksum"),
             Some(checksum(MIGRATIONS.last().expect("latest migration")))

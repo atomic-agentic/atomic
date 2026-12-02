@@ -10,6 +10,7 @@
 - Concepts
   - [The Atomic mental model](concepts/mental-model.md)
   - [Architecture: Atomic on Codex](concepts/architecture.md)
+  - [Agent architectures and use cases](concepts/agent-architectures-and-use-cases.md)
   - [Atoms and workflows](concepts/atoms-and-workflows.md)
   - [Durable execution](concepts/durable-execution.md)
   - [Design principles and inspirations](concepts/design-principles.md)
@@ -43,6 +44,7 @@
   - [Eval case files](reference/eval-cases.md)
   - [Glossary](reference/glossary.md)
   - [Troubleshooting](reference/troubleshooting.md)
+  - [Reference build](reference/reference-build.md)
   - [Availability and delivery stages](reference/availability.md)
 - For contributors
   - [Developing atomic](development.md)

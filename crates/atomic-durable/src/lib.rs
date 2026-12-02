@@ -12,6 +12,7 @@ pub mod gate;
 pub mod history;
 pub mod publication;
 pub mod release;
+pub mod renderer_journal;
 pub mod runtime;
 pub mod store;
 #[cfg(feature = "postgres-tests")]

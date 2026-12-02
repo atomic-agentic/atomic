@@ -727,8 +727,8 @@ lock_cases() {
         grep -q "target/controls-check.lock is held by another scripts/controls-check.sh run in this tree" <<<"${out}" ||
         fail "${lock_how}lock held: exit ${code}: ${out}"
     grep -q "nothing was edited" <<<"${out}" || fail "${lock_how}lock held: the refusal does not say nothing was edited: ${out}"
-    [ -z "$(git -C "${repo}" status --porcelain -- crates/atomic-core/src/redact.rs)" ] ||
-        fail "${lock_how}lock held: the second run edited a file: $(git -C "${repo}" status --porcelain -- crates/atomic-core/src/redact.rs)"
+    [ -z "$(git -C "${repo}" status --porcelain -- crates/atomic-redact/src/redact.rs)" ] ||
+        fail "${lock_how}lock held: the second run edited a file: $(git -C "${repo}" status --porcelain -- crates/atomic-redact/src/redact.rs)"
     [ ! -e "${repo}/cargo-args" ] || fail "${lock_how}lock held: the second run asked cargo: $(cat "${repo}/cargo-args")"
     # The lock is the kernel's, so a run killed outright releases it and the next
     # starts. The kill finds the holder inside cargo, with its control switched off
@@ -972,12 +972,12 @@ run_on
 # off from on and the replacement is what can. The row is allowed with the
 # control on, and named once the commit holds it off.
 repo="$(fresh)"
-be_row='braced-esc|crates/atomic-core/src/redact.rs|    .chain(BRACED_ESC)|    .chain(BRACED_ESC) /*CONTROL_OFF*/|guard'
+be_row='braced-esc|crates/atomic-redact/src/redact.rs|    .chain(BRACED_ESC)|    .chain(BRACED_ESC) /*CONTROL_OFF*/|guard'
 printf '%s\n' "${be_row}" >"${repo}/scripts/controls/braced-esc.row"
 commit
 run_on
 [ "${code}" -eq 0 ] || fail "a replacement holding its switch, on: exit ${code}: ${out}"
-switch_off "${be_row}" "${repo}/crates/atomic-core/src/redact.rs"
+switch_off "${be_row}" "${repo}/crates/atomic-redact/src/redact.rs"
 commit
 run_on
 [ "${code}" -eq 1 ] && grep -q "^FAIL braced-esc: " <<<"${out}" ||
@@ -1227,7 +1227,7 @@ run_on
 repo="$(fresh)"
 switch_off "$(cat "${repo}/scripts/controls/git-hardening.row")" "${repo}/${gh_file}"
 switch_off "$(cat "${repo}/scripts/controls/braced-esc.row")" \
-    "${repo}/crates/atomic-core/src/redact.rs"
+    "${repo}/crates/atomic-redact/src/redact.rs"
 commit
 run_on
 [ "${code}" -eq 1 ] &&

@@ -1,1 +1,1 @@
-panic-hook-replaced|crates/atomic-core/src/redact.rs|    install_panic_hook();|    // CONTROL_OFF: whatever hook is the process's stays|-p atomic-agentic-core --lib --features fake-model -- redact::tests::a_hook_that_wraps_atomics_is_replaced
+panic-hook-replaced|crates/atomic-redact/src/redact.rs|    install_panic_hook();|    // CONTROL_OFF: whatever hook is the process's stays|-p atomic-agentic-core --lib --features fake-model -- redact::tests::a_hook_that_wraps_atomics_is_replaced

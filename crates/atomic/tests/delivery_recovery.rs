@@ -1,26 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Recovery from a lost remote response. The seed process writes an admitted
-//! delivery input and a finalized source item. Every recovery, gate decision
-//! and park release runs through the actual CLI in its own OS process.
+//! Delivery recovery and native renderer approval binding. A seed process
+//! writes the finalized source for both. The recovery tests use the CLI in
+//! separate processes for gate decisions, park releases and delivery recovery.
 
 #![cfg(unix)]
 
-use atomic_app::delivery_evidence::DeliverySource;
+use atomic_app::delivery_evidence::{DeliverySource, revalidate_delivery_source_in};
 use atomic_app::pipeline::{GRAPH_PIPELINE, LAYOUT_VERSION};
 use atomic_core::credential::{FileSecrets, SecretStore};
 use atomic_core::state::ProjectState;
-use atomic_durable::delivery_effect::{DeliveryPlan, WORKFLOW};
-use atomic_durable::gate::{self, HumanCredential, Principal};
+use atomic_durable::delivery_effect::{self, Admission, DeliveryPlan, DeliverySlot, WORKFLOW};
+use atomic_durable::gate::{
+    self, DecisionCommand, Deployment, GateSpec, HumanCredential, OnTimeout, Principal, Tier,
+    Verdict,
+};
 use atomic_durable::publication::Acceptance;
-use atomic_durable::{Database, DurableRuntime, Durare, DurareContext, Param, WorkflowContext};
+use atomic_durable::{
+    Database, DurableError, DurableRuntime, Durare, DurareContext, Param, WorkflowContext,
+};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(target_os = "linux")]
+#[path = "fixtures/renderer/delivery_reclaim.rs"]
+mod delivery_reclaim;
+#[cfg(target_os = "linux")]
+#[path = "fixtures/renderer/random_delivery.rs"]
+mod random_delivery;
+#[path = "fixtures/renderer/process.rs"]
+mod renderer_process;
 
 const SOURCE: &str = "reviewed-source";
 const RUN: &str = "delivery-crash-run";
@@ -31,6 +47,8 @@ const TRIAL_HEAD: &str = "94cf16751ef4fa8f0436bbb3cab9dbac05082867";
 const OWNER: &str = "delivery-owner";
 const CANDIDATE: &str = "source-candidate";
 const DIGEST: &str = "source-digest";
+const OPERATOR_SECRET: &str = "delivery operator secret";
+const RENDERER_PROPOSAL_ENV: &str = "DELIVERY_RECOVERY_RENDERER_PROPOSAL";
 
 fn text(s: &str) -> Param {
     Param::Text(s.into())
@@ -51,6 +69,7 @@ fn command(root: &Path, path: &Path) -> Command {
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env_remove("ATOMIC_DATABASE_URL")
         .env_remove("ATOMIC_FAILPOINT")
+        .env_remove(RENDERER_PROPOSAL_ENV)
         .stdin(Stdio::null());
     cmd
 }
@@ -118,17 +137,14 @@ async fn seed_admitted_delivery() {
     rt.result::<()>(SOURCE)
         .await
         .expect("finish reviewed source");
-    let credential = HumanCredential::new(Principal::local(OWNER), "delivery operator secret");
+    let credential = HumanCredential::new(Principal::local(OWNER), OPERATOR_SECRET);
     gate::enroll(&rt, &credential)
         .await
         .expect("enroll delivery operator");
     let files = FileSecrets::open(&root.join("state/credentials"), &project(&root))
         .expect("open operator credentials");
     files
-        .save(
-            &format!("operator:{OWNER}@{}", state.id()),
-            "delivery operator secret",
-        )
+        .save(&format!("operator:{OWNER}@{}", state.id()), OPERATOR_SECRET)
         .expect("save delivery operator credential");
     let dir = state.private_dir().join("delivery");
     fs::create_dir(&dir).expect("create delivery fixture directory");
@@ -146,8 +162,28 @@ async fn seed_admitted_delivery() {
         serde_json::to_vec(&target).expect("encode delivery target"),
     )
     .expect("write delivery target");
-    fs::write(dir.join("drop-response-push"), "").expect("drop push response");
-    fs::write(dir.join("unreadable-push"), "").expect("block push inspection");
+    if std::env::var_os("DELIVERY_RECOVERY_SOURCE_ONLY").is_none() {
+        fs::write(dir.join("drop-response-push"), "").expect("drop push response");
+        fs::write(dir.join("unreadable-push"), "").expect("block push inspection");
+        let (plan, source) = reviewed_delivery(&id, &target);
+        if std::env::var_os(RENDERER_PROPOSAL_ENV).is_some() {
+            seed_renderer_proposal(rt, plan, source).await;
+        } else {
+            rt.start(
+                WORKFLOW,
+                RUN,
+                json!({"plan":plan,"operator":OWNER,"source":source}),
+            )
+            .await
+            .expect("start admitted delivery");
+        }
+    }
+    fs::write(root.join("state-id"), state.id()).expect("record seed state id");
+    // End this dedicated seed worker before it could execute a delivery step.
+    std::process::exit(0);
+}
+
+fn reviewed_delivery(project: &str, target: &Value) -> (DeliveryPlan, DeliverySource) {
     let push = json!({"repository":target["repository"],"branch_ref":target["branch_ref"],"head":HEAD,"expected_old":null});
     let enqueue = json!({"repository":target["repository"],"branch_ref":target["branch_ref"],"base_ref":target["base_ref"],"head":HEAD});
     let mut pull_request = enqueue.clone();
@@ -155,7 +191,7 @@ async fn seed_admitted_delivery() {
     pull_request["title"] = target["title"].clone();
     pull_request["body"] = target["body"].clone();
     let plan = DeliveryPlan {
-        project: id.clone(),
+        project: project.into(),
         source_run: SOURCE.into(),
         occurrence: format!("{STEP}:0"),
         trial_ref: Some("refs/heads/main".into()),
@@ -165,7 +201,7 @@ async fn seed_admitted_delivery() {
         enqueue,
     };
     let source = DeliverySource {
-        project: Some(id),
+        project: Some(project.into()),
         source_run: SOURCE.into(),
         evidence_run: None,
         epic_id: "epic".into(),
@@ -182,42 +218,406 @@ async fn seed_admitted_delivery() {
         trial_main_ref: "refs/heads/main".into(),
         trial_checked_sha: TRIAL_HEAD.into(),
     };
-    rt.start(
-        WORKFLOW,
-        RUN,
-        json!({"plan":plan,"operator":OWNER,"source":source}),
-    )
-    .await
-    .expect("start admitted delivery");
-    fs::write(root.join("state-id"), state.id()).expect("record seed state id");
-    // End this dedicated seed worker before it could execute a delivery step.
-    std::process::exit(0);
+    (plan, source)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn offline_visibility_waits_for_operator_release_and_recovery_dispatches_each_effect_once() {
+#[derive(Clone, Copy)]
+enum DeliverySeed {
+    SourceOnly,
+    Direct,
+    Renderer,
+}
+
+fn seed_delivery_fixture(mode: DeliverySeed) -> (PathBuf, String) {
+    let (root, mut seed) = seed_delivery_command(mode);
+    success(seed.output().expect("start seed child"));
+    let id = fs::read_to_string(root.join("state-id")).expect("read seed state id");
+    (root, id)
+}
+
+fn seed_delivery_command(mode: DeliverySeed) -> (PathBuf, Command) {
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("current time follows Unix epoch")
         .as_nanos();
+    let sequence = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        "atomic-delivery-recovery-{}-{nonce}",
+        "atomic-delivery-recovery-{}-{nonce}-{sequence}",
         std::process::id()
     ));
-    fs::create_dir_all(project(&root)).expect("create recovery project");
+    // Concurrent cases can start in the same clock tick.
+    fs::create_dir(&root).expect("create an exclusive recovery root");
+    fs::create_dir(project(&root)).expect("create recovery project");
     fs::create_dir(root.join("home")).expect("create recovery home");
-    let seed = command(&root, &std::env::current_exe().expect("test binary path"))
-        .args([
-            "--ignored",
-            "--exact",
-            "seed_admitted_delivery",
-            "--nocapture",
+    let mut seed = command(&root, &std::env::current_exe().expect("test binary path"));
+    seed.args([
+        "--ignored",
+        "--exact",
+        "seed_admitted_delivery",
+        "--nocapture",
+    ])
+    .env("DELIVERY_RECOVERY_ROOT", &root)
+    .env_remove("DELIVERY_RECOVERY_SOURCE_ONLY");
+    match mode {
+        DeliverySeed::SourceOnly => {
+            seed.env("DELIVERY_RECOVERY_SOURCE_ONLY", "1");
+        }
+        DeliverySeed::Renderer => {
+            seed.env(RENDERER_PROPOSAL_ENV, "1");
+        }
+        DeliverySeed::Direct => {}
+    }
+    (root, seed)
+}
+
+fn renderer_push_request(params: &Value) -> Value {
+    let binding = &params["tool"]["binding"];
+    let input = &params["input"];
+    json!({
+        "repository": binding["repository"], "branch_ref": binding["branch_ref"],
+        "head": input["head"], "expected_old": input["expected_old"],
+    })
+}
+
+async fn seed_renderer_proposal(rt: Durare, plan: DeliveryPlan, source: DeliverySource) {
+    const ENTRY: &str = "atomic-renderer:///delivery-intent.mjs";
+    let graph: Value = serde_json::from_str(include_str!("fixtures/renderer/renderer-graph.json"))
+        .expect("parse the captured graph");
+    let mut modules = graph["modules"]
+        .as_object()
+        .expect("captured modules")
+        .clone();
+    let authored = json!({
+        "journal": RUN,
+        "tool": {"name": "git.push", "binding": {
+            "repository": plan.push["repository"], "branch_ref": plan.push["branch_ref"],
+        }},
+        "input": {"head": plan.push["head"], "expected_old": plan.push["expected_old"]},
+    });
+    modules.insert(
+        ENTRY.into(),
+        format!(
+            "const authored = {authored};\n{}",
+            include_str!("fixtures/renderer/delivery-intent.mjs")
+        )
+        .into(),
+    );
+
+    let rt = Arc::new(rt);
+    let seed = rt.clone();
+    let executor = tokio::runtime::Handle::current();
+    let expected = plan.gate_show();
+    let run = tokio::task::spawn_blocking(move || {
+        let mut proposed = false;
+        renderer_process::run_graph(
+            ENTRY,
+            modules,
+            json!({"NODE_ENV": "production"}),
+            move |call| {
+                let params = &call["params"];
+                match call["method"].as_str() {
+                    Some("hello") => Ok(json!({"protocol": 1, "host": "delivery-fixture"})),
+                    Some("fold") => {
+                        assert_eq!(params["journal"], RUN);
+                        Ok(json!({"journal": RUN, "epoch": 1, "head": 0, "entries": []}))
+                    }
+                    Some("propose") => {
+                        assert!(!proposed, "the renderer proposed twice");
+                        assert_eq!(params["journal"], RUN);
+                        assert_eq!(params["epoch"], 1);
+                        assert_eq!(params["key"], json!([{"name": RUN}, {"name": "push"}]));
+                        assert_eq!(params["tool"]["name"], "git.push");
+                        let mut candidate = plan.clone();
+                        candidate.push = renderer_push_request(params);
+                        assert_eq!(
+                            candidate.push, plan.push,
+                            "the proposal has the reviewed target and head"
+                        );
+                        executor
+                            .block_on(seed.start(
+                                WORKFLOW,
+                                RUN,
+                                json!({
+                                    "plan": candidate, "operator": OWNER, "source": source,
+                                    "rendererProposal": params,
+                                }),
+                            ))
+                            .expect("start the CLI delivery workflow from the committed proposal");
+                        proposed = true;
+                        // The wire reply names the queued workflow. The delivery ledger
+                        // assigns the provider key after the CLI obtains approval.
+                        Ok(json!({"status": "new", "stage": "proposed", "operationId": RUN}))
+                    }
+                    _ => Err(("invalid", "unexpected renderer delivery fixture call")),
+                }
+            },
+        )
+    })
+    .await
+    .expect("join the renderer proposal seed");
+    assert!(run.status.success(), "renderer failed: {}", run.stderr);
+    let methods: Vec<_> = run.calls.iter().map(|call| &call["method"]).collect();
+    assert_eq!(
+        methods,
+        [&json!("hello"), &json!("fold"), &json!("propose")]
+    );
+    assert_eq!(run.report, Some(json!({"issues": [], "storeErrors": []})));
+    let record = rt
+        .own_run_record(RUN)
+        .await
+        .expect("read the proposed workflow")
+        .expect("renderer proposal starts a pending CLI delivery");
+    assert_eq!(record.input["plan"], expected);
+    assert_eq!(record.input["rendererProposal"], run.calls[2]["params"]);
+    assert!(
+        rt.steps(RUN)
+            .await
+            .expect("read the proposed workflow steps")
+            .is_empty()
+    );
+}
+
+const APPROVAL_MISMATCH: &str = "delivery plan differs from the human-approved proposal";
+
+fn apply_renderer_push(directory: &Path, provider_key: &str, request: &Value) -> Value {
+    let mut child = Command::new(directory.join("adapter"))
+        .current_dir(directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the counting fake delivery provider");
+    serde_json::to_writer(
+        child.stdin.take().expect("fake provider stdin"),
+        &json!({"version":1,"method":"apply","slot":"push","key":provider_key,
+            "request":request,"number":null}),
+    )
+    .expect("send the admitted provider request");
+    let output = child.wait_with_output().expect("wait for fake provider");
+    serde_json::from_slice(&success(output)).expect("decode fake provider receipt")
+}
+
+async fn exercise_renderer_approval(
+    ctx: DurareContext,
+    plan: DeliveryPlan,
+    source: DeliverySource,
+    directory: PathBuf,
+) -> atomic_durable::Result<Value> {
+    let resolution = gate::gate(
+        &ctx,
+        delivery_effect::GATE_STEP,
+        GateSpec {
+            workflow: WORKFLOW.into(),
+            title: delivery_effect::GATE_TITLE.into(),
+            show: plan.gate_show(),
+            evidence: Vec::new(),
+            approvers: gate::resolve(
+                delivery_effect::GATE_STEP,
+                None,
+                &Deployment::Local {
+                    operator: Principal::local(OWNER),
+                },
+            )
+            .expect("resolve the enrolled local operator"),
+            tier: Tier::High,
+            timeout: None,
+            on_timeout: OnTimeout::Reject,
+            question: None,
+        },
+    )
+    .await?;
+    assert!(resolution.approved());
+
+    let executor = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        const ENTRY: &str = "atomic-renderer:///delivery-approval.mjs";
+        let graph: Value =
+            serde_json::from_str(include_str!("fixtures/renderer/renderer-graph.json"))
+                .expect("parse the captured graph");
+        let mut modules = graph["modules"]
+            .as_object()
+            .expect("captured modules")
+            .clone();
+        let approved = json!({
+            "journal": ctx.workflow_id(), "epoch": 1,
+            "key": [{"name":ctx.workflow_id()},{"name":"push"}],
+            "tool": {"name":"git.push", "binding": {
+                "repository": plan.push["repository"], "branch_ref": plan.push["branch_ref"],
+            }},
+            "input": {"head": plan.push["head"], "expected_old": plan.push["expected_old"]},
+        });
+        modules.insert(
+            ENTRY.into(),
+            format!(
+                "const approved = {approved};\n{}",
+                include_str!("fixtures/renderer/delivery-approval.mjs")
+            )
+            .into(),
+        );
+        // This fixture maps the renderer's wire fields to the existing delivery
+        // authority. The gate, dispatch permit and receipt come from its ledger.
+        let run = renderer_process::run_graph(ENTRY, modules, json!({}), move |call| {
+            assert_eq!(call["method"], "propose");
+            let params = &call["params"];
+            assert_eq!(params["journal"], ctx.workflow_id());
+            assert_eq!(params["tool"]["name"], "git.push");
+            let mut candidate = plan.clone();
+            candidate.push = renderer_push_request(params);
+            let check = source.clone();
+            let admission = executor.block_on(delivery_effect::admit_checked(
+                &ctx,
+                &candidate,
+                DeliverySlot::Push,
+                move |tx| {
+                    let check = check.clone();
+                    Box::pin(async move {
+                        revalidate_delivery_source_in(tx, &check)
+                            .await
+                            .map_err(|error| {
+                                DurableError::Failed(format!("delivery source: {error}"))
+                            })
+                    })
+                },
+            ));
+            let (status, receipt) = match admission {
+                Err(DurableError::Failed(message)) if message == APPROVAL_MISMATCH => {
+                    assert!(
+                        !directory.join("remote-state.json").exists(),
+                        "send before valid proposal"
+                    );
+                    return Err(("invalid", APPROVAL_MISMATCH));
+                }
+                Ok(Admission::Dispatch { key }) => {
+                    assert!(
+                        !directory.join("remote-state.json").exists(),
+                        "send before dispatch permit"
+                    );
+                    let receipt = apply_renderer_push(&directory, &key, &candidate.push);
+                    assert_eq!(receipt["state"]["head"], HEAD);
+                    executor
+                        .block_on(delivery_effect::record_applied(
+                            &ctx,
+                            &candidate,
+                            DeliverySlot::Push,
+                            &receipt,
+                        ))
+                        .expect("record the applied push receipt");
+                    ("new", receipt)
+                }
+                Ok(Admission::Applied { receipt }) => ("existing", receipt),
+                other => panic!("unexpected delivery admission: {other:?}"),
+            };
+            Ok(json!({"status":status,"stage":"done","operationId":receipt["key"]}))
+        });
+        assert!(run.status.success(), "renderer failed: {}", run.stderr);
+        assert_eq!(run.calls.len(), 4, "unexpected wire calls: {:?}", run.calls);
+        let mut changed_input = approved.clone();
+        changed_input["key"][1]["name"] = json!("changed-input");
+        changed_input["input"]["head"] = json!("0".repeat(40));
+        let mut changed_binding = approved.clone();
+        changed_binding["key"][1]["name"] = json!("changed-binding");
+        changed_binding["tool"]["binding"]["repository"] = json!("test/other");
+        for (call, expected) in
+            run.calls
+                .iter()
+                .zip([&changed_input, &changed_binding, &approved, &approved])
+        {
+            assert_eq!(&call["params"], expected);
+        }
+        run.report.expect("renderer reports its proposal replies")
+    })
+    .await
+    .map_err(|error| DurableError::Failed(format!("renderer approval fixture: {error}")))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_renderer_proposals_remain_bound_to_the_reviewed_delivery() {
+    let (root, id) = seed_delivery_fixture(DeliverySeed::SourceOnly);
+    let private = root.join("state/private").join(&id);
+    let directory = private.join("delivery");
+    let project = format!("project/{id}");
+    let target =
+        serde_json::from_slice(&fs::read(directory.join("target.json")).expect("read target"))
+            .expect("decode target");
+    let (plan, source) = reviewed_delivery(&project, &target);
+    let mut rt = Durare::open(
+        &Database::Sqlite(private.join("atomic.db")),
+        None,
+        LAYOUT_VERSION,
+        &project,
+    )
+    .await
+    .expect("open reviewed delivery runtime");
+    let fixture_directory = directory.clone();
+    rt.register(
+        WORKFLOW,
+        move |ctx: DurareContext, (plan, source): (DeliveryPlan, DeliverySource)| {
+            exercise_renderer_approval(ctx, plan, source, fixture_directory.clone())
+        },
+    );
+    rt.launch().await.expect("launch renderer approval runtime");
+    rt.start(WORKFLOW, RUN, (plan.clone(), source))
+        .await
+        .expect("start renderer approval workflow");
+    let gate_id = gate::gate_id(RUN, delivery_effect::GATE_STEP);
+    let opened = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(opened) = gate::find(&rt, &gate_id).await.expect("read delivery gate") {
+                break opened;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("operator gate opens");
+    assert_eq!(opened.show, plan.gate_show());
+    assert!(!directory.join("remote-state.json").exists());
+    gate::decide(
+        &rt,
+        &HumanCredential::new(Principal::local(OWNER), OPERATOR_SECRET),
+        DecisionCommand {
+            command_id: "approve-renderer-delivery".into(),
+            gate: gate_id,
+            verdict: Verdict::Approve,
+            comment: None,
+            proposal: opened.proposal,
+            answer: None,
+        },
+    )
+    .await
+    .expect("enrolled operator approves the exact proposal");
+    let report = rt
+        .result::<Value>(RUN)
+        .await
+        .expect("read renderer approval report");
+    let state: Value = serde_json::from_slice(
+        &fs::read(directory.join("remote-state.json")).expect("read provider state"),
+    )
+    .expect("decode provider state");
+    assert_eq!(state["apply_calls"], json!({"push":1}));
+    assert_eq!(state["mutations"], state["apply_calls"]);
+    let key = state["keys"]
+        .as_object()
+        .expect("provider keys")
+        .keys()
+        .next()
+        .expect("one provider key");
+    let refusal = json!({"code":"invalid","message":APPROVAL_MISMATCH});
+    assert_eq!(
+        report,
+        json!([
+            refusal, refusal,
+            {"status":"new","stage":"done","operationId":key},
+            {"status":"existing","stage":"done","operationId":key},
         ])
-        .env("DELIVERY_RECOVERY_ROOT", &root)
-        .output()
-        .expect("start seed child");
-    success(seed);
-    let id = fs::read_to_string(root.join("state-id")).expect("read seed state id");
+    );
+    drop(rt);
+    fs::remove_dir_all(root).expect("remove renderer approval fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_visibility_waits_for_operator_release_and_recovery_dispatches_each_effect_once() {
+    let (root, id) = seed_delivery_fixture(DeliverySeed::Direct);
     let private = root.join("state/private").join(&id);
     let dir = private.join("delivery");
     let rt = Durare::open(
@@ -343,34 +743,30 @@ async fn offline_visibility_waits_for_operator_release_and_recovery_dispatches_e
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_delivery_effect_boundary_recovers_without_repeating_remote_mutations() {
-    for site in [
-        "delivery:after-gate",
-        "delivery:after-intent",
-        "delivery:after-dispatch",
-        "delivery:after-record",
-    ] {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("current time follows Unix epoch")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "atomic-delivery-{site}-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(project(&root)).expect("create test project");
-        fs::create_dir(root.join("home")).expect("create test home");
-        let seed = command(&root, &std::env::current_exe().expect("test binary path"))
-            .args([
-                "--ignored",
-                "--exact",
-                "seed_admitted_delivery",
-                "--nocapture",
-            ])
-            .env("DELIVERY_RECOVERY_ROOT", &root)
-            .output()
-            .expect("start seed process");
-        success(seed);
-        let id = fs::read_to_string(root.join("state-id")).expect("read project id");
+    assert_delivery_effect_boundaries(
+        DeliverySeed::Direct,
+        &[
+            "delivery:after-gate",
+            "delivery:after-intent",
+            "delivery:after-dispatch",
+            "delivery:after-record",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_committed_renderer_proposal_uses_the_cli_delivery_crash_recovery() {
+    assert_delivery_effect_boundaries(
+        DeliverySeed::Renderer,
+        &["delivery:after-intent", "delivery:after-dispatch"],
+    )
+    .await;
+}
+
+async fn assert_delivery_effect_boundaries(seed: DeliverySeed, sites: &[&str]) {
+    for &site in sites {
+        let (root, id) = seed_delivery_fixture(seed);
         let private = root.join("state/private").join(&id);
         let dir = private.join("delivery");
         let rt = Durare::open(
@@ -384,6 +780,16 @@ async fn each_delivery_effect_boundary_recovers_without_repeating_remote_mutatio
         let open: Value =
             serde_json::from_slice(&success(resume(&root, None))).expect("open gate output");
         let gate = open["gate"].as_str().expect("open delivery gate");
+        let opened = gate::find(&rt, gate)
+            .await
+            .expect("read the delivery gate")
+            .expect("the CLI opened a durable gate");
+        let record = rt
+            .own_run_record(RUN)
+            .await
+            .expect("read the proposed workflow")
+            .expect("the delivery workflow is in this project");
+        assert_eq!(opened.show, record.input["plan"], "{site}");
         assert!(!dir.join("remote-state.json").exists(), "{site}");
         success(cli(
             &root,
@@ -397,7 +803,51 @@ async fn each_delivery_effect_boundary_recovers_without_repeating_remote_mutatio
         fs::remove_file(dir.join("unreadable-push")).expect("enable push inspection");
 
         let killed = resume(&root, Some(site));
-        assert_eq!(killed.status.signal(), Some(9), "{site}: {killed:?}");
+        assert_eq!(
+            killed.status.signal(),
+            Some(libc::SIGKILL),
+            "{site}: {killed:?}"
+        );
+        let stderr = String::from_utf8_lossy(&killed.stderr);
+        let expected = format!("failpoint {site}: killing the process");
+        assert!(
+            stderr.lines().any(|line| line == expected),
+            "{site}: {stderr}"
+        );
+        let pending_key = if matches!(site, "delivery:after-intent" | "delivery:after-dispatch") {
+            let intent = rt
+                .read_transaction(|mut tx| {
+                    Box::pin(async move {
+                        let row = tx
+                            .query_one(
+                                "SELECT provider_key, plan, gate_id, receipt FROM atomic_delivery_effects",
+                                &[],
+                            )
+                            .await?;
+                        Ok((
+                            row.text("provider_key")?,
+                            row.text("plan")?,
+                            row.text("gate_id")?,
+                            row.text_opt("receipt")?,
+                        ))
+                    })
+                })
+                .await
+                .expect("read the committed push intent");
+            assert_eq!(intent.2, gate, "{site}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&intent.1).expect("decode the intent's frozen plan"),
+                opened.show,
+                "{site}"
+            );
+            assert_eq!(
+                intent.3, None,
+                "{site} recorded an outcome before the crash"
+            );
+            Some(intent.0)
+        } else {
+            None
+        };
         if site == "delivery:after-gate" || site == "delivery:after-intent" {
             assert!(!dir.join("remote-state.json").exists(), "{site}");
         } else {
@@ -406,6 +856,13 @@ async fn each_delivery_effect_boundary_recovers_without_repeating_remote_mutatio
             )
             .expect("parse fake remote");
             assert_eq!(state["mutations"], json!({"push":1}), "{site}");
+            if let Some(key) = &pending_key {
+                assert_eq!(
+                    state["keys"][key.as_str()][1],
+                    opened.show["push"],
+                    "{site}"
+                );
+            }
         }
 
         let resumed: Value =
@@ -477,6 +934,24 @@ async fn each_delivery_effect_boundary_recovers_without_repeating_remote_mutatio
             Some(3),
             "{site}"
         );
+        if let Some(key) = pending_key {
+            let recorded = rt
+                .read_transaction(move |mut tx| {
+                    let key = key.clone();
+                    Box::pin(async move {
+                        tx.query_one(
+                            "SELECT receipt FROM atomic_delivery_effects WHERE provider_key=?",
+                            &[text(&key)],
+                        )
+                        .await?
+                        .text("receipt")
+                    })
+                })
+                .await
+                .expect("read the receipt on the original push intent");
+            let receipt: Value = serde_json::from_str(&recorded).expect("decode the push receipt");
+            assert_eq!(finished["effects"][0]["receipt"], receipt, "{site}");
+        }
         assert_eq!(finished["effects"][1]["receipt"]["number"], 1, "{site}");
         assert_eq!(finished["effects"][2]["receipt"]["number"], 1, "{site}");
         drop(rt);

@@ -816,6 +816,7 @@ in the JSON the matching `--json` command prints, made by the same code:
 | `/api/v0/graph/items/<id>` | `atomic graph show <id> --json` |
 | `/api/v0/graph/items/<id>/criteria` | `atomic graph criteria show <id> --json` |
 | `/api/v0/graph/items/<id>/policy` | `atomic graph policy show <id> --json` |
+| `/api/v0/graph/items/<id>/renderer-runs` | Up to 20 renderer run IDs bound to this work item in the current project, sorted by ID |
 | `/api/v0/graph/search?q=<phrase>`, `&status=<status>`, `&limit=<n>` | `atomic graph search <phrase> --json`, `--status`, `--limit` |
 | `/api/v0/goals` | `atomic goals list --json` |
 | `/api/v0/goals/<name>` | `atomic goals show <name> --json` |
@@ -823,6 +824,14 @@ in the JSON the matching `--json` command prints, made by the same code:
 | `/api/v0/evals`, `?atom=<name>`, `&limit=<n>` | `atomic evals list --json`, `--atom <name>`, `--limit <n>` |
 | `/api/v0/config`, `?profile=<name>` | `atomic config --json`, with the flags `atomic serve` was started with (bare `atomic` takes none), `--profile <name>` in place of its own: secrets masked and redacted. Showing another profile changes nothing the process runs; one the project does not have is 400 |
 | `/api/v0/session` | `{"csrf": "<token>"}`, the session's CSRF token |
+
+For a renderer journal, the run endpoint and `atomic runs show --json`
+give the run, workflow and status plus a `renderer` object. It includes the
+work item binding, committed sequence, checkpoint watermark, claim changes,
+most recent 200 displayable entries, and requests without a recorded outcome.
+Timeline lets the operator select one retained entry and inspect its fields.
+The display includes known token counts and recorded turns. Raw prompts,
+state, effect arguments and results stay in the runtime.
 
 An error the command would report is answered with the document its `--json`
 prints, `{"error": {"kind", "description", "action"}}`: status 404 for a run or

@@ -5,7 +5,7 @@
 // read from the console's API every few seconds. Everything a run, a model
 // or a command wrote is shown as text, never as markup.
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from '/modules/vendor/react.js';
 import type { Gate } from '../../lib/atomic.ts';
 import { choices, deadlineText, decisionView, resolutionText, shown, valueText } from '../../lib/decision-view.ts';
 import type { Park, Waiting } from '../../lib/decision-view.ts';

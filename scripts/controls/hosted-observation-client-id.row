@@ -1,0 +1,1 @@
+hosted-observation-client-id|crates/atomic-core/src/codex/app_server.rs|    item["type"] == "userMessage" && item["clientId"] == input_id|    item["type"] == "userMessage" && !input_id.is_empty() // CONTROL_OFF: attribute a different message to this request|-p atomic-agentic-core --lib --features fake-model -- a_hosted_observation_requires_one_exact_client_input

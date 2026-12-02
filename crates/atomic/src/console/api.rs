@@ -329,6 +329,16 @@ impl Api {
                     )),
                 }
             }
+            ["graph", "items", id, "renderer-runs"] if !id.is_empty() => {
+                none(query)?;
+                let graph = crate::graph::inspection_store(&self.state).await?;
+                known_item(&graph, id).await?;
+                let rt = self.store().await?;
+                Ok(
+                    serde_json::to_value(crate::renderer_inspect::runs_for_item(&rt, id).await?)
+                        .map_err(anyhow::Error::from)?,
+                )
+            }
             ["graph", "items", id, "criteria"] if !id.is_empty() => {
                 none(query)?;
                 use atomic_graph::store::GraphStore;

@@ -1,7 +1,0 @@
----
-interface Props {
-  tone?: 'amber' | 'blue' | 'green' | 'red' | 'neutral';
-}
-const { tone = 'neutral' } = Astro.props;
----
-<span class="state-pill" data-tone={tone}><slot /></span>

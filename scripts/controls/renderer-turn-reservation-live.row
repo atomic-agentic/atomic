@@ -1,0 +1,1 @@
+renderer-turn-reservation-live|crates/atomic-graph/src/renderer_admission.rs|                if !reservation_live {|                if false && !reservation_live { // CONTROL_OFF: permit a turn without a live matching ledger reservation|-p atomic-agentic --test renderer_durare_recovery -- renderer_reuses_the_checkpointed_codex_anchor_through_graph_reclaim

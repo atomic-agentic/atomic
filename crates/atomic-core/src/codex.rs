@@ -80,6 +80,7 @@ pub use app_server::{
     APP_SERVER_LINK, advertise_app_server, app_server_answers, stop_servers as stop_app_servers,
 };
 pub use atomic_mcp::MODEL_SAFE_TOOLS;
+pub use codex_app_server_protocol::TurnStatus as HostedTurnStatus;
 
 /// Run a command as Codex's terminal client runs a person's `!` command,
 /// for tests (see [`app_server::person_shell_command`]).
@@ -3121,6 +3122,8 @@ async fn local_environment(paths: ExecServerRuntimeOptions) -> anyhow::Result<En
 pub struct ThreadReport {
     /// Codex's id for the thread.
     pub thread_id: String,
+    /// Codex's id for the last successfully completed turn, when it is recorded.
+    pub last_turn_id: Option<String>,
     /// Turns run on it.
     pub turns: u32,
     /// Input tokens, over all turns.
@@ -3129,6 +3132,19 @@ pub struct ThreadReport {
     pub output_tokens: i64,
     /// Total tokens, over all turns.
     pub total_tokens: i64,
+}
+
+/// A Codex turn whose transcript contains the exact persisted client input identity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostedTurnObservation {
+    /// The private thread that contained the input.
+    pub thread_id: String,
+    /// The host-generated client message identifier.
+    pub input_id: String,
+    /// Codex's id for the matching turn.
+    pub turn_id: String,
+    /// The state reported by Codex's thread store.
+    pub status: HostedTurnStatus,
 }
 
 /// Paths Codex needs to re-run this executable as one of its helpers.
@@ -6067,6 +6083,19 @@ pub async fn host_app_server(
     .map(drop)
 }
 
+/// Read the exact input identity from the private hosted server for this runtime.
+/// This uses `thread/read` without following the thread. An absent input means its
+/// submission remains uncertain. It conveys no permission to send another turn.
+pub async fn observe_hosted_turn(
+    runtime: &crate::runtime::CodexRuntime,
+    thread_id: &str,
+    input_id: &str,
+) -> anyhow::Result<Option<HostedTurnObservation>> {
+    let hosted = app_server::Hosted::running_for(&runtime.codex_home, &runtime.endpoint)
+        .context("no hosted Codex server for this private home")?;
+    hosted.observe_turn(thread_id, input_id).await
+}
+
 /// Why an attended turn is refused where an atom's commands can reach the
 /// app-server, and so answer an approval themselves.
 const ATTENDED_PLATFORM: &str = "attended atoms run on Linux and macOS only for now: elsewhere \
@@ -6159,7 +6188,42 @@ pub(crate) async fn converse_async<F, Fut>(
 ) -> anyhow::Result<(String, ThreadReport)>
 where
     F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Option<TurnSpec>>,
+    Fut: Future<Output = Option<TurnSpec>>,
+{
+    converse_with_turn_meters(
+        paths,
+        codex_home,
+        cwd,
+        endpoint,
+        meter,
+        guard,
+        sessions,
+        first,
+        move |answer, _| {
+            let follow_up = next(answer);
+            async move { follow_up.await.map(|spec| (spec, meter.clone())) }
+        },
+    )
+    .await
+}
+
+/// Run the same hosted conversation, with a new meter supplied for each follow-up.
+/// The callback runs after the completed turn's usage is settled.
+#[allow(clippy::too_many_arguments)] // each is one thing every thread needs
+pub(crate) async fn converse_with_turn_meters<F, Fut>(
+    paths: &CodexPaths,
+    codex_home: &Path,
+    cwd: &Path,
+    endpoint: &ModelEndpoint,
+    meter: &Metering,
+    guard: &StateGuard,
+    sessions: Option<&crate::runtime::SessionRoot>,
+    first: &TurnSpec,
+    mut next: F,
+) -> anyhow::Result<(String, ThreadReport)>
+where
+    F: FnMut(String, &ThreadReport) -> Fut,
+    Fut: Future<Output = Option<(TurnSpec, Metering)>>,
 {
     let spec = first;
     #[cfg(windows)]
@@ -6367,6 +6431,7 @@ where
     let thread_id = thread.id.clone();
 
     let mut current = spec.clone();
+    let mut meter = meter.clone();
     let mut report = ThreadReport {
         thread_id,
         ..ThreadReport::default()
@@ -6403,7 +6468,7 @@ where
         // A turn is cut off when its reserved time runs out; a failed or cut
         // off turn still reports the usage seen before it stopped.
         let mut recorder = ProgressLog {
-            meter,
+            meter: &meter,
             ticket: ticket.as_ref(),
             seen,
             recorded: seen,
@@ -6473,10 +6538,16 @@ where
                 })));
             }
             Err(e) => break Err(e),
-            Ok(answer) => match next(answer.clone()).await {
-                Some(follow_up) => current = follow_up,
-                None => break Ok((answer, report.clone())),
-            },
+            Ok((answer, turn_id)) => {
+                report.last_turn_id = Some(turn_id);
+                match next(answer.clone(), &report).await {
+                    Some((follow_up, next_meter)) => {
+                        current = follow_up;
+                        meter = next_meter;
+                    }
+                    None => break Ok((answer, report.clone())),
+                }
+            }
         }
     };
     // However the conversation ended, the thread is shut down and waited
@@ -7408,7 +7479,7 @@ async fn run_turn(
     spec: &TurnSpec,
     time: Option<std::time::Duration>,
     recorder: &mut ProgressLog<'_>,
-) -> (anyhow::Result<String>, Progress) {
+) -> (anyhow::Result<(String, String)>, Progress) {
     let mut progress = Progress::default();
     let ended = match time {
         None => turn(thread, spec, &mut progress, recorder).await,
@@ -7470,13 +7541,15 @@ async fn turn(
     spec: &TurnSpec,
     progress: &mut Progress,
     recorder: &mut ProgressLog<'_>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, String)> {
     // Codex sends TurnComplete before it marks the thread idle, and a
     // `turn/start` on a busy thread steers the turn it is busy with. That
     // window is short: wait, for a bounded time, until the server says the
     // thread is idle.
     thread.await_idle(NOT_IDLE_PATIENCE).await?;
-    thread.start_turn(spec).await?;
+    let turn_id = thread
+        .start_turn_metered(spec, recorder.meter, recorder.ticket)
+        .await?;
 
     loop {
         let event = thread.next_event().await.context("read Codex event")?;
@@ -7489,9 +7562,16 @@ async fn turn(
         }
         match event.msg {
             EventMsg::TurnComplete(done) => {
+                if done.turn_id != turn_id {
+                    bail!("a different Codex turn completed before the submitted turn");
+                }
+                if let Some(error) = done.error {
+                    bail!("{}", crate::redact::excerpt(&error.message, 4096));
+                }
                 return done
                     .last_agent_message
-                    .context("the turn completed without a message");
+                    .context("the turn completed without a message")
+                    .map(|answer| (answer, turn_id));
             }
             // A provider's error can echo what it was sent.
             EventMsg::Error(event) => bail!("{}", crate::redact::excerpt(&event.message, 4096)),

@@ -6,10 +6,13 @@
 # deps/lock-exceptions.toml lists the difference with a reason; that every
 # crate Codex's lockfile resolves from git, such as the forks Codex's patch
 # block pins, resolves here only to a version and source Codex's lockfile
-# has for it; and that Cargo.lock holds at most one built V8 version
-# (deps/v8.toml).
+# has for it; that Cargo.lock holds at most one built V8 version
+# (deps/v8.toml); and that it holds one native SQLite provider, libsqlite3-sys.
+# The SQLite check also counts sqlite3-src, sqlite3-sys and libsql-ffi as
+# native providers. rusqlite declares sqlite-wasm-rs for the unknown Wasm OS,
+# which Cargo includes in the lockfile alongside native dependencies.
 #
-#   scripts/lock-check.sh                 # all three checks
+#   scripts/lock-check.sh                 # all four checks
 #   scripts/lock-check.sh git CODEX_LOCK LOCKFILE
 #                                         # only the git-source check, of
 #                                         # LOCKFILE against CODEX_LOCK
@@ -17,6 +20,8 @@
 #                                         # only the registry-version check,
 #                                         # of LOCKFILE against CODEX_LOCK
 #   scripts/lock-check.sh v8 [LOCKFILE]   # only the V8 check, of LOCKFILE
+#   scripts/lock-check.sh sqlite [LOCKFILE]
+#                                         # only the SQLite check
 #   scripts/lock-check.sh v8-built        # each V8 version deps/v8.toml lists
 #                                         # as unbuilt stays out of the build
 #                                         # graph (needs cargo: scripts/dev.sh)
@@ -89,6 +94,31 @@ packages() {
         in_package && /^source = / { gsub(/"/, "", $3); source = $3 }
         END { if (in_package) flush() }
     ' "$1" | sort -u
+}
+
+# Check the SQLite providers named above in the resolved package entries.
+sqlite_check() {
+    local lockfile="$1" locked
+    if ! locked="$(packages "${lockfile}")"; then
+        echo "scripts/lock-check.sh: cannot read SQLite package entries from ${lockfile}" >&2
+        return 1
+    fi
+    awk -v lockfile="${lockfile}" '
+        $1 ~ /^(libsqlite3-sys|sqlite3-src|sqlite3-sys|libsql-ffi)$/ {
+            builds[++count] = $0
+        }
+        $1 == "libsqlite3-sys" && NF == 3 { version = $2 }
+        END {
+            if (count == 1 && version != "") {
+                printf "SQLite: one libsqlite3-sys version (%s) in %s\n", version, lockfile
+                exit 0
+            }
+            printf "scripts/lock-check.sh: %s must hold exactly one SQLite provider (libsqlite3-sys); found:\n", lockfile > "/dev/stderr"
+            if (count == 0) print "    (none)" > "/dev/stderr"
+            for (i = 1; i <= count; i++) print "    " builds[i] > "/dev/stderr"
+            exit 1
+        }
+    ' <<<"${locked}"
 }
 
 # Fails when LOCKFILE resolves a crate that CODEX_LOCK resolves from git to
@@ -219,12 +249,13 @@ registry_check() {
 
 case "${1:-}" in
     v8) v8_check "${2:-${ROOT}/Cargo.lock}"; exit ;;
+    sqlite) sqlite_check "${2:-${ROOT}/Cargo.lock}"; exit ;;
     git) git_check "${2:?usage: scripts/lock-check.sh git CODEX_LOCK LOCKFILE}" "${3:?usage: scripts/lock-check.sh git CODEX_LOCK LOCKFILE}"; exit ;;
     registry) registry_check "${2:?usage: scripts/lock-check.sh registry CODEX_LOCK LOCKFILE EXCEPTIONS}" "${3:?usage: scripts/lock-check.sh registry CODEX_LOCK LOCKFILE EXCEPTIONS}" "${4:?usage: scripts/lock-check.sh registry CODEX_LOCK LOCKFILE EXCEPTIONS}" "${2}"; exit ;;
     v8-built) v8_built; exit ;;
     kept-out) kept_out; exit ;;
     '') ;;
-    *) echo "usage: scripts/lock-check.sh [git CODEX_LOCK LOCKFILE | registry CODEX_LOCK LOCKFILE EXCEPTIONS | v8 [LOCKFILE] | v8-built | kept-out]" >&2; exit 2 ;;
+    *) echo "usage: scripts/lock-check.sh [git CODEX_LOCK LOCKFILE | registry CODEX_LOCK LOCKFILE EXCEPTIONS | v8 [LOCKFILE] | sqlite [LOCKFILE] | v8-built | kept-out]" >&2; exit 2 ;;
 esac
 REV="$(sed -n 's/^rev = "\(.*\)"$/\1/p' "${ROOT}/deps/codex.toml" | head -n1)"
 REPOSITORY="$(sed -n 's/^repository = "\(.*\)"$/\1/p' "${ROOT}/deps/codex.toml" | head -n1)"
@@ -241,4 +272,5 @@ status=0
 registry_check "${WORK}/codex.lock" "${ROOT}/Cargo.lock" "${ROOT}/deps/lock-exceptions.toml" "${REV}" || status=1
 git_check "${WORK}/codex.lock" "${ROOT}/Cargo.lock" || status=1
 v8_check "${ROOT}/Cargo.lock" || status=1
+sqlite_check "${ROOT}/Cargo.lock" || status=1
 exit "${status}"

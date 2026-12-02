@@ -4,16 +4,26 @@
 resolver = "3"
 members = [
     "crates/atomic",
+    "crates/atomic-artifact",
     "crates/atomic-atoms",
+    "crates/atomic-compiler",
     "crates/atomic-core",
     "crates/atomic-durable",
     "crates/atomic-exec",
+    "crates/atomic-git",
     "crates/atomic-graph",
+    "crates/atomic-host",
+    "crates/atomic-napi",
+    "crates/atomic-network",
+    "crates/atomic-redact",
     "crates/atomic-schema",
 ]
 # Builds upstream durare's own sqlx 0.8 graph to dump its schema; see its manifest.
 # third_party holds vendored crates the patch block points at (third_party/deno).
-exclude = ["crates/atomic-durable/tests/dbos_schema/upstream", "third_party"]
+exclude = [
+    "crates/atomic-durable/tests/dbos_schema/upstream",
+    "third_party",
+]
 
 [workspace.package]
 version = "0.3.0"
@@ -27,11 +37,18 @@ publish = false
 [workspace.dependencies]
 # Packages are named atomic-agentic-*, the project's name on crates.io; these
 # aliases keep the short names in code (`use atomic_core::...`).
+atomic-artifact = { path = "crates/atomic-artifact", package = "atomic-agentic-artifact" }
 atomic-atoms = { path = "crates/atomic-atoms", package = "atomic-agentic-atoms" }
+atomic-compiler = { path = "crates/atomic-compiler", package = "atomic-agentic-compiler" }
 atomic-core = { path = "crates/atomic-core", package = "atomic-agentic-core" }
 atomic-durable = { path = "crates/atomic-durable", package = "atomic-agentic-durable" }
 atomic-exec = { path = "crates/atomic-exec", package = "atomic-agentic-exec" }
+atomic-git = { path = "crates/atomic-git", package = "atomic-agentic-git" }
 atomic-graph = { path = "crates/atomic-graph", package = "atomic-agentic-graph" }
+atomic-host = { path = "crates/atomic-host", package = "atomic-agentic-host" }
+atomic-napi = { path = "crates/atomic-napi", package = "atomic-agentic-napi" }
+atomic-network = { path = "crates/atomic-network", package = "atomic-agentic-network" }
+atomic-redact = { path = "crates/atomic-redact", package = "atomic-agentic-redact" }
 atomic-schema = { path = "crates/atomic-schema", package = "atomic-agentic-schema" }
 
 # atomic's fork of durare, at the revision in deps/forks.toml. Only
@@ -73,6 +90,12 @@ getrandom = "0.3.4"
 libc = "0.2.186"
 # getifaddrs, at a version already in the lockfile.
 nix = { version = "0.29", features = ["net"] }
+# The Astro grammar shared by the compiler and Core's import validation.
+oxc_allocator = { git = "https://github.com/withastro/oxc", rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d" }
+oxc_ast = { git = "https://github.com/withastro/oxc", rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d", features = ["serialize"] }
+oxc_ast_visit = { features = ["serialize"], git = "https://github.com/withastro/oxc", rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d" }
+oxc_parser = { git = "https://github.com/withastro/oxc", rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d", features = ["astro"] }
+oxc_span = { git = "https://github.com/withastro/oxc", rev = "e5e100abf1afb9a79ae22f97de32befe4b925d5d" }
 # The Public Suffix List, at the version Codex locks.
 psl = "2.1.184"
 # The filter that keeps a sandboxed command off the kernel keyrings; Codex's version.

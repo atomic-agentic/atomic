@@ -14,6 +14,7 @@ the coding agent and framework belong together.
 | **v0.1 · one developer** | `init`, `run`, `runs resume`, local headless `serve`, `check`, evals and run inspection; file-defined Codex/lite/exec atoms; sequential durable workflows; local gates; local artifacts, budgets and basic spans |
 | **v0.2 · local graph and authoring** | SQLite work graph with Beads import/export and graph-driven work; Astro authoring with Boa helpers; coding review and delivery gates |
 | **v0.3 · one V8 and the local console** | The Astro compiler and helpers on `deno_core` over Codex's V8; Codex's terminal client and `atomic exec`; the [local web console](../guides/local-console.md) for runs, decisions, the work graph and goals |
+| **v0.4 · React console** | The local console renders its shell through embedded Deno and hydrates using ES modules served by the binary |
 | **v0.5 · a team** | Full interactive CLI attachment, live agent supervision, shared Postgres graph and messages, initial identity/audit controls, full OpenTelemetry integration and optional local trace helper, Slack approvals, OpenAPI tools, triggers, parallel composition and merge queue |
 | **v0.7 · models and data** | Planner and code context, broader model routing, TypeScript in atoms on Deno, application data sources, typed files, retrieval, multimodal work and outcome-based learning |
 | **v1.0 · platform** | Remote workers/environments, Kubernetes/Substrate execution, extended TUI panes, TypeScript workflows, published MCP workflows, A2A, broader enterprise controls and the web console for teams and fleets |
@@ -56,6 +57,16 @@ comparison awaits a frozen context manifest; helper snapshots await a recorded
 step clock. Markdown and MDX atom frontends have been removed.
 The Astro compiler and full JSON Schema gates execute in this repository; broader
 workflow scheduling, interactive commands and integrations retain their staged status.
+
+In the v0.4 `@atomic/tsx` SDK, a `<Tool>` declares its arguments with a Zod
+schema and can omit the schema when it takes no arguments. The
+[weather example](../../atomal/examples/weather/README.md) accepts a city
+name from the model. The native host can compile captured MDX into a React
+module with static imports and a source map. On Linux, `atomic run weather.mdx`
+runs the standalone file with the bundled SDK and Zod, an implicit `<Agent>`,
+a seccomp-confined renderer and a per-project SQLite journal. The CLI accepts
+`--model`, `--model-base-url` and `--json`. General package resolution, TSX
+entry files and standalone MDX execution on other platforms remain pending.
 
 The workflow interpreter is built: a workflow file runs as one durable run, with
 no rebuild, through sequential atom steps (Codex, lite and exec atoms), local

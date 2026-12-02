@@ -1,0 +1,43 @@
+:root {
+  font-family: Inter, system-ui, sans-serif;
+  color: #18392d;
+  background: #f5f6ef;
+}
+main {
+  margin: 8vh auto;
+  max-width: 36rem;
+  padding: 2rem;
+  background: white;
+  border-top: 4px solid #397053;
+}
+nav,
+form {
+  display: flex;
+  gap: 0.75rem;
+}
+form {
+  flex-direction: column;
+  align-items: flex-start;
+}
+textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.6rem;
+  font: inherit;
+}
+button {
+  background: #24543d;
+  color: white;
+  padding: 0.6rem 1rem;
+  font: inherit;
+  border: 0;
+  cursor: pointer;
+}
+a {
+  color: #24543d;
+}
+blockquote {
+  margin-left: 0;
+  padding-left: 1rem;
+  border-left: 3px solid #a4b9aa;
+}

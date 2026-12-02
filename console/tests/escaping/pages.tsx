@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Every console screen's view, rendered to HTML from records the test
-// gives: what tests/escaping.test.mjs bundles, then reads for markup the
-// records carried in.
+// Every console view rendered from the fixture records.
 
 import type { ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -16,6 +14,8 @@ import type { Configuration } from '../../src/lib/config-view.ts';
 import type { GoalBrief, GoalListed, GraphItem, ItemCriteria, ItemPolicy, ReadyItem, SearchHit } from '../../src/lib/work-view.ts';
 import { GoalsView, GraphView } from '../../src/components/react/Work.tsx';
 import { OverviewView, RunDetailView, RunsListView, RunTimelineView, TimelineListView } from '../../src/components/react/Runs.tsx';
+import RendererRunView from '../../src/components/react/RendererRun.tsx';
+import type { RendererRun } from '../../src/lib/renderer-view.ts';
 import { Detail, History, WaitingList } from '../../src/components/react/Decisions.tsx';
 import { AtomsView, ConfigView, EvalsView } from '../../src/components/react/Build.tsx';
 import { Blocked } from '../../src/components/react/Polled.tsx';
@@ -23,8 +23,9 @@ import { Blocked } from '../../src/components/react/Polled.tsx';
 export interface Records {
   decisions: { gates: Gate[]; parks: Park[] };
   run: RunShown;
+  rendererRun: RendererRun;
   runs: RunListed[];
-  graph: { ready: ReadyItem[]; item: GraphItem; search: { results: SearchHit[] }; criteria: ItemCriteria; policy: ItemPolicy };
+  graph: { ready: ReadyItem[]; item: GraphItem; search: { results: SearchHit[] }; criteria: ItemCriteria; policy: ItemPolicy; rendererRuns: string[] };
   goals: { goals: GoalListed[]; brief: GoalBrief };
   definitions: Definitions;
   evals: KeptReports;
@@ -41,11 +42,13 @@ export function pages(r: Records): [string, string][] {
     ['overview', <OverviewView gates={r.decisions.gates} parks={r.decisions.parks} runs={r.runs} />],
     ['runs', <RunsListView runs={r.runs} />],
     ['run', <RunDetailView run={r.run} />],
+    ['renderer run', <RendererRunView run={r.rendererRun} replay={false} />],
+    ['renderer replay', <RendererRunView run={r.rendererRun} replay />],
     ['timeline list', <TimelineListView runs={r.runs} />],
     ['timeline', <RunTimelineView run={r.run} now={Date.now()} />],
     ['decision queue', <WaitingList waiting={view.waiting} selected={view.waiting[0]?.id ?? null} />],
     ['decision history', <History gates={view.history} />],
-    ['work graph', <GraphView ready={r.graph.ready} shown={r.graph.item} criteria={r.graph.criteria} policy={r.graph.policy} found={r.graph.search} named={r.graph.item.id} subpage query={r.graph.item.title} state={null} />],
+    ['work graph', <GraphView ready={r.graph.ready} shown={r.graph.item} criteria={r.graph.criteria} policy={r.graph.policy} rendererRuns={r.graph.rendererRuns} found={r.graph.search} named={r.graph.item.id} subpage query={r.graph.item.title} state={null} />],
     ['work graph, nothing found', <GraphView ready={r.graph.ready} shown={null} criteria={null} policy={null} found={{ results: [] }} named={null} subpage={false} query={r.graph.item.title} state="open" />],
     ['goals', <GoalsView goals={r.goals.goals} shown={r.goals.brief} chosen={r.goals.goals[0]?.id ?? null} subpage />],
     ['error', <Blocked loaded={{ state: 'error', message: r.error }} what="records" />],

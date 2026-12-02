@@ -5,6 +5,9 @@ contributor/editor probes. The production parser and TSX converter run in Rust. 
 [`atomic-core`](../crates/atomic-core/src/atom.rs) uses its bundled worker.
 `.atom.astro` replaces both previous declarative atom formats.
 
+The compiler sources and bundle build entry point live in `src/`. The
+contributor tools and probes live in `tools/`.
+
 Atom source is never imported as JavaScript or rendered through Astro's page
 runtime. Local components, typed props, slots and expression-bodied validators
 are interpreted. Full input/output/case/judge schemas remain authoritative in
@@ -53,8 +56,8 @@ npm run probe:inferred
 npm run probe:controls
 ```
 
-`src/production-controls.mjs` probes the worker under a Deno CLI's own
-permissions (`ATOMIC_DENO=/path/to/deno node src/production-controls.mjs`, with
+`tools/production-controls.mjs` probes the worker under a Deno CLI's own
+permissions (`ATOMIC_DENO=/path/to/deno node tools/production-controls.mjs`, with
 the development image's Deno). atomic itself no longer runs the worker on Deno;
 the embedded host's controls are tested in `crates/atomic-core/src/compiler_host`.
 

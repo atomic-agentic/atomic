@@ -1,0 +1,39 @@
+{
+  "inputs": {
+    "atomal/deno.json": "24ddf7c961ff733fd7edbd4accfa447ea13c62f3758ae58a30b0d3f6129dc424",
+    "atomal/deno.lock": "8967bc8861b6e4f8536a0eb2938a6853747622ede947887fb43ec87087eced06",
+    "atomal/examples/fix_ci/fix_ci.tsx": "d7cd7943004e6a5158786c6860193e51084bc4765d58f91a58617837684031a0",
+    "atomal/examples/migrate/migrate_temporal.tsx": "ab08f0342d2f37e347c728abc737102acbd8aae83e6054ab92d332c1ed71ac92",
+    "atomal/src/channel/host_client.ts": "54aa9815daa774831778d1a6768cc1d787a08928a4690acc245a6ecd9816b35a",
+    "atomal/src/channel/wire.ts": "82dbe35efd68b918e714dccb28b7fd1472030dbc2977d3c7c165fb483006a29f",
+    "atomal/src/digest.ts": "bd68a72d8ed814c589ea88ffeebb7b7ba07ef758facdac19f62a44781d20024a",
+    "atomal/src/host.ts": "a2401d56dcbbde902f314cb5d462cc3328d5ba25b2e69f6d9d16a0b1f911dc25",
+    "atomal/src/keys.ts": "a69cb3b5de83a673738a75c4683cae351ee91e5fddc0032c6f4453c8bc1e28e8",
+    "atomal/src/renderer/advance.tsx": "e4fe4239e8fb86b601bfe60b7001faed1a069f52aaaec221080621fc5c584b30",
+    "atomal/src/renderer/chaos.tsx": "f883757461be30d4408f33ba8c27f5a1091fda42d6d01797f8169beb6f7d03b4",
+    "atomal/src/renderer/codex_agent.tsx": "cbe3505556401a606eeb3dd74e485ec5b3892493c74bef8a834bab9c3a490e5c",
+    "atomal/src/renderer/codex_turns.ts": "f982677ad4c0121e1a18426303889e81dd1adeac09cdb0c8fc760bfcf7c4d7b1",
+    "atomal/src/renderer/containers.tsx": "9c23fd36bf19748bcee9e255d13098bf8a335bfa29b02abd6d7f6f2bbafdf741",
+    "atomal/src/renderer/delivery.ts": "135b48d586ba0d3b76e18f8c7727a811b51b7edf9acc0d76ca5322b53498444e",
+    "atomal/src/renderer/elements.tsx": "469d97eba3229f91545e0221582167b03c8649543f100ae85790f77614574eb0",
+    "atomal/src/renderer/error_boundary.tsx": "01532aba0115a4f704da9836f97a0a8edcb894aae3c32728a6b5564668427652",
+    "atomal/src/renderer/host_config.ts": "43ae5bab3cfc292b58dd4e4951d772e5f34cfd0f71813058c5e9080004f97db5",
+    "atomal/src/renderer/host_retry.ts": "54e54b2ed4185ea7b9f99e2f6687a37f8351e11f80faff97a779792bfd201913",
+    "atomal/src/renderer/journal_store.ts": "9867077183f632dcc6b9f81b8f8e9f0b6cbf9860ae141e4f37bf50ad315e8a89",
+    "atomal/src/renderer/prompt.tsx": "273d70252244af1534aa736e6382558732a19bd1c60b0f25a4da755946bf9ce1",
+    "atomal/src/renderer/read_cache.ts": "bdf2d137b006e30df5edc1095d317bd910fecc10c3c4b3b5724f22668e6c4214",
+    "atomal/src/renderer/reads.ts": "a275c7e084035fa19d4179115bfb3130634a69db07671fc9e85399641dee8251",
+    "atomal/src/renderer/root.ts": "221f7b31f23a6f70407159059e163598e3322bc221112c4f614cad2ecdec670a",
+    "atomal/src/renderer/runtime.ts": "7902138d3cf6500969e3544fb95916eb5fc02ea80fd17a297b5b535412c3eef3",
+    "atomal/src/renderer/scope.tsx": "027e09ad5306f7365721bde082ae9dfca64db95e19666d6a2f2e213f78e93c6b",
+    "atomal/src/renderer/scope_registry.ts": "d3f7c6df54cbdcbc106c14ffff2707683e25dbd43d6995da7d5201a57b127724",
+    "atomal/src/renderer/state.ts": "4da3c2d55282f6dc34faf3286fa35c3827cfa52ad171f84d946a54deacaa03ec",
+    "crates/atomic/tests/fixtures/renderer/agent.tsx": "ff7b3ac3b2648d38f79be9ddb054e6886540f29f35b6c3859483842bc7464268",
+    "crates/atomic/tests/fixtures/renderer/bundle.ts": "c479f2834cc299dcb8690a4ab51b8f4699d610c6b8cc5013fd2fda7bdde4d0db",
+    "crates/atomic/tests/fixtures/renderer/codex_agent.tsx": "dd202ea8a76fef3d1c025bb0d8fcb9be8d6f584298b30b732b59a35d0b025d30"
+  },
+  "outputs": {
+    "crates/atomic/tests/fixtures/renderer/react.mjs": "af4081986f38105d51680f24e76e8f1362f14cbe44f5e05adffc469042562ac2",
+    "crates/atomic/tests/fixtures/renderer/renderer-graph.json": "ae3a719181bac5f7b4285bba09471f6b4424b33ef77038d85d38c5f096aabf44"
+  }
+}

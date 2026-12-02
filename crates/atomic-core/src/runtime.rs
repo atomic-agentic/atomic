@@ -49,6 +49,7 @@ use atomic_schema::lower::{self, OPENAI_STRICT};
 use atomic_schema::registry::Registry;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1319,6 +1320,32 @@ pub async fn run_turn(
     backend: &atomic_exec::Backend,
     spec: &TurnSpec,
 ) -> Result<String, AtomError> {
+    run_turn_with_report(runtime, backend, spec)
+        .await
+        .map(|(answer, _)| answer)
+}
+
+/// Run one hosted turn with the same workspace lifecycle as [`run_turn`],
+/// retaining Codex's report so its caller can journal the completed identity.
+pub async fn run_turn_with_report(
+    runtime: &CodexRuntime,
+    backend: &atomic_exec::Backend,
+    spec: &TurnSpec,
+) -> Result<(String, codex::ThreadReport), AtomError> {
+    run_conversation_with_reports(runtime, backend, spec, |_, _| std::future::ready(None)).await
+}
+
+/// Run hosted turns in one workspace, keeping it open through the last turn's shutdown.
+pub(crate) async fn run_conversation_with_reports<F, Fut>(
+    runtime: &CodexRuntime,
+    backend: &atomic_exec::Backend,
+    spec: &TurnSpec,
+    next: F,
+) -> Result<(String, codex::ThreadReport), AtomError>
+where
+    F: FnMut(String, &codex::ThreadReport) -> Fut,
+    Fut: Future<Output = Option<(TurnSpec, Metering)>>,
+{
     let place = Place::unrecorded("turn");
     let opening = Open {
         label: "turn".into(),
@@ -1333,7 +1360,7 @@ pub async fn run_turn(
     let workspace = open_workspace(backend.shared(), opening).await?;
     let mut spec = spec.clone();
     let answer = match turn_in(workspace.workspace(), &mut spec) {
-        Ok(cwd) => codex::converse_async(
+        Ok(cwd) => codex::converse_with_turn_meters(
             &runtime.paths,
             &runtime.codex_home,
             &cwd,
@@ -1342,10 +1369,9 @@ pub async fn run_turn(
             &runtime.guard,
             runtime.sessions.as_ref(),
             &spec,
-            |_| std::future::ready(None),
+            next,
         )
         .await
-        .map(|(answer, _)| answer)
         .map_err(|e| turn_failure(&e)),
         Err(e) => Err(e),
     };

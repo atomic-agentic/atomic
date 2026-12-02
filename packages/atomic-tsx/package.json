@@ -1,0 +1,23 @@
+{
+  "name": "@atomic/tsx",
+  "version": "0.4.0-proto.1",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "browser": "./dist/client-error.js",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./host": {
+      "browser": "./dist/client-error.js",
+      "types": "./dist/host-bridge.d.ts",
+      "default": "./dist/host-bridge.js"
+    }
+  },
+  "dependencies": {
+    "react": "19.2.0",
+    "react-reconciler": "0.33.0",
+    "zod": "^4.1.12"
+  }
+}

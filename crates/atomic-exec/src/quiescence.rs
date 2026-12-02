@@ -36,6 +36,7 @@
 //! [`State::Busy`], never quiescent or lost.
 
 use crate::process::{self, Limits};
+use atomic_git::{WorktreeProbe, disabled_filter_settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -552,17 +553,7 @@ pub fn worktree(git: &str, path: &Path) -> Result<Worktree, String> {
     let program = process::resolve(git)?;
     let mut filters = BTreeSet::new();
     collect_filters(&program, path, &mut filters, 0)?;
-    let done = git_command(
-        &program,
-        path,
-        &filters,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--branch",
-            "--untracked-files=normal",
-        ],
-    )?;
+    let done = git_command(&program, path, &filters, WorktreeProbe::Status)?;
     let out = git_output(done)?;
     Ok(parse_status(&String::from_utf8_lossy(&out)))
 }
@@ -579,36 +570,21 @@ fn collect_filters(
     if depth > 32 {
         return Err("submodule nesting exceeds 32 repositories".into());
     }
-    let done = git_command(
-        program,
-        path,
-        filters,
-        &[
-            "config",
-            "--includes",
-            "--null",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process|required)$",
-        ],
-    )?;
+    let done = git_command(program, path, filters, WorktreeProbe::FilterKeys)?;
     // git config exits 1 when no key matches, rather than emitting an error.
     if done.code != Some(1) {
         let out = git_output(done)?;
         let keys = std::str::from_utf8(&out).map_err(|e| format!("filter config: {e}"))?;
         for key in keys.split('\0').filter(|key| !key.is_empty()) {
             let (driver, _) = key.rsplit_once('.').ok_or("invalid filter config key")?;
-            for setting in ["clean=", "smudge=", "process=", "required=false"] {
-                filters.insert(format!("{driver}.{setting}"));
-            }
+            filters.extend(
+                disabled_filter_settings(driver)
+                    .into_iter()
+                    .map(|(key, value)| format!("{key}={value}")),
+            );
         }
     }
-    let out = git_output(git_command(
-        program,
-        path,
-        filters,
-        &["ls-files", "--stage", "-z"],
-    )?)?;
+    let out = git_output(git_command(program, path, filters, WorktreeProbe::Index)?)?;
     for entry in out
         .split(|b| *b == 0)
         .filter(|entry| entry.starts_with(b"160000 "))
@@ -642,36 +618,14 @@ fn git_command(
     program: &Path,
     path: &Path,
     filters: &BTreeSet<String>,
-    command: &[&str],
+    probe: WorktreeProbe,
 ) -> Result<crate::Completed, String> {
-    let mut args = [
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.pager=cat",
-        "--no-optional-locks",
-    ]
-    .map(String::from)
-    .to_vec();
-    for setting in filters {
-        args.extend(["-c".into(), setting.clone()]);
-    }
-    args.extend(command.iter().map(|arg| (*arg).to_owned()));
-    let env = [
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-        ("GIT_CONFIG_GLOBAL", "/dev/null"),
-        ("GIT_TERMINAL_PROMPT", "0"),
-        ("GIT_OPTIONAL_LOCKS", "0"),
-        ("LC_ALL", "C"),
-    ]
-    .map(|(k, v)| (k.to_owned(), v.to_owned()));
+    let command = probe.prepare(filters.iter().map(String::as_str));
     process::run(
         program,
-        &args,
+        &command.args,
         Some(path),
-        &env,
+        &command.env,
         b"",
         Limits {
             time: Duration::from_secs(20),

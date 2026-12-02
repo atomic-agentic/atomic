@@ -308,3 +308,8 @@ reason = "an extra version beside Codex's, through yaml_parser (deno_resolver) i
 crate = "libz-sys"
 version = "1.1.33"
 reason = "replaces Codex's locked 1.1.29 (owner decision): RUSTSEC-2026-0418 (the build script prints the environment into the build directory) and RUSTSEC-2026-0544 (heap buffer overflow in zlib) are fixed by 1.1.33; Codex builds libz-sys only on Windows, through curl-sys, while atomic builds it for node:zlib and fetch decompression in the embedded Deno runtime"
+
+[[exception]]
+crate = "ctor"
+version = "0.2.9"
+reason = "napi-derive 2.16.13 in atomic-napi requires ^0.2; atomic-napi stays on napi 2 to avoid Cargo feature unification with atomic-compiler's napi-derive 3.5.2 (noop feature)"

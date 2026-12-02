@@ -547,6 +547,19 @@ pub async fn validate(tx: &mut Tx<'_, '_>, lease: &Lease) -> Result<()> {
     Ok(())
 }
 
+/// Hold the graph item's write lock while authorizing another store mutation.
+/// Takeovers and releases update this same row before changing claim authority.
+pub(crate) async fn validate_for_write(tx: &mut Tx<'_, '_>, lease: &Lease) -> Result<()> {
+    let locked = tx.execute(
+        "UPDATE atomic_graph_items SET claim_epoch=claim_epoch WHERE id=? AND status='in_progress' AND claim_epoch=?",
+        &[text(&lease.item_id), Param::Int(lease.epoch)],
+    ).await?;
+    if locked != 1 {
+        return Err(parked(&lease.item_id));
+    }
+    validate(tx, lease).await
+}
+
 /// Extend a live claim from the control plane. Expiry alone does not revoke a
 /// holder; only a newer epoch does. The compare-and-set still fences a holder
 /// whose lease was taken over between reading it and writing the renewal.

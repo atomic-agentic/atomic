@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "atomic-agentic-redact"
+description = "Credential redaction and safe terminal output for Atomic."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "atomic_redact"
+
+[lints]
+workspace = true
+
+[dependencies]
+regex = { workspace = true }
+serde = { workspace = true }
+# Match the JSON behavior already unified into atomic-core by Deno and Codex.
+serde_json = { workspace = true, features = ["arbitrary_precision", "float_roundtrip", "preserve_order", "raw_value"] }
+url = { workspace = true }
+
+[dev-dependencies]
+libc = { workspace = true }

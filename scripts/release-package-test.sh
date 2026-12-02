@@ -99,7 +99,7 @@ cp "${dist}/${prefix}.zip" "${WORK}/first.zip"
 "${repo}/scripts/release-package.sh" "${TRIPLE}"
 cmp "${WORK}/first.zip" "${dist}/${prefix}.zip"
 (cd "${dist}" && sha256sum -c ./*.sha256)
-python3 -I - "${dist}" "${prefix}" <<'PYZIP'
+python3 -I - "${dist}" "${prefix}" "${ROOT}/crates/atomic-core/assets/mdx-runtime.json" <<'PYZIP'
 import hashlib, json, pathlib, sys, zipfile
 dist, prefix = pathlib.Path(sys.argv[1]), sys.argv[2]
 doc = json.loads((dist / (prefix + ".cdx.json")).read_text())
@@ -115,10 +115,16 @@ with zipfile.ZipFile(dist / (prefix + ".zip")) as archive:
     for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"):
         assert archive.read(prefix + "/" + name)
     assert any(n.startswith(prefix + "/licenses/") for n in archive.namelist())
+    assert prefix + "/licenses/MDX-LICENSES.txt" in archive.namelist()
     assert prefix + "/licenses/console/react-LICENSE.txt" in archive.namelist()
+    assert prefix + "/licenses/console/Inter-LICENSE.txt" in archive.namelist()
 npm = {c["name"]: c for c in doc["components"] if c.get("purl", "").startswith("pkg:npm/")}
+bundled = {(c["name"], c["version"]) for c in doc["components"] if c.get("purl", "").startswith("pkg:npm/")}
+assert {("@mdx-js/mdx", "3.1.1"), ("react", "19.2.0"), ("zod", "4.1.12")} <= bundled
+runtime, = (c for c in doc["components"] if c["name"] == "mdx-runtime.json")
+assert runtime["hashes"] == [{"alg": "SHA-256", "content": hashlib.sha256(pathlib.Path(sys.argv[3]).read_bytes()).hexdigest()}]
 assert npm["react"]["licenses"] == [{"license": {"id": "MIT"}}], npm.get("react")
 assert npm["@fontsource-variable/funnel-sans"]["licenses"] == [{"license": {"id": "OFL-1.1"}}]
-assert any(c["name"] == "console/index.html" and c["hashes"] for c in doc["components"])
+assert any(c["name"] == "console/server/server.tsx" and c["hashes"] for c in doc["components"])
 PYZIP
 echo "release-package tests passed" >&2

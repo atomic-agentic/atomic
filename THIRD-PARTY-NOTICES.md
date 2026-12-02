@@ -70,7 +70,7 @@ bill of materials.
 - Licence: MIT
 - Copyright (c) 2024, Playgrounds Analytics Inc.
 - Use: part of atomic's redaction module,
-  [`crates/atomic-core/src/redact.rs`](crates/atomic-core/src/redact.rs), is
+  [`crates/atomic-redact/src/redact.rs`](crates/atomic-redact/src/redact.rs), is
   adapted from rig-core's `src/redact.rs`: the finder for secrets of a known
   format, that is its table of provider key prefixes (in its order, which
   atomic extends), its JSON Web Token scan, its AWS access key ID check, its
@@ -254,24 +254,46 @@ parsers come from [Biome](https://github.com/biomejs/biome) at
 
 ## Local console
 
-The binary embeds the local console's pages, built from `console/` with
-Astro. The built files hold code from these npm packages, and these fonts:
+The binary embeds the local console's React modules and fonts from `console/`.
+Embedded Deno renders the initial page and the browser hydrates it with the
+packaged React modules.
 
-| Package | Version | License | Upstream |
+| Package or font | Version | License | Upstream |
 | --- | --- | --- | --- |
-| astro (island runtime) | 7.4.13 | MIT | https://github.com/withastro/astro |
-| @astrojs/react | 7.1.9 | MIT | https://github.com/withastro/astro |
-| @astrojs/react-renderer | 0.1.3 | MIT | https://github.com/withastro/astro |
-| react | 19.3.1 | MIT | https://github.com/facebook/react |
-| react-dom | 19.3.1 | MIT | https://github.com/facebook/react |
+| react (including the JSX runtime) | 19.3.1 | MIT | https://github.com/facebook/react |
+| react-dom (including the server renderer) | 19.3.1 | MIT | https://github.com/facebook/react |
 | scheduler | 0.28.0 | MIT | https://github.com/facebook/react |
-| rolldown (module helper) | 1.3.4 | MIT | https://github.com/rolldown/rolldown |
 | Funnel Display (@fontsource-variable/funnel-display) | 5.3.0 | OFL-1.1 | https://github.com/Dicotype/Funnel |
 | Funnel Sans (@fontsource-variable/funnel-sans) | 5.3.0 | OFL-1.1 | https://github.com/Dicotype/Funnel |
 | JetBrains Mono (@fontsource-variable/jetbrains-mono) | 5.3.0 | OFL-1.1 | https://github.com/JetBrains/JetBrainsMono |
+| Inter (bundled Latin WOFF2) | 4.001 | OFL-1.1 | https://github.com/rsms/inter |
 
-Their licence files are kept under `crates/atomic/assets/console-licenses` and
-included in release archives under `licenses/console/`; the SBOM lists each
-package at the version the build recorded. The build's other npm dependencies
-are contributor tooling, pinned in `console/package-lock.json`, and nothing of
-them is in the binary.
+Licence files are kept under `crates/atomic/assets/console-licenses` and
+included in release archives under `licenses/console/`. The SBOM records the
+packaged npm versions and hashes of the built files. The Deno packaging task
+uses `console/deno.lock` to pin its npm dependencies.
+
+## Renderer test fixtures
+
+The captured renderer graph and the fixture bundle under
+`crates/atomic/tests/fixtures/renderer/` include these npm packages.
+Their versions are pinned in `atomal/deno.lock`.
+
+| Package | Version | License | Upstream |
+| --- | --- | --- | --- |
+| react (including the JSX runtime) | 19.2.0 | MIT | https://github.com/facebook/react |
+| react-reconciler | 0.33.0 | MIT | https://github.com/facebook/react |
+| scheduler | 0.27.0 | MIT | https://github.com/facebook/react |
+| zod | 4.1.12 | MIT | https://github.com/colinhacks/zod |
+| @noble/hashes | 2.0.1 | MIT | https://github.com/paulmillr/noble-hashes |
+
+React, react-reconciler and scheduler are copyright (c) Meta Platforms, Inc.
+and affiliates. Zod is copyright (c) 2025 Colin McDonnell. Noble Hashes is
+copyright (c) 2022 Paul Miller. The MIT License text above applies to these
+packages. The fixtures retain the upstream license notices in the captured
+sources.
+
+The native MDX path bundles `@mdx-js/mdx` and its dependencies along with
+React, react-reconciler, scheduler, Zod and Noble Hashes for the renderer.
+The authoring lockfile pins their versions. Their licence texts ship in
+[MDX-LICENSES.txt](crates/atomic-core/assets/MDX-LICENSES.txt).

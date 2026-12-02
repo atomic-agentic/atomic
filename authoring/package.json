@@ -2,32 +2,34 @@
   "name": "atomic-astro-authoring",
   "private": true,
   "type": "module",
-  "imports": { "#astro-source-map": "./src/reference-source-map.mjs" },
+  "imports": {
+    "#astro-source-map": "./tools/reference-source-map.mjs"
+  },
   "engines": {
     "node": ">=24.15.0"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "probe:lsp": "node src/lsp-probe.mjs",
-    "probe:format": "node src/format-probe.mjs",
-    "probe:controls": "node src/control-probe.mjs",
-    "probe:deno": "node src/deno-probe.mjs",
-    "probe:contracts": "node src/contract-probe.mjs",
-    "render": "node src/cli.mjs",
+    "probe:lsp": "node tools/lsp-probe.mjs",
+    "probe:format": "node tools/format-probe.mjs",
+    "probe:controls": "node tools/control-probe.mjs",
+    "probe:deno": "node tools/deno-probe.mjs",
+    "probe:contracts": "node tools/contract-probe.mjs",
+    "render": "node tools/cli.mjs",
     "generate": "node src/generate.mjs",
     "check:types": "node src/generate.mjs --check",
     "pretest": "node src/generate.mjs",
     "preprobe:lsp": "node src/generate.mjs",
-    "probe:generate": "node src/generation-probe.mjs",
-    "probe:workspace": "node src/workspace-probe.mjs",
+    "probe:generate": "node tools/generation-probe.mjs",
+    "probe:workspace": "node tools/workspace-probe.mjs",
     "prerender": "node src/generate.mjs",
     "preprobe:contracts": "node src/generate.mjs",
-    "probe:inferred": "node src/inferred-probe.mjs",
-    "probe:config": "node src/config-probe.mjs",
+    "probe:inferred": "node tools/inferred-probe.mjs",
+    "probe:config": "node tools/config-probe.mjs",
     "preprobe:config": "node src/generate.mjs",
     "probe:boundaries": "deno run --no-config --no-lock --no-remote --allow-read=. --import-map=test/stubs/import-map.json test/context-boundary-probe.mjs",
-    "probe:context": "node src/context-probe.mjs",
-    "render:context": "node src/context-cli.mjs",
+    "probe:context": "node tools/context-probe.mjs",
+    "render:context": "node tools/context-cli.mjs",
     "prerender:context": "node src/generate.mjs",
     "preprobe:context": "node src/generate.mjs",
     "build": "node src/build-worker.mjs"
@@ -35,11 +37,18 @@
   "devDependencies": {
     "@astrojs/compiler": "4.0.0",
     "@astrojs/language-server": "2.17.3",
+    "@mdx-js/mdx": "3.1.1",
+    "@noble/hashes": "2.0.1",
+    "astring": "1.9.0",
     "astro": "7.4.12",
     "esbuild": "0.27.0",
     "prettier": "3.10.1",
     "prettier-plugin-astro": "1.1.2",
-    "typescript": "5.9.3",
-    "source-map-js": "1.2.2"
+    "react": "19.2.0",
+    "react-reconciler": "0.33.0",
+    "renderer-zod": "npm:zod@4.1.12",
+    "scheduler": "0.27.0",
+    "source-map-js": "1.2.2",
+    "typescript": "5.9.3"
   }
 }

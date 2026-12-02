@@ -6,7 +6,7 @@
 #   scripts/codex-pin.sh check   # fail if anything below has drifted (CI runs this)
 #   scripts/codex-pin.sh write   # regenerate the patch block in Cargo.toml
 #
-# It checks three things against codex-rs/ at the pinned revision:
+# It checks the workspace against codex-rs/ at the pinned revision:
 #
 # 1. The [patch...] sections of Cargo.toml are copied byte for byte from Codex's
 #    codex-rs/Cargo.toml, between the BEGIN and END markers. atomic adds one entry inside
@@ -19,6 +19,7 @@
 # 2. rust-toolchain.toml names the toolchain Codex's rust-toolchain.toml names.
 # 3. deps/codex.toml records that same toolchain.
 # 4. Every git dependency on Codex uses the pinned repository and revision.
+# 5. Direct workspace dependencies on Codex belong to atomic-core.
 #
 # Codex's files are read from CODEX_SRC (a local clone of the Codex repository
 # deps/codex.toml names) when set, otherwise downloaded from GitHub at the pinned
@@ -131,6 +132,12 @@ case "${1:-}" in
         ;;
     check)
         status=0
+        if ! python3 "${ROOT}/scripts/check-codex-boundary.py"; then
+            status=1
+        fi
+        if ! python3 "${ROOT}/scripts/check-codex-boundary-test.py" -q; then
+            status=1
+        fi
         if ! current_block | diff -u --label "Cargo.toml (committed)" --label "codex ${REV} (expected)" - "${WORK}/expected"; then
             echo "scripts/codex-pin.sh: the patch block in Cargo.toml differs from Codex ${REV}; run scripts/codex-pin.sh write" >&2
             status=1

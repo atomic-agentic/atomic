@@ -5,7 +5,7 @@
 // context. `npm run probe:config` prints the report this test asserts.
 import test from 'node:test';
 import { generate } from '../src/generate.mjs';
-import { configProbe } from '../src/config-probe.mjs';
+import { configProbe } from '../tools/config-probe.mjs';
 const root = new URL('../', import.meta.url);
 
 test('the stock editor reads the per-atom Config: clean atom, one error for a misspelled field', async () => {

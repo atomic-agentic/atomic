@@ -1,0 +1,1 @@
+mdx-seccomp-threads|crates/atomic-core/src/renderer_child/confinement.rs|seccompiler::apply_filter_all_threads(&program)|seccompiler::apply_filter(&program)|-p atomic-agentic-core --lib -- renderer_child::confinement::tests::renderer_os_policy_denies_native_file_socket_and_process_access

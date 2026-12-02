@@ -28,6 +28,7 @@ take over from the same CLI.
 | Turn a useful task into a reusable agent | [Your first atom](getting-started/first-atom.md) |
 | Coordinate several steps with approval and recovery | [Your first workflow](getting-started/first-workflow.md) |
 | Understand how the coding agent and framework fit together | [The Atomic mental model](concepts/mental-model.md) |
+| Choose an architecture for an agent or design an example | [Agent architectures and use cases](concepts/agent-architectures-and-use-cases.md) |
 
 ## Open-source OpenAI Codex underneath, Atomic on top
 
@@ -103,6 +104,7 @@ Read [design principles](concepts/design-principles.md) when you want the backgr
   [first workflow](getting-started/first-workflow.md).
 - **Understand Atomic:** [mental model](concepts/mental-model.md),
   [architecture](concepts/architecture.md),
+  [agent architectures and use cases](concepts/agent-architectures-and-use-cases.md),
   [atoms and workflows](concepts/atoms-and-workflows.md),
   [durable execution](concepts/durable-execution.md).
 - **Use Atomic:** [coding](guides/coding-with-atomic.md),
